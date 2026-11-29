@@ -47,9 +47,9 @@ py -3.12 main.py
 
 Trong cửa sổ **Thiết lập Live Trans**:
 
-1. Ở mục **Thư viện Python**, bấm **Chọn tất cả** rồi **Cài thư viện đã chọn**. Chờ quá trình cài hoàn tất.
-2. Ở mục **Mô hình**, bấm **Chọn tất cả** rồi **Cài mô hình đã chọn**. Nhóm này gồm PP-OCRv6 Small (det và rec), Mitsua ElanMT và VinAI Translate v2.
-3. Mục **Mô hình bổ sung** cho phép cài PP-OCRv6 Medium det, PP-OCRv6 Medium rec, NLLB Custom ONNX, NLLB-200 Distilled 600M, các bản Qwen3.5 Q4_K_M (2B, 4B và 9B), Qwen3.8-27B Q4_K_M và runtime llama.cpp dùng chung. Sau khi các mục bắt buộc sẵn sàng, bấm **Tiếp tục** để mở ứng dụng. Bạn có thể mở lại **Thiết lập** từ màn hình chính.
+1. Bấm **Cài nhanh Flash**. Live Trans cài các thư viện Python của dự án và bốn model Flash gồm PP-OCRv6 Small (Det và Rec), Mitsua ElanMT và VinAI Translate v2.
+2. Khi Flash báo sẵn sàng, bấm **Tiếp tục**. Trên màn hình chính, bấm **Chọn vùng**, khoanh vùng chữ rồi bấm **Bắt đầu** để dịch.
+3. Mở lại **Thiết lập** từ màn hình chính để quản lý từng mục trong **Mô hình**, **Bộ chạy** và **Thư viện**. Mở nhóm theo preset hoặc môi trường để xem các bản lượng tử, projector Vision, phiên bản và tình trạng cài đặt. Nút **Cài nhanh Flash** chỉ hiện trong lần thiết lập ban đầu.
 
 Những lần sau, mở PowerShell tại thư mục dự án và chạy lại `py -3.12 main.py`.
 
@@ -92,13 +92,15 @@ Mục **Nâng cao** cho phép chọn riêng det, rec và model Nhật → Anh kh
 
 Trong luồng Qwen, **Nâng cao → Backend Qwen** mặc định dùng **llama.cpp Vulkan**. Để thử **llama-cpp-python CUDA**, cài mục bổ sung **llama-cpp-python CUDA (Qwen)** trong **Thiết lập**, rồi chọn backend và bấm **Lưu**. Backend CUDA dùng lại model GGUF hiện có và cần GPU NVIDIA, PyTorch có thư viện CUDA 13 cùng đủ VRAM cho model và OCR.
 
+Trong **Nâng cao**, **Lượng tử** chọn bản GGUF của model Qwen đang dùng và mặc định là `Q4_K_M`. **Thinking** mặc định tắt. Khi bật, Live Trans chỉ đưa phần trả lời cuối vào bản dịch. **Vision** hỗ trợ các mức High, Ultra, Extreme và Ultimate với bộ chạy llama.cpp Vulkan. Trong **Thiết lập**, cài tệp Vision (`mmproj`) đúng mức đã chọn và PP-OCRv6 Medium Det. Medium Det tìm các khung chữ và Qwen xác nhận, đọc, dịch ảnh từng cụm. Nếu không có cụm nào được xác nhận, Qwen thử đọc ảnh toàn vùng và app đặt bản dịch ở cuối vùng.
+
 Trong luồng Qwen, mở **Quản lý quy tắc** để lưu từng bộ quy tắc theo slot có tên. Chọn slot hoặc chọn **Không dùng quy tắc**, rồi bấm **Lưu** trong **Cài đặt** để áp dụng ở lần **Bắt đầu** tiếp theo. Các slot được lưu cục bộ trong `models/live-ocr/qwen-rules/`.
 
 Khi Cài đặt báo thiếu model hoặc runtime, đóng cửa sổ đó, mở **Thiết lập** từ màn hình chính rồi tải các mục được liệt kê. Quay lại **Cài đặt** để chọn và lưu mức. Nếu đang dịch, Live Trans dừng phiên hiện tại và dùng cấu hình đã lưu ở lần **Bắt đầu** tiếp theo.
 
 Mục **Giao diện** có hai chế độ. **Tối giản** là mặc định và mở cửa sổ Cài đặt trực tiếp trong app. **Nâng cao** mở giao diện WebView2 với công tắc **Animation**. Sau khi bấm **Lưu**, cửa sổ dùng giao diện đã chọn ở lần mở tiếp theo.
 
-Chế độ **Nâng cao** dùng thư viện tùy chọn **pywebview**, cài trong mục **Thư viện Python** của **Thiết lập**, và **Microsoft Edge WebView2 Runtime**. Nếu máy thiếu runtime, có thể cài từ [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/#download-section). Giao diện dùng các file đi kèm app và chạy offline. Nếu WebView2 chưa sẵn sàng, app mở cửa sổ Cài đặt trực tiếp.
+Chế độ **Nâng cao** dùng **pywebview** và **Microsoft Edge WebView2 Runtime**. Xem tình trạng của cả hai trong mục **Thư viện** của **Thiết lập**. Nếu máy thiếu WebView2 Runtime, có thể cài từ [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/#download-section). Giao diện dùng các file đi kèm app và chạy offline. Nếu WebView2 chưa sẵn sàng, app mở cửa sổ Cài đặt trực tiếp.
 
 ## Ảnh minh họa
 
@@ -119,7 +121,7 @@ Phụ đề tiếng Việt hiển thị trên lời thoại tiếng Nhật trong
 1. **PP-OCRv6** phát hiện vùng chữ và đọc nội dung trong ảnh. Mặc định dùng Small cho cả hai bước. [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)
 2. **Mitsua ElanMT** hoặc **NLLB-200 Distilled 600M** dịch tiếng Nhật sang tiếng Anh. NLLB là lựa chọn bổ sung, tải khoảng 2,46 GB trọng số khi chưa có trong bộ nhớ đệm. Meta phát hành NLLB theo giấy phép **CC BY-NC 4.0** cho mục đích nghiên cứu. [Mitsua ElanMT](https://huggingface.co/Mitsua/elan-mt-bt-ja-en) · [NLLB-200 Distilled 600M](https://huggingface.co/facebook/nllb-200-distilled-600M)
 3. **VinAI Translate v2** dịch sang tiếng Việt từ văn bản tiếng Anh gốc hoặc từ kết quả Nhật → Anh của model đã chọn. Trọng số model được phát hành theo giấy phép **AGPL-3.0**. [VinAI Translate v2 trên Hugging Face](https://huggingface.co/vinai/vinai-translate-en2vi-v2)
-4. **Qwen Q4_K_M** chạy cục bộ qua llama.cpp. App chỉ gửi text từ OCR và yêu cầu tắt thinking. Các tệp GGUF nằm trong `model/`, khoảng 1,31 GB cho 2B, 3,03 GB cho 4B, 5,68 GB cho 9B và 19,4 GB cho 27B. [2B của SoAIHQ](https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF) · [4B của ggml-org](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [9B của Unsloth](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [27B của ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF)
+4. **Qwen** chạy cục bộ qua llama.cpp. Các tệp GGUF nằm trong `model/`. Bản mặc định `Q4_K_M` khoảng 1,31 GB cho 2B, 3,03 GB cho 4B, 5,68 GB cho 9B và 19,4 GB cho 27B. [2B của SoAIHQ](https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF) · [4B của ggml-org](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [9B của Unsloth](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [27B của ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF)
 5. **NLLB Custom ONNX** dùng bản INT8 chạy trên CPU qua ONNX Runtime, tải khoảng 1,9 GB. Model card ghi chỉ dùng cho nghiên cứu. [NLLB Custom ONNX trên Hugging Face](https://huggingface.co/belumind/nllb-trilingual-en-vi-ja-onnx)
 
 Chữ nhỏ, phông cách điệu hoặc nền phức tạp có thể làm OCR đọc sai và ảnh hưởng đến bản dịch. Văn bản chỉ có chữ Hán có thể được nhận nhầm là tiếng Nhật. Tốc độ phụ thuộc vào phần cứng và vùng quét. Ứng dụng dùng GPU khi PyTorch nhận được CUDA tương thích.

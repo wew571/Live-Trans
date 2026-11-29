@@ -47,15 +47,16 @@ def test_default_inventory_and_scan_stay_offline(tmp_path, monkeypatch):
 
 
 def test_startup_lists_addons_separately_from_required_models(tmp_path, monkeypatch):
-    from core.setup_models import model_items
+    from core.setup_models import QwenModelItem, model_items
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     items = model_items(tmp_path, include_optional=True)
-    assert {item.key for item in items if item.optional} == {
+    assert {item.key for item in items if item.optional and not isinstance(item, QwenModelItem)} == {
         "translate-ja-en-nllb", "translate-ja-vi-nllb-custom", "live-ocr-medium-det", "live-ocr-medium-rec",
-        "live-translate-qwen", "live-translate-qwen-2b", "live-qwen-runtime",
-        "live-translate-qwen-9b", "live-translate-qwen-27b", "live-qwen-cuda-runtime",
+        "live-qwen-runtime", "live-qwen-cuda-runtime", "live-qwen-mmproj-2b",
+        "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
     }
+    assert all(item.optional for item in items if isinstance(item, QwenModelItem))
     assert {item.key for item in items if not item.optional} == {
         "translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec",
     }
@@ -74,6 +75,50 @@ def test_direct_inventory_requires_qwen_and_its_runtime_instead_of_pivot_models(
     assert available_model_settings(tmp_path) == settings
 
 
+def test_qwen_quant_catalog_exposes_supported_files_and_legacy_default(tmp_path):
+    from core import setup_models
+
+    quants = setup_models.qwen_quant_options
+    assert quants("2b") == ("IQ3_XS", "IQ4_XS", "IQ4_NL", "Q4_K_M", "Q6_K", "Q8_0")
+    assert quants("27b") == ("IQ4_XS", "Q4_K_M", "Q6_K", "Q8_0")
+    assert setup_models.qwen_model_path(tmp_path, "2b") == tmp_path / "model/Qwen3.5-2B-Q4_K_M.gguf"
+    assert setup_models.qwen_model_path(tmp_path, "2b", "IQ3_XS") == tmp_path / "model/Qwen3.5-2B-IQ3_XS.gguf"
+    with pytest.raises(ValueError, match="IQ3_XS"):
+        setup_models.qwen_model_path(tmp_path, "27b", "IQ3_XS")
+
+
+@pytest.mark.parametrize("preset,variant,model_key,projector_file", [
+    ("High", "2b", "live-translate-qwen-2b", "mmproj-Qwen3.5-2B-f16.gguf"),
+    ("Ultra", "4b", "live-translate-qwen", "mmproj-Qwen3.5-4B-BF16.gguf"),
+    ("Extreme", "9b", "live-translate-qwen-9b", "mmproj-F16.gguf"),
+    ("Ultimate", "27b", "live-translate-qwen-27b", "mmproj-Qwen3.8-27B-BF16.gguf"),
+])
+def test_vision_inventory_requires_selected_quant_projector_vulkan_and_detection_only(
+    tmp_path, preset, variant, model_key, projector_file,
+):
+    from dataclasses import replace
+
+    from core.ocr_settings import OCRSettings, PRESETS
+    from core.setup_models import model_items, qwen_mmproj_path
+
+    settings = replace(PRESETS[preset], qwen_quant="Q8_0", qwen_vision=True)
+    settings.save(tmp_path)
+    assert OCRSettings.load(tmp_path) == settings
+    projector_key = f"live-qwen-mmproj-{variant}"
+    assert qwen_mmproj_path(tmp_path, variant) == tmp_path / "model" / projector_file
+    required = {f"{model_key}-q8_0", projector_key, "live-qwen-runtime", "live-ocr-medium-det"}
+    direct = model_items(tmp_path, settings)
+    assert {item.key for item in direct} == required
+    inventory = {item.key: item for item in model_items(tmp_path, settings, include_optional=True)}
+    assert {key for key, item in inventory.items() if not item.optional} == required
+    assert {key for key in inventory if key.startswith("live-qwen-mmproj-")} == {
+        "live-qwen-mmproj-2b", "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
+    }
+    assert inventory[model_key].optional
+    assert inventory["live-ocr-medium-rec"].optional
+    assert inventory["translate-ja-en-nllb"].optional
+    assert inventory["translate-ja-vi-nllb-custom"].optional
+
 
 @pytest.mark.parametrize("variant,key,filename", [
     ("2b", "live-translate-qwen-2b", "Qwen3.5-2B-Q4_K_M.gguf"),
@@ -84,18 +129,19 @@ def test_direct_inventory_requires_qwen_and_its_runtime_instead_of_pivot_models(
 def test_direct_inventory_selects_only_requested_qwen_variant(tmp_path, variant, key, filename):
     from dataclasses import replace
     from core.ocr_settings import PRESETS
-    from core.setup_models import model_items, qwen_model_path
+    from core.setup_models import QwenModelItem, model_items, qwen_model_path
 
     settings = replace(PRESETS["Ultra"], qwen_model=variant)
     selected = model_items(tmp_path, settings)
     assert {item.key for item in selected if item.key.startswith("live-translate-qwen")} == {key}
     assert not {"translate-ja-en", "live-translate-en-vi"} & {item.key for item in selected}
     all_items = model_items(tmp_path, settings, include_optional=True)
-    qwen = {item.key: item for item in all_items if item.key.startswith("live-translate-qwen")}
-    assert set(qwen) == {
+    qwen = {item.key: item for item in all_items if isinstance(item, QwenModelItem)}
+    assert {entry.key for entry in qwen.values() if entry.quant == "Q4_K_M"} == {
         "live-translate-qwen", "live-translate-qwen-2b",
         "live-translate-qwen-9b", "live-translate-qwen-27b",
     }
+    assert len(qwen) == 22
     assert not qwen[key].optional
     assert all(item.optional for other, item in qwen.items() if other != key)
     assert qwen_model_path(tmp_path, variant) == tmp_path / "model" / filename

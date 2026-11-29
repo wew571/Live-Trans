@@ -8,7 +8,8 @@ from core.qwen_rules import QwenRule
 def _draft(settings):
     return {key: getattr(settings, key) for key in
             ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "qwen_backend", "animation_enabled",
-             "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms")}
+             "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms",
+             "qwen_quant", "qwen_thinking", "qwen_vision")}
 
 
 def _request(session, method, draft=None):
@@ -235,3 +236,35 @@ def test_web_hot_settings_and_restart_context_save_without_rechecking_models(tmp
     inventory.assert_not_called()
     saved = OCRSettings.load(tmp_path)
     assert (saved.qwen_context, saved.history_turns, saved.crop_count) == (8000, 4, 2)
+
+
+def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch):
+    from frontend import ocr_settings_window
+    from frontend.web_settings import WebSettingsSession
+
+    original = PRESETS["High"]
+    inventory = Mock(return_value=[])
+    monkeypatch.setattr(ocr_settings_window, "model_items", inventory)
+    session = WebSettingsSession(Mock(), tmp_path, original, "VI", Mock())
+    boot = _request(session, "bootstrap")
+    assert boot["qwen_default_quant"] == "Q4_K_M"
+    assert boot["qwen_vision_backends"] == dict.fromkeys(("2b", "4b", "9b", "27b"), ["vulkan"])
+    assert boot["settings"]["qwen_thinking"] is False
+    assert boot["settings"]["qwen_vision"] is False
+
+    alternate_quant = next(quant for quant in boot["qwen_quants"]["2b"] if quant != "Q4_K_M")
+    draft = _draft(original) | {"qwen_quant": alternate_quant, "qwen_thinking": True, "qwen_vision": True}
+    inventory.return_value = [SimpleNamespace(label="Qwen 2B mmproj", is_ready=lambda: False)]
+    assert "Qwen 2B mmproj" in _request(session, "validate", draft)["message"]
+    assert inventory.call_args.args[1].qwen_quant == alternate_quant
+    assert inventory.call_args.args[1].qwen_vision is True
+    assert OCRSettings.load(tmp_path) == OCRSettings()
+
+    inventory.return_value = []
+    assert _request(session, "save", draft)["ok"]
+    saved = OCRSettings.load(tmp_path)
+    assert (saved.qwen_quant, saved.qwen_thinking, saved.qwen_vision) == (alternate_quant, True, True)
+    assert _request(session, "validate", draft | {"qwen_model": "4b"})["ok"]
+    assert not _request(session, "validate", draft | {"qwen_backend": "cuda-python"})["ok"]
+    assert not _request(session, "validate", draft | {"qwen_quant": "invalid"})["ok"]
+    assert not _request(session, "validate", draft | {"qwen_thinking": "false"})["ok"]

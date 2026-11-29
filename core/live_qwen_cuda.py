@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 
-from core.live_qwen import QwenContextLimitError, QwenTranslator
+from core.live_qwen import QwenContextLimitError, QwenTranslator, _THINKING_TOKENS
 
 
 def check_cuda_torch() -> Path:
@@ -68,8 +68,8 @@ def _open_cuda_model(model_path: Path, runtime: Path, context_size: int):
 class PythonCudaQwenTranslator(QwenTranslator):
     """Reuse Qwen prompts and validation with in-process CUDA inference."""
 
-    def __init__(self, model_path: Path, runtime: Path, context_size: int, *, rules: str = ""):
-        super().__init__(model_path, None, context_size, rules=rules)
+    def __init__(self, model_path: Path, runtime: Path, context_size: int, *, rules: str = "", thinking: bool = False):
+        super().__init__(model_path, None, context_size, rules=rules, thinking=thinking)
         self._runtime = runtime.resolve()
         self._model = None
         self._formatter = None
@@ -88,17 +88,26 @@ class PythonCudaQwenTranslator(QwenTranslator):
             ) from error
 
     def _complete(self, messages, max_tokens):
-        formatted = self._formatter(messages=messages, enable_thinking=False)
+        formatted = self._formatter(messages=messages, enable_thinking=self._thinking)
         tokens = self._model.tokenize(formatted.prompt.encode("utf-8"), add_bos=False, special=True)
+        if self._thinking:
+            max_tokens += _THINKING_TOKENS
         if len(tokens) + max_tokens > self._model.n_ctx():
             raise QwenContextLimitError("The Qwen prompt exceeds the CUDA context. Increase the context in Settings.")
         result = self._model.create_completion(
             tokens, max_tokens=max_tokens, temperature=0, stop=formatted.stop, stream=False,
         )
         choice = result["choices"][0]
+        content = choice["text"]
+        if self._thinking:
+            # The Qwen template opens the reasoning block in the prompt. Only
+            # generation after the closing tag belongs to the final answer.
+            _, separator, content = content.partition("</think>")
+            if not separator:
+                raise RuntimeError("Qwen did not return a final translation after thinking.")
         return {
             "choices": [{
-                "message": {"content": choice["text"]},
+                "message": {"content": content},
                 "finish_reason": choice.get("finish_reason"),
             }],
             "usage": result.get("usage"),

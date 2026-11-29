@@ -16,13 +16,12 @@ def test_importing_setup_entrypoint_works_without_site_packages():
     script = dedent("""
         from pathlib import Path
         import main
-        from core.setup_libraries import library_items
-        from core.setup_models import model_items
+        from core.setup_catalog import build_setup_catalog
+        from frontend.model_manager import run_model_manager
         from frontend.setup_window import _scan
 
         root = Path.cwd()
-        items = [*library_items(root), *model_items(root)]
-        result = _scan(items)
+        result = _scan(build_setup_catalog(root).required)
         assert any(item.category == 'library' for item in result.missing)
         assert not result.errors, result.errors
     """)
@@ -40,15 +39,12 @@ def test_importing_setup_entrypoint_works_without_site_packages():
 def test_main_only_loads_control_panel_when_setup_succeeds(monkeypatch, ready):
     main = importlib.import_module("main")
     events = []
+    catalog = object()
     modules = {
-        "core.setup_libraries": SimpleNamespace(
-            library_items=lambda path: ["library"], opencv_install_conflicts=lambda: [],
-        ),
-        "core.setup_models": SimpleNamespace(
-            model_items=lambda path, *, include_optional: ["model"] if include_optional else [],
-        ),
-        "frontend.setup_window": SimpleNamespace(
-            run_setup=lambda items: events.append(list(items)) or ready,
+        "core.setup_libraries": SimpleNamespace(opencv_install_conflicts=lambda: []),
+        "core.setup_catalog": SimpleNamespace(build_setup_catalog=lambda path: catalog),
+        "frontend.model_manager": SimpleNamespace(
+            run_model_manager=lambda current, *, startup: events.append((current, startup)) or ready,
         ),
     }
     original_import = builtins.__import__
@@ -63,14 +59,14 @@ def test_main_only_loads_control_panel_when_setup_succeeds(monkeypatch, ready):
     monkeypatch.setattr(builtins, "__import__", intercept)
     monkeypatch.setattr(main, "_launch_application", lambda root: events.append("app") or 0)
     assert main.main() == 0
-    expected = [["library", "model"], "app"] if ready else [["library", "model"]]
+    expected = [(catalog, True), "app"] if ready else [(catalog, True)]
     assert events == expected
 
 
 def test_main_uses_project_python_when_the_shared_python_has_opencv_conflicts(tmp_path, monkeypatch):
     import main
     from core import setup_libraries
-    from frontend import setup_window
+    from frontend import model_manager
 
     shared = tmp_path / "shared-python"
     shared.mkdir()
@@ -85,7 +81,7 @@ def test_main_uses_project_python_when_the_shared_python_has_opencv_conflicts(tm
     (environment / "pyvenv.cfg").touch()
     monkeypatch.setattr(main, "__file__", str(project / "main.py"))
     monkeypatch.setattr(setup_libraries.sysconfig, "get_path", lambda name: str(shared))
-    monkeypatch.setattr(setup_window, "run_setup", lambda items: pytest.fail("Setup ran in shared Python"))
+    monkeypatch.setattr(model_manager, "run_model_manager", lambda *_args, **_kwargs: pytest.fail("Setup ran in shared Python"))
     calls = []
     monkeypatch.setattr(main.subprocess, "call", lambda command, cwd: calls.append((command, cwd)) or 17)
 

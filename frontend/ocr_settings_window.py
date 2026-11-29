@@ -13,6 +13,7 @@ from core.config import ASSETS_DIR
 from core.live_models import LiveModelError, check_qwen_cuda_worker
 from core.ocr_settings import (
     DEFAULT_JA_MODEL,
+    DEFAULT_QWEN_QUANT,
     DEFAULT_TRANSLATION_COLOR,
     FLOW_DIRECT,
     FLOW_NLLB_VINAI,
@@ -30,15 +31,19 @@ from core.ocr_settings import (
     QWEN_CONTEXT_MAX,
     QWEN_CONTEXT_MIN,
     QWEN_MODEL_LABELS,
+    supports_qwen_vision,
     valid_history_turns,
 )
-from core.setup_models import model_items
+from core.setup_models import model_items, qwen_quant_options
 from frontend.preset_slider import PresetSlider
 from frontend.qwen_rules_window import QwenRulesWindow
 
 
 _OCR_OPTIONS = {f"PP-OCRv6 {size.title()}": size for size in OCR_SIZES}
 _JA_OPTIONS = {"Mitsua ElanMT": DEFAULT_JA_MODEL, "NLLB-200 Distilled 600M": "nllb"}
+_QWEN_MODEL_NAMES = {
+    variant: label.removesuffix(f" {DEFAULT_QWEN_QUANT}") for variant, label in QWEN_MODEL_LABELS.items()
+}
 _PRESET_NAMES = tuple(PRESETS)
 _LOCKED_FLOW_PRESETS = ("Flash", "Medium")
 
@@ -82,6 +87,10 @@ _LABELS = {
         "det": "Dò vùng chữ (det)", "rec": "Đọc nội dung (rec)", "flow": "Luồng dịch",
         "ja_model": "Mô hình Nhật → Anh", "context": "Context {model} (token, áp dụng sau khi khởi động lại)",
         "qwen_backend": "Backend Qwen",
+        "qwen_quant": "Lượng tử",
+        "qwen_thinking": "Thinking",
+        "qwen_vision": "Vision",
+        "qwen_vision_hint": "Vision cần bộ chạy llama.cpp Vulkan.",
         "backend_default": "{name} (mặc định)",
         "backend_optional": "{name} (bổ sung)",
         "backend_hint": "CUDA cần GPU NVIDIA, PyTorch CUDA 13 và runtime bổ sung trong Thiết lập.",
@@ -107,6 +116,10 @@ _LABELS = {
         "det": "Find text regions (det)", "rec": "Read text (rec)", "flow": "Translation flow",
         "ja_model": "Japanese → English model", "context": "{model} context (tokens, applies after restart)",
         "qwen_backend": "Qwen backend",
+        "qwen_quant": "Quantization",
+        "qwen_thinking": "Thinking",
+        "qwen_vision": "Vision",
+        "qwen_vision_hint": "Vision requires the llama.cpp Vulkan backend.",
         "backend_default": "{name} (default)",
         "backend_optional": "{name} (optional)",
         "backend_hint": "CUDA requires an NVIDIA GPU, PyTorch CUDA 13 and the optional runtime in Setup.",
@@ -285,12 +298,14 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         )
         self.advanced_button.pack(fill="x")
         self.advanced_frame = ctk.CTkFrame(content, fg_color="transparent")
-        self.det_menu = self._model_menu(self.advanced_frame, "det", settings.det, _OCR_OPTIONS)
-        self.rec_menu = self._model_menu(self.advanced_frame, "rec", settings.rec, _OCR_OPTIONS)
-        self.flow_menu = self._model_menu(self.advanced_frame, "flow", settings.flow, self._flow_options)
-        self.pivot_frame = ctk.CTkFrame(self.advanced_frame, fg_color="transparent")
+        self.advanced_scroll = ctk.CTkScrollableFrame(self.advanced_frame, fg_color="transparent")
+        self.advanced_scroll.pack(fill="x")
+        self.det_menu = self._model_menu(self.advanced_scroll, "det", settings.det, _OCR_OPTIONS)
+        self.rec_menu = self._model_menu(self.advanced_scroll, "rec", settings.rec, _OCR_OPTIONS)
+        self.flow_menu = self._model_menu(self.advanced_scroll, "flow", settings.flow, self._flow_options)
+        self.pivot_frame = ctk.CTkFrame(self.advanced_scroll, fg_color="transparent")
         self.ja_menu = self._model_menu(self.pivot_frame, "ja_model", settings.ja_model, _JA_OPTIONS)
-        self.context_frame = ctk.CTkFrame(self.advanced_frame, fg_color="transparent")
+        self.context_frame = ctk.CTkFrame(self.advanced_scroll, fg_color="transparent")
         self.context_label = ctk.CTkLabel(self.context_frame, text="")
         self.context_label.pack(anchor="w", pady=(8, 2))
         self.context_text = StringVar(self, str(settings.qwen_context))
@@ -303,6 +318,34 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.context_frame, text=self._texts["backend_hint"], text_color="#bac2de",
             anchor="w", justify="left", wraplength=380,
         ).pack(fill="x", pady=(2, 0))
+        quant_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        quant_row.pack(fill="x", pady=(8, 0))
+        quant_label = ctk.CTkLabel(quant_row, text=self._texts["qwen_quant"])
+        quant_label.pack(side="left")
+        self._field_labels["qwen_quant"] = quant_label
+        self.quant_menu = ctk.CTkOptionMenu(
+            quant_row, values=list(qwen_quant_options(self._qwen_model)), width=136, command=self._update_selection,
+        )
+        self.quant_menu.set(settings.qwen_quant)
+        self.quant_menu.pack(side="right")
+        toggles = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        toggles.pack(fill="x", pady=(8, 0))
+        self.thinking_checkbox = ctk.CTkCheckBox(
+            toggles, text=self._texts["qwen_thinking"], command=self._update_selection,
+        )
+        self.thinking_checkbox.pack(side="left")
+        self.vision_checkbox = ctk.CTkCheckBox(
+            toggles, text=self._texts["qwen_vision"], command=self._update_selection,
+        )
+        self.vision_checkbox.pack(side="left")
+        if settings.qwen_thinking:
+            self.thinking_checkbox.select()
+        if settings.qwen_vision:
+            self.vision_checkbox.select()
+        self.vision_hint = ctk.CTkLabel(
+            self.context_frame, text=self._texts["qwen_vision_hint"], text_color="#bac2de",
+            anchor="w", justify="left", wraplength=380,
+        )
         self.active_rule_label = ctk.CTkLabel(self.context_frame, text="", anchor="w", wraplength=380)
         self.active_rule_label.pack(fill="x", pady=(8, 2))
         ctk.CTkLabel(
@@ -381,7 +424,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
     def _paint_appearance_text(self, theme, phase=0.0):
         headings = (self.title_label, self.preset_name)
-        fields = (self.advanced_button, *self._field_labels.values(), self.context_label)
+        fields = (self.advanced_button, *self._field_labels.values(), self.context_label,
+                  self.thinking_checkbox, self.vision_checkbox)
         actions = (self.manage_rules_button, self.save_button)
         if theme is _STANDARD:
             groups = ((headings + fields + actions + (self.active_rule_label,), theme.ink), ((self.summary,), "#bac2de"))
@@ -441,7 +485,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.slider.set_surface_color(theme.surface)
             self.level_divider.configure(fg_color=theme.border)
             self._show_ultimate_sky(theme is _PRESET_APPEARANCES["Ultimate"])
-            for menu in (self.det_menu, self.rec_menu, self.flow_menu, self.ja_menu):
+            for menu in (self.det_menu, self.rec_menu, self.flow_menu, self.ja_menu, self.quant_menu):
                 menu.configure(fg_color=theme.control, button_color=theme.hover, button_hover_color=theme.control)
             self.context_entry.configure(border_color=theme.border)
             for button in (self.manage_rules_button, self.save_button):
@@ -474,6 +518,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.advanced_frame.pack_forget()
             arrow = "▸"
         else:
+            available_height = self.winfo_screenheight() - self.winfo_reqheight() - max(self.winfo_y(), 0) - 64
+            viewport_height = int(self.advanced_scroll._reverse_widget_scaling(available_height))
+            self.advanced_scroll.configure(height=max(125, min(300, viewport_height)))
             self.advanced_frame.pack(fill="x", before=self.guide)
             arrow = "▾"
         self.advanced_button.configure(text=f"{arrow} {self._texts['advanced']}")
@@ -503,8 +550,28 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._set_translation_color(None)
         self._update_selection()
 
+    def _sync_qwen_options(self, flow, backend):
+        quants = list(qwen_quant_options(self._qwen_model))
+        if self.quant_menu.cget("values") != quants:
+            self.quant_menu.configure(values=quants)
+        if self.quant_menu.get() not in quants:
+            self.quant_menu.set(DEFAULT_QWEN_QUANT)
+        vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(self._qwen_model, backend)
+        state = "normal" if vision_supported else "disabled"
+        if self.vision_checkbox.cget("state") != state:
+            self.vision_checkbox.configure(state=state)
+        show_hint = flow == FLOW_DIRECT and not vision_supported
+        if show_hint and not self.vision_hint.winfo_manager():
+            self.vision_hint.pack(fill="x", before=self.active_rule_label)
+        elif not show_hint:
+            self.vision_hint.pack_forget()
+        if not vision_supported and self.vision_checkbox.get():
+            self.vision_checkbox.deselect()
+
     def _selection(self):
         flow = self._flow_options[self.flow_menu.get()]
+        backend = self._backend_options[self.backend_menu.get()]
+        self._sync_qwen_options(flow, backend)
         try:
             delay = int(self.delay_entry.get())
         except ValueError:
@@ -528,7 +595,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self._original, det=_OCR_OPTIONS[self.det_menu.get()], rec=_OCR_OPTIONS[self.rec_menu.get()],
             ja_model=_JA_OPTIONS[self.ja_menu.get()], flow=flow, qwen_context=context,
             qwen_rule=self._selected_rule, qwen_model=self._qwen_model,
-            qwen_backend=self._backend_options[self.backend_menu.get()],
+            qwen_backend=backend,
+            qwen_quant=self.quant_menu.get(),
+            qwen_thinking=bool(self.thinking_checkbox.get()),
+            qwen_vision=bool(self.vision_checkbox.get()),
             animation_enabled=bool(self.animation_switch.get()),
             settings_interface=self._interface(),
             crop_count=int(self.crop_count_menu.get()),
@@ -571,13 +641,14 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.history_row.pack(fill="x", pady=(0, 8), before=self.advanced_button)
         elif not direct:
             self.history_row.pack_forget()
-        self.context_label.configure(text=self._texts["context"].format(model=QWEN_MODEL_LABELS[self._qwen_model]))
         for frame, visible in ((self.context_frame, direct), (self.pivot_frame, flow == FLOW_PIVOT)):
             if visible:
                 frame.pack(fill="x")
             else:
                 frame.pack_forget()
         settings = self._selection()
+        qwen_label = f"{_QWEN_MODEL_NAMES[self._qwen_model]} {self.quant_menu.get()}"
+        self.context_label.configure(text=self._texts["context"].format(model=qwen_label))
         preset = settings.preset if settings else None
         self.preset_name.configure(text=preset or self._texts["custom"])
         index = _routing_preset_index(flow, _JA_OPTIONS[self.ja_menu.get()], self._qwen_model)
@@ -590,7 +661,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         ocr = f"PP-OCRv6 · {self.det_menu.get().split()[-1]} det · {self.rec_menu.get().split()[-1]} rec"
         route = self._texts[FLOW_DIRECT]
         if direct:
-            translator = QWEN_MODEL_LABELS[self._qwen_model]
+            translator = qwen_label
         elif flow == FLOW_NLLB_VINAI:
             translator = "NLLB Custom ONNX · VinAI v2"
         else:

@@ -158,11 +158,12 @@ def test_worker_routes_both_languages_directly_to_qwen(monkeypatch, tmp_path, cl
         from core import setup_models
 
         class FakeQwen:
-            def __init__(self, model, server, context_size, *, rules):
+            def __init__(self, model, server, context_size, *, rules, thinking):
                 assert model == Path("test-{variant}.gguf")
                 assert server == Path("llama-server.exe")
                 assert context_size == 5200
                 assert rules == "Giữ tên riêng."
+                assert thinking is False
 
             def __call__(self, texts):
                 assert texts == ["設定", "Continue", "一行目\\n二行目"]
@@ -185,7 +186,7 @@ def test_worker_routes_both_languages_directly_to_qwen(monkeypatch, tmp_path, cl
             raise AssertionError("Direct mode called a pivot model")
 
         live_inference_worker.load_translator = unexpected_pivot
-        setup_models.qwen_model_path = lambda root, variant: Path("test-" + variant + ".gguf")
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test-" + variant + ".gguf")
         setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
         sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeQwen)
         live_inference_worker.main()
@@ -240,6 +241,62 @@ def test_direct_dialogue_keeps_wrapped_lines_together_without_joining_columns():
     assert requests == [["彼は\n来なかった。", "Separate column", "別の段落"]]
     assert LiveTranslationSession._translate(models, grouped, cache, preserve_line_breaks=True) == (lines, None)
     assert len(requests) == 1
+
+
+def test_worker_routes_vision_frames_without_loading_ocr(monkeypatch, tmp_path, client_type, child_modules):
+    from core import live_models
+    from core.ocr_settings import OCRSettings
+
+    child_modules("vision_worker", """
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+
+        class FakeVision:
+            def __init__(self, model, server, context_size, *, rules, thinking, mmproj_path):
+                assert model == Path("test-2b-Q6_K.gguf")
+                assert mmproj_path == Path("test-2b-mmproj.gguf")
+                assert thinking is True
+
+            def translate_image(self, frame, *, role, rules, speaker, history):
+                assert frame.tolist() == [[[10, 20, 30], [40, 50, 60]]]
+                assert rules == "Xưng tôi."
+                assert speaker == "Curren"
+                assert history == [["Curren", "花", "Hoa."]]
+                self.last_token_count = 388
+                return ("水やり", "Tưới nước.") if role == "dialogue" else ("", "")
+
+            def close(self):
+                pass
+
+        def unexpected_loader(*args, **kwargs):
+            raise AssertionError("Vision should only load Qwen")
+
+        live_inference_worker._load_ocr = unexpected_loader
+        live_inference_worker.load_translator = unexpected_loader
+        setup_models.qwen_model_path = lambda root, variant, quant: Path(f"test-{variant}-{quant}.gguf")
+        setup_models.qwen_mmproj_path = lambda root, variant: Path(f"test-{variant}-mmproj.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeVision)
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "vision_worker.py")
+    client = client_type(ocr_settings=OCRSettings(
+        flow="direct", qwen_model="2b", qwen_quant="Q6_K", qwen_thinking=True, qwen_vision=True,
+    ))
+    frame = np.array([[[40, 50, 60], [10, 20, 30]]], dtype=np.uint8)[:, ::-1, :]
+    context = {"rules": "Xưng tôi.", "speaker": "Curren", "history": (("Curren", "花", "Hoa."),)}
+    try:
+        assert client.translate_image(frame, role="dialogue", **context) == ("水やり", "Tưới nước.")
+        assert client.last_token_count == 388
+        assert client.translate_image(frame, role="speaker", **context) == ("", "")
+        assert client.last_token_count == 388
+    finally:
+        client.close()
 
 
 @pytest.fixture

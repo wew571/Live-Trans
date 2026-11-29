@@ -329,6 +329,49 @@ def test_native_advanced_qwen_backend_survives_preset_switches(panel, tmp_path, 
             dialog.destroy()
 
 
+def test_native_advanced_qwen_options_follow_preset_and_backend(panel, tmp_path, monkeypatch):
+    from core.ocr_settings import PRESETS, OCRSettings
+    from core.setup_models import qwen_quant_options
+    from frontend import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    dialog = ocr_settings_window.OCRSettingsWindow(dashboard, tmp_path, PRESETS["High"], "VI", Mock())
+    try:
+        dialog._toggle_advanced()
+        dialog.update_idletasks()
+        assert dialog.advanced_frame.winfo_reqheight() < dialog.advanced_scroll.winfo_reqheight()
+        assert dialog.quant_menu.get() == "Q4_K_M"
+        assert dialog.thinking_checkbox.get() == dialog.vision_checkbox.get() == 0
+        assert dialog.vision_checkbox.cget("state") == "normal"
+        unavailable_in_ultimate = next(quant for quant in qwen_quant_options("2b") if quant not in qwen_quant_options("27b"))
+        dialog.quant_menu.set(unavailable_in_ultimate)
+        dialog.thinking_checkbox.toggle()
+        dialog.vision_checkbox.toggle()
+        assert dialog._selection().qwen_vision is True
+        assert f"Qwen3.5-2B {unavailable_in_ultimate}" in dialog.summary.cget("text")
+
+        dialog.backend_menu.set("llama-cpp-python CUDA (bổ sung)")
+        dialog._update_selection()
+        assert dialog.vision_checkbox.cget("state") == "disabled"
+        assert dialog._selection().qwen_vision is False
+        dialog.backend_menu.set("llama.cpp Vulkan (mặc định)")
+        dialog._update_selection()
+        dialog.vision_checkbox.toggle()
+
+        dialog._choose_preset(5)
+        assert dialog.quant_menu.get() == "Q4_K_M"
+        assert dialog.vision_checkbox.cget("state") == "normal"
+        assert dialog.vision_checkbox.get() == 1
+        dialog.save_button.invoke()
+        saved = OCRSettings.load(tmp_path)
+        assert saved.preset == "Ultimate"
+        assert saved.qwen_thinking is True and saved.qwen_vision is True
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
 def test_settings_interface_defaults_to_native_and_can_switch_to_web(panel, tmp_path, monkeypatch):
     from frontend import ocr_settings_window, ui
     from core.ocr_settings import OCRSettings
@@ -747,16 +790,15 @@ def test_high_missing_model_blocks_save_with_warning(panel, tmp_path, monkeypatc
 
 
 def test_sidebar_setup_offers_missing_nllb_after_medium_save_is_blocked(panel, tmp_path, monkeypatch):
-    import tkinter as tk
-    from tkinter import ttk
-
     from core import setup_models
     from core.ocr_settings import PRESETS
-    from frontend import ui
+    from frontend import model_manager, ui
 
     dashboard, _, _ = panel
     monkeypatch.setattr(ui, "_ROOT", tmp_path)
     monkeypatch.setattr(dashboard, "_ocr_settings", PRESETS["Flash"])
+    for manifest in ("requirements.txt", "requirements-nodeps.txt", "requirements-live.txt"):
+        (tmp_path / manifest).touch()
     monkeypatch.setattr(setup_models, "_ready_path", lambda root, env, model: (
         None if model.key == "translate-ja-vi-nllb-custom" else tmp_path
     ))
@@ -771,42 +813,54 @@ def test_sidebar_setup_offers_missing_nllb_after_medium_save_is_blocked(panel, t
     finally:
         settings.destroy()
 
-    def descendants(widget):
-        for child in widget.winfo_children():
-            yield child
-            yield from descendants(child)
+    open_manager = Mock()
+    monkeypatch.setattr(model_manager, "run_model_manager", open_manager)
+    dashboard.btn_setup.invoke()
+    open_manager.assert_called_once()
+    call = open_manager.call_args
+    resource = next(resource for resource in call.args[0].resources
+                    if resource.item.key == setup_models.NLLB_CUSTOM_MODEL_KEY)
+    assert resource.section == "models" and not resource.item.is_ready()
+    assert call.kwargs["parent"] is dashboard
+    assert call.kwargs["lang"] == dashboard.current_lang
 
-    deadline = monotonic() + 3
-    offered = False
 
-    def check_setup():
-        nonlocal offered, timer
-        window = dashboard.grab_current()
-        if isinstance(window, tk.Toplevel):
-            controls = list(descendants(window))
-            optional_group = any(isinstance(widget, ttk.Label) and widget.winfo_ismapped()
-                                 and widget.cget("text") == "Mô hình bổ sung" for widget in controls)
-            addon = any(isinstance(widget, ttk.Checkbutton) and widget.winfo_ismapped()
-                        and widget.instate(["!disabled"]) and "NLLB Custom ONNX" in widget.cget("text")
-                        for widget in controls)
-            continue_button = next((widget for widget in controls if isinstance(widget, ttk.Button)
-                                    and widget.winfo_ismapped() and widget.instate(["!disabled"])
-                                    and widget.cget("text") == "Tiếp tục"), None)
-            if optional_group and addon and continue_button is not None:
-                offered = True
-                continue_button.invoke()
-                return
-            if monotonic() >= deadline:
-                window.tk.call(window.protocol("WM_DELETE_WINDOW"))
-                return
-        timer = dashboard.after(10, check_setup)
+def test_setup_changes_protect_active_capture_then_release_idle_worker(panel, monkeypatch):
+    from frontend import model_manager
 
-    timer = dashboard.after(10, check_setup)
-    try:
-        dashboard.btn_setup.invoke()
-    finally:
-        dashboard.after_cancel(timer)
-    assert offered, "Setup closed without offering the missing NLLB model"
+    dashboard, session, _ = panel
+    close_worker = Mock()
+    monkeypatch.setattr(dashboard, "_close_live_session", close_worker)
+    monkeypatch.setattr(dashboard, "_live_region", (0, 0, 100, 100))
+
+    def open_manager(_catalog, *, parent, lang, prepare_change):
+        assert parent is dashboard and lang == parent.current_lang
+        assert prepare_change() is False
+        close_worker.assert_not_called()
+        parent._live_region = None
+        parent._once_request_id = 1
+        assert prepare_change() is False
+        parent._once_request_id = None
+        parent._start_live()
+        session.start.assert_not_called()
+        assert prepare_change() is True
+        close_worker.assert_called_once()
+
+    monkeypatch.setattr(model_manager, "run_model_manager", open_manager)
+    dashboard._open_model_setup()
+    assert not dashboard._setup_open
+
+
+def test_setup_changes_wait_for_retired_worker(panel, monkeypatch):
+    dashboard, _, _ = panel
+    worker = Mock(model_shutdown_complete=False)
+    monkeypatch.setattr(dashboard, "_live_session", worker)
+
+    assert dashboard._prepare_setup_change() is not True
+    worker.close.assert_called_once_with()
+    assert dashboard._live_session is None
+    worker.model_shutdown_complete = True
+    assert dashboard._prepare_setup_change() is True
 
 
 def test_dashboard_uses_live_trans_native_window_icons(panel):

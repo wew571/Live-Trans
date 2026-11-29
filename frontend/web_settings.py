@@ -5,6 +5,7 @@ from dataclasses import replace
 from pywintypes import error as Win32Error
 
 from core.ocr_settings import (
+    DEFAULT_QWEN_QUANT,
     DEFAULT_TRANSLATION_COLOR,
     FLOW_DIRECT,
     HISTORY_TURNS_MAX,
@@ -13,10 +14,13 @@ from core.ocr_settings import (
     PRESETS,
     QWEN_CONTEXT_MAX,
     QWEN_CONTEXT_MIN,
-    QWEN_MODEL_LABELS,
+    supports_qwen_vision,
     valid_history_turns,
 )
-from frontend.ocr_settings_window import _LABELS, _PRESET_APPEARANCES, _backend_options, selection_status
+from core.setup_models import qwen_quant_options
+from frontend.ocr_settings_window import (
+    _LABELS, _PRESET_APPEARANCES, _QWEN_MODEL_NAMES, _backend_options, selection_status,
+)
 from frontend.qwen_rules_window import QwenRulesWindow
 from frontend.windows_shell import place_window_beside, raise_settings_window
 
@@ -55,12 +59,16 @@ class WebSettingsSession:
         return self._selected_rule.name if self._selected_rule else None
 
     def _bootstrap(self):
+        backends = {backend: label for label, backend in _backend_options(self._texts).items()}
         return {
             "language": self._language,
             "settings": {
                 **_preset_fields(self._original),
                 "qwen_context": self._original.qwen_context,
                 "qwen_backend": self._original.qwen_backend,
+                "qwen_quant": self._original.qwen_quant,
+                "qwen_thinking": self._original.qwen_thinking,
+                "qwen_vision": self._original.qwen_vision,
                 "animation_enabled": self._original.animation_enabled,
                 "settings_interface": self._original.settings_interface,
                 "crop_count": self._original.crop_count,
@@ -70,10 +78,19 @@ class WebSettingsSession:
                 "rule_name": self._rule_name(),
             },
             "presets": [{"name": name, **_preset_fields(preset)} for name, preset in PRESETS.items()],
-            "qwen_models": QWEN_MODEL_LABELS,
-            "qwen_backends": {backend: label for label, backend in _backend_options(self._texts).items()},
+            "qwen_models": _QWEN_MODEL_NAMES,
+            "qwen_backends": backends,
             "qwen_backend_label": self._texts["qwen_backend"],
             "qwen_backend_hint": self._texts["backend_hint"],
+            "qwen_default_quant": DEFAULT_QWEN_QUANT,
+            "qwen_quants": {variant: list(qwen_quant_options(variant)) for variant in _QWEN_MODEL_NAMES},
+            "qwen_vision_backends": {
+                variant: [backend for backend in backends if supports_qwen_vision(variant, backend)]
+                for variant in _QWEN_MODEL_NAMES
+            },
+            "qwen_option_labels": {
+                key: self._texts[f"qwen_{key}"] for key in ("quant", "thinking", "vision", "vision_hint")
+            },
             "crop_labels": {
                 "count": self._texts["crop_count"], "history": self._texts["history_turns"],
             },
@@ -113,10 +130,18 @@ class WebSettingsSession:
                 if flow == FLOW_DIRECT:
                     return {"ok": False, "message": self._texts["invalid_context"], "preset": None}
                 context = self._original.qwen_context
+            variant = draft["qwen_model"]
+            backend = draft.get("qwen_backend", self._original.qwen_backend)
+            quants = qwen_quant_options(variant)
+            default_quant = self._original.qwen_quant if self._original.qwen_quant in quants else DEFAULT_QWEN_QUANT
+            quant = draft.get("qwen_quant", default_quant)
+            thinking = draft.get("qwen_thinking", self._original.qwen_thinking)
+            vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(variant, backend)
+            vision = draft.get("qwen_vision", vision_supported and self._original.qwen_vision)
             settings = replace(
                 self._original, det=draft["det"], rec=draft["rec"], ja_model=draft["ja_model"],
-                flow=flow, qwen_context=context, qwen_rule=self._selected_rule, qwen_model=draft["qwen_model"],
-                qwen_backend=draft.get("qwen_backend", self._original.qwen_backend),
+                flow=flow, qwen_context=context, qwen_rule=self._selected_rule, qwen_model=variant,
+                qwen_backend=backend, qwen_quant=quant, qwen_thinking=thinking, qwen_vision=vision,
                 animation_enabled=draft.get("animation_enabled", self._original.animation_enabled),
                 settings_interface=draft.get("settings_interface", self._original.settings_interface),
                 crop_count=draft.get("crop_count", self._original.crop_count),

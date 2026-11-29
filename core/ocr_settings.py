@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
+from core.qwen_assets import DEFAULT_QWEN_QUANT, qwen_projector_variants, qwen_quant_options
 from core.qwen_rules import QwenRule
 
 OCR_SIZES = ("small", "medium")
@@ -51,6 +52,10 @@ def ocr_model_key(role: str, size: str) -> str:
     return f"live-ocr-{role}" if size == "small" else f"live-ocr-{size}-{role}"
 
 
+def supports_qwen_vision(variant: str, backend: str) -> bool:
+    return backend == QWEN_BACKEND_VULKAN and variant in qwen_projector_variants()
+
+
 @dataclass(frozen=True)
 class OCRSettings:
     det: str = "small"
@@ -68,6 +73,9 @@ class OCRSettings:
     qwen_backend: str = QWEN_BACKEND_VULKAN
     translation_color: str | None = None
     post_translation_delay_ms: int = 0
+    qwen_quant: str = DEFAULT_QWEN_QUANT
+    qwen_thinking: bool = False
+    qwen_vision: bool = False
 
     def __post_init__(self):
         if self.det not in OCR_SIZES or self.rec not in OCR_SIZES:
@@ -94,6 +102,12 @@ class OCRSettings:
             raise ValueError("Invalid crop rule slots.")
         if not isinstance(self.qwen_backend, str) or self.qwen_backend not in QWEN_BACKEND_LABELS:
             raise ValueError("Unknown Qwen backend.")
+        if self.qwen_quant not in qwen_quant_options(self.qwen_model):
+            raise ValueError("This quantization is unavailable for the selected Qwen model.")
+        if type(self.qwen_thinking) is not bool or type(self.qwen_vision) is not bool:
+            raise ValueError("Qwen Thinking and Vision must be enabled or disabled.")
+        if self.qwen_vision and (self.flow != FLOW_DIRECT or not supports_qwen_vision(self.qwen_model, self.qwen_backend)):
+            raise ValueError("Vision requires direct translation with a Qwen projector and the Vulkan backend.")
         if not valid_post_translation_delay(self.post_translation_delay_ms):
             raise ValueError("Post-translation delay must be an integer from 0 to 5000 ms.")
         if self.translation_color is not None and not _valid_translation_color(self.translation_color):
@@ -147,6 +161,9 @@ class OCRSettings:
                 delay = values.get("post_translation_delay_ms")
                 if not isinstance(backend, str) or backend not in QWEN_BACKEND_LABELS:
                     backend = QWEN_BACKEND_VULKAN
+                quant = values.get("qwen_quant")
+                if quant not in qwen_quant_options(qwen_model):
+                    quant = DEFAULT_QWEN_QUANT
                 return cls(
                     values.get("det", "small"), values.get("rec", "small"),
                     ja_model, flow, context, rule, qwen_model,
@@ -158,6 +175,10 @@ class OCRSettings:
                     qwen_backend=backend,
                     translation_color=color if _valid_translation_color(color) else None,
                     post_translation_delay_ms=delay if valid_post_translation_delay(delay) else 0,
+                    qwen_quant=quant,
+                    qwen_thinking=values.get("qwen_thinking") is True,
+                    qwen_vision=(values.get("qwen_vision") is True and flow == FLOW_DIRECT
+                                 and supports_qwen_vision(qwen_model, backend)),
                 )
         except (OSError, ValueError, TypeError):
             pass

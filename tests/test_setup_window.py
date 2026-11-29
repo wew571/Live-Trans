@@ -27,7 +27,7 @@ def drive_window(setup_window, monkeypatch):
 
     monkeypatch.setattr(setup_window.tk, "Tk", lambda: root)
 
-    def drive(items, steps=()):
+    def drive(items, steps=(), **options):
         remaining = iter(steps)
         step = next(remaining, None)
         deadline = monotonic() + 6
@@ -52,7 +52,7 @@ def drive_window(setup_window, monkeypatch):
 
         scheduled = root.after(10, tick)
         root.bind("<Destroy>", cancel_tick)
-        result = setup_window.run_setup(items)
+        result = setup_window.run_setup(items, **options)
         if errors:
             raise errors[0]
         assert step is None
@@ -99,6 +99,33 @@ def item(key, category, ready, install):
 def close(root):
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     return True
+
+
+@pytest.mark.parametrize("with_models", [False, True])
+def test_missing_libraries_use_available_width_and_show_all_entries(drive_window, with_models):
+    from dataclasses import replace
+
+    libraries = [item(f"Thư viện {index}", "library", lambda: False, lambda _: None) for index in range(6)]
+    addon = replace(item("Bổ sung", "model", lambda: True, lambda _: None), optional=True)
+    models = [item("Mô hình kiểm thử", "model", lambda: False, lambda _: None)] if with_models else []
+
+    def check(root):
+        first = find(root, ttk.Checkbutton, libraries[0].label)
+        last = find(root, ttk.Checkbutton, libraries[-1].label)
+        if last is None or not last.instate(["!disabled"]):
+            return False
+        rows = last.master
+        canvas = rows.master
+        panel = canvas.master
+        assert panel.grid_info()["columnspan"] == (1 if with_models else 2)
+        if with_models:
+            assert last.winfo_x() == first.winfo_x()
+        else:
+            assert last.winfo_x() > first.winfo_x()
+        assert canvas.winfo_height() >= last.winfo_y() + last.winfo_height()
+        return True
+
+    assert not drive_window([*libraries, *models, addon], [check, close])
 
 
 def test_setup_shows_live_trans_branding(drive_window):
@@ -151,6 +178,41 @@ def test_only_missing_addons_do_not_reopen_setup_on_launch(drive_window):
     optional = replace(item("NLLB", "model", lambda: False, lambda _: pytest.fail("unexpected download")),
                        optional=True)
     assert drive_window([optional]) is True
+
+
+def test_setup_selects_quant_locally_and_keeps_both_nllb_statuses_visible(drive_window, tmp_path):
+    from dataclasses import replace
+
+    from core.setup_models import model_items
+
+    installed = set()
+    items = [
+        replace(
+            entry, is_ready=lambda entry=entry: entry.key == "translate-ja-vi-nllb-custom" or entry.key in installed,
+            install=lambda _, entry=entry: installed.add(entry.key),
+        )
+        for entry in model_items(tmp_path, include_optional=True)
+    ]
+
+    def select_high_quant(root):
+        quants = [widget for widget in widgets(root) if isinstance(widget, ttk.Combobox) and widget.winfo_ismapped()]
+        if not quants:
+            return False
+        assert len(quants) == 4
+        assert find(root, ttk.Checkbutton, "Nhật → Việt (NLLB Custom ONNX)").instate(["disabled"])
+        assert find(root, ttk.Checkbutton, "Nhật → Anh (NLLB-200 Distilled 600M)") is not None
+        assert tuple(quants[-1].cget("values")) == ("IQ4_XS", "Q4_K_M", "Q6_K", "Q8_0")
+        quants[0].set("IQ3_XS")
+        quants[0].event_generate("<<ComboboxSelected>>")
+        return True
+
+    def verify_install(root):
+        if installed == {"live-translate-qwen-2b-iq3_xs"}:
+            return close(root)
+        return False
+
+    assert not drive_window(items, [select_high_quant, press("High", ttk.Checkbutton),
+                                   press("Cài lựa chọn"), verify_install])
 
 
 def test_confirmed_model_install_uses_modal_and_restores_parent_grab(setup_window):
@@ -238,6 +300,49 @@ def test_library_output_is_visible_during_install_and_remains_afterwards(drive_w
     assert not drive_window([library, model], [press(library.label, ttk.Checkbutton),
                                               press("Cài thư viện đã chọn"),
                                               see_live_output, see_saved_output])
+
+
+def test_batch_progress_counts_ready_items_during_quick_install(drive_window):
+    installed = set()
+    release = Event()
+
+    def download(progress):
+        assert release.wait(4), "Batch progress was not shown during the download"
+        installed.add("OCR")
+        progress(1, 1)
+
+    def see_batch_progress(root):
+        if not find(root, ttk.Label, "Đã sẵn sàng: 1/2 mục"):
+            return False
+        release.set()
+        return True
+
+    library = item("Python library", "library", lambda: True, lambda _progress: pytest.fail("Already ready"))
+    model = item("OCR", "model", lambda: "OCR" in installed, download)
+    assert drive_window([library, model], [see_batch_progress], install_now=True, batch_progress=True)
+    assert installed == {"OCR"}
+
+
+def test_manager_download_can_pause_without_advancing_to_next_item(drive_window):
+    release = Event()
+    installed = []
+
+    def download(progress):
+        progress(10, 100)
+        assert release.wait(4)
+        progress(11, 100)
+        installed.append("OCR")
+
+    def pause_download(root):
+        if not press("Tạm dừng")(root):
+            return False
+        release.set()
+        return True
+
+    first = item("OCR", "model", lambda: False, download)
+    second = item("Qwen", "model", lambda: False, lambda _progress: installed.append("Qwen"))
+    assert not drive_window([first, second], [pause_download], install_now=True, allow_pause=True)
+    assert installed == []
 
 
 def test_try_now_preserves_model_progress_and_pending_install_order(drive_window):

@@ -14,9 +14,8 @@ from win32gui import error as Win32Error
 from core import configure_runtime
 from core.config import APP_ICON_PATH, APP_NAME, ASSETS_DIR
 from core.live_translation import WindowCrop
-from core.ocr_settings import FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL
+from core.ocr_settings import DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL
 from core.qwen_rules import load_rule_slots, parse_crop_rule
-from core.setup_libraries import optional_library_items
 from core.setup_models import available_model_settings, model_items
 from core.window_capture import list_windows, open_window_capture
 from frontend.live_overlay import LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion
@@ -231,6 +230,7 @@ class ControlPanel(ctk.CTk):
         self._desktop_area = None
         self._picker = None
         self._closing = False
+        self._setup_open = False
         self._ui_actions = queue.SimpleQueue()
         self._status = ("status_ready", "#a6e3a1", "")
         self.floating_widget = None
@@ -241,6 +241,7 @@ class ControlPanel(ctk.CTk):
         self._live_session_factory = live_session_factory or self._create_live_session
         self._live_overlay_factory = live_overlay_factory
         self._live_session = None
+        self._retired_live_sessions = []
         self._live_session_crops = None
         self._live_overlay = None
         self._live_region = None
@@ -282,6 +283,7 @@ class ControlPanel(ctk.CTk):
             capture_fps=int(fps), capture_factory=capture_factory, frame_crop=frame_crop if not crops else None,
             group_dialogue=direct, frame_crops=crops, history_turns=settings.history_turns if direct else 0,
             post_translation_delay_ms=settings.post_translation_delay_ms,
+            use_vision=direct and settings.qwen_vision,
         )
 
     def _configure_live_session(self, crops=None):
@@ -403,9 +405,27 @@ class ControlPanel(ctk.CTk):
             self._start_live()
 
     def _open_model_setup(self):
-        from frontend.setup_window import run_setup
+        if self._setup_open:
+            return
+        from core.setup_catalog import build_setup_catalog
+        from frontend.model_manager import run_model_manager
 
-        run_setup([*optional_library_items(_ROOT), *model_items(_ROOT, include_optional=True)], parent=self)
+        self._setup_open = True
+        try:
+            run_model_manager(build_setup_catalog(_ROOT), parent=self, lang=self.current_lang,
+                              prepare_change=self._prepare_setup_change)
+        finally:
+            self._setup_open = False
+
+    def _prepare_setup_change(self):
+        if self._closing or self._live_region is not None or self._once_request_id is not None:
+            return False
+        self._close_live_session()
+        if self._retired_live_sessions:
+            if self.current_lang == "VI":
+                return "Bộ chạy cũ đang đóng. Chờ một chút rồi thử lại."
+            return "The previous runtime is shutting down. Wait a moment and try again."
+        return True
 
     def post_ui(self, action):
         """Queue a UI action without entering Tcl from a worker or keyboard hook."""
@@ -1154,12 +1174,14 @@ class ControlPanel(ctk.CTk):
     def _start_live(self, *, reset_context=True):
         if self._once_request_id is not None:
             return
-        if self._closing or self._live_region is not None or self._picker is not None:
+        if self._closing or self._setup_open or self._live_region is not None or self._picker is not None:
             self._set_monitor(self._live_region is not None)
             return
         once = self._once_mode
-        if self._ocr_settings.flow in (FLOW_DIRECT, FLOW_NLLB_VINAI):
-            missing = [item.label for item in model_items(_ROOT, self._ocr_settings) if not item.is_ready()]
+        settings = self._ocr_settings
+        if (settings.flow in (FLOW_DIRECT, FLOW_NLLB_VINAI) or settings.ja_model != DEFAULT_JA_MODEL
+                or "medium" in (settings.det, settings.rec)):
+            missing = [item.label for item in model_items(_ROOT, settings) if not item.is_ready()]
             if missing:
                 self._set_monitor(False)
                 self._set_status("status_missing_models", "#f9e2af", ", ".join(missing))
@@ -1412,10 +1434,15 @@ class ControlPanel(ctk.CTk):
         return overlay_visible
 
     def _close_live_session(self):
+        self._retired_live_sessions = [
+            session for session in self._retired_live_sessions if not session.model_shutdown_complete
+        ]
         if self._once_region is not None:
             self._stop_live()
         if self._live_session is not None:
             self._live_session.close()
+            if not self._live_session.model_shutdown_complete:
+                self._retired_live_sessions.append(self._live_session)
             self._live_session = None
         self._live_session_crops = None
 

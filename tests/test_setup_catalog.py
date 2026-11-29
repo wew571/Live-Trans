@@ -1,0 +1,337 @@
+from dataclasses import replace
+import json
+from pathlib import Path
+
+import pytest
+
+from core.ocr_settings import PRESETS
+from core.qwen_assets import qwen_asset
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    for name in (
+        "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE",
+        "XDG_CACHE_HOME", "LIVE_PYTHONPATH", "MANGALENS_LIVE_PYTHON",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    root = tmp_path / "project"
+    root.mkdir()
+    for name in ("requirements.txt", "requirements-nodeps.txt", "requirements-live.txt"):
+        (root / name).touch()
+    return root
+
+
+def _catalog(root):
+    from core.setup_catalog import build_setup_catalog
+
+    return build_setup_catalog(root)
+
+
+def _resources(catalog):
+    return {resource.item.key: resource for resource in catalog.resources}
+
+
+def _write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+def test_quick_inventory_includes_optional_project_libraries_before_only_flash_models(project):
+    (project / "requirements.txt").write_text("pywebview==6.2.1\n", encoding="utf-8")
+    (project / "requirements-live.txt").write_text("ctranslate2==4.8.5\n", encoding="utf-8")
+    PRESETS["Ultra"].save(project)
+
+    catalog = _catalog(project)
+    assert [item.key for item in catalog.quick_items] == [
+        "main:pywebview", "live:ctranslate2", "translate-ja-en", "live-translate-en-vi",
+        "live-ocr-det", "live-ocr-rec",
+    ]
+    assert {item.key for item in catalog.required} == {
+        "live:ctranslate2", "live-ocr-medium-det", "live-ocr-medium-rec",
+        "live-translate-qwen", "live-qwen-runtime",
+    }
+
+
+def test_catalog_lists_all_models_and_separates_optional_system_inventory(project):
+    (project / "requirements.txt").write_text("pywebview==6.2.1\n", encoding="utf-8")
+    (project / "requirements-live.txt").write_text("paddleocr==3.7.0\nctranslate2==4.8.5\n", encoding="utf-8")
+    resources = _resources(_catalog(project))
+    assert set(resource.section for resource in resources.values()) == {"models", "runtimes", "libraries"}
+    assert sum(key.startswith("live-translate-qwen") for key in resources) == 22
+    assert sum(key.startswith("live-qwen-mmproj") for key in resources) == 4
+    assert resources["live-qwen-cuda-runtime"].section == "runtimes"
+    assert resources["live-qwen-cuda-runtime"].download_size > 260_000_000
+    assert resources["system:webview2"].installable is False
+    assert resources["system:webview2"].section == "libraries"
+    assert resources["system:webview2"].group == "Windows"
+    assert resources["system:live-python"].installable is False
+    assert resources["live:paddleocr"].group == "Live Trans · OCR và xử lý ảnh"
+    assert resources["live:ctranslate2"].group == "Live Trans · Dịch và suy luận"
+    assert {resources[key].group for key in (
+        "translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec",
+    )} == {"Flash · Model cơ bản"}
+    assert resources["live-translate-qwen"].group == resources["live-qwen-mmproj-4b"].group == "Qwen · Ultra"
+    groups = dict.fromkeys(resource.group for resource in resources.values() if resource.section == "models")
+    assert list(groups)[:3] == ["Flash · Model cơ bản", "OCR · Model bổ sung", "Dịch thuật · NLLB"]
+
+
+def test_markerless_ready_flash_is_established_even_with_missing_active_optional_models(project, monkeypatch):
+    from core import setup_models
+
+    flash = {"translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec"}
+    monkeypatch.setattr(setup_models, "_ready_path", lambda root, env, model: root if model.key in flash else None)
+    PRESETS["Ultra"].save(project)
+
+    catalog = _catalog(project)
+    assert any(not item.is_ready() for item in catalog.required)
+    assert not catalog.first_run
+
+
+def test_initialized_marker_survives_missing_assets(project):
+    catalog = _catalog(project)
+    assert catalog.first_run
+    catalog.mark_initialized()
+
+    assert not _catalog(project).first_run
+    assert any(not item.is_ready() for item in _catalog(project).required)
+
+
+def test_first_run_stays_active_until_marked_after_install(project, monkeypatch):
+    from core import setup_models
+
+    ready_keys = set()
+    monkeypatch.setattr(
+        setup_models, "_ready_path", lambda root, env, model: root if model.key in ready_keys else None,
+    )
+    catalog = _catalog(project)
+    assert catalog.first_run
+
+    ready_keys.update(("translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec"))
+    assert all(item.is_ready() for item in catalog.quick_items)
+    assert catalog.first_run
+
+    catalog.mark_initialized()
+    assert not catalog.first_run
+    marker = project / "models" / ".setup-initialized"
+    initial_modified_at = marker.stat().st_mtime_ns
+    catalog.mark_initialized()
+    assert marker.stat().st_mtime_ns == initial_modified_at
+
+
+def test_library_version_reports_mismatched_installed_distribution(project, tmp_path, monkeypatch):
+    (project / "requirements.txt").write_text("setup-fixture==2.0\n", encoding="utf-8")
+    packages = tmp_path / "packages"
+    wheel = packages / "setup_fixture-1.7.dist-info"
+    _write(wheel / "METADATA", b"Name: setup-fixture\nVersion: 1.7\n")
+    monkeypatch.syspath_prepend(str(packages))
+
+    resource = _resources(_catalog(project))["main:setup-fixture"]
+    assert resource.expected_version == "2.0"
+    assert resource.installed_version() == "1.7"
+    assert resource.path == packages
+    assert not resource.item.is_ready()
+    assert not resource.removable
+
+
+def test_qwen_metadata_surfaces_exact_partial_and_allows_local_optional_removal(project):
+    resource = _resources(_catalog(project))["live-translate-qwen-2b"]
+    asset = qwen_asset("2b", "Q4_K_M")
+    partial = resource.path.with_name(f"{resource.path.name}.{asset.checksum}.part")
+    other = resource.path.with_suffix(".unrelated")
+    _write(resource.path, b"GGUF")
+    _write(partial, b"resume bytes")
+    _write(other, b"user data")
+
+    assert resource.download_size == 1_312_165_056
+    assert resource.partial_size() == 12
+    assert resource.source == asset.url
+    assert resource.removable
+    resource.remove()
+    assert not resource.path.exists()
+    assert not partial.exists()
+    assert other.read_bytes() == b"user data"
+
+
+def test_remove_rechecks_current_vision_settings_after_catalog_creation(project):
+    resources = _resources(_catalog(project))
+    model = resources["live-translate-qwen"]
+    projector = resources["live-qwen-mmproj-4b"]
+    for resource in (model, projector):
+        _write(resource.path, b"GGUF")
+        assert resource.removable
+
+    replace(PRESETS["Ultra"], qwen_vision=True).save(project)
+
+    for resource in (model, projector):
+        assert not resource.removable
+        with pytest.raises(PermissionError):
+            resource.remove()
+        assert resource.path.is_file()
+
+
+def test_linked_model_directory_is_not_removable(project, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (project / "model").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks unavailable: {exc}")
+    resource = _resources(_catalog(project))["live-translate-qwen-2b"]
+    _write(outside / resource.path.name, b"GGUF")
+
+    assert not resource.removable
+    with pytest.raises(PermissionError):
+        resource.remove()
+    assert (outside / resource.path.name).read_bytes() == b"GGUF"
+
+
+def test_hf_snapshot_stays_read_only_and_exposes_source_revision(project, tmp_path, monkeypatch):
+    cache = tmp_path / "hf"
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    revision = "a" * 40
+    snapshot = cache / "models--Mitsua--elan-mt-bt-ja-en" / "snapshots" / revision
+    for name, content in (("config.json", b"{}"), ("tokenizer.json", b"{}"), ("pytorch_model.bin", b"data")):
+        _write(snapshot / name, content)
+    resource = _resources(_catalog(project))["translate-ja-en"]
+
+    assert resource.path == snapshot
+    assert resource.installed_version() == revision
+    assert resource.item.is_ready()
+    assert not resource.removable
+    with pytest.raises(PermissionError):
+        resource.remove()
+    assert snapshot.is_dir()
+
+
+def test_pending_multifile_download_counts_completed_components_without_part_files(project):
+    resource = _resources(_catalog(project))["live-ocr-medium-det"]
+    _write(resource.path / ".mangalens-setup.pending", b"")
+    _write(resource.path / "config.json", b"{}")
+    _write(resource.path / "inference.yml", b"inference data")
+    _write(resource.path / "user-extras.yml", b"unrelated")
+
+    assert not resource.item.is_ready()
+    assert resource.partial_size() == 16
+
+
+def test_optional_managed_ocr_removal_leaves_unowned_files(project):
+    resource = _resources(_catalog(project))["live-ocr-medium-rec"]
+    _write(resource.path / "config.json", b"{}")
+    _write(resource.path / "model.safetensors", b"weights")
+    _write(resource.path / f"config.json.{'a' * 40}.part", b"partial")
+    _write(resource.path / "user-extras.yml", b"unrelated")
+
+    assert resource.removable
+    resource.remove()
+    assert [path.name for path in resource.path.iterdir()] == ["user-extras.yml"]
+
+
+def test_optional_medium_ocr_can_be_removed_while_its_preset_is_selected(project):
+    PRESETS["Medium"].save(project)
+    catalog = _catalog(project)
+    resource = _resources(catalog)["live-ocr-medium-det"]
+    assert resource.item.key in {item.key for item in catalog.required}
+    for name in ("config.json", "preprocessor_config.json", "inference.yml"):
+        _write(resource.path / name, b"{}")
+    header = b'{"weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}'
+    _write(resource.path / "model.safetensors", len(header).to_bytes(8, "little") + header + b"\0\0")
+
+    assert resource.item.is_ready() and resource.removable
+    resource.remove()
+    assert not resource.item.is_ready()
+
+
+@pytest.mark.parametrize("folder,key", [
+    ("models", "translate-ja-vi-nllb-custom"),
+    ("model", "translate-ja-en-nllb"),
+])
+def test_project_cached_nllb_can_be_removed_and_downloaded_again(project, monkeypatch, folder, key):
+    from core import setup_models
+
+    PRESETS["Medium"].save(project)
+    spec = setup_models._model_specs(project)[key]
+    cache = project / folder / "hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    repo = setup_models._cache_repo(cache, spec.source)
+    snapshot = repo / "snapshots" / ("a" * 40)
+
+    names = spec.files.required if key == setup_models.NLLB_CUSTOM_MODEL_KEY else (
+        *spec.files.required, "tokenizer.json", "pytorch_model.bin",
+    )
+
+    def install(*_args):
+        for name in names:
+            _write(snapshot / name, b"{}")
+
+    monkeypatch.setattr(setup_models, "_install", install)
+    install()
+    _write(snapshot / "user-extras.txt", b"keep")
+    resource = _resources(_catalog(project))[key]
+
+    assert resource.item.is_ready() and resource.removable
+    resource.remove()
+    assert not resource.item.is_ready()
+    assert (snapshot / "user-extras.txt").read_bytes() == b"keep"
+    resource.item.install(lambda *_args: None)
+    assert resource.item.is_ready() and resource.removable
+
+
+def test_external_nllb_cache_is_protected(project, tmp_path, monkeypatch):
+    from core import setup_models
+
+    key = "translate-ja-en-nllb"
+    cache = tmp_path / "external-cache"
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    spec = setup_models._model_specs(project)[key]
+    snapshot = setup_models._cache_repo(cache, spec.source) / "snapshots" / ("b" * 40)
+    for name in ("config.json", "tokenizer.json", "pytorch_model.bin"):
+        _write(snapshot / name, b"{}")
+    resource = _resources(_catalog(project))[key]
+
+    assert resource.item.is_ready() and not resource.removable
+    with pytest.raises(PermissionError):
+        resource.remove()
+    assert (snapshot / "pytorch_model.bin").is_file()
+
+
+def test_project_nllb_removal_leaves_hugging_face_blobs_intact(project):
+    repo = project / "models/hub/models--facebook--nllb-200-distilled-600M"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    blob = repo / "blobs" / ("b" * 64)
+    _write(blob, b"weights")
+    for name in ("config.json", "tokenizer.json"):
+        _write(snapshot / name, b"{}")
+    weights = snapshot / "pytorch_model.bin"
+    try:
+        weights.symlink_to(blob)
+    except OSError as exc:
+        pytest.skip(f"File symlinks unavailable: {exc}")
+    resource = _resources(_catalog(project))["translate-ja-en-nllb"]
+
+    assert resource.item.is_ready() and resource.removable
+    resource.remove()
+    assert not weights.is_symlink()
+    assert not resource.item.is_ready()
+    assert blob.read_bytes() == b"weights"
+
+
+def test_optional_vulkan_removal_uses_installer_manifest_and_protects_active_runtime(project):
+    from core.setup_models import _RUNTIME_REQUIRED
+
+    resource = _resources(_catalog(project))["live-qwen-runtime"]
+    for name in _RUNTIME_REQUIRED:
+        _write(resource.path / name, b"runtime")
+    manifest = {name: 7 for name in _RUNTIME_REQUIRED}
+    _write(resource.path / "installed.json", json.dumps(manifest).encode("utf-8"))
+    _write(resource.path / "unknown.dll", b"user extra")
+    PRESETS["Ultra"].save(project)
+    assert resource.item.is_ready()
+    assert not resource.removable
+
+    PRESETS["Flash"].save(project)
+    assert resource.removable
+    resource.remove()
+    assert not resource.item.is_ready()
+    assert [path.name for path in resource.path.iterdir()] == ["unknown.dll"]

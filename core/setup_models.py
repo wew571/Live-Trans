@@ -19,8 +19,11 @@ from zipfile import ZipFile, is_zipfile
 
 from core.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, JA_MODEL_KEYS, OCR_SIZES,
-    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, QWEN_BACKEND_CUDA_PYTHON, QWEN_MODEL_LABELS,
+    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, QWEN_BACKEND_CUDA_PYTHON,
     OCRSettings, ocr_model_key,
+)
+from core.qwen_assets import (
+    DEFAULT_QWEN_QUANT, QwenAsset, qwen_asset, qwen_projector, qwen_projector_variants, qwen_quant_options,
 )
 from core.setup_environment import read_setup_environment
 from core.setup_types import DownloadCertificateError, DownloadInterrupted, InstallationItem, InstallLog, Progress
@@ -40,8 +43,6 @@ QWEN_9B_MODEL_KEY = "live-translate-qwen-9b"
 QWEN_27B_MODEL_KEY = "live-translate-qwen-27b"
 QWEN_RUNTIME_KEY = "live-qwen-runtime"
 QWEN_CUDA_RUNTIME_KEY = "live-qwen-cuda-runtime"
-_QWEN_MODEL = "Qwen3.5-4B-Q4_K_M.gguf"
-_QWEN_MODEL_URL = f"https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/main/{_QWEN_MODEL}"
 _QWEN_RUNTIME_RELEASE = "b12621"
 _QWEN_RUNTIME_ZIP = f"llama-{_QWEN_RUNTIME_RELEASE}-bin-win-vulkan-x64.zip"
 _QWEN_RUNTIME_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{_QWEN_RUNTIME_RELEASE}/{_QWEN_RUNTIME_ZIP}"
@@ -132,27 +133,27 @@ class _RemoteFile:
     checksum: str
 
 
-_QWEN_MODEL_ASSET = _RemoteFile(3032091584, "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14")
-_QWEN_2B_MODEL_ASSET = _RemoteFile(1312165056, "a8b50de00b780c0f3c16f07cb041a1ecd678b6e22fd8cde91e57fe4b5031523b")
-_QWEN_9B_MODEL_ASSET = _RemoteFile(5680522464, "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8")
-_QWEN_27B_MODEL_ASSET = _RemoteFile(19403684480, "d15d4b6de55f662ac40e867702d31afe738d032fa06b829b2b1a21a49d4a48ee")
 _QWEN_VARIANTS = {
-    QWEN_4B: (QWEN_MODEL_KEY, _QWEN_MODEL, _QWEN_MODEL_URL, _QWEN_MODEL_ASSET),
-    QWEN_2B: (QWEN_2B_MODEL_KEY, "Qwen3.5-2B-Q4_K_M.gguf",
-              "https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
-              _QWEN_2B_MODEL_ASSET),
-    QWEN_9B: (QWEN_9B_MODEL_KEY, "Qwen3.5-9B-Q4_K_M.gguf",
-              "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/"
-              "Qwen3.5-9B-Q4_K_M.gguf",
-              _QWEN_9B_MODEL_ASSET),
-    QWEN_27B: (QWEN_27B_MODEL_KEY, "Qwen3.8-27B-Q4_K_M.gguf",
-               "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF/resolve/c1869413dece09109e55b7dcc2c77ef382b0d0bd/"
-               "Qwen3.8-27B-Q4_K_M.gguf",
-               _QWEN_27B_MODEL_ASSET),
+    QWEN_2B: (QWEN_2B_MODEL_KEY, "Qwen3.5-2B"),
+    QWEN_4B: (QWEN_MODEL_KEY, "Qwen3.5-4B"),
+    QWEN_9B: (QWEN_9B_MODEL_KEY, "Qwen3.5-9B"),
+    QWEN_27B: (QWEN_27B_MODEL_KEY, "Qwen3.8-27B"),
 }
 _QWEN_RUNTIME_ASSET = _RemoteFile(38871144, "38c58fe8b3eb5bfb892d02e9b67349a1ee8eb5d1bf81c0fb4894a2d7ebaf1e4d")
 _QWEN_CUDA_WHEEL_ASSET = _RemoteFile(261129399, "ba1afbd5b7f5010cdb4c3312a504eac7e562b7aae34c8d16c4f5b7e1d761ecab")
 _QWEN_CUDA_CPU_ASSET = _RemoteFile(25124944, "ced8482efac76c5f24398b97a6fe1662109038ec3b880686fd7c7c8f22bc5d99")
+
+
+@dataclass(frozen=True, kw_only=True)
+class QwenModelItem(InstallationItem):
+    variant: str
+    quant: str
+    download_size: int
+
+
+def _qwen_model_key(variant: str, quant: str) -> str:
+    key, _ = _QWEN_VARIANTS[variant]
+    return key if quant == DEFAULT_QWEN_QUANT else f"{key}-{quant.lower()}"
 
 
 def _path(root: Path, value: str | Path) -> Path:
@@ -284,8 +285,18 @@ def resolve_model(root: Path, key: str) -> str:
     return model.source
 
 
-def qwen_model_path(root: Path, variant: str = QWEN_4B) -> Path:
-    return root / "model" / _QWEN_VARIANTS[variant][1]
+def qwen_model_path(root: Path, variant: str = QWEN_4B, quant: str = DEFAULT_QWEN_QUANT) -> Path:
+    qwen_asset(variant, quant)
+    _, name = _QWEN_VARIANTS[variant]
+    return root / "model" / f"{name}-{quant}.gguf"
+
+
+def qwen_mmproj_path(root: Path, variant: str) -> Path:
+    return root / "model" / qwen_projector(variant).filename
+
+
+def qwen_mmproj_key(variant: str) -> str:
+    return f"live-qwen-mmproj-{variant}"
 
 
 def qwen_server_path(root: Path) -> Path:
@@ -312,9 +323,8 @@ def _qwen_runtime_archive(root: Path) -> Path:
     return qwen_server_path(root).parent.parent / _QWEN_RUNTIME_ZIP
 
 
-def _qwen_model_ready(root: Path, variant: str = QWEN_4B) -> bool:
-    path = qwen_model_path(root, variant)
-    if not _same_size(path, _QWEN_VARIANTS[variant][3].size):
+def _gguf_ready(path: Path, asset: QwenAsset) -> bool:
+    if not _same_size(path, asset.size):
         return False
     try:
         with path.open("rb") as stream:
@@ -339,12 +349,11 @@ def _qwen_runtime_ready(root: Path) -> bool:
         return False
 
 
-def _install_qwen_model(root: Path, progress: Progress, variant: str = QWEN_4B) -> None:
-    if not _qwen_model_ready(root, variant):
-        _, _, url, asset = _QWEN_VARIANTS[variant]
-        _download({}, url, asset, qwen_model_path(root, variant), lambda amount: progress(amount, asset.size))
-        if not _qwen_model_ready(root, variant):
-            raise RuntimeError("The verified Qwen file is not a complete GGUF model.")
+def _install_gguf(path: Path, asset: QwenAsset, progress: Progress) -> None:
+    if not _gguf_ready(path, asset):
+        _download({}, asset.url, asset, path, lambda amount: progress(amount, asset.size))
+        if not _gguf_ready(path, asset):
+            raise RuntimeError("The verified Qwen file is not a complete GGUF file.")
 
 
 def _install_qwen_runtime(root: Path, progress: Progress) -> None:
@@ -423,12 +432,18 @@ def model_items(
     settings = ocr_settings or OCRSettings.load(root)
     if include_optional and settings.flow != FLOW_DIRECT:
         settings = OCRSettings()
-    selected = {
-        ocr_model_key("det", settings.det), ocr_model_key("rec", settings.rec),
-    }
+    vision = settings.flow == FLOW_DIRECT and settings.qwen_vision
+    selected = set()
+    if vision:
+        selected.add(ocr_model_key("det", "medium"))
+    else:
+        selected.update((ocr_model_key("det", settings.det), ocr_model_key("rec", settings.rec)))
     if settings.flow == FLOW_DIRECT:
+        qwen_asset(settings.qwen_model, settings.qwen_quant)
         runtime_key = QWEN_CUDA_RUNTIME_KEY if settings.qwen_backend == QWEN_BACKEND_CUDA_PYTHON else QWEN_RUNTIME_KEY
-        selected.update({_QWEN_VARIANTS[settings.qwen_model][0], runtime_key})
+        selected.update((_qwen_model_key(settings.qwen_model, settings.qwen_quant), runtime_key))
+        if vision:
+            selected.add(qwen_mmproj_key(settings.qwen_model))
     else:
         japanese_key = NLLB_CUSTOM_MODEL_KEY if settings.flow == FLOW_NLLB_VINAI else JA_MODEL_KEYS[settings.ja_model]
         selected.update({japanese_key, "live-translate-en-vi"})
@@ -450,13 +465,30 @@ def model_items(
         for model in _model_specs(root).values()
         if model.key in selected or include_optional
     ]
-    for variant, (key, _, _, _) in _QWEN_VARIANTS.items():
-        if key in selected or include_optional:
-            items.append(InstallationItem(
-                key, QWEN_MODEL_LABELS[variant], "model", partial(_qwen_model_ready, root, variant),
-                partial(_install_qwen_model, root, variant=variant),
-                optional=key not in selected,
+    for variant, (_, name) in _QWEN_VARIANTS.items():
+        for quant in qwen_quant_options(variant):
+            key = _qwen_model_key(variant, quant)
+            if key not in selected and not include_optional:
+                continue
+            path = qwen_model_path(root, variant, quant)
+            asset = qwen_asset(variant, quant)
+            items.append(QwenModelItem(
+                key, f"{name} {quant}", "model", partial(_gguf_ready, path, asset),
+                partial(_install_gguf, path, asset), optional=key not in selected,
+                variant=variant, quant=quant, download_size=asset.size,
             ))
+    for variant in qwen_projector_variants():
+        key = qwen_mmproj_key(variant)
+        if key not in selected and not include_optional:
+            continue
+        _, name = _QWEN_VARIANTS[variant]
+        path = qwen_mmproj_path(root, variant)
+        asset = qwen_projector(variant)
+        items.append(InstallationItem(
+            key, f"{name} Vision (mmproj)", "model",
+            partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
+            optional=key not in selected,
+        ))
     if QWEN_RUNTIME_KEY in selected or include_optional:
         items.append(InstallationItem(
             QWEN_RUNTIME_KEY, "llama.cpp Vulkan (Qwen)", "model", partial(_qwen_runtime_ready, root),
@@ -564,7 +596,7 @@ def _same_size(path: Path, size: int) -> bool:
         return False
 
 
-def _verified(path: Path, asset: _RemoteFile) -> bool:
+def _verified(path: Path, asset: _RemoteFile | QwenAsset) -> bool:
     if not _same_size(path, asset.size):
         return False
     with path.open("rb") as stream:
@@ -578,12 +610,16 @@ def _verified(path: Path, asset: _RemoteFile) -> bool:
     return digest.hexdigest() == asset.checksum
 
 
-def _download(env, url, asset: _RemoteFile, target: Path, update):
+def _download_partial_path(target: Path, asset: _RemoteFile | QwenAsset) -> Path:
+    return target.with_name(f"{target.name}.{asset.checksum}.part")
+
+
+def _download(env, url, asset: _RemoteFile | QwenAsset, target: Path, update):
     if _verified(target, asset):
         update(asset.size)
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(f"{target.name}.{asset.checksum}.part")
+    partial = _download_partial_path(target, asset)
     offset = partial.stat().st_size if partial.is_file() else 0
     if offset >= asset.size:
         if _verified(partial, asset):

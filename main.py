@@ -32,16 +32,16 @@ def _launch_application(root: Path) -> int:
 
 
 def main() -> int:
-    from core.setup_libraries import library_items, opencv_install_conflicts
+    from core.setup_libraries import opencv_install_conflicts
 
     root = Path(__file__).resolve().parent
     if opencv_install_conflicts() and (python := _project_setup_python(root)) is not None:
         return subprocess.call([str(python), str(root / "main.py")], cwd=root)
 
-    from core.setup_models import model_items
-    from frontend.setup_window import run_setup
+    from core.setup_catalog import build_setup_catalog
+    from frontend.model_manager import run_model_manager
 
-    if not run_setup([*library_items(root), *model_items(root, include_optional=True)]):
+    if not run_model_manager(build_setup_catalog(root), startup=True):
         return 0
     return _launch_application(root)
 

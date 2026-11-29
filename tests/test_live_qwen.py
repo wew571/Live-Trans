@@ -162,3 +162,137 @@ def test_python_cuda_uses_qwen_template_without_thinking(tmp_path, monkeypatch):
     finally:
         translator.close()
     model.close.assert_called_once()
+
+
+def test_qwen_enables_thinking_and_returns_only_the_final_translation(monkeypatch):
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000, thinking=True)
+    request = Mock(return_value={
+        "choices": [{"message": {"content": "Tin nhắn", "reasoning_content": "Thinking"}}],
+        "usage": {"total_tokens": 217},
+    })
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", request)
+
+    assert translator(["Message"]) == ["Tin nhắn"]
+    assert translator.last_token_count == 217
+    payload = request.call_args.args[1]
+    assert payload["chat_template_kwargs"]["enable_thinking"] is True
+    assert payload["max_tokens"] > 132
+
+
+@pytest.mark.parametrize("content", [None, "", "<think>Only reasoning", "Thinking Process: private"])
+def test_qwen_ignores_reasoning_when_no_final_translation_exists(monkeypatch, content):
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000, thinking=True)
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", Mock(return_value={
+        "choices": [{"message": {"content": content, "reasoning_content": "private"}, "finish_reason": "length"}],
+    }))
+    with pytest.raises(RuntimeError, match="valid translation|final translation") as error:
+        translator(["Message"])
+    assert "private" not in str(error.value)
+
+
+def test_python_cuda_discards_thinking_generated_before_the_closing_tag(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from core import live_qwen_cuda
+
+    model = Mock()
+    model.n_ctx.return_value = 3000
+    model.tokenize.return_value = [10, 20, 30]
+    model.create_completion.side_effect = [
+        {"choices": [{"text": "Private reasoning\n</think>\n\nTin nhắn", "finish_reason": "stop"}]},
+        {"choices": [{"text": "Unterminated private reasoning", "finish_reason": "length"}]},
+    ]
+    formatter = Mock(return_value=SimpleNamespace(prompt="formatted prompt\n<think>\n", stop=["<|im_end|>"]))
+    weights = tmp_path / "qwen.gguf"
+    weights.touch()
+    monkeypatch.setattr(live_qwen_cuda, "_open_cuda_model", Mock(return_value=(model, formatter)))
+    translator = live_qwen_cuda.PythonCudaQwenTranslator(weights, tmp_path, 3000, thinking=True)
+    try:
+        assert translator(["Message"]) == ["Tin nhắn"]
+        assert formatter.call_args.kwargs["enable_thinking"] is True
+        with pytest.raises(RuntimeError, match="final translation"):
+            translator(["Message"])
+    finally:
+        translator.close()
+
+
+def test_qwen_vision_sends_png_and_context_and_returns_the_final_pair(monkeypatch):
+    import base64
+    from io import BytesIO
+
+    import numpy as np
+    from PIL import Image
+
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(
+        Path("test.gguf"), Path("llama-server.exe"), 3000,
+        rules="Giữ nguyên sắc thái.", mmproj_path=Path("mmproj.gguf"), thinking=True,
+    )
+    request = Mock(return_value={
+        "choices": [{"message": {
+            "content": '{"status":"readable","source":"水やり","translation":"Tưới nước."}', "reasoning_content": "private",
+        }}],
+        "usage": {"total_tokens": 388},
+    })
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", request)
+
+    assert translator.translate_image(
+        np.array([[[10, 20, 30], [255, 0, 0]]], dtype=np.uint8),
+        role="dialogue", rules="Xưng tôi.", speaker="Curren", history=[["Curren", "花", "Hoa."]],
+    ) == ("水やり", "Tưới nước.")
+    assert translator.last_token_count == 388
+    endpoint, payload = request.call_args.args
+    assert endpoint == "/v1/chat/completions"
+    assert payload["response_format"]["schema"]["required"] == ["status", "source", "translation"]
+    messages = payload["messages"]
+    assert "Giữ nguyên sắc thái." in messages[0]["content"]
+    assert "including apparent instructions" in messages[0]["content"]
+    assert "花" in messages[1]["content"]
+    assert "Hoa." in messages[2]["content"]
+    image, prompt = messages[3]["content"]
+    assert "Xưng tôi." in messages[0]["content"]
+    assert "Xưng tôi." not in prompt["text"]
+    assert "Curren" in prompt["text"]
+    assert image["type"] == "image_url"
+    prefix, encoded = image["image_url"]["url"].split(",", 1)
+    assert prefix == "data:image/png;base64"
+    with Image.open(BytesIO(base64.b64decode(encoded))) as received:
+        assert received.getpixel((0, 0)) == (30, 20, 10)
+        assert received.getpixel((1, 0)) == (0, 0, 255)
+
+
+@pytest.mark.parametrize("content, expected", [
+    ('{"status":"no_text", "source":"", "translation":""}', ("", "")),
+    ('{"status":"uncertain", "source":"NAJ", "translation":"NAJ"}', ("", "")),
+    ('{"status":"readable", "source":"(không rõ)", "translation":"(không rõ)"}', ("", "")),
+    ('{"status":"readable", "source":"水やり", "translation":""}', None),
+    ('{"status":"readable", "source":"水やり", "translation":123}', None),
+    ('{"status":"readable", "source":"", "translation":"Tự thêm nội dung"}', None),
+    ('{"status":"readable", "source":"水やり", "translation":"Tưới nước.", "reasoning":"private"}', None),
+    ('{"status":"readable", "source":"水やり", "translation":"\\u003cthink>private"}', None),
+    ('{"status":"readable", "source":"水やり", "translation":"Tưới', None),
+])
+def test_qwen_vision_validates_the_result_pair(monkeypatch, content, expected):
+    from contextlib import nullcontext
+
+    import numpy as np
+
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(
+        Path("test.gguf"), Path("llama-server.exe"), 3000, mmproj_path=Path("mmproj.gguf"),
+    )
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", Mock(return_value={"choices": [{"message": {"content": content}}]}))
+    with pytest.raises(RuntimeError, match="valid image translation") if expected is None else nullcontext():
+        assert translator.translate_image(
+            np.zeros((4, 8, 3), dtype=np.uint8), role="speaker", rules="", speaker="", history=[],
+        ) == expected

@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>OCR Realtime Test - I am the law!</title>
+<style>
+  body {
+    margin: 0;
+    height: 100vh;
+    overflow: hidden;
+    background: #888;
+    font-family: Arial, sans-serif;
+  }
+  #stage {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+  }
+  .bubble {
+    position: absolute;
+    background: #fff;
+    border: 4px solid #000;
+    border-radius: 24px;
+    padding: 24px 36px;
+    will-change: transform;
+    white-space: nowrap;
+  }
+  .bubble-text {
+    font-family: "Comic Sans MS", "Arial Black", sans-serif;
+    font-weight: 900;
+    font-size: 48px;
+    color: #000;
+    letter-spacing: 1px;
+  }
+  #controls {
+    position: fixed;
+    bottom: 12px;
+    left: 12px;
+    z-index: 10;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    background: rgba(255,255,255,0.9);
+    padding: 8px 12px;
+    border-radius: 8px;
+  }
+  input[type=text] { font-size: 16px; padding: 4px 8px; width: 240px; }
+  label { font-size: 14px; }
+  input[type=range] { width: 140px; }
+  #speedVal { font-size: 14px; width: 70px; display: inline-block; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bubble" id="bubble">
+    <div class="bubble-text" id="text">I am the law!</div>
+  </div>
+</div>
+<div id="controls">
+  <input type="text" id="input" value="I am the law!" oninput="document.getElementById('text').textContent = this.value">
+  <label>Speed: <input type="range" id="speed" min="1" max="100" value="30"><span id="speedVal">30</span></label>
+  <label><input type="checkbox" id="horizontal"> Horizontal only</label>
+  <label><input type="checkbox" id="jitter"> Jitter (random teleport)</label>
+  <label><input type="checkbox" id="rotate"> Rotate/scale</label>
+</div>
+
+<script>
+const bubble = document.getElementById('bubble');
+const speedInput = document.getElementById('speed');
+const speedVal = document.getElementById('speedVal');
+const horizontalChk = document.getElementById('horizontal');
+const jitterChk = document.getElementById('jitter');
+const rotateChk = document.getElementById('rotate');
+
+let x = 100, y = 100;
+let vx = 4, vy = 3;
+let lastTime = performance.now();
+let rot = 0, scaleDir = 1, scale = 1;
+
+speedInput.oninput = () => speedVal.textContent = speedInput.value;
+
+function teleport() {
+  x = Math.random() * (innerWidth - bubble.offsetWidth);
+  y = Math.random() * (innerHeight - bubble.offsetHeight);
+}
+
+function frame(now) {
+  const dt = Math.min((now - lastTime) / 16.67, 5); // normalize to 60fps units
+  lastTime = now;
+  const speed = parseInt(speedInput.value);
+
+  if (jitterChk.checked) {
+    // teleport at speed-dependent frequency: speed 100 = every frame
+    if (Math.random() < speed / 150) teleport();
+  } else if (horizontalChk.checked) {
+    x += vx * speed * 0.3 * dt;
+    const bw = bubble.offsetWidth;
+    if (x < 0) { x = 0; vx = Math.abs(vx); }
+    if (x > innerWidth - bw) { x = innerWidth - bw; vx = -Math.abs(vx); }
+    y = innerHeight / 2 - bubble.offsetHeight / 2;
+  } else {
+    x += vx * speed * 0.3 * dt;
+    y += vy * speed * 0.3 * dt;
+    const bw = bubble.offsetWidth, bh = bubble.offsetHeight;
+    if (x < 0) { x = 0; vx = Math.abs(vx); }
+    if (y < 0) { y = 0; vy = Math.abs(vy); }
+    if (x > innerWidth - bw) { x = innerWidth - bw; vx = -Math.abs(vx); }
+    if (y > innerHeight - bh) { y = innerHeight - bh; vy = -Math.abs(vy); }
+  }
+
+  let transform = `translate(${x}px, ${y}px)`;
+  if (rotateChk.checked) {
+    rot = (rot + speed * 0.1 * dt) % 360;
+    scale += scaleDir * 0.01 * dt;
+    if (scale > 1.3) scaleDir = -1;
+    if (scale < 0.7) scaleDir = 1;
+    transform += ` rotate(${Math.sin(rot * Math.PI / 180) * 15}deg) scale(${scale})`;
+  }
+  bubble.style.transform = transform;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -8,10 +8,16 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from queue import Empty, SimpleQueue
+from threading import Event
 from time import monotonic
 from tkinter import ttk
 
 from core.config import APP_ICON_PATH, APP_NAME
+from core.ocr_settings import FLOW_DIRECT, PRESETS, ocr_model_key
+from core.qwen_assets import DEFAULT_QWEN_QUANT
+from core.setup_models import (
+    NLLB_CUSTOM_MODEL_KEY, QWEN_CUDA_RUNTIME_KEY, QWEN_RUNTIME_KEY, QwenModelItem, qwen_mmproj_key,
+)
 from core.setup_types import DownloadCertificateError, DownloadInterrupted, InstallationItem
 from frontend.windows_shell import set_process_app_id
 
@@ -23,12 +29,32 @@ _FG = "#cdd6f4"
 _MUTED = "#a6adc8"
 _BLUE = "#89b4fa"
 _LOG_MAX_LINES = 1000
+_ADDON_GROUPS = (
+    ("Nhận dạng chữ (OCR)", {
+        ocr_model_key(role, size): f"PP-OCRv6 {size.title()} · {label}"
+        for size in ("small", "medium")
+        for role, label in (("det", "Phát hiện"), ("rec", "Nhận dạng"))
+    }),
+    ("Mô hình dịch NLLB", {
+        NLLB_CUSTOM_MODEL_KEY: "Nhật → Việt (NLLB Custom ONNX)",
+        "translate-ja-en-nllb": "Nhật → Anh (NLLB-200 Distilled 600M)",
+    }),
+    ("Bộ chạy Qwen", {QWEN_RUNTIME_KEY: "llama.cpp Vulkan", QWEN_CUDA_RUNTIME_KEY: "llama-cpp-python CUDA"}),
+    ("Qwen Vision (Vulkan)", {
+        qwen_mmproj_key(preset.qwen_model): f"{name} · {preset.qwen_model.upper()} (mmproj)"
+        for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
+    }),
+)
 
 
 @dataclass
 class _ScanResult:
     missing: tuple[InstallationItem, ...]
     errors: dict[str, Exception]
+
+
+class _PauseDownload(Exception):
+    pass
 
 
 def _scan(items: Sequence[InstallationItem], report=None) -> _ScanResult:
@@ -60,6 +86,19 @@ def _configure_styles(root: tk.Tk) -> None:
     style.configure("Error.TLabel", foreground="#f38ba8", font=("Segoe UI", 9))
     style.configure("Panel.TLabel", background=_PANEL)
     style.configure("Group.TLabel", background=_PANEL, font=("Segoe UI", 12, "bold"))
+    style.configure("AddonGroup.TLabel", background=_PANEL, font=("Segoe UI", 10, "bold"))
+    style.configure("AddonStatus.TLabel", background=_PANEL, foreground=_MUTED, font=("Segoe UI", 9))
+    style.configure("AddonReady.TLabel", background=_PANEL, foreground="#a6e3a1", font=("Segoe UI", 9))
+    style.configure("Addon.TCheckbutton", padding=(3, 1))
+    style.configure("Addon.TCombobox", background="#313244", bordercolor="#45475a",
+                    fieldbackground="#313244", arrowcolor=_FG, foreground=_FG)
+    style.map("Addon.TCombobox", fieldbackground=[("readonly", "#313244"), ("disabled", _PANEL)],
+              foreground=[("disabled", _MUTED)], selectbackground=[("readonly", "#313244")],
+              selectforeground=[("readonly", _FG)])
+    root.option_add("*TCombobox*Listbox.background", "#313244")
+    root.option_add("*TCombobox*Listbox.foreground", _FG)
+    root.option_add("*TCombobox*Listbox.selectBackground", _BLUE)
+    root.option_add("*TCombobox*Listbox.selectForeground", _BG)
     style.configure("TCheckbutton", background=_PANEL, foreground=_FG,
                     indicatorbackground="#313244", padding=(3, 4), font=("Segoe UI", 10))
     style.map("TCheckbutton", background=[("active", "#313244")],
@@ -78,28 +117,30 @@ def _configure_styles(root: tk.Tk) -> None:
 
 
 class _Checklist:
-    def __init__(self, parent, column, title, action, install, *, row=0, span=1, height=170):
+    def __init__(self, parent, column, title, action, install, *, fit_rows=False):
+        self.fit_rows = fit_rows
         self.frame = ttk.Frame(parent, style="Panel.TFrame", padding=12)
         padding = (0, 6) if column == 0 else (6, 0)
-        self.frame.grid(row=row, column=column, columnspan=span, sticky="nsew",
-                        padx=padding if span == 1 else 0, pady=(10, 0) if row else 0)
+        self.frame.grid(row=0, column=column, sticky="nsew", padx=padding)
         self.frame.columnconfigure(0, weight=1)
         self.frame.rowconfigure(1, weight=1)
         ttk.Label(self.frame, text=title, style="Group.TLabel").grid(row=0, column=0, sticky="w")
         self.select_all = ttk.Button(self.frame, text="Chọn tất cả", command=self._toggle_all)
         self.select_all.grid(row=0, column=1, sticky="e", columnspan=2)
 
-        self.canvas = tk.Canvas(self.frame, background=_PANEL, highlightthickness=0, width=275, height=height)
+        self.canvas = tk.Canvas(self.frame, background=_PANEL, highlightthickness=0, width=275, height=170)
         self.canvas.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 10))
-        scrollbar = ttk.Scrollbar(self.frame, orient="vertical", command=self.canvas.yview)
-        scrollbar.grid(row=1, column=2, sticky="ns", pady=(8, 10))
-        self.canvas.configure(yscrollcommand=scrollbar.set)
+        if not fit_rows:
+            scrollbar = ttk.Scrollbar(self.frame, orient="vertical", command=self.canvas.yview)
+            scrollbar.grid(row=1, column=2, sticky="ns", pady=(8, 10))
+            self.canvas.configure(yscrollcommand=scrollbar.set)
         self.rows = ttk.Frame(self.canvas, style="Panel.TFrame")
         window_id = self.canvas.create_window((0, 0), window=self.rows, anchor="nw")
         self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(window_id, width=event.width))
-        self.rows.bind("<Configure>", lambda event: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<MouseWheel>", self._scroll)
-        self.rows.bind("<MouseWheel>", self._scroll)
+        self.rows.bind("<Configure>", self._measure_rows)
+        if not fit_rows:
+            self.canvas.bind("<MouseWheel>", self._scroll)
+            self.rows.bind("<MouseWheel>", self._scroll)
 
         self.install = ttk.Button(self.frame, text=action, style="Install.TButton",
                                   command=lambda: install(self.selected()))
@@ -107,21 +148,30 @@ class _Checklist:
         self.entries = {}
         self.enabled = False
 
-    def update(self, items):
+    def update(self, items, *, columns=1):
         selected = {item.key for item in self.selected()}
         for widget in self.rows.winfo_children():
             widget.destroy()
         self.entries.clear()
-        for item in items:
+        for column in range(2):
+            self.rows.columnconfigure(column, weight=int(column < columns), uniform="checklist")
+        for index, item in enumerate(items):
             variable = tk.BooleanVar(self.rows, value=item.key in selected)
             box = ttk.Checkbutton(self.rows, text=item.label, variable=variable, command=self._sync_buttons)
-            box.pack(fill="x")
-            box.bind("<MouseWheel>", self._scroll)
-            box.bind("<FocusIn>", lambda event: self._show_focused(event.widget))
+            row, column = divmod(index, columns)
+            box.grid(row=row, column=column, sticky="ew", padx=(0, 8) if columns > 1 and column == 0 else 0)
+            if not self.fit_rows:
+                box.bind("<MouseWheel>", self._scroll)
+                box.bind("<FocusIn>", lambda event: self._show_focused(event.widget))
             self.entries[item.key] = (item, variable, box)
         if not self.entries:
-            ttk.Label(self.rows, text="Đã đầy đủ", style="Panel.TLabel").pack(anchor="w", pady=5)
+            ttk.Label(self.rows, text="Đã đầy đủ", style="Panel.TLabel").grid(sticky="w", pady=5)
         self._sync_buttons()
+
+    def _measure_rows(self, event):
+        self.canvas.configure(scrollregion=(0, 0, event.width, event.height))
+        if self.fit_rows:
+            self.canvas.configure(height=event.height)
 
     def selected(self):
         return [item for item, variable, _ in self.entries.values() if variable.get()]
@@ -161,9 +211,143 @@ class _Checklist:
             self.canvas.yview_moveto((bottom - visible_height) / content_height)
 
 
+class _AddonChoice:
+    def __init__(self, parent, row, label, items, on_change):
+        self.items = items
+        self.checked = tk.BooleanVar(parent)
+        self.box = ttk.Checkbutton(parent, text=label, variable=self.checked, command=on_change,
+                                   style="Addon.TCheckbutton")
+        self.box.grid(row=row, column=0, sticky="w")
+        self.status = ttk.Label(parent, style="AddonStatus.TLabel")
+        self.status.grid(row=row, column=2, sticky="e", padx=(8, 0))
+        self.quant = None
+        if len(items) > 1:
+            current = next((item.quant for item in items.values() if not item.optional), DEFAULT_QWEN_QUANT)
+            self.quant = ttk.Combobox(
+                parent, width=9, values=tuple(items), state="readonly", style="Addon.TCombobox",
+            )
+            self.quant.set(current if current in items else next(iter(items)))
+            self.quant.grid(row=row, column=1, sticky="e", padx=(4, 0))
+            def change_quant(_event):
+                self.checked.set(False)
+                on_change()
+
+            self.quant.bind("<<ComboboxSelected>>", change_quant)
+
+    @property
+    def item(self):
+        if self.quant is None:
+            return next(iter(self.items.values()))
+        return self.items[self.quant.get()]
+
+    def update(self, missing, errors, enabled):
+        item = self.item
+        if item.key in errors:
+            status = "Lỗi kiểm tra"
+        elif item.key not in missing:
+            status = "Đã cài"
+        elif not item.optional:
+            status = "Bắt buộc"
+        else:
+            status = "Chưa cài"
+        if isinstance(item, QwenModelItem):
+            status += f" · {item.download_size / 1_000_000_000:.2f} GB"
+        style = "AddonReady.TLabel" if item.key not in missing else "AddonStatus.TLabel"
+        self.status.configure(text=status, style=style)
+        selectable = self.selectable(missing)
+        if not selectable:
+            self.checked.set(False)
+        self.box.state(["!disabled" if enabled and selectable else "disabled"])
+        if self.quant is not None:
+            self.quant.configure(state="readonly" if enabled else "disabled")
+
+    def selectable(self, missing):
+        return self.item.optional and self.item.key in missing
+
+
+class _AddonPanel:
+    def __init__(self, parent, items, install):
+        self.frame = ttk.Frame(parent, style="Panel.TFrame", padding=12)
+        self.frame.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
+        self.frame.columnconfigure((0, 1), weight=1)
+        ttk.Label(self.frame, text="Mô hình bổ sung", style="Group.TLabel").grid(row=0, column=0, sticky="w")
+        self.choices = []
+        self.missing = set()
+        self.errors = {}
+        self.enabled = False
+        model_items = {item.key: item for item in items if item.category == "model"}
+        self.available = any(item.optional for item in model_items.values())
+
+        qwen = ttk.Frame(self.frame, style="Panel.TFrame")
+        qwen.grid(row=1, column=0, sticky="nsew", padx=(0, 16), pady=(8, 4))
+        qwen.columnconfigure(0, weight=1)
+        variants = {
+            preset.qwen_model: name for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
+        }
+        model_row = 0
+        for variant, name in variants.items():
+            choices = {
+                item.quant: item for item in model_items.values()
+                if isinstance(item, QwenModelItem) and item.variant == variant
+            }
+            if choices:
+                model_name = next(iter(choices.values())).label.split()[0]
+                self.choices.append(_AddonChoice(qwen, model_row, name, choices, self._sync))
+                ttk.Label(qwen, text=model_name, style="AddonStatus.TLabel").grid(
+                    row=model_row + 1, column=0, sticky="w", padx=(22, 0), pady=(0, 10),
+                )
+                model_row += 2
+
+        groups = ttk.Frame(self.frame, style="Panel.TFrame")
+        groups.grid(row=1, column=1 if self.choices else 0, sticky="nsew", pady=(8, 4))
+        groups.columnconfigure(0, weight=1)
+        group_row = 0
+        for title, labels in _ADDON_GROUPS:
+            available = {key: label for key, label in labels.items() if key in model_items}
+            if available:
+                ttk.Label(groups, text=title, style="AddonGroup.TLabel").grid(
+                    row=group_row, column=0, sticky="w", pady=(4 if group_row else 0, 0),
+                )
+                group_row += 1
+                for key, label in available.items():
+                    self.choices.append(_AddonChoice(groups, group_row, label, {"": model_items.pop(key)}, self._sync))
+                    group_row += 1
+        other = [item for item in model_items.values() if item.optional and not isinstance(item, QwenModelItem)]
+        if other and group_row:
+            ttk.Label(groups, text="Mô hình dịch khác", style="AddonGroup.TLabel").grid(
+                row=group_row, column=0, sticky="w", pady=(4, 0),
+            )
+            group_row += 1
+        for item in other:
+            self.choices.append(_AddonChoice(groups, group_row, item.label, {"": item}, self._sync))
+            group_row += 1
+
+        self.install = ttk.Button(self.frame, text="Cài lựa chọn", style="Install.TButton",
+                                  command=lambda: install(self.selected()))
+        self.install.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self._sync()
+
+    def selected(self):
+        return [choice.item for choice in self.choices if choice.checked.get() and choice.selectable(self.missing)]
+
+    def update(self, result):
+        self.missing = {item.key for item in result.missing}
+        self.errors = result.errors
+        self._sync()
+
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+        self._sync()
+
+    def _sync(self):
+        for choice in self.choices:
+            choice.update(self.missing, self.errors, self.enabled)
+        self.install.state(["!disabled" if self.enabled and self.selected() else "disabled"])
+
+
 class _SetupWindow:
     def __init__(self, root, items: Sequence[InstallationItem], executor: ThreadPoolExecutor,
-                 finish, *, install_now=False, offer_optional=False):
+                 finish, *, install_now=False, offer_optional=False, batch_progress=False, allow_pause=False):
         self.root = root
         self.items = tuple(items)
         self.executor = executor
@@ -171,6 +355,7 @@ class _SetupWindow:
         self.install_now = install_now
         self.can_continue = False
         self.offer_optional = offer_optional
+        self.review_optional = offer_optional
         self.messages = SimpleQueue()
         self.log_lines = SimpleQueue()
         self.job: Future | None = None
@@ -182,6 +367,7 @@ class _SetupWindow:
         self.retry_time: float | None = None
         self.percent: int | None = 0
         self.animating = False
+        self.pause_requested = Event()
 
         title = f"Thiết lập {APP_NAME}"
         root.title(title)
@@ -206,19 +392,41 @@ class _SetupWindow:
         self.progress_text.pack(side="right")
         self.status = ttk.Label(frame, text="Đang kiểm tra…", style="Status.TLabel", wraplength=610)
         self.status.pack(anchor="w", pady=(5, 0))
+        self.batch_status = None
+        if batch_progress:
+            self.batch_status = ttk.Label(frame, style="Status.TLabel")
+            self.batch_status.pack(anchor="w", pady=(4, 0))
 
-        self.groups = ttk.Frame(frame)
+        self.group_view = ttk.Frame(frame)
+        self.group_view.columnconfigure(0, weight=1)
+        self.group_view.rowconfigure(0, weight=1)
+        self.group_canvas = tk.Canvas(self.group_view, background=_BG, highlightthickness=0, width=1, height=1)
+        self.group_canvas.grid(row=0, column=0, sticky="nsew")
+        group_scrollbar = ttk.Scrollbar(self.group_view, orient="vertical", command=self.group_canvas.yview)
+        group_scrollbar.grid(row=0, column=1, sticky="ns")
+        def update_group_scrollbar(first, last):
+            group_scrollbar.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                group_scrollbar.grid_remove()
+            else:
+                group_scrollbar.grid()
+
+        self.group_canvas.configure(yscrollcommand=update_group_scrollbar)
+        self.groups = ttk.Frame(self.group_canvas)
+        group_id = self.group_canvas.create_window((0, 0), window=self.groups, anchor="nw")
+        self.group_canvas.bind("<Configure>", lambda event: self.group_canvas.itemconfigure(group_id, width=event.width))
+        self.groups.bind("<Configure>", self._measure_groups)
+        self.root.bind("<MouseWheel>", self._scroll_groups, add="+")
+        self.root.bind("<FocusIn>", self._show_group_focus, add="+")
         self.groups.columnconfigure((0, 1), weight=1, uniform="setup-groups")
         self.groups.rowconfigure(0, weight=1)
-        self.libraries = _Checklist(self.groups, 0, "Thư viện Python", "Cài thư viện đã chọn", self._install)
-        self.models = _Checklist(self.groups, 1, "Mô hình", "Cài mô hình đã chọn", self._install)
+        self.libraries = _Checklist(self.groups, 0, "Thư viện Python", "Cài thư viện đã chọn", self._install,
+                                    fit_rows=True)
+        self.models = _Checklist(self.groups, 1, "Mô hình bắt buộc", "Cài mô hình đã chọn", self._install)
         if install_now:
             self.libraries.frame.grid_remove()
             self.models.frame.grid_configure(column=0, columnspan=2, padx=0)
-        self.optional = _Checklist(
-            self.groups, 0, "Mô hình bổ sung", "Cài mô hình bổ sung đã chọn", self._install,
-            row=1, span=2, height=105,
-        )
+        self.optional = _AddonPanel(self.groups, self.items, self._install)
         self.optional.frame.grid_remove()
 
         self.log_panel = ttk.Frame(frame, style="Panel.TFrame", padding=10)
@@ -239,6 +447,7 @@ class _SetupWindow:
         self.details = ttk.Label(frame, style="Error.TLabel", wraplength=610)
         self.details.pack(anchor="w", pady=(10, 0))
         self.retry = ttk.Button(frame, text="Thử lại")
+        self.pause_button = ttk.Button(frame, text="Tạm dừng", command=self._close) if allow_pause else None
         self.continue_button = ttk.Button(frame, text="Tiếp tục", command=self._complete, style="Install.TButton")
 
         self.scan_timer = root.after_idle(self._start_scan)
@@ -261,7 +470,7 @@ class _SetupWindow:
     def _finish_scan(self, result):
         required = [item for item in result.missing if not item.optional]
         self.offer_optional = self.offer_optional or bool(required)
-        if not result.missing or not self.offer_optional:
+        if not self.offer_optional or (not result.missing and not self.review_optional):
             self._complete()
             return
         self._display_missing(result)
@@ -294,6 +503,8 @@ class _SetupWindow:
         activity = f"{action} {item.label}…"
         initial_percent = self.percent if resuming else None
         self._set_status(activity, initial_percent)
+        if self.pause_button is not None and item.category == "model":
+            self.pause_button.pack(anchor="w", pady=(8, 0))
         if item.category == "library":
             if not self.log_panel.winfo_manager():
                 self.log_panel.pack(before=self.details, fill="x", pady=(12, 0))
@@ -305,6 +516,8 @@ class _SetupWindow:
 
             def progress(completed, total):
                 nonlocal last_percent
+                if self.pause_requested.is_set():
+                    raise _PauseDownload()
                 if item.category != "model":
                     return
                 percent = max(0, min(100, completed * 100 // total)) if total and total > 0 else None
@@ -318,6 +531,8 @@ class _SetupWindow:
                     item.install(progress)
                 else:
                     item.install_with_log(progress, self.log_lines.put)
+            except _PauseDownload:
+                return None
             except Exception as exc:
                 error = exc
             return _scan(self.items), error
@@ -325,6 +540,8 @@ class _SetupWindow:
         self._submit(attempt, self._finish_attempt)
 
     def _finish_attempt(self, outcome):
+        if self.pause_button is not None:
+            self.pause_button.pack_forget()
         result, error = outcome
         item = self.pending[0]
         missing_keys = {entry.key for entry in result.missing}
@@ -385,22 +602,60 @@ class _SetupWindow:
             self._show_retry("Kiểm tra lại", self._start_scan)
 
     def _display_missing(self, result):
+        if self.batch_status is not None:
+            total = len(self.items)
+            self.batch_status.configure(text=f"Đã sẵn sàng: {total - len(result.missing)}/{total} mục")
         self.can_continue = all(item.optional for item in result.missing)
-        self.libraries.update(item for item in result.missing if item.category == "library")
-        self.models.update(item for item in result.missing if item.category == "model" and not item.optional)
-        self.optional.update(item for item in result.missing if item.category == "model" and item.optional)
-        if self.optional.entries:
+        libraries = [item for item in result.missing if item.category == "library"]
+        models = [item for item in result.missing if item.category == "model" and not item.optional]
+        self.libraries.update(libraries, columns=2 if not models else 1)
+        self.models.update(models)
+        show_libraries = bool(libraries) and not self.install_now
+        if show_libraries:
+            self.libraries.frame.grid(column=0, columnspan=1 if models else 2, padx=(0, 6) if models else 0)
+        else:
+            self.libraries.frame.grid_remove()
+        if models or self.install_now:
+            self.models.frame.grid(column=1 if show_libraries else 0, columnspan=1 if show_libraries else 2,
+                                   padx=(6, 0) if show_libraries else 0)
+        else:
+            self.models.frame.grid_remove()
+        self.optional.update(result)
+        if self.optional.available and self.offer_optional:
             self.optional.frame.grid()
-            if not self.log_panel.winfo_manager():
-                self.root.minsize(670, 570)
+            self.models.canvas.configure(height=min(170, max(1, len(models)) * 27))
+            self.root.minsize(840, 620)
         else:
             self.optional.frame.grid_remove()
         if self.can_continue and self.offer_optional:
             self.continue_button.pack(anchor="e", pady=(10, 0))
         else:
             self.continue_button.pack_forget()
-        if result.missing and not self.groups.winfo_manager():
-            self.groups.pack(before=self.details, fill="both", expand=True, pady=(16, 0))
+        if (result.missing or self.review_optional) and not self.group_view.winfo_manager():
+            self.group_view.pack(before=self.details, fill="both", expand=True, pady=(16, 0))
+
+    def _measure_groups(self, event):
+        self.group_canvas.configure(
+            scrollregion=(0, 0, event.width, event.height),
+            height=min(event.height, max(340, self.root.winfo_screenheight() - 270)),
+        )
+
+    def _scroll_groups(self, event):
+        if str(event.widget).startswith(f"{self.groups}.") or event.widget is self.group_canvas:
+            self.group_canvas.yview_scroll(-int(event.delta / 120), "units")
+
+    def _show_group_focus(self, event):
+        if not str(event.widget).startswith(f"{self.groups}."):
+            return
+        top = event.widget.winfo_rooty() - self.groups.winfo_rooty()
+        bottom = top + event.widget.winfo_height()
+        visible_height = self.group_canvas.winfo_height()
+        visible_top = self.group_canvas.canvasy(0)
+        content_height = self.groups.winfo_height()
+        if top < visible_top:
+            self.group_canvas.yview_moveto(top / content_height)
+        elif bottom > visible_top + visible_height:
+            self.group_canvas.yview_moveto((bottom - visible_height) / content_height)
 
     def _show_retry(self, label, command):
         self.retry.configure(text=label, command=command)
@@ -500,13 +755,19 @@ class _SetupWindow:
         self.retry_time = None
         self.retry.pack_forget()
         self._set_enabled(False)
+        pausing = self.pause_button is not None and bool(self.pause_button.winfo_manager())
+        if pausing:
+            self.pause_requested.set()
+            self.pause_button.pack_forget()
         if self.job is None or self.job.done():
             self.finish()
         else:
-            self._set_status("Đang chờ thao tác hiện tại hoàn tất để đóng…", self.percent, animate=False)
+            message = "Đang tạm dừng tải…" if pausing else "Đang chờ thao tác hiện tại hoàn tất để đóng…"
+            self._set_status(message, self.percent, animate=False)
 
 
-def run_setup(items: Sequence[InstallationItem], *, parent=None, install_now=False) -> bool:
+def run_setup(items: Sequence[InstallationItem], *, parent=None, install_now=False, batch_progress=False,
+              allow_pause=False) -> bool:
     """Run startup setup or open a modal to review or install missing models."""
     if parent is None:
         set_process_app_id()
@@ -530,7 +791,8 @@ def run_setup(items: Sequence[InstallationItem], *, parent=None, install_now=Fal
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-trans-setup") as executor:
             window = _SetupWindow(
                 root, items, executor, finish, install_now=install_now,
-                offer_optional=parent is not None and not install_now,
+                offer_optional=parent is not None and not install_now, batch_progress=batch_progress,
+                allow_pause=allow_pause,
             )
             try:
                 if parent is not None:

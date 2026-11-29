@@ -143,9 +143,10 @@ class LiveOverlay:
             if not line.translation.strip():
                 continue
             left, top, right, bottom = canvas_box(line.box, region, size)
-            self._draw_label(line.translation, (left, top, right, bottom), size)
+            self._draw_label(line.translation, (left, top, right, bottom), size,
+                             compact_background=getattr(line, "compact_background", False))
 
-    def _draw_label(self, translation, box, size):
+    def _draw_label(self, translation, box, size, *, compact_background=False):
         left, top, right, bottom = box
         canvas_width, canvas_height = size
         font_size = max(11, min(24, round((bottom - top) * 0.75)))
@@ -158,8 +159,11 @@ class LiveOverlay:
             font=("Segoe UI", -font_size), fill=self._translation_color,
         )
         text_x1, text_y1, text_x2, text_y2 = self.canvas.bbox(text)
-        offset = max(0, text_y2 + padding - canvas_height)
+        limit = min(bottom, canvas_height) if compact_background else canvas_height
+        offset = max(0, text_y2 + padding - limit)
         self.canvas.move(text, 0, -offset)
+        if compact_background:
+            left, top, right, bottom = text_x1, text_y1 - offset, text_x2, text_y2 - offset
         self.background_canvas.create_rectangle(
             max(0, min(left, text_x1 - padding)),
             max(0, min(top, text_y1 - padding - offset)),
