@@ -31,6 +31,8 @@ class CT2Asset:
     tokenizer_files: tuple[str, ...]
     sha256s: tuple[str, ...]
     sizes: tuple[int, ...]
+    bundle_repository: str
+    bundle_revision: str
 
     @property
     def files(self) -> tuple[str, ...]:
@@ -50,6 +52,7 @@ FLASH_CT2_ASSETS = {
             "a6824c2996a4877cae8a0240f11a112ab0e4ea1f22e54cd42179376fe558f4ff",
         ),
         (234, 669014, 121581603, 881911, 792751, 792751),
+        "wew571/elan-mt-bt-ja-en", "f215b0b1394d0bc6d6e01482547ce7e0c44e55a1",
     ),
     "live-translate-en-vi": CT2Asset(
         "vinai-en-vi", "vinai/vinai-translate-en2vi-v2", "82f8c91bd22e82085186b45a8a76373f5a79f667", 1024,
@@ -61,6 +64,7 @@ FLASH_CT2_ASSETS = {
             "cdbd2277deee13a943b702c0131ea9034d00c2288f332ee0c5fea520b07ea936",
         ),
         (231, 1152829, 846413420, 1411795),
+        "wew571/vinai-translate-en2vi-v2", "9aefe636c890ff64b224921c301fa3b6ae83f3b2",
     ),
 }
 
@@ -169,10 +173,11 @@ def stage_legacy_bundle(root: Path, key: str, stage: Path, cache: Path | None = 
     return True
 
 
-def ct2_bundle_url(root: Path, key: str) -> str | None:
+def ct2_bundle_url(root: Path, key: str) -> str:
+    asset = FLASH_CT2_ASSETS[key]
     endpoint = read_setup_environment(root).get(_BUNDLE_URL_ENV, "").rstrip("/")
     if not endpoint:
-        return None
+        return f"https://huggingface.co/{asset.bundle_repository}/resolve/{asset.bundle_revision}"
     try:
         address = urlsplit(endpoint)
         if (
@@ -183,7 +188,7 @@ def ct2_bundle_url(root: Path, key: str) -> str | None:
         address.port
     except ValueError:
         raise RuntimeError(f"{_BUNDLE_URL_ENV} must contain an absolute HTTPS URL.") from None
-    return f"{endpoint}/{FLASH_CT2_ASSETS[key].name}"
+    return f"{endpoint}/{asset.name}"
 
 
 def _remote_inventory(asset: CT2Asset) -> dict:
@@ -278,10 +283,4 @@ def install_ct2_checkpoint(root: Path, key: str, progress: Progress) -> None:
                 _publish_bundle(stage, destination, asset)
                 progress(1, 1)
                 return
-        if url := ct2_bundle_url(root, key):
-            _download_bundle(root, key, url, progress)
-            return
-        raise RuntimeError(
-            f"No portable CTranslate2 bundle for {asset.name}. Copy a verified bundle to {bundle}, "
-            f"set {_BUNDLE_URL_ENV}, or prepare it with py -3.12 -m core.build_live_ct2."
-        )
+        _download_bundle(root, key, ct2_bundle_url(root, key), progress)

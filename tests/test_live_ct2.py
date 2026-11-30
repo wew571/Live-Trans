@@ -160,3 +160,16 @@ def test_remote_bundle_resumes_pinned_files_without_sending_hf_credentials(tmp_p
     assert resumed == ["model.bin"]
     assert live_ct2_assets.ct2_checkpoint_ready(tmp_path, key)
     assert live_ct2_assets.ct2_downloaded_bytes(tmp_path, key) is None
+
+
+def test_fresh_clone_downloads_flash_bundles_from_pinned_hugging_face_repos(tmp_path, monkeypatch):
+    from core.live_ct2_assets import FLASH_CT2_ASSETS, ct2_bundle_url
+
+    monkeypatch.delenv("MANGALENS_CT2_BUNDLE_URL", raising=False)
+    for key, asset in FLASH_CT2_ASSETS.items():
+        assert len(asset.bundle_revision) == 40
+        assert ct2_bundle_url(tmp_path, key) == (
+            f"https://huggingface.co/{asset.bundle_repository}/resolve/{asset.bundle_revision}"
+        )
+    monkeypatch.setenv("MANGALENS_CT2_BUNDLE_URL", "https://mirror.example.test/ct2/")
+    assert ct2_bundle_url(tmp_path, "translate-ja-en") == "https://mirror.example.test/ct2/mitsua-ja-en"

@@ -45,7 +45,7 @@ py -3.12 --version
 py -3.12 main.py
 ```
 
-Để cài Flash từ bản clone mới, chuẩn bị hai gói CTranslate2 trong `models/live-ct2-assets/`. Gói này gồm checkpoint đã chuyển, tokenizer và thông tin xác minh. Nếu bản phát hành đã đi kèm hai gói này, cứ mở Setup. Bên phát hành cũng có thể chỉ định nguồn HTTPS qua `MANGALENS_CT2_BUNDLE_URL`, với hai thư mục `mitsua-ja-en` và `vinai-en-vi` nằm trực tiếp dưới URL đó. Setup kiểm tra checksum của từng tệp. Máy dùng để chuẩn bị gói có thể tạo chúng từ cache hiện có hoặc tải revision gốc đã ghim:
+Setup tự tải hai gói CTranslate2 của Flash từ [wew571/elan-mt-bt-ja-en](https://huggingface.co/wew571/elan-mt-bt-ja-en) và [wew571/vinai-translate-en2vi-v2](https://huggingface.co/wew571/vinai-translate-en2vi-v2) theo commit đã ghim, rồi kiểm tra checksum của từng tệp. Để cài offline, đặt hai thư mục `mitsua-ja-en` và `vinai-en-vi` vào `models/live-ct2-assets/`. Để dùng nguồn HTTPS khác, đặt `MANGALENS_CT2_BUNDLE_URL` sao cho hai thư mục đó nằm trực tiếp dưới URL. Máy dùng để chuẩn bị gói có thể tạo chúng từ cache hiện có hoặc tải revision gốc đã ghim:
 
 ```powershell
 py -3.12 -m core.build_live_ct2 --download
