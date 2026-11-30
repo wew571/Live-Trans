@@ -15,6 +15,8 @@ from unicodedata import normalize
 import numpy as np
 from numpy.typing import NDArray
 
+from core.live_ocr_gate import CropOcrGate
+
 
 Region = tuple[int, int, int, int]  # x, y, width, height in screen pixels
 Box = tuple[int, int, int, int]  # left, top, right, bottom, relative to region
@@ -55,6 +57,10 @@ class _Models(Protocol):
 
     def translate_contextual(self, text: str, *, role: str, rules: str, speaker: str, history) -> str: ...
 
+    def translate_image(self, frame: Frame, *, role: str, rules: str, speaker: str, history) -> tuple[str, str]: ...
+
+    def detect_text(self, frame: Frame) -> list[tuple[Box, float]]: ...
+
     def close(self) -> None: ...
 
 
@@ -69,6 +75,7 @@ class TranslatedLine:
     box: Box
     source: str
     translation: str
+    compact_background: bool = False
 
 
 @dataclass(frozen=True)
@@ -99,10 +106,35 @@ def _open_desktop():
         yield _MssCapture(desktop)
 
 
+def _join_line_fragments(detected: list[tuple[Box, str]]) -> list[tuple[Box, str]]:
+    """Rejoin one text line that OCR split at a dash, ellipsis or wide space."""
+    rows = []
+    for box, text in sorted(detected, key=lambda item: (item[0][0], item[0][1])):
+        left, top, right, bottom = box
+        height = bottom - top
+        for index, ((row_left, row_top, row_right, row_bottom), row_text) in enumerate(rows):
+            row_height = row_bottom - row_top
+            smaller = min(height, row_height)
+            if (
+                min(bottom, row_bottom) - max(top, row_top) >= 0.6 * smaller
+                and max(height, row_height) <= 1.3 * smaller
+                and left - row_right <= 3 * smaller
+            ):
+                rows[index] = (
+                    (row_left, min(top, row_top), max(right, row_right), max(bottom, row_bottom)),
+                    # OCR drops the separator in the gap, so keep a neutral pause between fragments.
+                    f"{row_text}\u3000{text}",
+                )
+                break
+        else:
+            rows.append((box, text))
+    return rows
+
+
 def _group_dialogue_lines(detected: list[tuple[Box, str]]) -> list[tuple[Box, str]]:
     """Keep neighboring subtitle lines together without combining separate columns."""
     groups = []
-    for box, text in sorted(detected, key=lambda item: (item[0][1], item[0][0])):
+    for box, text in sorted(_join_line_fragments(detected), key=lambda item: (item[0][1], item[0][0])):
         left, top, right, bottom = box
         height = bottom - top
         for group in reversed(groups):
@@ -129,6 +161,25 @@ def _group_dialogue_lines(detected: list[tuple[Box, str]]) -> list[tuple[Box, st
         )
         for group in groups
     ]
+
+
+def _vision_text_regions(detections, role):
+    """Join nearby fragments before asking Vision to read a dialogue block."""
+    rows = []
+    for (left, top, right, bottom), _ in sorted(detections, key=lambda item: (item[0][1], item[0][0])):
+        height = bottom - top
+        for index, (x1, y1, x2, y2) in enumerate(rows):
+            gap = max(left - x2, x1 - right, 0)
+            overlap = min(bottom, y2) - max(top, y1)
+            smaller = min(height, y2 - y1)
+            if overlap >= smaller * .6 and gap <= smaller * .8 and max(height, y2 - y1) <= smaller * 1.5:
+                rows[index] = (min(left, x1), min(top, y1), max(right, x2), max(bottom, y2))
+                break
+        else:
+            rows.append((left, top, right, bottom))
+    if role == "dialogue":
+        rows = [box for box, _ in _group_dialogue_lines([(box, "") for box in rows])]
+    return sorted(rows, key=lambda box: (box[1], box[0]))
 
 
 @dataclass(frozen=True)
@@ -182,6 +233,7 @@ class LiveTranslationSession:
         history_turns: int = 0,
         once_timeout: float = 5,
         post_translation_delay_ms: int = 0,
+        use_vision: bool = False,
     ):
         if not isfinite(capture_fps) or capture_fps <= 0:
             raise ValueError('capture_fps must be finite and positive')
@@ -193,6 +245,7 @@ class LiveTranslationSession:
         self._capture_factory = capture_factory if capture_factory is not None else _open_desktop
         self._frame_crop = frame_crop
         self._group_dialogue = group_dialogue
+        self._use_vision = use_vision
         self._frame_crops = tuple(frame_crops)
         self._history_turns = history_turns
         self._post_translation_delay_ms = max(0, post_translation_delay_ms)
@@ -210,11 +263,14 @@ class LiveTranslationSession:
         self._last_captured: Frame | None = None
         self._completed_context_frame: Frame | None = None
         self._pending_frame: Frame | None = None
+        self._waiting_for_ocr_sample = False
         self._update: LiveUpdate | None = None
         self._models: _Models | None = None
+        self._model_close_thread: Thread | None = None
 
         Thread(target=self._capture, name='live-capture', daemon=True).start()
-        Thread(target=self._analyse, name='live-inference', daemon=True).start()
+        self._inference_thread = Thread(target=self._analyse, name='live-inference', daemon=True)
+        self._inference_thread.start()
 
     def start(self, region: Region, *, reset_context=True) -> None:
         if region[2] <= 0 or region[3] <= 0:
@@ -273,6 +329,7 @@ class LiveTranslationSession:
             # An active one-shot reuses its snapshot under the new settings.
             self._pending_frame = self._last_captured
             self._completed_context_frame = None
+            self._waiting_for_ocr_sample = False
             if not preserve_once:
                 self._update = None
             self._render_gate = None
@@ -301,12 +358,13 @@ class LiveTranslationSession:
                 self._suppress_unchanged = True
                 self._state.notify_all()
                 self._pending_frame = None
+                self._waiting_for_ocr_sample = False
                 self._update = LiveUpdate(self._region, ())
 
     def clear_context(self) -> None:
         with self._state:
             self._context_revision += 1
-            if self._region is None or not (self._frame_crops or self._history_turns):
+            if self._region is None or not (self._frame_crops or self._history_turns or self._use_vision):
                 return
 
             if self._once_id is not None:
@@ -329,14 +387,32 @@ class LiveTranslationSession:
             update, self._update = self._update, None
             return update
 
+    @property
+    def inference_phase(self) -> str | None:
+        with self._state:
+            if self._region is None or self._models is None:
+                return None
+            return getattr(self._models, "inference_phase", None)
+
     def close(self) -> None:
         with self._state:
             self._closed = True
             self._set_region(None)
             models, self._models = self._models, None
-        if models is not None:
-            # Close can interrupt a model subprocess while it is serving an inference request.
-            Thread(target=self._close_models, args=(models,), name='live-model-close', daemon=False).start()
+            if models is not None:
+                # Close can interrupt a model subprocess while it is serving an inference request.
+                self._model_close_thread = Thread(target=self._close_models, args=(models,),
+                                                  name='live-model-close', daemon=False)
+                self._model_close_thread.start()
+
+    @property
+    def model_shutdown_complete(self) -> bool:
+        """Whether inference and asynchronous model cleanup have both stopped."""
+        with self._state:
+            cleanup = self._model_close_thread
+            return self._closed and not self._inference_thread.is_alive() and (
+                cleanup is None or not cleanup.is_alive()
+            )
 
     def _set_region(self, region: Region | None, *, reset_context=True) -> None:
         # All shared state changes here occur under the condition lock.
@@ -352,6 +428,7 @@ class LiveTranslationSession:
         self._last_captured = None
         self._completed_context_frame = None
         self._pending_frame = None
+        self._waiting_for_ocr_sample = False
         self._update = None
         self._state.notify_all()
 
@@ -397,7 +474,7 @@ class LiveTranslationSession:
                     self._fail(generation, 'Screen capture failed', error)
 
     def _capture_crop_box(self, size):
-        if self._frame_crop and not (self._frame_crops or self._history_turns):
+        if self._frame_crop and not (self._frame_crops or self._history_turns or self._use_vision):
             return self._frame_crop.box(*size)
         return None
 
@@ -443,10 +520,13 @@ class LiveTranslationSession:
                 return
 
             with self._state:
-                if changed and generation == self._generation:
-                    self._last_captured = frame
-                    self._pending_frame = frame
-                    self._state.notify_all()
+                if frame is not None and generation == self._generation:
+                    if changed:
+                        self._last_captured = frame
+                    if changed or self._waiting_for_ocr_sample:
+                        # Another capture can confirm stability even with identical pixels.
+                        self._pending_frame = self._last_captured
+                        self._state.notify_all()
 
             # On Windows, sleep uses a high-resolution timer. A condition timeout
             # rounds up to a system clock tick and can miss the 60 FPS interval.
@@ -471,6 +551,8 @@ class LiveTranslationSession:
         last_token_count = None
         previous_once = None
         committed_live = None
+        gate_analysis = None
+        ocr_gates = []
         while True:
             with self._state:
                 while not self._closed:
@@ -499,7 +581,8 @@ class LiveTranslationSession:
                 frame_crop, frame_crops = self._frame_crop, self._frame_crops
                 history_turns = self._history_turns
                 suppress_unchanged = self._suppress_unchanged
-                contextual = bool(frame_crops or history_turns)
+                waiting_for_sample = self._waiting_for_ocr_sample
+                contextual = bool(frame_crops or history_turns or self._use_vision)
                 analysis = generation, revision if contextual else None
 
             if request_id is None and suppress_unchanged:
@@ -536,9 +619,14 @@ class LiveTranslationSession:
                 history.clear()
                 context_revision = revision
 
-            if analysis == last_analysis and np.array_equal(last_frame, frame):
+            if not waiting_for_sample and analysis == last_analysis and np.array_equal(last_frame, frame):
                 continue
 
+            reset_gates = gate_analysis != analysis
+            if reset_gates:
+                ocr_gates = [CropOcrGate() for _ in range(len(frame_crops) or 1)]
+                gate_analysis = analysis
+            observed_at = perf_counter()
             try:
                 if models is None:
                     models = self._model_factory()
@@ -579,8 +667,13 @@ class LiveTranslationSession:
                             previous_tiles = [None] * len(crops)
                             speakers = [""] * len(crops)
                             last_token_count = None
+                    if reset_gates and request_id is None:
+                        for gate, previous in zip(ocr_gates, previous_tiles, strict=True):
+                            if previous is not None:
+                                gate.mark_recognized(previous)
                     last_frame, last_analysis = frame, analysis
                     speaker = ""
+                    waiting_for_speaker = False
                     changed_batch = False
                     for index, (crop, role, rules) in enumerate(crops):
                         with self._state:
@@ -591,11 +684,17 @@ class LiveTranslationSession:
                         tile = frame[top:bottom, left:right]
                         incoming_speaker = speaker if role == "dialogue" else ""
                         same_speaker = speakers[index] == incoming_speaker
-                        if not same_speaker or not np.array_equal(previous_tiles[index], tile):
+                        gate = ocr_gates[index]
+                        needs_ocr = (gate.observe(tile, observed_at) if request_id is None
+                                     else not np.array_equal(previous_tiles[index], tile))
+                        speaker_changed = not same_speaker and not gate.waiting_for_sample
+                        if (speaker_changed or needs_ocr) and (role != "dialogue" or not waiting_for_speaker):
                             lines, tokens = self._translate_crop(
                                 models, tile, index, role, rules, incoming_speaker, round_history,
                                 region_lines[index] if same_speaker else (), (left, top), cache, analysis,
                             )
+                            if request_id is None:
+                                gate.mark_recognized(tile)
                             changed_batch = True
                             previous_tiles[index] = tile
                             speakers[index] = incoming_speaker
@@ -612,13 +711,19 @@ class LiveTranslationSession:
                                     )
                         if role == "speaker":
                             speaker = " ".join(line.translation for line in region_lines[index])
+                            waiting_for_speaker = request_id is None and gate.waiting_for_sample
                     if request_id is None:
                         with self._state:
                             if self._analysis_is_current(analysis):
                                 history = round_history
-                                self._completed_context_frame = frame
+                                self._waiting_for_ocr_sample = any(gate.waiting_for_sample for gate in ocr_gates)
+                                if not self._waiting_for_ocr_sample:
+                                    self._completed_context_frame = frame
                                 committed_live = (live_key, region_lines.copy(), previous_tiles.copy(), speakers.copy(), last_token_count)
-                                if (changed_batch and self._post_translation_delay_ms > 0) or (generation_changed and not changed_batch):
+                                reuse_visible_result = (
+                                    generation_changed and not changed_batch and not suppress_unchanged
+                                )
+                                if (changed_batch and self._post_translation_delay_ms > 0) or reuse_visible_result:
                                     self._publish_live(tuple(line for rows in region_lines for line in rows), last_token_count)
                         continue
                     lines = tuple(line for rows in region_lines for line in rows)
@@ -627,7 +732,23 @@ class LiveTranslationSession:
                 else:
                     crop_box = frame_crop.box(*region[2:]) if frame_crop else None
                     ocr_frame = self._crop_frame(frame, crop_box) if request_id is not None and crop_box else frame
+                    if request_id is None:
+                        gate = ocr_gates[0]
+                        if reset_gates and suppress_unchanged and last_frame is not None:
+                            reference = last_frame
+                            if crop_box and last_frame.shape[:2] == (region[3], region[2]):
+                                reference = self._crop_frame(last_frame, crop_box)
+                            gate.mark_recognized(reference)
+                        needs_ocr = gate.observe(ocr_frame, observed_at)
+                        with self._state:
+                            if not self._analysis_is_current(analysis):
+                                continue
+                            self._waiting_for_ocr_sample = gate.waiting_for_sample
+                        if not needs_ocr:
+                            continue
                     detected = models.ocr(ocr_frame)
+                    if request_id is None:
+                        gate.mark_recognized(ocr_frame)
                     if crop_box:
                         left, top, _, _ = crop_box
                         detected = [
@@ -663,11 +784,16 @@ class LiveTranslationSession:
                             previous_once = once_key, region_lines, previous_tiles, speakers, last_token_count
                         self._set_region(None, reset_context=False)
                     if request_id is None:
+                        self._waiting_for_ocr_sample = False
                         self._publish_live(lines, last_token_count)
                     else:
                         self._update = update
 
     def _translate_crop(self, models, tile, crop_index, role, rules, speaker, history, previous, offset, cache, analysis):
+        if self._use_vision:
+            return self._translate_vision_crop(
+                models, tile, crop_index, role, rules, speaker, history, previous, offset, analysis=analysis,
+            )
         detected = models.ocr(np.ascontiguousarray(tile))
         if self._group_dialogue and role == "dialogue":
             detected = _group_dialogue_lines(detected)
@@ -694,11 +820,7 @@ class LiveTranslationSession:
                         if not self._analysis_is_current(analysis):
                             return (), None
                     if role == "dialogue" and recent:
-                        now = perf_counter()
-                        draft_index = next((
-                            index for index in reversed(range(len(history)))
-                            if history[index].continues(crop_index, box, speaker, text, recent, now)
-                        ), None)
+                        draft_index = self._continuing_turn(history, crop_index, box, speaker, text, recent)
                     translation = models.translate_contextual(
                         text, role=role, rules=rules, speaker=speaker,
                         history=tuple(turn.context for index, turn in enumerate(history) if index != draft_index),
@@ -717,6 +839,61 @@ class LiveTranslationSession:
             if translation.strip():
                 lines.append(TranslatedLine(box, source, translation))
         return tuple(lines), token_count
+
+    def _translate_vision_crop(self, models, tile, crop_index, role, rules, speaker, history, previous, offset,
+                               *, analysis=None):
+        left, top = offset
+        height, width = tile.shape[:2]
+        detections = models.detect_text(np.ascontiguousarray(tile))
+        regions = _vision_text_regions(detections, role)
+        recent = {self._normalize(line.source, True): line.translation for line in previous}
+        lines = []
+        tokens = None
+        for region in (*regions, None):
+            fallback = region is None
+            if fallback and lines:
+                break
+            if analysis is not None:
+                with self._state:
+                    if not self._analysis_is_current(analysis):
+                        return (), None
+            if fallback:
+                if regions == [(0, 0, width, height)]:
+                    break
+                image = tile
+                box = (0, max(0, height - 24), width, height)
+            else:
+                x1, y1, x2, y2 = region
+                margin = max(2, min(12, (y2 - y1) // 5))
+                image = tile[max(0, y1 - margin):y2 + margin, max(0, x1 - margin):x2 + margin]
+                box = region
+            source, translation = models.translate_image(
+                np.ascontiguousarray(image), role=role, rules=rules, speaker=speaker,
+                history=tuple(turn.context for turn in history),
+            )
+            tokens = getattr(models, "last_token_count", None)
+            if not source.strip() or not translation.strip():
+                continue
+            x1, y1, x2, y2 = box
+            box = (left + x1, top + y1, left + x2, top + y2)
+            if role == "dialogue":
+                text = self._normalize(source, True)
+                turn = _DialogueTurn(crop_index, box, perf_counter(), (speaker, text, translation))
+                draft_index = self._continuing_turn(history, crop_index, box, speaker, text, recent)
+                if draft_index is not None:
+                    history[draft_index] = turn
+                elif text not in recent:
+                    history.append(turn)
+            lines.append(TranslatedLine(box, source, translation, compact_background=fallback))
+        return tuple(lines), tokens
+
+    @staticmethod
+    def _continuing_turn(history, crop_index, box, speaker, text, recent):
+        now = perf_counter()
+        return next((
+            index for index in reversed(range(len(history)))
+            if history[index].continues(crop_index, box, speaker, text, recent, now)
+        ), None)
 
     @staticmethod
     def _normalize(source, preserve_line_breaks):

@@ -14,9 +14,8 @@ from win32gui import error as Win32Error
 from core import configure_runtime
 from core.config import APP_ICON_PATH, APP_NAME, ASSETS_DIR
 from core.live_translation import WindowCrop
-from core.ocr_settings import FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL
+from core.ocr_settings import DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL
 from core.qwen_rules import load_rule_slots, parse_crop_rule
-from core.setup_libraries import optional_library_items
 from core.setup_models import available_model_settings, model_items
 from core.window_capture import list_windows, open_window_capture
 from frontend.live_overlay import LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion
@@ -28,6 +27,15 @@ from frontend.windows_shell import set_process_app_id, set_taskbar_window
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 _ROOT = Path(__file__).resolve().parents[1]
+_INFERENCE_STATUS = {
+    "starting": "status_live_starting",
+    "loading_ocr": "status_live_loading_ocr",
+    "recognizing": "status_live_recognizing",
+    "loading_qwen": "status_live_loading_qwen",
+    "loading_translator": "status_live_loading_translator",
+    "translating": "status_live_translating",
+}
+_MODEL_STARTUP_PHASES = {"starting", "loading_ocr", "loading_qwen", "loading_translator"}
 
 # Từ điển hỗ trợ đa ngôn ngữ
 LANG_TEXTS = {
@@ -65,7 +73,13 @@ LANG_TEXTS = {
         "status_once_empty": "Không tìm thấy chữ",
         "status_once_resized": "Cửa sổ đã đổi kích thước. Bắt đầu dịch để chụp lại.",
         "btn_fullscreen": "Toàn màn hình",
-        "status_live_waiting": "Đang nhận dạng văn bản…",
+        "status_live_waiting": "Đang tìm văn bản…",
+        "status_live_starting": "Đang khởi động phiên dịch…",
+        "status_live_loading_ocr": "Đang nạp model OCR…",
+        "status_live_recognizing": "Đang nhận dạng văn bản…",
+        "status_live_loading_qwen": "Đang nạp Qwen…",
+        "status_live_loading_translator": "Đang nạp model dịch…",
+        "status_live_translating": "Đang dịch…",
         "status_live_running": "Đang dịch trực tiếp",
         "status_live_error": "Lỗi dịch trực tiếp",
         "status_missing_models": "Mở Thiết lập để tải các mục còn thiếu",
@@ -107,6 +121,12 @@ LANG_TEXTS = {
         "status_once_resized": "The window resized. Start translation to capture it again.",
         "btn_fullscreen": "Full screen",
         "status_live_waiting": "Looking for text…",
+        "status_live_starting": "Starting translation session…",
+        "status_live_loading_ocr": "Loading the OCR model…",
+        "status_live_recognizing": "Recognizing text…",
+        "status_live_loading_qwen": "Loading Qwen…",
+        "status_live_loading_translator": "Loading the translation model…",
+        "status_live_translating": "Translating…",
         "status_live_running": "Translating live",
         "status_live_error": "Live translation error",
         "status_missing_models": "Open Setup to install the missing items",
@@ -231,6 +251,7 @@ class ControlPanel(ctk.CTk):
         self._desktop_area = None
         self._picker = None
         self._closing = False
+        self._setup_open = False
         self._ui_actions = queue.SimpleQueue()
         self._status = ("status_ready", "#a6e3a1", "")
         self.floating_widget = None
@@ -241,6 +262,7 @@ class ControlPanel(ctk.CTk):
         self._live_session_factory = live_session_factory or self._create_live_session
         self._live_overlay_factory = live_overlay_factory
         self._live_session = None
+        self._retired_live_sessions = []
         self._live_session_crops = None
         self._live_overlay = None
         self._live_region = None
@@ -282,6 +304,7 @@ class ControlPanel(ctk.CTk):
             capture_fps=int(fps), capture_factory=capture_factory, frame_crop=frame_crop if not crops else None,
             group_dialogue=direct, frame_crops=crops, history_turns=settings.history_turns if direct else 0,
             post_translation_delay_ms=settings.post_translation_delay_ms,
+            use_vision=direct and settings.qwen_vision,
         )
 
     def _configure_live_session(self, crops=None):
@@ -403,9 +426,27 @@ class ControlPanel(ctk.CTk):
             self._start_live()
 
     def _open_model_setup(self):
-        from frontend.setup_window import run_setup
+        if self._setup_open:
+            return
+        from core.setup_catalog import build_setup_catalog
+        from frontend.model_manager import run_model_manager
 
-        run_setup([*optional_library_items(_ROOT), *model_items(_ROOT, include_optional=True)], parent=self)
+        self._setup_open = True
+        try:
+            run_model_manager(build_setup_catalog(_ROOT), parent=self, lang=self.current_lang,
+                              prepare_change=self._prepare_setup_change)
+        finally:
+            self._setup_open = False
+
+    def _prepare_setup_change(self):
+        if self._closing or self._live_region is not None or self._once_request_id is not None:
+            return False
+        self._close_live_session()
+        if self._retired_live_sessions:
+            if self.current_lang == "VI":
+                return "Bộ chạy cũ đang đóng. Chờ một chút rồi thử lại."
+            return "The previous runtime is shutting down. Wait a moment and try again."
+        return True
 
     def post_ui(self, action):
         """Queue a UI action without entering Tcl from a worker or keyboard hook."""
@@ -1109,14 +1150,14 @@ class ControlPanel(ctk.CTk):
                 self.btn_pick_window.pack(before=self.btn_area, pady=5, padx=15, fill="x")
         else:
             self.btn_pick_window.pack_forget()
-        label = "btn_live_stop" if active else "btn_live_start"
+        can_stop = active or busy
+        label = "btn_live_stop" if can_stop else "btn_live_start"
         self.btn_scan.configure(
-            text=texts[label], fg_color="#f38ba8" if active else "#a6e3a1",
-            hover_color="#eba0ac" if active else "#94e2d5",
-            state="disabled" if busy else "normal",
+            text=texts[label], fg_color="#f38ba8" if can_stop else "#a6e3a1",
+            hover_color="#eba0ac" if can_stop else "#94e2d5",
         )
         if self.floating_widget:
-            self.floating_widget.show_live_activity(active)
+            self.floating_widget.show_live_activity(can_stop)
 
     def _set_monitor(self, active):
         if active:
@@ -1127,16 +1168,22 @@ class ControlPanel(ctk.CTk):
     def trigger_scan(self):
         if self._picker is not None or self.attributes("-disabled"):
             return
-        if self._live_region is None:
-            self._start_live()
+        if self._live_region is not None or self._once_request_id is not None:
+            self._cancel_live()
         else:
-            self._stop_live()
+            self._start_live()
 
     def handle_auto_switch(self):
         if self.auto_switch.get():
             self._start_live()
         else:
-            self._stop_live()
+            self._cancel_live()
+
+    def _cancel_live(self):
+        phase = getattr(self._live_session, "inference_phase", None)
+        self._stop_live()
+        if phase in _MODEL_STARTUP_PHASES:
+            self._close_live_session()
 
     def clear_screen(self):
         if self._live_region is not None:
@@ -1154,12 +1201,14 @@ class ControlPanel(ctk.CTk):
     def _start_live(self, *, reset_context=True):
         if self._once_request_id is not None:
             return
-        if self._closing or self._live_region is not None or self._picker is not None:
+        if self._closing or self._setup_open or self._live_region is not None or self._picker is not None:
             self._set_monitor(self._live_region is not None)
             return
         once = self._once_mode
-        if self._ocr_settings.flow in (FLOW_DIRECT, FLOW_NLLB_VINAI):
-            missing = [item.label for item in model_items(_ROOT, self._ocr_settings) if not item.is_ready()]
+        settings = self._ocr_settings
+        if (settings.flow in (FLOW_DIRECT, FLOW_NLLB_VINAI) or settings.ja_model != DEFAULT_JA_MODEL
+                or "medium" in (settings.det, settings.rec)):
+            missing = [item.label for item in model_items(_ROOT, settings) if not item.is_ready()]
             if missing:
                 self._set_monitor(False)
                 self._set_status("status_missing_models", "#f9e2af", ", ".join(missing))
@@ -1176,6 +1225,8 @@ class ControlPanel(ctk.CTk):
             self._set_status("status_live_error", "#f9e2af", hint)
             return
         try:
+            self._set_status("status_live_starting", "#f9e2af")
+            self.update_idletasks()
             crops = self._session_crops()
             if self._live_session is not None and crops != self._live_session_crops:
                 self._close_live_session()
@@ -1235,7 +1286,8 @@ class ControlPanel(ctk.CTk):
         self._live_region = region
         self._set_monitor(True)
         self._sync_capture_widgets()
-        self._set_status("status_live_waiting" if overlay_visible else "status_live_focus_window", "#f9e2af")
+        if not overlay_visible:
+            self._set_status("status_live_focus_window", "#f9e2af")
 
     def _stop_live(self, *, reset_context=True):
         if self._live_session is not None and (self._live_region is not None or self._once_region is not None):
@@ -1281,6 +1333,11 @@ class ControlPanel(ctk.CTk):
             self._close_live_session()
         self._set_status("status_live_error", "#f38ba8", str(error))
 
+    def _show_inference_status(self, fallback):
+        status = _INFERENCE_STATUS.get(getattr(self._live_session, "inference_phase", None), fallback)
+        if self._status[0] != status:
+            self._set_status(status, "#f9e2af")
+
     def _poll_live(self):
         if self._once_region is not None:
             self._poll_live_once()
@@ -1305,6 +1362,8 @@ class ControlPanel(ctk.CTk):
                     self._set_status("status_live_waiting", "#f9e2af")
         update = self._live_session.poll()
         if update is None or getattr(update, "request_id", None) is not None or update.region != self._live_region:
+            if overlay_visible and self._status[0] != "status_live_running":
+                self._show_inference_status("status_live_waiting")
             return
         if update.error:
             self._abort_live(update.error)
@@ -1315,7 +1374,10 @@ class ControlPanel(ctk.CTk):
         if render_id is not None:
             self._live_session.acknowledge_render(render_id)
         if overlay_visible:
-            self._set_status("status_live_running", "#a6e3a1")
+            if update.lines:
+                self._set_status("status_live_running", "#a6e3a1")
+            else:
+                self._show_inference_status("status_live_waiting")
 
     def _poll_live_once(self):
         region = self._once_region
@@ -1349,6 +1411,7 @@ class ControlPanel(ctk.CTk):
             return
         update = self._live_session.poll()
         if update is None or getattr(update, "request_id", None) != self._once_request_id:
+            self._show_inference_status("status_once_busy")
             return
         self._once_request_id = None
         self._restore_capture_controls()
@@ -1412,10 +1475,15 @@ class ControlPanel(ctk.CTk):
         return overlay_visible
 
     def _close_live_session(self):
+        self._retired_live_sessions = [
+            session for session in self._retired_live_sessions if not session.model_shutdown_complete
+        ]
         if self._once_region is not None:
             self._stop_live()
         if self._live_session is not None:
             self._live_session.close()
+            if not self._live_session.model_shutdown_complete:
+                self._retired_live_sessions.append(self._live_session)
             self._live_session = None
         self._live_session_crops = None
 

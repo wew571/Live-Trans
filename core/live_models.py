@@ -23,6 +23,9 @@ _MAX_JSON_BYTES = 4 * 1024 * 1024
 _MAX_FRAME_BYTES = 128 * 1024 * 1024
 _WORKER = Path(__file__).with_name("live_inference_worker.py").resolve()
 _ROOT = _WORKER.parent.parent
+_INFERENCE_PHASES = frozenset({
+    "loading_ocr", "recognizing", "loading_qwen", "loading_translator", "translating",
+})
 
 
 class LiveModelError(RuntimeError):
@@ -77,32 +80,6 @@ def _worker_environment():
     return env
 
 
-def check_qwen_cuda_worker() -> None:
-    """Check PyTorch in the live worker environment without loading a model."""
-    env = _worker_environment()
-    executable = env.get("MANGALENS_LIVE_PYTHON") or sys.executable
-    probe = (
-        "try:\n"
-        "    from core.live_qwen_cuda import check_cuda_torch\n"
-        "    check_cuda_torch()\n"
-        "except Exception as error:\n"
-        "    raise SystemExit(str(error))"
-    )
-    try:
-        result = subprocess.run(
-            [executable, "-c", probe], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=env, cwd=_ROOT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            encoding="utf-8", errors="replace", timeout=10,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise LiveModelError("The CUDA compatibility check timed out.") from error
-    except OSError as error:
-        raise LiveModelError(f"Could not start the live inference worker. {error}") from error
-    if result.returncode:
-        lines = result.stdout.strip().splitlines()
-        raise LiveModelError(lines[-1] if lines else "The CUDA compatibility check failed.")
-
-
 class LiveModelClient:
     """Run OCR and translation synchronously on one inference thread.
 
@@ -116,9 +93,11 @@ class LiveModelClient:
         self._lock = Lock()
         self._process = None
         self._closed = False
+        self.inference_phase: str | None = None
         self.last_token_count: int | None = None
 
-    def ocr(self, frame: np.ndarray) -> list[tuple[tuple[int, int, int, int], str]]:
+    @staticmethod
+    def _frame_packet(frame, label):
         import numpy as np
 
         if (
@@ -128,11 +107,14 @@ class LiveModelClient:
             or frame.dtype != np.uint8
             or frame.size == 0
         ):
-            raise ValueError("Live OCR requires a nonempty uint8 BGR image")
+            raise ValueError(f"Live {label} requires a nonempty uint8 BGR image")
         if frame.nbytes > _MAX_FRAME_BYTES:
-            raise ValueError("Live OCR frame exceeds the size limit")
+            raise ValueError(f"Live {label} frame exceeds the size limit")
         height, width = frame.shape[:2]
-        binary = memoryview(np.ascontiguousarray(frame)).cast("B")
+        return height, width, memoryview(np.ascontiguousarray(frame)).cast("B")
+
+    def ocr(self, frame: np.ndarray) -> list[tuple[tuple[int, int, int, int], str]]:
+        height, width, binary = self._frame_packet(frame, "OCR")
         rows = self._request({
             "op": "ocr", "height": height, "width": width,
             "det": self._ocr_settings.det, "rec": self._ocr_settings.rec,
@@ -160,9 +142,53 @@ class LiveModelClient:
     def translate(self, texts: list[str]) -> list[str]:
         return self._translate(texts)
 
+    def detect_text(self, frame: np.ndarray):
+        height, width, binary = self._frame_packet(frame, "text detection")
+        rows = self._request({"op": "detect_text", "height": height, "width": width}, binary)
+        if not isinstance(rows, list):
+            self._invalid_response("invalid text detection result")
+        boxes = []
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 2:
+                self._invalid_response("invalid text detection entry")
+            box, score = row
+            if (not isinstance(box, list) or len(box) != 4 or any(type(value) is not int for value in box)
+                    or type(score) not in (int, float) or not 0 <= score <= 1):
+                self._invalid_response("invalid text detection box or score")
+            left, top, right, bottom = box
+            if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+                self._invalid_response("text detection box is outside the frame")
+            boxes.append(((left, top, right, bottom), score))
+        return boxes
+
     def translate_contextual(self, text: str, *, role: str, rules: str, speaker: str, history) -> str:
         context = {"role": role, "rules": rules, "speaker": speaker, "history": history}
         return self._translate([text], context)[0]
+
+    def translate_image(self, frame: np.ndarray, *, role: str, rules: str, speaker: str, history) -> tuple[str, str]:
+        self.last_token_count = None
+        if self._ocr_settings.flow != FLOW_DIRECT or not self._ocr_settings.qwen_vision:
+            raise LiveModelError("Live image translation requires Qwen Vision.")
+        height, width, binary = self._frame_packet(frame, "Qwen Vision")
+        result = self._request({
+            "op": "translate_image", "height": height, "width": width,
+            "context": {"role": role, "rules": rules, "speaker": speaker, "history": history},
+            **self._qwen_metadata(),
+        }, binary)
+        if not _is_image_translation(result):
+            self._invalid_response("the image translator must return the source and translation")
+        return result[0], result[1]
+
+    def _qwen_metadata(self):
+        settings = self._ocr_settings
+        metadata = {
+            "flow": FLOW_DIRECT, "qwen_context": settings.qwen_context, "qwen_model": settings.qwen_model,
+            "qwen_quant": settings.qwen_quant,
+            "qwen_thinking": settings.qwen_thinking, "qwen_vision": settings.qwen_vision,
+        }
+        if settings.qwen_rule is not None:
+            metadata["qwen_rules"] = settings.qwen_rule.text
+        return metadata
 
     def _translate(self, texts: list[str], context=None) -> list[str]:
         if not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
@@ -177,12 +203,7 @@ class LiveModelClient:
         if self._ocr_settings.flow == FLOW_NLLB_VINAI:
             metadata["flow"] = FLOW_NLLB_VINAI
         if self._ocr_settings.flow == FLOW_DIRECT:
-            metadata.update(
-                flow=FLOW_DIRECT, qwen_context=self._ocr_settings.qwen_context,
-                qwen_model=self._ocr_settings.qwen_model, qwen_backend=self._ocr_settings.qwen_backend,
-            )
-            if self._ocr_settings.qwen_rule is not None:
-                metadata["qwen_rules"] = self._ocr_settings.qwen_rule.text
+            metadata.update(self._qwen_metadata())
             if context is not None:
                 metadata["context"] = context
         result = self._request(metadata)
@@ -209,6 +230,13 @@ class LiveModelClient:
             return self._process
 
     def _request(self, metadata, binary=b""):
+        self.inference_phase = "starting" if self._process is None else None
+        try:
+            return self._exchange_request({**metadata, "report_progress": True}, binary)
+        finally:
+            self.inference_phase = None
+
+    def _exchange_request(self, metadata, binary):
         operation = metadata["op"]
         try:
             process = self._get_process()
@@ -222,7 +250,19 @@ class LiveModelClient:
         def exchange():
             try:
                 write_packet(process.stdin, metadata, binary)
-                reply.put(read_packet(process.stdout))
+                while True:
+                    packet = read_packet(process.stdout)
+                    if packet is None or "phase" not in packet[0]:
+                        reply.put(packet)
+                        return
+                    message, data = packet
+                    phase = message["phase"]
+                    if (message.keys() != {"phase"} or data
+                            or not isinstance(phase, str) or phase not in _INFERENCE_PHASES):
+                        raise ValueError("Invalid live inference progress packet")
+                    with self._lock:
+                        if self._process is process:
+                            self.inference_phase = phase
             except (OSError, ValueError) as error:
                 reply.put(error)
 
@@ -247,7 +287,7 @@ class LiveModelClient:
             raise LiveModelError(f"Live {operation} failed: {message['error']}")
         if message.get("ok") is not True or "result" not in message or data:
             self._invalid_response("invalid response packet")
-        if operation == "translate" and self._ocr_settings.flow == FLOW_DIRECT:
+        if operation in ("translate", "translate_image") and self._ocr_settings.flow == FLOW_DIRECT:
             count = message.get("token_count")
             if type(count) is int and count >= 0:
                 self.last_token_count = count
@@ -279,4 +319,13 @@ def _is_translation_batch(result, size):
         isinstance(result, list)
         and len(result) == size
         and all(isinstance(text, str) for text in result)
+    )
+
+
+def _is_image_translation(result):
+    return (
+        isinstance(result, (list, tuple))
+        and len(result) == 2
+        and all(isinstance(text, str) for text in result)
+        and bool(result[0].strip()) == bool(result[1].strip())
     )

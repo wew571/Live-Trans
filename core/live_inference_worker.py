@@ -8,18 +8,32 @@ import os
 from pathlib import Path
 import sys
 
-from live_models import _is_translation_batch, read_packet, write_packet
+from live_models import _is_image_translation, _is_translation_batch, read_packet, write_packet
 from live_translator import load_translator
 from core.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, HISTORY_TURNS_MAX, QWEN_4B,
-    QWEN_BACKEND_CUDA_PYTHON, QWEN_BACKEND_VULKAN, QWEN_CONTEXT_DEFAULT, OCRSettings, ocr_model_key,
+    QWEN_CONTEXT_DEFAULT, OCRSettings, ocr_model_key,
 )
+from core.qwen_assets import DEFAULT_QWEN_QUANT
+from core.setup_environment import use_onnx_ocr
 from core.setup_models import resolve_model
 
 _ROOT = Path(__file__).resolve().parents[1]
 
 
+def _onnx_ocr_path(role, size):
+    directory = Path(resolve_model(_ROOT, ocr_model_key(role, size)))
+    if not all((directory / name).is_file() for name in ("inference.onnx", "inference.yml")):
+        raise RuntimeError(f"Install the PP-OCRv6 {size} {role} ONNX model from Setup.")
+    return directory
+
+
 def _load_ocr(settings: OCRSettings = OCRSettings()):
+    if use_onnx_ocr(_ROOT):
+        from core.live_ocr_onnx import OnnxOCR
+
+        return OnnxOCR(_onnx_ocr_path("det", settings.det), _onnx_ocr_path("rec", settings.rec))
+
     try:
         import cv2
         import torch
@@ -72,8 +86,39 @@ def _decode_frame(request, pixels):
         or height < 1
         or len(pixels) != height * width * 3
     ):
-        raise ValueError("Invalid live OCR frame dimensions")
+        raise ValueError("Invalid live image frame dimensions")
     return np.frombuffer(pixels, dtype=np.uint8).reshape((height, width, 3))
+
+
+def _load_text_detector():
+    if use_onnx_ocr(_ROOT):
+        from core.live_ocr_onnx import OnnxTextDetector
+
+        return OnnxTextDetector(_onnx_ocr_path("det", "medium"))
+
+    import cv2
+    import torch
+    from paddleocr import TextDetection
+
+    cv2.setNumThreads(4)
+    torch.set_num_threads(4)
+    return TextDetection(
+        model_name="PP-OCRv6_medium_det",
+        model_dir=resolve_model(_ROOT, ocr_model_key("det", "medium")),
+        engine="transformers", device="cpu", engine_config={"dtype": "float32"},
+    )
+
+
+def _locate_text(detector, frame):
+    height, width = frame.shape[:2]
+    boxes = []
+    for result in detector.predict(frame, limit_side_len=1280, limit_type="max"):
+        for polygon, score in zip(result["dt_polys"], result["dt_scores"], strict=True):
+            x, y = zip(*polygon)
+            box = (max(0, floor(min(x))), max(0, floor(min(y))), min(width, ceil(max(x))), min(height, ceil(max(y))))
+            if box[2] - box[0] >= 4 and box[3] - box[1] >= 4 and 0.5 <= float(score) <= 1:
+                boxes.append((box, float(score)))
+    return boxes
 
 
 def _recognize(ocr, frame):
@@ -101,29 +146,23 @@ def _load_translation(request, resources):
         flow=request.get("flow", FLOW_PIVOT),
         qwen_context=request.get("qwen_context", QWEN_CONTEXT_DEFAULT),
         qwen_model=request.get("qwen_model", QWEN_4B),
-        qwen_backend=request.get("qwen_backend", QWEN_BACKEND_VULKAN),
+        qwen_quant=request.get("qwen_quant", DEFAULT_QWEN_QUANT),
+        qwen_thinking=request.get("qwen_thinking", False),
+        qwen_vision=request.get("qwen_vision", False),
     )
     if settings.flow == FLOW_NLLB_VINAI:
         return load_translator(direct_japanese=True)
     if settings.flow != FLOW_DIRECT:
         return load_translator(settings.ja_model)
 
-    from core.setup_models import qwen_model_path
+    from core.live_qwen import QwenTranslator
+    from core.setup_models import qwen_mmproj_path, qwen_model_path, qwen_server_path
 
-    model_path = qwen_model_path(_ROOT, settings.qwen_model)
-    rules = request.get("qwen_rules", "")
-    if settings.qwen_backend == QWEN_BACKEND_CUDA_PYTHON:
-        from core.live_qwen_cuda import PythonCudaQwenTranslator
-        from core.setup_models import qwen_cuda_runtime_path
-
-        translator = PythonCudaQwenTranslator(
-            model_path, qwen_cuda_runtime_path(_ROOT), settings.qwen_context, rules=rules,
-        )
-    else:
-        from core.live_qwen import QwenTranslator
-        from core.setup_models import qwen_server_path
-
-        translator = QwenTranslator(model_path, qwen_server_path(_ROOT), settings.qwen_context, rules=rules)
+    model_path = qwen_model_path(_ROOT, settings.qwen_model, settings.qwen_quant)
+    options = {"rules": request.get("qwen_rules", ""), "thinking": settings.qwen_thinking}
+    if settings.qwen_vision:
+        options["mmproj_path"] = qwen_mmproj_path(_ROOT, settings.qwen_model)
+    translator = QwenTranslator(model_path, qwen_server_path(_ROOT), settings.qwen_context, **options)
     resources.callback(translator.close)
     return translator
 
@@ -133,9 +172,9 @@ def serve(input_stream, output_stream):
         _serve(input_stream, output_stream, resources)
 
 
-def _translate_with_context(translator, texts, context):
-    if not isinstance(context, dict) or len(texts) != 1:
-        raise ValueError("Contextual translation expects one input and a context object")
+def _translation_context(context):
+    if not isinstance(context, dict):
+        raise ValueError("Contextual translation expects a context object")
     role, rules, speaker, history = (context.get(key) for key in ("role", "rules", "speaker", "history"))
     if (
         role not in ("speaker", "dialogue")
@@ -149,12 +188,18 @@ def _translate_with_context(translator, texts, context):
         )
     ):
         raise ValueError("Invalid live translation context")
-    return [translator.translate_contextual(texts[0], role=role, rules=rules, speaker=speaker, history=history)]
+    return {"role": role, "rules": rules, "speaker": speaker, "history": history}
 
 
 def _serve(input_stream, output_stream, resources):
     ocr = None
+    detector = None
     translator = None
+
+    def report_phase(phase):
+        if request.get("report_progress") is True:
+            write_packet(output_stream, {"phase": phase})
+
     while (packet := read_packet(input_stream)) is not None:
         request, binary = packet
         try:
@@ -163,17 +208,49 @@ def _serve(input_stream, output_stream, resources):
             if operation == "ocr":
                 frame = _decode_frame(request, binary)
                 if ocr is None:
+                    report_phase("loading_ocr")
                     ocr = _load_ocr(OCRSettings(request.get("det", "small"), request.get("rec", "small")))
+                report_phase("recognizing")
                 result = _recognize(ocr, frame)
+            elif operation == "detect_text":
+                frame = _decode_frame(request, binary)
+                if detector is None:
+                    report_phase("loading_ocr")
+                    detector = _load_text_detector()
+                report_phase("recognizing")
+                result = _locate_text(detector, frame)
+            elif operation == "translate_image":
+                if request.get("flow") != FLOW_DIRECT or request.get("qwen_vision") is not True:
+                    raise ValueError("Live image translation requires Qwen Vision")
+                frame = _decode_frame(request, binary)
+                context = _translation_context(request.get("context"))
+                if translator is None:
+                    translator = _load_translation(request, resources)
+                    translator.report_phase = report_phase
+                result = translator.translate_image(frame, **context)
+                if not _is_image_translation(result):
+                    raise ValueError("The image translator must return the source and translation")
+                token_count = getattr(translator, "last_token_count", None)
             elif operation == "translate":
                 texts = request.get("texts")
                 if binary or not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
                     raise ValueError("Live translation expects a list of strings")
+                if request.get("qwen_vision"):
+                    raise ValueError("Qwen Vision expects an image")
+                direct = request.get("flow") == FLOW_DIRECT
                 if translator is None:
+                    if not direct:
+                        report_phase("loading_translator")
                     translator = _load_translation(request, resources)
+                    if direct:
+                        translator.report_phase = report_phase
+                if not direct:
+                    report_phase("translating")
                 context = request.get("context")
                 if context is not None and request.get("flow") == FLOW_DIRECT:
-                    result = _translate_with_context(translator, texts, context)
+                    if len(texts) != 1:
+                        raise ValueError("Contextual translation expects one input")
+                    result = [translator.translate_contextual(texts[0], **_translation_context(context))]
                 else:
                     result = translator(texts)
                 if not _is_translation_batch(result, len(texts)):

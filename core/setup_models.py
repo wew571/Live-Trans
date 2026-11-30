@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 import hashlib
@@ -17,13 +19,17 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 from zipfile import ZipFile, is_zipfile
 
+from core.live_ct2_assets import FLASH_CT2_ASSETS, ct2_checkpoint_ready, install_ct2_checkpoint
 from core.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, JA_MODEL_KEYS, OCR_SIZES,
-    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, QWEN_BACKEND_CUDA_PYTHON, QWEN_MODEL_LABELS,
+    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B,
     OCRSettings, ocr_model_key,
 )
-from core.setup_environment import read_setup_environment
-from core.setup_types import DownloadCertificateError, DownloadInterrupted, InstallationItem, InstallLog, Progress
+from core.qwen_assets import (
+    DEFAULT_QWEN_QUANT, QwenAsset, qwen_asset, qwen_projector, qwen_projector_variants, qwen_quant_options,
+)
+from core.setup_environment import read_setup_environment, use_onnx_ocr
+from core.setup_types import DownloadCertificateError, DownloadInterrupted, InstallationItem, Progress
 
 
 _MITSUA = "Mitsua/elan-mt-bt-ja-en"
@@ -39,9 +45,6 @@ QWEN_2B_MODEL_KEY = "live-translate-qwen-2b"
 QWEN_9B_MODEL_KEY = "live-translate-qwen-9b"
 QWEN_27B_MODEL_KEY = "live-translate-qwen-27b"
 QWEN_RUNTIME_KEY = "live-qwen-runtime"
-QWEN_CUDA_RUNTIME_KEY = "live-qwen-cuda-runtime"
-_QWEN_MODEL = "Qwen3.5-4B-Q4_K_M.gguf"
-_QWEN_MODEL_URL = f"https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/main/{_QWEN_MODEL}"
 _QWEN_RUNTIME_RELEASE = "b12621"
 _QWEN_RUNTIME_ZIP = f"llama-{_QWEN_RUNTIME_RELEASE}-bin-win-vulkan-x64.zip"
 _QWEN_RUNTIME_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{_QWEN_RUNTIME_RELEASE}/{_QWEN_RUNTIME_ZIP}"
@@ -49,36 +52,6 @@ _RUNTIME_REQUIRED = {
     "llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "llama.dll",
     "ggml-base.dll", "ggml-vulkan.dll", "ggml.dll", "mtmd.dll",
 }
-_QWEN_CUDA_RELEASE = "0.3.37-cu132"
-_QWEN_CUDA_WHEEL = "llama_cpp_python-0.3.37-py3-none-win_amd64.whl"
-_QWEN_CUDA_WHEEL_URL = (
-    f"https://github.com/abetlen/llama-cpp-python/releases/download/v{_QWEN_CUDA_RELEASE}/{_QWEN_CUDA_WHEEL}"
-)
-# b12387 is the llama.cpp commit included in the Python wheel. The official
-# wheel's CPU DLL uses AVX-512, so deploy the matching upstream AVX2 variant.
-_QWEN_CUDA_CPU_ZIP = "llama-b12387-bin-win-cpu-x64.zip"
-_QWEN_CUDA_CPU_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/b12387/{_QWEN_CUDA_CPU_ZIP}"
-_QWEN_CUDA_CPU_FILES = {
-    "ggml-cpu-haswell.dll": "ggml-cpu.dll",
-    "libomp.dll": "libomp.dll",
-    "LICENSE-LLVM-OpenMP": "LICENSE-LLVM-OpenMP",
-}
-_QWEN_CUDA_REQUIRED = (
-    "python/llama_cpp/__init__.py",
-    "python/llama_cpp/lib/llama.dll",
-    "python/llama_cpp/lib/mtmd.dll",
-    "python/llama_cpp/lib/ggml.dll",
-    "python/llama_cpp/lib/ggml-base.dll",
-    "python/llama_cpp/lib/ggml-cpu.dll",
-    "python/llama_cpp/lib/ggml-cuda.dll",
-    "python/llama_cpp/lib/libomp.dll",
-    "python/llama_cpp/lib/LICENSE-LLVM-OpenMP",
-    "python/diskcache/__init__.py",
-    "python/jinja2/__init__.py",
-    "python/markupsafe/__init__.py",
-    "python/typing_extensions.py",
-)
-_QWEN_CUDA_LABEL = "llama-cpp-python CUDA (Qwen)"
 _OPTIONAL_MODEL_KEYS = {
     JA_MODEL_KEYS["nllb"], ocr_model_key("det", "medium"), ocr_model_key("rec", "medium"),
 }
@@ -114,6 +87,14 @@ _PROFILES = {
         optional=("special_tokens_map.json",),
     ),
     "live-ocr": _Files(("config.json", "preprocessor_config.json", "inference.yml", "model.safetensors")),
+    "live-ocr-onnx": _Files(("inference.onnx", "inference.yml")),
+}
+
+_OCR_ONNX_REVISIONS = {
+    ("small", "det"): "28fe5895c24fd108c19eb3e8479f4ab385fbfc62",
+    ("small", "rec"): "b8f84f0b80c529de40b4fbb3544b84fa7233a513",
+    ("medium", "det"): "61323801669c338b7891481ec7bac61ce31b576a",
+    ("medium", "rec"): "50c7eacafc52fa7bcf4194e8cd08e46f8558504b",
 }
 
 
@@ -124,6 +105,7 @@ class _Model:
     source: str
     files: _Files
     target: Path | None = None
+    revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -132,27 +114,25 @@ class _RemoteFile:
     checksum: str
 
 
-_QWEN_MODEL_ASSET = _RemoteFile(3032091584, "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14")
-_QWEN_2B_MODEL_ASSET = _RemoteFile(1312165056, "a8b50de00b780c0f3c16f07cb041a1ecd678b6e22fd8cde91e57fe4b5031523b")
-_QWEN_9B_MODEL_ASSET = _RemoteFile(5680522464, "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8")
-_QWEN_27B_MODEL_ASSET = _RemoteFile(19403684480, "d15d4b6de55f662ac40e867702d31afe738d032fa06b829b2b1a21a49d4a48ee")
 _QWEN_VARIANTS = {
-    QWEN_4B: (QWEN_MODEL_KEY, _QWEN_MODEL, _QWEN_MODEL_URL, _QWEN_MODEL_ASSET),
-    QWEN_2B: (QWEN_2B_MODEL_KEY, "Qwen3.5-2B-Q4_K_M.gguf",
-              "https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
-              _QWEN_2B_MODEL_ASSET),
-    QWEN_9B: (QWEN_9B_MODEL_KEY, "Qwen3.5-9B-Q4_K_M.gguf",
-              "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/"
-              "Qwen3.5-9B-Q4_K_M.gguf",
-              _QWEN_9B_MODEL_ASSET),
-    QWEN_27B: (QWEN_27B_MODEL_KEY, "Qwen3.8-27B-Q4_K_M.gguf",
-               "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF/resolve/c1869413dece09109e55b7dcc2c77ef382b0d0bd/"
-               "Qwen3.8-27B-Q4_K_M.gguf",
-               _QWEN_27B_MODEL_ASSET),
+    QWEN_2B: (QWEN_2B_MODEL_KEY, "Qwen3.5-2B"),
+    QWEN_4B: (QWEN_MODEL_KEY, "Qwen3.5-4B"),
+    QWEN_9B: (QWEN_9B_MODEL_KEY, "Qwen3.5-9B"),
+    QWEN_27B: (QWEN_27B_MODEL_KEY, "Qwen3.8-27B"),
 }
 _QWEN_RUNTIME_ASSET = _RemoteFile(38871144, "38c58fe8b3eb5bfb892d02e9b67349a1ee8eb5d1bf81c0fb4894a2d7ebaf1e4d")
-_QWEN_CUDA_WHEEL_ASSET = _RemoteFile(261129399, "ba1afbd5b7f5010cdb4c3312a504eac7e562b7aae34c8d16c4f5b7e1d761ecab")
-_QWEN_CUDA_CPU_ASSET = _RemoteFile(25124944, "ced8482efac76c5f24398b97a6fe1662109038ec3b880686fd7c7c8f22bc5d99")
+
+
+@dataclass(frozen=True, kw_only=True)
+class QwenModelItem(InstallationItem):
+    variant: str
+    quant: str
+    download_size: int
+
+
+def _qwen_model_key(variant: str, quant: str) -> str:
+    key, _ = _QWEN_VARIANTS[variant]
+    return key if quant == DEFAULT_QWEN_QUANT else f"{key}-{quant.lower()}"
 
 
 def _path(root: Path, value: str | Path) -> Path:
@@ -179,12 +159,15 @@ def _model_specs(root: Path) -> dict[str, _Model]:
         _Model(NLLB_CUSTOM_MODEL_KEY, "Japanese → Vietnamese (NLLB Custom ONNX)", _NLLB_CUSTOM,
                _PROFILES["nllb-onnx"]),
     ]
+    onnx_ocr = use_onnx_ocr(root)
     for size in OCR_SIZES:
         for role in ("det", "rec"):
-            name = f"PP-OCRv6_{size}_{role}_safetensors"
+            suffix = "onnx" if onnx_ocr else "safetensors"
+            name = f"PP-OCRv6_{size}_{role}_{suffix}"
             models.append(_Model(
                 ocr_model_key(role, size), f"Live OCR ({name})", f"PaddlePaddle/{name}",
-                _PROFILES["live-ocr"], root / "models" / "live-ocr" / name,
+                _PROFILES["live-ocr-onnx" if onnx_ocr else "live-ocr"], root / "models" / "live-ocr" / name,
+                _OCR_ONNX_REVISIONS[(size, role)] if onnx_ocr else None,
             ))
     return {model.key: model for model in models}
 
@@ -261,10 +244,34 @@ def _snapshots(cache: Path, source: str):
             yield snapshot
 
 
+_readiness_snapshot: ContextVar[dict | None] = ContextVar("setup_model_readiness", default=None)
+
+
+@contextmanager
+def model_readiness_snapshot():
+    """Reuse resolved models while collecting one UI status, then forget them."""
+    token = _readiness_snapshot.set({})
+    try:
+        yield
+    finally:
+        _readiness_snapshot.reset(token)
+
+
 def _ready_path(root: Path, env: dict[str, str], model: _Model) -> Path | None:
+    caches = _hub_caches(root, env)
+    snapshot = _readiness_snapshot.get()
+    if snapshot is None:
+        return _find_ready_path(caches, model)
+    key = (caches, model)
+    if key not in snapshot:
+        snapshot[key] = _find_ready_path(caches, model)
+    return snapshot[key]
+
+
+def _find_ready_path(caches: tuple[Path, ...], model: _Model) -> Path | None:
     if model.target is not None and _has_files(model.target, model.files):
         return model.target
-    for cache in _hub_caches(root, env):
+    for cache in caches:
         for location in _snapshots(cache, model.source):
             if _has_files(location, model.files):
                 return location
@@ -284,37 +291,30 @@ def resolve_model(root: Path, key: str) -> str:
     return model.source
 
 
-def qwen_model_path(root: Path, variant: str = QWEN_4B) -> Path:
-    return root / "model" / _QWEN_VARIANTS[variant][1]
+def qwen_model_path(root: Path, variant: str = QWEN_4B, quant: str = DEFAULT_QWEN_QUANT) -> Path:
+    qwen_asset(variant, quant)
+    _, name = _QWEN_VARIANTS[variant]
+    return root / "model" / f"{name}-{quant}.gguf"
+
+
+def qwen_mmproj_path(root: Path, variant: str) -> Path:
+    return root / "model" / qwen_projector(variant).filename
+
+
+def qwen_mmproj_key(variant: str) -> str:
+    return f"live-qwen-mmproj-{variant}"
 
 
 def qwen_server_path(root: Path) -> Path:
     return root / "models" / "live-qwen-runtime" / f"{_QWEN_RUNTIME_RELEASE}-vulkan" / "llama-server.exe"
 
 
-def qwen_cuda_runtime_path(root: Path) -> Path:
-    return root / "models" / "live-qwen-runtime" / f"llama-cpp-python-{_QWEN_CUDA_RELEASE}-avx2"
-
-
-def qwen_cuda_runtime_ready(root: Path) -> bool:
-    directory = qwen_cuda_runtime_path(root)
-    try:
-        files = json.loads((directory / "installed.json").read_text(encoding="utf-8"))
-        return isinstance(files, dict) and all(
-            type(files.get(name)) is int and files[name] > 0 and _same_size(directory / name, files[name])
-            for name in _QWEN_CUDA_REQUIRED
-        )
-    except (OSError, ValueError):
-        return False
-
-
 def _qwen_runtime_archive(root: Path) -> Path:
     return qwen_server_path(root).parent.parent / _QWEN_RUNTIME_ZIP
 
 
-def _qwen_model_ready(root: Path, variant: str = QWEN_4B) -> bool:
-    path = qwen_model_path(root, variant)
-    if not _same_size(path, _QWEN_VARIANTS[variant][3].size):
+def _gguf_ready(path: Path, asset: QwenAsset) -> bool:
+    if not _same_size(path, asset.size):
         return False
     try:
         with path.open("rb") as stream:
@@ -339,12 +339,11 @@ def _qwen_runtime_ready(root: Path) -> bool:
         return False
 
 
-def _install_qwen_model(root: Path, progress: Progress, variant: str = QWEN_4B) -> None:
-    if not _qwen_model_ready(root, variant):
-        _, _, url, asset = _QWEN_VARIANTS[variant]
-        _download({}, url, asset, qwen_model_path(root, variant), lambda amount: progress(amount, asset.size))
-        if not _qwen_model_ready(root, variant):
-            raise RuntimeError("The verified Qwen file is not a complete GGUF model.")
+def _install_gguf(path: Path, asset: QwenAsset, progress: Progress) -> None:
+    if not _gguf_ready(path, asset):
+        _download({}, asset.url, asset, path, lambda amount: progress(amount, asset.size))
+        if not _gguf_ready(path, asset):
+            raise RuntimeError("The verified Qwen file is not a complete GGUF file.")
 
 
 def _install_qwen_runtime(root: Path, progress: Progress) -> None:
@@ -375,46 +374,6 @@ def _install_qwen_runtime(root: Path, progress: Progress) -> None:
         (stage / manifest.name).replace(manifest)
 
 
-def _install_qwen_cuda_runtime(root: Path, progress: Progress, log: InstallLog | None = None) -> None:
-    from core.setup_libraries import _live_executable, _pip, _replace_runtime
-
-    if qwen_cuda_runtime_ready(root):
-        return
-    directory = qwen_cuda_runtime_path(root)
-    wheel = directory.parent / _QWEN_CUDA_WHEEL
-    archive = directory.parent / _QWEN_CUDA_CPU_ZIP
-    wheel_size = _QWEN_CUDA_WHEEL_ASSET.size
-    total = wheel_size + _QWEN_CUDA_CPU_ASSET.size
-    _download({}, _QWEN_CUDA_WHEEL_URL, _QWEN_CUDA_WHEEL_ASSET, wheel, lambda amount: progress(amount, total))
-    _download({}, _QWEN_CUDA_CPU_URL, _QWEN_CUDA_CPU_ASSET, archive, lambda amount: progress(wheel_size + amount, total))
-
-    executable = _live_executable(root, read_setup_environment(root))
-    with TemporaryDirectory(dir=directory.parent, prefix=".qwen-cuda-") as temporary:
-        stage = Path(temporary) / "runtime"
-        package = stage / "python"
-        stage.mkdir()
-        _pip(
-            executable, [
-                "--target", str(package), "--only-binary=:all:", "--no-deps", str(wheel),
-                "diskcache==5.6.3", "Jinja2==3.1.6", "MarkupSafe==3.0.4", "typing-extensions==4.16.0",
-            ], root, progress, _QWEN_CUDA_LABEL, log,
-        )
-        native = package / "llama_cpp" / "lib"
-        with ZipFile(archive) as bundle:
-            for source_name, target_name in _QWEN_CUDA_CPU_FILES.items():
-                with bundle.open(source_name) as source, (native / target_name).open("wb") as target:
-                    copyfileobj(source, target)
-        files = {}
-        for name in _QWEN_CUDA_REQUIRED:
-            file = stage / name
-            if not file.is_file() or (size := file.stat().st_size) == 0:
-                raise RuntimeError(f"Incomplete {_QWEN_CUDA_LABEL} installation: missing {name}.")
-            files[name] = size
-        (stage / "installed.json").write_text(json.dumps(files), encoding="utf-8")
-        _replace_runtime(directory, stage)
-        progress(total, total)
-
-
 def model_items(
     root: Path, ocr_settings: OCRSettings | None = None, *, include_optional: bool = False,
 ) -> list[InstallationItem]:
@@ -423,12 +382,17 @@ def model_items(
     settings = ocr_settings or OCRSettings.load(root)
     if include_optional and settings.flow != FLOW_DIRECT:
         settings = OCRSettings()
-    selected = {
-        ocr_model_key("det", settings.det), ocr_model_key("rec", settings.rec),
-    }
+    vision = settings.flow == FLOW_DIRECT and settings.qwen_vision
+    selected = set()
+    if vision:
+        selected.add(ocr_model_key("det", "medium"))
+    else:
+        selected.update((ocr_model_key("det", settings.det), ocr_model_key("rec", settings.rec)))
     if settings.flow == FLOW_DIRECT:
-        runtime_key = QWEN_CUDA_RUNTIME_KEY if settings.qwen_backend == QWEN_BACKEND_CUDA_PYTHON else QWEN_RUNTIME_KEY
-        selected.update({_QWEN_VARIANTS[settings.qwen_model][0], runtime_key})
+        qwen_asset(settings.qwen_model, settings.qwen_quant)
+        selected.update((_qwen_model_key(settings.qwen_model, settings.qwen_quant), QWEN_RUNTIME_KEY))
+        if vision:
+            selected.add(qwen_mmproj_key(settings.qwen_model))
     else:
         japanese_key = NLLB_CUSTOM_MODEL_KEY if settings.flow == FLOW_NLLB_VINAI else JA_MODEL_KEYS[settings.ja_model]
         selected.update({japanese_key, "live-translate-en-vi"})
@@ -441,32 +405,46 @@ def model_items(
         if _ready_path(root, env, model) is None:
             _install(root, env, model, progress)
 
-    items = [
-        InstallationItem(
-            model.key, model.label, "model",
-            lambda model=model: check(model), lambda progress, model=model: install(model, progress),
-            optional=model.key not in selected,
-        )
-        for model in _model_specs(root).values()
-        if model.key in selected or include_optional
-    ]
-    for variant, (key, _, _, _) in _QWEN_VARIANTS.items():
-        if key in selected or include_optional:
-            items.append(InstallationItem(
-                key, QWEN_MODEL_LABELS[variant], "model", partial(_qwen_model_ready, root, variant),
-                partial(_install_qwen_model, root, variant=variant),
-                optional=key not in selected,
+    items = []
+    for model in _model_specs(root).values():
+        if model.key not in selected and not include_optional:
+            continue
+        if model.key in FLASH_CT2_ASSETS:
+            check_model = partial(ct2_checkpoint_ready, root, model.key)
+            install_model = partial(install_ct2_checkpoint, root, model.key)
+        else:
+            check_model = partial(check, model)
+            install_model = partial(install, model)
+        items.append(InstallationItem(model.key, model.label, "model", check_model, install_model,
+                                      optional=model.key not in selected))
+    for variant, (_, name) in _QWEN_VARIANTS.items():
+        for quant in qwen_quant_options(variant):
+            key = _qwen_model_key(variant, quant)
+            if key not in selected and not include_optional:
+                continue
+            path = qwen_model_path(root, variant, quant)
+            asset = qwen_asset(variant, quant)
+            items.append(QwenModelItem(
+                key, f"{name} {quant}", "model", partial(_gguf_ready, path, asset),
+                partial(_install_gguf, path, asset), optional=key not in selected,
+                variant=variant, quant=quant, download_size=asset.size,
             ))
+    for variant in qwen_projector_variants():
+        key = qwen_mmproj_key(variant)
+        if key not in selected and not include_optional:
+            continue
+        _, name = _QWEN_VARIANTS[variant]
+        path = qwen_mmproj_path(root, variant)
+        asset = qwen_projector(variant)
+        items.append(InstallationItem(
+            key, f"{name} Vision (mmproj)", "model",
+            partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
+            optional=key not in selected,
+        ))
     if QWEN_RUNTIME_KEY in selected or include_optional:
         items.append(InstallationItem(
             QWEN_RUNTIME_KEY, "llama.cpp Vulkan (Qwen)", "model", partial(_qwen_runtime_ready, root),
             partial(_install_qwen_runtime, root), optional=QWEN_RUNTIME_KEY not in selected,
-        ))
-    if QWEN_CUDA_RUNTIME_KEY in selected or include_optional:
-        installer = partial(_install_qwen_cuda_runtime, root)
-        items.append(InstallationItem(
-            QWEN_CUDA_RUNTIME_KEY, _QWEN_CUDA_LABEL, "model", partial(qwen_cuda_runtime_ready, root),
-            installer, installer, optional=QWEN_CUDA_RUNTIME_KEY not in selected,
         ))
     return items
 
@@ -532,15 +510,15 @@ def _request(env, url, **headers):
         raise DownloadInterrupted("Could not connect to the model server.") from error
 
 
-def _remote_files(env, endpoint, source) -> tuple[str, dict[str, _RemoteFile]]:
+def _remote_files(env, endpoint, source, requested_revision="main") -> tuple[str, dict[str, _RemoteFile]]:
     try:
-        with _request(env, f"{endpoint}/api/models/{quote(source)}/revision/main?blobs=true") as response:
+        with _request(env, f"{endpoint}/api/models/{quote(source)}/revision/{requested_revision}?blobs=true") as response:
             data = json.load(response)
     except (OSError, HTTPException) as error:
         raise DownloadInterrupted("Model metadata download was interrupted.") from error
     try:
         revision = data["sha"]
-        if not _REVISION.fullmatch(revision):
+        if not _REVISION.fullmatch(revision) or requested_revision not in ("main", revision):
             raise ValueError
         files = {}
         for item in data["siblings"]:
@@ -564,7 +542,7 @@ def _same_size(path: Path, size: int) -> bool:
         return False
 
 
-def _verified(path: Path, asset: _RemoteFile) -> bool:
+def _verified(path: Path, asset: _RemoteFile | QwenAsset) -> bool:
     if not _same_size(path, asset.size):
         return False
     with path.open("rb") as stream:
@@ -578,12 +556,16 @@ def _verified(path: Path, asset: _RemoteFile) -> bool:
     return digest.hexdigest() == asset.checksum
 
 
-def _download(env, url, asset: _RemoteFile, target: Path, update):
+def _download_partial_path(target: Path, asset: _RemoteFile | QwenAsset) -> Path:
+    return target.with_name(f"{target.name}.{asset.checksum}.part")
+
+
+def _download(env, url, asset: _RemoteFile | QwenAsset, target: Path, update):
     if _verified(target, asset):
         update(asset.size)
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(f"{target.name}.{asset.checksum}.part")
+    partial = _download_partial_path(target, asset)
     offset = partial.stat().st_size if partial.is_file() else 0
     if offset >= asset.size:
         if _verified(partial, asset):
@@ -636,7 +618,10 @@ def _install(root: Path, env: dict[str, str], model: _Model, progress: Progress)
         address.port  # Validate an explicitly configured port.
     except ValueError:
         raise RuntimeError("The configured model server address is invalid.") from None
-    revision, remote = _remote_files(env, endpoint, model.source)
+    if model.revision is None:
+        revision, remote = _remote_files(env, endpoint, model.source)
+    else:
+        revision, remote = _remote_files(env, endpoint, model.source, model.revision)
     names = list(model.files.required)
     for alternatives in model.files.alternatives:
         choice = next((choice for choice in alternatives if all(name in remote for name in choice)), None)

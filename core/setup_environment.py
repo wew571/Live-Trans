@@ -41,3 +41,8 @@ def read_setup_environment(root: Path) -> dict[str, str]:
     values.update({key: os.environ.get(key, value) for key, value in values.items()})
     values.update(os.environ)
     return values
+
+
+def use_onnx_ocr(root: Path) -> bool:
+    engine = read_setup_environment(root).get("MANGALENS_OCR_ENGINE", "onnx")
+    return engine.strip().lower() != "transformers"

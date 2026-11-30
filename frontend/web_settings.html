@@ -139,6 +139,10 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .settings-action:hover, .settings-action:focus-visible { filter: brightness(1.16); }
 .settings-subset { display: grid; gap: 9px; }
 .settings-subset[hidden] { display: none; }
+.qwen-toggles { display: flex; gap: 20px; }
+.qwen-toggles label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.qwen-toggles input { margin: 0; accent-color: var(--control); }
+.qwen-toggles input:disabled + span { color: #bdc2d8; background: none; }
 .rule-current, .settings-note { margin: 0; color: #bdc2d8; font-size: 13px; }
 .settings-footer { display: grid; gap: 7px; margin-top: 11px; }
 .animation-row { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:28px; padding:0 2px; cursor:pointer; }
@@ -401,10 +405,14 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
               <label class="field"><span class="tier-text" id="context-label"></span>
                 <input id="context" type="number" value="1000" min="1000" max="25000" step="1" required>
               </label>
-              <label class="field"><span class="tier-text" id="qwen-backend-label"></span>
-                <select id="qwen-backend" aria-describedby="qwen-backend-hint"></select>
+              <label class="field"><span class="tier-text" id="qwen-quant-label"></span>
+                <select id="qwen-quant"></select>
               </label>
-              <p class="settings-note" id="qwen-backend-hint"></p>
+              <div class="qwen-toggles">
+                <label><input id="qwen-thinking" type="checkbox"><span class="tier-text" id="qwen-thinking-label"></span></label>
+                <label><input id="qwen-vision" type="checkbox" aria-describedby="qwen-vision-hint"><span class="tier-text" id="qwen-vision-label"></span></label>
+              </div>
+              <p class="settings-note" id="qwen-vision-hint" hidden></p>
               <p class="rule-current"><span id="rule-label">Quy tắc chung</span> · <span class="tier-text" id="active-rule"></span></p>
               <p class="settings-note" id="rule-hint">Áp dụng cho tất cả vùng khi dùng Qwen. Bấm Lưu để áp dụng.</p>
               <button class="settings-action" id="manage-rules" type="button"><span class="tier-text">Quản lý quy tắc</span></button>
@@ -433,7 +441,8 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
 
     const det = $('#det'), rec = $('#rec'), flow = $('#flow'), jaModel = $('#ja-model');
     const context = $('#context'), note = $('#preview-note'), save = $('#save');
-    const backend = $('#qwen-backend');
+    const quant = $('#qwen-quant');
+    const thinking = $('#qwen-thinking'), vision = $('#qwen-vision');
     const animation = $('#animation-enabled');
     const settingsInterface = $('#settings-interface');
     const cropCount = $('#crop-count'), historyTurns = $('#history-turns'), delay = $('#post-translation-delay');
@@ -442,6 +451,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     let boot = null, ruleName = null, qwenModel = '4b', locked = false, busy = false, serial = 0;
     const hasQwen = () => flow.value === 'direct';
     const hasCustomNllb = () => flow.value === 'nllb-vinai';
+    const qwenLabel = () => `${boot.qwen_models[qwenModel]} ${quant.value}`;
     const labels = {
       VI: {title:'Cài đặt Live Trans', advanced:'Nâng cao', det:'Dò vùng chữ (det)', rec:'Đọc nội dung (rec)', flow:'Luồng dịch', ja:'Mô hình Nhật → Anh', pivot:'Nhật → Anh → Việt · Anh → Việt', direct:'Nhật → Việt · Anh → Việt', rule:'Quy tắc chung', ruleHint:'Áp dụng cho tất cả vùng khi dùng Qwen. Bấm Lưu để áp dụng.', none:'Không có', manage:'Quản lý quy tắc', save:'Lưu', guide:'Áp dụng ở lần Bắt đầu tiếp theo.', custom:'Tùy chỉnh', error:'Chưa lưu được cài đặt.'},
       EN: {title:'Live Trans settings', advanced:'Advanced', det:'Find text regions (det)', rec:'Read text (rec)', flow:'Translation flow', ja:'Japanese → English model', pivot:'Japanese → English → Vietnamese · English → Vietnamese', direct:'Japanese → Vietnamese · English → Vietnamese', rule:'Shared rule', ruleHint:'Applies to all regions when using Qwen. Select Save to apply.', none:'None', manage:'Manage rules', save:'Save', guide:'Applies the next time you press Start.', custom:'Custom', error:'Settings could not be saved.'}
@@ -449,7 +459,8 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     let T = labels.VI;
     const draft = () => ({
       det:det.value, rec:rec.value, ja_model:jaModel.value, flow:flow.value, qwen_model:qwenModel,
-      qwen_context:context.value, qwen_backend:backend.value,
+      qwen_context:context.value,
+      qwen_quant:quant.value, qwen_thinking:thinking.checked, qwen_vision:vision.checked,
       animation_enabled:animation.checked, settings_interface:settingsInterface.value,
       crop_count:Number(cropCount.value), history_turns:historyTurns.value === '' ? null : historyTurns.valueAsNumber,
       post_translation_delay_ms:delay.value, translation_color:translationColor
@@ -457,15 +468,28 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     function sameRoute(p, d) { return p.flow === d.flow && (d.flow === 'nllb-vinai' || (d.flow === 'direct' ? p.qwen_model === d.qwen_model : p.ja_model === d.ja_model)); }
     function match(d) { return boot.presets.find(p => p.det === d.det && p.rec === d.rec && sameRoute(p, d)); }
     function routeIndex(d) { const i = boot.presets.findIndex(p => sameRoute(p, d)); return i < 0 ? 0 : i; }
+    function syncQwenOptions(selectedQuant = quant.value) {
+      const quants = boot.qwen_quants[qwenModel];
+      if (quant.dataset.variant !== qwenModel) {
+        quant.replaceChildren(...quants.map(value => new Option(value, value)));
+        quant.dataset.variant = qwenModel;
+      }
+      quant.value = quants.includes(selectedQuant) ? selectedQuant : boot.qwen_default_quant;
+      const visionSupported = hasQwen() && boot.qwen_vision_models.includes(qwenModel);
+      if (!visionSupported) vision.checked = false;
+      vision.disabled = busy || !visionSupported;
+      $('#qwen-vision-hint').hidden = visionSupported;
+    }
     function renderFields() {
       $('#pivot-fields').hidden = flow.value !== 'pivot'; $('#qwen-fields').hidden = !hasQwen();
       $('#history-row').hidden = !hasQwen();
       $('.animation-row').hidden = settingsInterface.value === 'minimal';
       settingsInterface.disabled = animation.disabled = cropCount.disabled = historyTurns.disabled = delay.disabled = busy;
-      backend.disabled = busy;
+      quant.disabled = thinking.disabled = busy;
+      syncQwenOptions();
       colorInput.disabled = busy;
       colorReset.disabled = busy || translationColor === null;
-      $('#context-label').textContent = T === labels.EN ? `${boot.qwen_models[qwenModel]} context (tokens, applies after restart)` : `Context ${boot.qwen_models[qwenModel]} (token, áp dụng sau khi khởi động lại)`;
+      $('#context-label').textContent = T === labels.EN ? `${qwenLabel()} context (tokens, applies after restart)` : `Context ${qwenLabel()} (token, áp dụng sau khi khởi động lại)`;
       $('#active-rule').textContent = ruleName || T.none; flow.disabled = locked || busy;
     }
     async function validate() {
@@ -485,7 +509,8 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     [det, rec, flow, jaModel].forEach(field => field.addEventListener('change', changed)); context.addEventListener('input', changed);
     historyTurns.addEventListener('input', validate);
     delay.addEventListener('input', validate);
-    [cropCount, backend].forEach(field => field.addEventListener('change', validate));
+    [cropCount, thinking, vision].forEach(field => field.addEventListener('change', validate));
+    quant.addEventListener('change', changed);
     colorInput.addEventListener('input', () => {
       translationColor = colorInput.value;
       renderFields();
@@ -545,10 +570,13 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('#manage-rules span').textContent = T.manage; save.textContent = T.save;
       const s = data.settings; det.value = s.det; rec.value = s.rec; flow.value = s.flow; jaModel.value = s.ja_model;
       qwenModel = s.qwen_model; context.value = s.qwen_context; context.min = data.context_min; context.max = data.context_max; ruleName = s.rule_name;
-      $('#qwen-backend-label').textContent = data.qwen_backend_label;
-      $('#qwen-backend-hint').textContent = data.qwen_backend_hint;
-      backend.replaceChildren(...Object.entries(data.qwen_backends).map(([value, label]) => new Option(label, value)));
-      backend.value = s.qwen_backend;
+      $('#qwen-quant-label').textContent = data.qwen_option_labels.quant;
+      $('#qwen-thinking-label').textContent = data.qwen_option_labels.thinking;
+      $('#qwen-vision-label').textContent = data.qwen_option_labels.vision;
+      $('#qwen-vision-hint').textContent = data.qwen_option_labels.vision_hint;
+      thinking.checked = s.qwen_thinking;
+      vision.checked = s.qwen_vision;
+      syncQwenOptions(s.qwen_quant);
       $('#interface-label').textContent = T === labels.EN ? 'Interface' : 'Giao diện';
       settingsInterface.options[0].textContent = T === labels.EN ? 'Minimal' : 'Tối giản';
       settingsInterface.options[1].textContent = T.advanced;
@@ -591,7 +619,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
 
     function renderSummary() {
       if (!boot) return; const preset = match(draft());
-      const model = hasQwen() ? [boot.qwen_models[qwenModel]]
+      const model = hasQwen() ? [qwenLabel()]
         : [hasCustomNllb() ? 'NLLB Custom ONNX' : jaModel.selectedOptions[0].textContent, 'VinAI v2'];
       const ocr = ['PP-OCRv6', det.value === 'medium' ? 'Medium det' : 'Small det', rec.value === 'medium' ? 'Medium rec' : 'Small rec'];
       slider.setAttribute('aria-valuenow', st.index); slider.setAttribute('aria-valuetext', preset ? preset.name : T.custom);

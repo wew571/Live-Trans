@@ -126,20 +126,20 @@ def test_multi_crop_settings_round_trip_and_preserve_pipeline_defaults(tmp_path)
     assert restored.crop_rule_slots == configured.crop_rule_slots
 
 
-def test_qwen_backend_defaults_to_vulkan_and_round_trips_cuda(tmp_path):
+@pytest.mark.parametrize("previous_backend", ["cuda-python", "vulkan", "unknown"])
+def test_saved_backend_is_ignored_and_preserves_qwen_settings(tmp_path, previous_backend):
     from core.ocr_settings import OCRSettings
 
-    defaults = OCRSettings.load(tmp_path)
-    assert defaults.qwen_backend == "vulkan"
-    configured = OCRSettings(flow="direct", qwen_backend="cuda-python")
+    configured = OCRSettings(flow="direct", qwen_model="2b", qwen_vision=True, qwen_thinking=True)
     configured.save(tmp_path)
-    assert OCRSettings.load(tmp_path) == configured
-    assert not configured.same_pipeline_as(OCRSettings(flow="direct"))
     settings_path = OCRSettings._path(tmp_path)
     stored = json.loads(settings_path.read_text(encoding="utf-8"))
-    stored["qwen_backend"] = "unknown"
+    stored["qwen_backend"] = previous_backend
     settings_path.write_text(json.dumps(stored), encoding="utf-8")
-    assert OCRSettings.load(tmp_path).qwen_backend == "vulkan"
+    migrated = OCRSettings.load(tmp_path)
+    assert migrated == configured
+    migrated.save(tmp_path)
+    assert "qwen_backend" not in json.loads(settings_path.read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("variant", ["2b", "4b", "9b", "27b"])
@@ -158,11 +158,12 @@ def test_worker_routes_both_languages_directly_to_qwen(monkeypatch, tmp_path, cl
         from core import setup_models
 
         class FakeQwen:
-            def __init__(self, model, server, context_size, *, rules):
+            def __init__(self, model, server, context_size, *, rules, thinking):
                 assert model == Path("test-{variant}.gguf")
                 assert server == Path("llama-server.exe")
                 assert context_size == 5200
                 assert rules == "Giữ tên riêng."
+                assert thinking is False
 
             def __call__(self, texts):
                 assert texts == ["設定", "Continue", "一行目\\n二行目"]
@@ -185,7 +186,7 @@ def test_worker_routes_both_languages_directly_to_qwen(monkeypatch, tmp_path, cl
             raise AssertionError("Direct mode called a pivot model")
 
         live_inference_worker.load_translator = unexpected_pivot
-        setup_models.qwen_model_path = lambda root, variant: Path("test-" + variant + ".gguf")
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test-" + variant + ".gguf")
         setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
         sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeQwen)
         live_inference_worker.main()
@@ -240,6 +241,129 @@ def test_direct_dialogue_keeps_wrapped_lines_together_without_joining_columns():
     assert requests == [["彼は\n来なかった。", "Separate column", "別の段落"]]
     assert LiveTranslationSession._translate(models, grouped, cache, preserve_line_breaks=True) == (lines, None)
     assert len(requests) == 1
+
+
+# Boxes below come from PP-OCRv6 Medium on example/jp screenshots (dialogue crop).
+_NAME = ((347, 50, 744, 95), "カレンブーケドール")
+
+
+def test_dialogue_grouping_joins_a_line_split_at_a_dash():
+    from core.live_translation import _group_dialogue_lines
+
+    detected = [
+        _NAME,
+        ((472, 143, 1034, 181), "（激しく競り合って、勝利を掴む。"),
+        ((1206, 183, 1421, 227), "勝負のうち)"),
+        ((452, 187, 1133, 225), "隙間に割り込んで、進路を確保するのも"),
+    ]
+    assert _group_dialogue_lines(detected) == [
+        _NAME,
+        ((452, 143, 1421, 227), "（激しく競り合って、勝利を掴む。\n隙間に割り込んで、進路を確保するのも\u3000勝負のうち)"),
+    ]
+
+
+def test_dialogue_grouping_joins_overlapping_fragments_on_one_line():
+    from core.live_translation import _group_dialogue_lines
+
+    detected = [
+        _NAME,
+        ((444, 137, 1335, 181), "それからあら。スイートピーが、もう咲いてる。"),
+        ((446, 188, 1135, 226), "合わせたら、華やかになるわ。色は"),
+        ((1119, 188, 1449, 226), "白が、いいかしら。"),
+    ]
+    assert [text for _, text in _group_dialogue_lines(detected)] == [
+        "カレンブーケドール",
+        "それからあら。スイートピーが、もう咲いてる。\n合わせたら、華やかになるわ。色は\u3000白が、いいかしら。",
+    ]
+
+
+def test_dialogue_grouping_reads_split_rows_left_to_right_and_top_to_bottom():
+    from core.live_translation import _group_dialogue_lines
+
+    detected = [
+        _NAME,
+        ((786, 137, 1391, 184), "レースのことも、焦らず悩もうと、"),
+        ((466, 143, 786, 181), "はい、大丈夫です。"),
+        ((466, 188, 754, 226), "決めましたから。"),
+        ((844, 188, 1429, 226), "お気遣い、ありがとうございます。"),
+    ]
+    assert [text for _, text in _group_dialogue_lines(detected)] == [
+        "カレンブーケドール",
+        "はい、大丈夫です。\u3000レースのことも、焦らず悩もうと、\n決めましたから。\u3000お気遣い、ありがとうございます。",
+    ]
+
+
+def test_dialogue_grouping_keeps_a_distant_hud_button_apart():
+    from core.live_translation import _group_dialogue_lines
+
+    detected = [
+        _NAME,
+        ((484, 139, 846, 184), "(.…....花束を。勝利を"),
+        ((922, 143, 1429, 181), "届けられるのは、ウマ娘だけ。"),
+        ((1645, 162, 1723, 196), "Auto"),
+        ((536, 188, 1013, 226), "ウマ娘だけが、届けられる)"),
+    ]
+    assert [text for _, text in _group_dialogue_lines(detected)] == [
+        "カレンブーケドール",
+        "(.…....花束を。勝利を\u3000届けられるのは、ウマ娘だけ。\nウマ娘だけが、届けられる)",
+        "Auto",
+    ]
+
+
+def test_worker_routes_vision_frames_without_loading_ocr(monkeypatch, tmp_path, client_type, child_modules):
+    from core import live_models
+    from core.ocr_settings import OCRSettings
+
+    child_modules("vision_worker", """
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+
+        class FakeVision:
+            def __init__(self, model, server, context_size, *, rules, thinking, mmproj_path):
+                assert model == Path("test-2b-Q6_K.gguf")
+                assert mmproj_path == Path("test-2b-mmproj.gguf")
+                assert thinking is True
+
+            def translate_image(self, frame, *, role, rules, speaker, history):
+                assert frame.tolist() == [[[10, 20, 30], [40, 50, 60]]]
+                assert rules == "Xưng tôi."
+                assert speaker == "Curren"
+                assert history == [["Curren", "花", "Hoa."]]
+                self.last_token_count = 388
+                return ("水やり", "Tưới nước.") if role == "dialogue" else ("", "")
+
+            def close(self):
+                pass
+
+        def unexpected_loader(*args, **kwargs):
+            raise AssertionError("Vision should only load Qwen")
+
+        live_inference_worker._load_ocr = unexpected_loader
+        live_inference_worker.load_translator = unexpected_loader
+        setup_models.qwen_model_path = lambda root, variant, quant: Path(f"test-{variant}-{quant}.gguf")
+        setup_models.qwen_mmproj_path = lambda root, variant: Path(f"test-{variant}-mmproj.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeVision)
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "vision_worker.py")
+    client = client_type(ocr_settings=OCRSettings(
+        flow="direct", qwen_model="2b", qwen_quant="Q6_K", qwen_thinking=True, qwen_vision=True,
+    ))
+    frame = np.array([[[40, 50, 60], [10, 20, 30]]], dtype=np.uint8)[:, ::-1, :]
+    context = {"rules": "Xưng tôi.", "speaker": "Curren", "history": (("Curren", "花", "Hoa."),)}
+    try:
+        assert client.translate_image(frame, role="dialogue", **context) == ("水やり", "Tưới nước.")
+        assert client.last_token_count == 388
+        assert client.translate_image(frame, role="speaker", **context) == ("", "")
+        assert client.last_token_count == 388
+    finally:
+        client.close()
 
 
 @pytest.fixture
@@ -329,96 +453,127 @@ def test_live_routes_japanese_lines_and_preserves_mixed_batch_order(monkeypatch)
 
 
 @pytest.mark.parametrize("ja_model", [None, "nllb"])
-def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, client_type, child_modules, ja_model):
+def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, client_type, child_modules, ja_model):
     from core.ocr_settings import OCRSettings
 
-    child_modules("torch", """
-        from contextlib import nullcontext
+    child_modules("sitecustomize", """
+        import os
+        from pathlib import Path
+        import sys
+        from types import SimpleNamespace
+        from core import live_translator
 
-        float32 = 'torch.float32'
-        inference_mode = nullcontext
+        root = Path(os.environ["TEST_CT2_ROOT"])
+        live_translator._ROOT = root
+        sys.modules["live_translator"] = live_translator
 
-        def set_num_threads(threads):
-            assert threads == 4
+        def checkpoint(actual_root, key):
+            assert actual_root == root
+            name = live_translator.FLASH_CT2_ASSETS[key].name
+            return root / "models" / "live-ct2" / name
 
-        class cuda:
-            @staticmethod
-            def is_available():
-                return False
+        def tokenizer(path, key, max_positions):
+            if key == "translate-ja-en":
+                assert path.name == "mitsua-ja-en" and max_positions == 512
+            else:
+                assert key == "live-translate-en-vi"
+                assert path.name == "vinai-en-vi" and max_positions == 1024
+            return SimpleNamespace(encode=lambda text: [text], decode=lambda tokens: tokens[0])
+
+        live_translator.require_ct2_checkpoint = checkpoint
+        live_translator._load_portable_tokenizer = tokenizer
     """)
-    child_modules("transformers", """
-        class Inputs(dict):
-            def to(self, device):
-                assert device == 'cpu'
-                return self
+    child_modules("ctranslate2", """
+        from pathlib import Path
+        from types import SimpleNamespace
 
-        class AutoTokenizer:
-            unk_token_id = 0
+        def get_cuda_device_count():
+            return 0
 
-            @classmethod
-            def from_pretrained(cls, name, **kwargs):
-                tokenizer = cls()
-                if 'Mitsua' in name:
-                    assert 'elan-mt-bt-ja-en' in name and 'src_lang' not in kwargs
-                elif 'nllb-200-distilled-600M' in name:
-                    assert kwargs['src_lang'] == 'jpn_Jpan'
-                    tokenizer.is_nllb = True
+        class Translator:
+            def __init__(self, path, *, device, intra_threads):
+                assert device == 'cpu' and intra_threads == 4
+                self.model = Path(path).name
+
+            def translate_batch(self, batch, *, target_prefix, **kwargs):
+                if self.model == 'mitsua-ja-en':
+                    assert target_prefix is None
+                    assert batch == [['いち'], ['に']]
+                    texts = ['one', 'two']
                 else:
-                    assert 'vinai-translate-en2vi-v2' in name
-                    assert kwargs['src_lang'] == 'en_XX'
-                return tokenizer
+                    assert self.model == 'vinai-en-vi'
+                    assert target_prefix == [['vi_VN']] * len(batch)
+                    texts = ['dịch ' + item[0] for item in batch]
+                return [SimpleNamespace(hypotheses=[[text]]) for text in texts]
+    """)
 
-            def convert_tokens_to_ids(self, language):
-                if getattr(self, 'is_nllb', False):
+    if ja_model is None:
+        child_modules("torch", "raise AssertionError('Flash imported Torch')")
+        child_modules("transformers", "raise AssertionError('Flash imported Transformers')")
+    else:
+        child_modules("torch", """
+            from contextlib import nullcontext
+
+            float32 = 'torch.float32'
+            inference_mode = nullcontext
+
+            def set_num_threads(threads):
+                assert threads == 4
+
+            class cuda:
+                @staticmethod
+                def is_available():
+                    return False
+        """)
+        child_modules("transformers", """
+            class Inputs(dict):
+                def to(self, device):
+                    assert device == 'cpu'
+                    return self
+
+            class AutoTokenizer:
+                unk_token_id = 0
+
+                @classmethod
+                def from_pretrained(cls, name, **kwargs):
+                    assert 'nllb-200-distilled-600M' in name and kwargs['src_lang'] == 'jpn_Jpan'
+                    return cls()
+
+                def convert_tokens_to_ids(self, language):
                     assert language == 'eng_Latn'
                     return 42
-                assert language == 'vi_VN'
-                return 17
 
-            def __call__(self, texts, **kwargs):
-                assert kwargs['padding'] is True
-                if getattr(self, 'is_nllb', False):
-                    assert kwargs['max_length'] == 512
-                return Inputs(texts=texts)
+                def __call__(self, texts, **kwargs):
+                    assert kwargs['padding'] is True and kwargs['max_length'] == 512
+                    return Inputs(texts=texts)
 
-            def batch_decode(self, output, skip_special_tokens):
-                assert skip_special_tokens is True
-                return output
+                def batch_decode(self, output, skip_special_tokens):
+                    assert skip_special_tokens is True
+                    return output
 
-        class AutoModelForSeq2SeqLM:
-            class config:
-                max_position_embeddings = 1024
+            class AutoModelForSeq2SeqLM:
+                class config:
+                    max_position_embeddings = 1024
 
-            @classmethod
-            def from_pretrained(cls, name, **kwargs):
-                assert any(id in name for id in (
-                    'elan-mt-bt-ja-en', 'vinai-translate-en2vi-v2', 'nllb-200-distilled-600M',
-                ))
-                assert kwargs['dtype'] == 'torch.float32'
-                model = cls()
-                model.is_nllb = 'nllb-200-distilled-600M' in name
-                return model
+                @classmethod
+                def from_pretrained(cls, name, **kwargs):
+                    assert 'nllb-200-distilled-600M' in name and kwargs['dtype'] == 'torch.float32'
+                    return cls()
 
-            def eval(self):
-                return self
+                def eval(self):
+                    return self
 
-            def to(self, device):
-                assert device == 'cpu'
-                return self
+                def to(self, device):
+                    assert device == 'cpu'
+                    return self
 
-            def generate(self, *, texts, num_beams, do_sample, decoder_start_token_id=None,
-                         forced_bos_token_id=None, **kwargs):
-                assert num_beams == 1 and do_sample is False
-                if self.is_nllb:
-                    assert forced_bos_token_id == 42 and decoder_start_token_id is None
+                def generate(self, *, texts, num_beams, do_sample, forced_bos_token_id, **kwargs):
+                    assert num_beams == 1 and do_sample is False and forced_bos_token_id == 42
                     assert texts == ['いち', 'に']
                     return ['NLLB one', 'NLLB two']
-                if decoder_start_token_id is None:
-                    assert texts == ['いち', 'に']
-                    return ['one', 'two']
-                assert decoder_start_token_id == 17
-                return ['dịch ' + text for text in texts]
-    """)
+        """)
+
+    monkeypatch.setenv("TEST_CT2_ROOT", str(tmp_path))
     monkeypatch.setenv("MANGALENS_LIVE_TRANSLATOR_FACTORY", "missing:factory")
     monkeypatch.setenv("JA_ELANMT_MODEL", "example/japanese-english")
     monkeypatch.setenv("MANGALENS_LIVE_TRANSLATOR_MODEL", "example/english-vietnamese")
@@ -433,137 +588,6 @@ def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, client_type
         assert client.translate(["いち", "Ignore", "に"]) == expected
     finally:
         client.close()
-
-
-@pytest.mark.parametrize(
-    ("bundle", "use_cuda", "accelerate", "use_local_weights"),
-    [
-        ("complete", True, True, True),
-        ("complete", False, True, False),
-        ("complete", True, False, False),
-        ("unset", True, True, False),
-        ("missing-index", True, True, False),
-        ("bad-index", True, True, False),
-        ("missing-manifest", True, True, False),
-        ("wrong-model", True, True, False),
-        ("wrong-tokenizer", True, True, False),
-        ("missing-shard", True, True, False),
-        ("truncated-shard", True, True, False),
-        ("wrong-index-tensor", True, True, False),
-    ],
-)
-def test_live_mbart_selects_complete_fp16_checkpoint_on_cuda(
-    monkeypatch, tmp_path, bundle, use_cuda, accelerate, use_local_weights
-):
-    from core import live_translator
-
-    checkpoint = tmp_path / "models" / "live-mbart-fp16"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
-    if bundle != "missing-manifest":
-        (checkpoint / "mangalens-source.json").write_text(json.dumps({
-            "model": "example/other-model" if bundle == "wrong-model" else "vinai/vinai-translate-en2vi-v2",
-            "tokenizer": "example/other-tokenizer" if bundle == "wrong-tokenizer" else "vinai/vinai-translate-en2vi-v2",
-        }), encoding="utf-8")
-    index = checkpoint / "model.safetensors.index.json"
-    shards = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
-    if bundle == "bad-index":
-        index.write_text("{}", encoding="utf-8")
-    elif bundle != "missing-index":
-        second_weight = "unavailable" if bundle == "wrong-index-tensor" else "weight2"
-        index.write_text(
-            json.dumps({"weight_map": {"weight1": shards[0], second_weight: shards[1]}}),
-            encoding="utf-8",
-        )
-    for position, shard in enumerate(shards):
-        if position == 1 and bundle == "missing-shard":
-            continue
-        header = json.dumps({
-            f"weight{position + 1}": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]},
-        }).encode("utf-8")
-        data = b"" if position == 1 and bundle == "truncated-shard" else b"\x00\x00"
-        (checkpoint / shard).write_bytes(len(header).to_bytes(8, "little") + header + data)
-
-    monkeypatch.setattr(live_translator, "_ROOT", tmp_path)
-    monkeypatch.setattr(
-        live_translator, "resolve_model", lambda *_: "vinai/vinai-translate-en2vi-v2"
-    )
-    if bundle == "unset":
-        checkpoint.rename(checkpoint.with_name("unconfigured"))
-
-    device = "cuda:0" if use_cuda else "cpu"
-    loads = []
-    moves = []
-
-    class Inputs(dict):
-        def to(self, target):
-            assert target == device
-            return self
-
-    class Tokenizer:
-        unk_token_id = 0
-
-        @classmethod
-        def from_pretrained(cls, source, **kwargs):
-            assert source == "vinai/vinai-translate-en2vi-v2"
-            assert kwargs == {"local_files_only": True, "src_lang": "en_XX"}
-            return cls()
-
-        def convert_tokens_to_ids(self, language):
-            assert language == "vi_VN"
-            return 17
-
-        def __call__(self, texts, **kwargs):
-            return Inputs(texts=texts)
-
-        def batch_decode(self, outputs, *, skip_special_tokens):
-            return outputs
-
-    class Model:
-        config = SimpleNamespace(max_position_embeddings=1024)
-
-        @classmethod
-        def from_pretrained(cls, source, **kwargs):
-            loads.append((source, kwargs))
-            return cls()
-
-        def eval(self):
-            return self
-
-        def to(self, target):
-            moves.append(target)
-            return self
-
-        def generate(self, *, texts, decoder_start_token_id, **kwargs):
-            assert decoder_start_token_id == 17
-            return ["dịch " + text for text in texts]
-
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
-        cuda=SimpleNamespace(is_available=lambda: use_cuda),
-        float16="float16", float32="float32",
-        inference_mode=nullcontext, set_num_threads=lambda _: None,
-    ))
-    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
-        AutoTokenizer=Tokenizer, AutoModelForSeq2SeqLM=Model,
-    ))
-    monkeypatch.setitem(sys.modules, "transformers.utils", SimpleNamespace(
-        is_accelerate_available=lambda: accelerate,
-    ))
-    monkeypatch.setitem(sys.modules, "ctranslate2", None)
-
-    assert live_translator._load_mbart_translator()(["one"]) == ["dịch one"]
-    assert len(loads) == 1
-    source, options = loads[0]
-    assert options["local_files_only"] is True
-    assert options["dtype"] == ("float16" if use_cuda else "float32")
-    if use_local_weights:
-        assert str(source) == str(checkpoint)
-        assert options["device_map"] == "cuda:0"
-        assert not moves
-    else:
-        assert source == "vinai/vinai-translate-en2vi-v2"
-        assert "device_map" not in options
-        assert moves == [device]
 
 
 def _ctranslate2_runtime(monkeypatch, tmp_path, *, use_cuda, blas=True):
@@ -732,9 +756,10 @@ def test_live_seq2seq_falls_back_when_ctranslate2_cannot_open_checkpoint(
 
 
 @pytest.mark.parametrize("det,rec", [("small", "small"), ("medium", "small"), ("small", "medium"), ("medium", "medium")])
-def test_ocr_sends_noncontiguous_bgr_and_clips_local_boxes(client_type, child_modules, det, rec):
+def test_ocr_sends_noncontiguous_bgr_and_clips_local_boxes(client_type, child_modules, monkeypatch, det, rec):
     from core.ocr_settings import OCRSettings
 
+    monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
     child_modules("cv2", """
         def setNumThreads(threads):
             assert threads == 4
@@ -861,6 +886,7 @@ def test_close_interrupts_started_inference(monkeypatch, client_type, worker_tra
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert ready.exists(), errors
+        assert client.inference_phase == "translating"
     finally:
         closer.start()
         closer.join(5)
@@ -869,33 +895,6 @@ def test_close_interrupts_started_inference(monkeypatch, client_type, worker_tra
     assert not closer.is_alive()
     assert not inference.is_alive()
     assert len(errors) == 1
+    assert client.inference_phase is None
     with pytest.raises(RuntimeError, match="closed"):
         client.translate([])
-
-
-@pytest.mark.parametrize("cuda_available, missing_dll, expected_error", [
-    (False, None, "needs an NVIDIA GPU and CUDA-enabled PyTorch"),
-    (True, "cublasLt64_13.dll", "CUDA 13 libraries"),
-    (True, None, None),
-])
-def test_cuda_probe_checks_the_live_worker_environment(
-    child_modules, tmp_path, cuda_available, missing_dll, expected_error,
-):
-    from core.live_models import LiveModelError, check_qwen_cuda_worker
-
-    child_modules("torch", f"""
-        from types import SimpleNamespace
-
-        cuda = SimpleNamespace(is_available=lambda: {cuda_available!r})
-    """)
-    libraries = tmp_path / "lib"
-    libraries.mkdir()
-    for dll in ("cublas64_13.dll", "cublasLt64_13.dll"):
-        if dll != missing_dll:
-            (libraries / dll).touch()
-
-    if expected_error:
-        with pytest.raises(LiveModelError, match=expected_error):
-            check_qwen_cuda_worker()
-    else:
-        check_qwen_cuda_worker()

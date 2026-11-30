@@ -1,5 +1,5 @@
-# Dashboard, capture and shared PyTorch runtime. Windows x64, Python 3.12.
-# Setup keeps compatible installed CPU/CUDA builds of torch and torchvision.
+# Dashboard and capture on Windows x64, Python 3.12.
+# Setup installs these PyTorch pins only for optional legacy OCR or NLLB-200.
 torch==2.11.0
 torchvision==0.26.0
 numpy==2.3.5

@@ -140,6 +140,8 @@ def test_opencv_reinstalls_the_required_wheel_locally_when_shared_copy_conflicts
 def test_matching_paddle_cuda_wheel_satisfies_both_modes(tmp_path, monkeypatch):
     from core import setup_libraries as setup
 
+    monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
+
     monkeypatch.delenv("LIVE_PYTHONPATH", raising=False)
     monkeypatch.delenv("MANGALENS_LIVE_PYTHON", raising=False)
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -323,3 +325,34 @@ def _wheel(directory: Path, name, version, module, requirement=None):
     dependencies = f"Requires-Dist: {requirement}\n" if requirement else ""
     (dist / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n{dependencies}", encoding="utf-8")
     (dist / "RECORD").write_text(f"{module}/__init__.py,,\n", encoding="utf-8")
+
+
+def test_payload_check_filters_wheel_record_before_building_metadata_paths(tmp_path, monkeypatch):
+    from core import setup_libraries as setup
+
+    _wheel(tmp_path, "sample", "1.0", "sample")
+    package = tmp_path / "sample"
+    (package / "native.pyd").write_bytes(b"native")
+    record = tmp_path / "sample-1.0.dist-info" / "RECORD"
+    with record.open("a", encoding="utf-8") as stream:
+        stream.write('"sample/extra,data.dat",,\nsample/native.pyd,,\n')
+    distribution = setup._distribution("sample", [str(tmp_path)])
+    monkeypatch.setattr(type(distribution), "files", property(lambda self: pytest.fail("parses whole metadata")))
+    assert setup._has_payload(distribution)
+    (package / "native.pyd").unlink()
+    assert not setup._has_payload(distribution)
+
+
+def test_onnx_profile_does_not_install_legacy_ocr_dependencies(tmp_path, monkeypatch):
+    from core import setup_libraries as setup
+    from core.ocr_settings import OCRSettings
+    from core.setup_catalog import build_setup_catalog
+
+    monkeypatch.delenv("MANGALENS_OCR_ENGINE", raising=False)
+    root = _root(tmp_path, "torch==2.11.0\ntorchvision==0.26.0", "paddleocr==3.7.0\nonnxruntime==1.26.0\npyclipper==1.3.0")
+    items = _items(setup, root)
+    assert set(items) == {"main:torch", "live:onnxruntime", "live:pyclipper"}
+    assert items["main:torch"].optional
+    assert "main:torch" not in {item.key for item in build_setup_catalog(root).quick_items}
+    OCRSettings(ja_model="nllb").save(root)
+    assert not _items(setup, root)["main:torch"].optional

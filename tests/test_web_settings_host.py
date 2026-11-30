@@ -129,3 +129,13 @@ def test_initial_validation_completes_readiness_and_cooperative_close_skips_fall
     root.tick()
     assert events == ['closed']
 
+
+
+def test_closing_settings_releases_dashboard_before_child_exits(monkeypatch):
+    root, process, _, events, host = make_host(monkeypatch)
+    host._messages.put({'event': 'closing'})
+    root.tick()
+    assert process.poll() is None
+    assert events == ['closed']
+    assert not host.winfo_exists()
+    assert root.tasks == []

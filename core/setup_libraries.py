@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import csv
+
 from dataclasses import dataclass
 from functools import partial
 from importlib import metadata
 from importlib.machinery import PathFinder
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -17,7 +19,8 @@ import sysconfig
 from tempfile import TemporaryDirectory, mkdtemp
 
 from core.config import APP_NAME
-from core.setup_environment import read_setup_environment
+from core.ocr_settings import FLOW_PIVOT, OCRSettings
+from core.setup_environment import read_setup_environment, use_onnx_ocr
 from core.setup_types import DownloadInterrupted, InstallationItem, InstallLog, Progress
 
 
@@ -28,6 +31,8 @@ _PADDLE = {"paddleocr", "paddlex", _OPENCV}
 _PADDLE_CPU = "paddlepaddle"
 _PADDLE_GPU = "paddlepaddle-gpu"
 _TORCH = {"torch", "torchvision"}
+_PADDLE_OCR_ONLY = {"paddleocr", "paddlex", "paddlepaddle", "imagesize", "pypdfium2", "python-bidi", "shapely"}
+_CT2_CUDA = "nvidia-cublas-cu12"
 _OPTIONAL_MAIN = {"pywebview"}
 _NETWORK_FAILURE = re.compile(
     r"(?:time(?:d)? ?out|readtimeout|connecttimeout|connection (?:reset|aborted|refused|broken)|"
@@ -71,7 +76,14 @@ def _distribution(name: str, paths=None):
 
 def _has_payload(distribution: metadata.Distribution) -> bool:
     """A stale dist-info directory does not make a partially removed wheel ready."""
-    records = distribution.files or ()
+    record = distribution.read_text("RECORD") if isinstance(distribution, metadata.PathDistribution) else None
+    if record:
+        # importlib.metadata.files stats every path, including headers and data
+        # that play no part in checking the executable payload.
+        records = [PurePosixPath(row[0]) for row in csv.reader(record.splitlines())
+                   if row and row[0].endswith((".py", ".pyd", ".so", ".dll"))]
+    else:
+        records = distribution.files or ()
     source = [record for record in records if record.name == "__init__.py"]
     extensions = [record for record in records if record.suffix in (".pyd", ".so")]
     if not source and not extensions:
@@ -384,11 +396,24 @@ def optional_library_items(root: Path) -> list[InstallationItem]:
     return [_main_library_item(root, pin, pins) for pin in pins if pin.name in _OPTIONAL_MAIN]
 
 
+def requires_legacy_translation_torch(settings: OCRSettings) -> bool:
+    return settings.flow == FLOW_PIVOT and settings.ja_model == "nllb"
+
+
+def live_torch_ready(root: Path) -> bool:
+    return _torch_pair(_live_paths(root, root / "models" / "live-runtime")) is not None
+
+
 def library_items(root: Path) -> list[InstallationItem]:
     """Use the same pin manifests for validation and for pip's resolver."""
     main_pins = _read_pins(root / "requirements.txt")
     no_deps_pins = _read_pins(root / "requirements-nodeps.txt")
     live_pins = _read_pins(root / "requirements-live.txt")
+    onnx_ocr = use_onnx_ocr(root)
+    if onnx_ocr:
+        live_pins = [pin for pin in live_pins if pin.name not in _PADDLE_OCR_ONLY]
+    torch_optional = onnx_ocr and not requires_legacy_translation_torch(OCRSettings.load(root))
+    separate_worker = _live_executable(root, read_setup_environment(root)) != sys.executable
     items = []
     torch_pins = [pin for pin in main_pins if pin.name in _TORCH]
     if torch_pins:
@@ -396,6 +421,7 @@ def library_items(root: Path) -> list[InstallationItem]:
         items.append(_library_item(
             "main:torch", label, lambda: _torch_pair() is not None,
             partial(_install_main, root, label, torch_pins, main_pins, False),
+            optional=torch_optional or (onnx_ocr and separate_worker),
         ))
     for pin in [*main_pins, *no_deps_pins]:
         if pin.name in _TORCH:
@@ -403,16 +429,18 @@ def library_items(root: Path) -> list[InstallationItem]:
         items.append(_main_library_item(root, pin, main_pins, pin in no_deps_pins))
     if live_pins:
         runtime = root / "models" / "live-runtime"
-        if torch_pins and _live_executable(root, read_setup_environment(root)) != sys.executable:
+        if torch_pins and separate_worker:
             label = "PyTorch and torchvision (Live Translation)"
             items.append(_library_item(
                 "live:torch", label, lambda: _torch_pair(_live_paths(root, runtime)) is not None,
                 partial(_install_worker_torch, root, torch_pins, label),
+                optional=torch_optional,
             ))
         for pin in live_pins:
             label = f"{pin.name} (Live Translation)"
             items.append(_library_item(
                 f"live:{pin.name}", label, partial(_live_ready, root, runtime, pin),
                 partial(_install_live, root, runtime, pin, live_pins, label),
+                optional=onnx_ocr and pin.name == _CT2_CUDA,
             ))
     return items

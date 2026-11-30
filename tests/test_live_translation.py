@@ -155,6 +155,35 @@ class Models:
         self.closed.set()
 
 
+def test_model_shutdown_reports_busy_until_worker_is_closed():
+    screen, models = Screen(), Models()
+    release = threading.Event()
+    closing = threading.Event()
+
+    def close_models():
+        closing.set()
+        release.wait(5)
+        models.closed.set()
+
+    models.close = close_models
+    session = LiveTranslationSession(lambda: models, capture_factory=screen.open)
+    try:
+        session.start(REGION)
+        assert models.entered.wait(3)
+        session.close()
+        assert closing.wait(3)
+        session.close()
+        assert not session.model_shutdown_complete
+    finally:
+        release.set()
+        session.close()
+    assert models.closed.wait(3)
+    deadline = time.monotonic() + 3
+    while not session.model_shutdown_complete and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert session.model_shutdown_complete
+
+
 class LiveTranslationTests(unittest.TestCase):
     def setUp(self):
         self.screen = Screen()

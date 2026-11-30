@@ -1,5 +1,5 @@
-# Install into models/live-runtime. The worker uses PyTorch and torchvision
-# from the application's Python environment.
+# Setup installs the selected dependencies into models/live-runtime.
+# Paddle packages are for the optional Transformers OCR backend.
 paddleocr==3.7.0
 paddlex[ocr-core]==3.7.2
 paddlepaddle==3.3.0

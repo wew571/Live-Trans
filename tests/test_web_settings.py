@@ -7,8 +7,9 @@ from core.qwen_rules import QwenRule
 
 def _draft(settings):
     return {key: getattr(settings, key) for key in
-            ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "qwen_backend", "animation_enabled",
-             "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms")}
+            ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "animation_enabled",
+             "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms",
+             "qwen_quant", "qwen_thinking", "qwen_vision")}
 
 
 def _request(session, method, draft=None):
@@ -134,65 +135,6 @@ def test_web_translation_color_round_trips_without_a_pipeline_change(tmp_path, m
     assert OCRSettings.load(tmp_path).translation_color is None
 
 
-def test_web_selects_optional_cuda_without_changing_the_qwen_preset(tmp_path, monkeypatch):
-    from frontend import ocr_settings_window
-    from frontend.web_settings import WebSettingsSession
-
-    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
-    monkeypatch.setattr(ocr_settings_window, "check_qwen_cuda_worker", Mock())
-    applied = Mock()
-    original = PRESETS["Ultra"]
-    session = WebSettingsSession(Mock(), tmp_path, original, "VI", applied)
-    boot = _request(session, "bootstrap")
-    assert boot["settings"]["qwen_backend"] == "vulkan"
-    assert boot["qwen_backends"]["cuda-python"] == "llama-cpp-python CUDA (bổ sung)"
-    assert all("qwen_backend" not in preset for preset in boot["presets"])
-    assert not _request(session, "validate", _draft(original) | {"qwen_backend": "unknown"})["ok"]
-    assert _request(session, "save", _draft(original) | {"qwen_backend": "cuda-python"}) == {
-        "ok": True, "message": "", "preset": "Ultra",
-    }
-    saved = OCRSettings.load(tmp_path)
-    assert saved.qwen_backend == "cuda-python"
-    applied.assert_called_once_with(saved)
-
-    settings_without_backend = _draft(PRESETS["Flash"])
-    settings_without_backend.pop("qwen_backend", None)
-    assert _request(session, "save", settings_without_backend)["ok"]
-    assert OCRSettings.load(tmp_path).qwen_backend == "cuda-python"
-
-
-
-def test_incompatible_cuda_is_blocked_at_save_and_can_switch_to_vulkan(tmp_path, monkeypatch):
-    import subprocess
-
-    from frontend import ocr_settings_window
-    from frontend.web_settings import WebSettingsSession
-
-    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
-    error = "llama-cpp-python CUDA needs an NVIDIA GPU and CUDA-enabled PyTorch."
-    run = Mock(return_value=subprocess.CompletedProcess([], 1, stdout=error))
-    monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setenv("MANGALENS_LIVE_PYTHON", "worker-python.exe")
-    monkeypatch.setenv("LIVE_PYTHONPATH", "test-worker-models")
-
-    original = PRESETS["High"]
-    original.save(tmp_path)
-    applied = Mock()
-    session = WebSettingsSession(Mock(), tmp_path, original, "EN", applied)
-    draft = _draft(original) | {"qwen_backend": "cuda-python"}
-    assert _request(session, "validate", draft)["ok"]
-    run.assert_not_called()
-    result = _request(session, "save", draft)
-    assert not result["ok"] and error in result["message"]
-    assert OCRSettings.load(tmp_path).qwen_backend == "vulkan"
-    applied.assert_not_called()
-    assert run.call_args.args[0][0] == "worker-python.exe"
-    assert run.call_args.kwargs["env"]["PYTHONPATH"].startswith("test-worker-models")
-
-    assert _request(session, "save", _draft(original))["ok"]
-    run.assert_called_once()
-
-
 def test_post_translation_delay_round_trip_and_validation(tmp_path, monkeypatch):
     from frontend import ocr_settings_window
     from frontend.web_settings import WebSettingsSession
@@ -235,3 +177,35 @@ def test_web_hot_settings_and_restart_context_save_without_rechecking_models(tmp
     inventory.assert_not_called()
     saved = OCRSettings.load(tmp_path)
     assert (saved.qwen_context, saved.history_turns, saved.crop_count) == (8000, 4, 2)
+
+
+def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch):
+    from frontend import ocr_settings_window
+    from frontend.web_settings import WebSettingsSession
+
+    original = PRESETS["High"]
+    inventory = Mock(return_value=[])
+    monkeypatch.setattr(ocr_settings_window, "model_items", inventory)
+    session = WebSettingsSession(Mock(), tmp_path, original, "VI", Mock())
+    boot = _request(session, "bootstrap")
+    assert boot["qwen_default_quant"] == "Q4_K_M"
+    assert set(boot["qwen_vision_models"]) == {"2b", "4b", "9b", "27b"}
+    assert boot["settings"]["qwen_thinking"] is False
+    assert boot["settings"]["qwen_vision"] is False
+
+    alternate_quant = next(quant for quant in boot["qwen_quants"]["2b"] if quant != "Q4_K_M")
+    draft = _draft(original) | {"qwen_quant": alternate_quant, "qwen_thinking": True, "qwen_vision": True}
+    inventory.return_value = [SimpleNamespace(label="Qwen 2B mmproj", is_ready=lambda: False)]
+    assert "Qwen 2B mmproj" in _request(session, "validate", draft)["message"]
+    assert inventory.call_args.args[1].qwen_quant == alternate_quant
+    assert inventory.call_args.args[1].qwen_vision is True
+    assert OCRSettings.load(tmp_path) == OCRSettings()
+
+    inventory.return_value = []
+    assert _request(session, "save", draft)["ok"]
+    saved = OCRSettings.load(tmp_path)
+    assert (saved.qwen_quant, saved.qwen_thinking, saved.qwen_vision) == (alternate_quant, True, True)
+    assert _request(session, "validate", draft | {"qwen_model": "4b"})["ok"]
+    assert not _request(session, "validate", draft | {"flow": "pivot"})["ok"]
+    assert not _request(session, "validate", draft | {"qwen_quant": "invalid"})["ok"]
+    assert not _request(session, "validate", draft | {"qwen_thinking": "false"})["ok"]

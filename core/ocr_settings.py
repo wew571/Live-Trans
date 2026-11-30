@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
+from core.qwen_assets import DEFAULT_QWEN_QUANT, qwen_projector_variants, qwen_quant_options
 from core.qwen_rules import QwenRule
 
 OCR_SIZES = ("small", "medium")
@@ -30,12 +31,6 @@ QWEN_MODEL_LABELS = {
 QWEN_CONTEXT_MIN = 1000
 QWEN_CONTEXT_MAX = 25000
 QWEN_CONTEXT_DEFAULT = 3000
-QWEN_BACKEND_VULKAN = "vulkan"
-QWEN_BACKEND_CUDA_PYTHON = "cuda-python"
-QWEN_BACKEND_LABELS = {
-    QWEN_BACKEND_VULKAN: "llama.cpp Vulkan",
-    QWEN_BACKEND_CUDA_PYTHON: "llama-cpp-python CUDA",
-}
 CROP_COUNTS = (1, 2, 3)
 HISTORY_TURNS_MAX = 50
 POST_TRANSLATION_DELAY_MAX = 5000
@@ -49,6 +44,10 @@ JA_MODEL_KEYS = {
 
 def ocr_model_key(role: str, size: str) -> str:
     return f"live-ocr-{role}" if size == "small" else f"live-ocr-{size}-{role}"
+
+
+def supports_qwen_vision(variant: str) -> bool:
+    return variant in qwen_projector_variants()
 
 
 @dataclass(frozen=True)
@@ -65,9 +64,11 @@ class OCRSettings:
     crop_count: int = 1
     history_turns: int = 2
     crop_rule_slots: tuple[str, ...] = _DEFAULT_CROP_RULE_SLOTS
-    qwen_backend: str = QWEN_BACKEND_VULKAN
     translation_color: str | None = None
     post_translation_delay_ms: int = 0
+    qwen_quant: str = DEFAULT_QWEN_QUANT
+    qwen_thinking: bool = False
+    qwen_vision: bool = False
 
     def __post_init__(self):
         if self.det not in OCR_SIZES or self.rec not in OCR_SIZES:
@@ -92,8 +93,12 @@ class OCRSettings:
             raise ValueError(f"Enter a whole number from 0 to {HISTORY_TURNS_MAX} for dialogue turns.")
         if self.crop_rule_slots != _crop_values(self.crop_rule_slots, _DEFAULT_CROP_RULE_SLOTS):
             raise ValueError("Invalid crop rule slots.")
-        if not isinstance(self.qwen_backend, str) or self.qwen_backend not in QWEN_BACKEND_LABELS:
-            raise ValueError("Unknown Qwen backend.")
+        if self.qwen_quant not in qwen_quant_options(self.qwen_model):
+            raise ValueError("This quantization is unavailable for the selected Qwen model.")
+        if type(self.qwen_thinking) is not bool or type(self.qwen_vision) is not bool:
+            raise ValueError("Qwen Thinking and Vision must be enabled or disabled.")
+        if self.qwen_vision and (self.flow != FLOW_DIRECT or not supports_qwen_vision(self.qwen_model)):
+            raise ValueError("Vision requires direct translation with a Qwen projector.")
         if not valid_post_translation_delay(self.post_translation_delay_ms):
             raise ValueError("Post-translation delay must be an integer from 0 to 5000 ms.")
         if self.translation_color is not None and not _valid_translation_color(self.translation_color):
@@ -142,11 +147,11 @@ class OCRSettings:
                 interface = values.get("settings_interface")
                 crop_count = values.get("crop_count")
                 history_turns = values.get("history_turns")
-                backend = values.get("qwen_backend")
                 color = values.get("translation_color")
                 delay = values.get("post_translation_delay_ms")
-                if not isinstance(backend, str) or backend not in QWEN_BACKEND_LABELS:
-                    backend = QWEN_BACKEND_VULKAN
+                quant = values.get("qwen_quant")
+                if quant not in qwen_quant_options(qwen_model):
+                    quant = DEFAULT_QWEN_QUANT
                 return cls(
                     values.get("det", "small"), values.get("rec", "small"),
                     ja_model, flow, context, rule, qwen_model,
@@ -155,9 +160,12 @@ class OCRSettings:
                     crop_count=crop_count if type(crop_count) is int and crop_count in CROP_COUNTS else 1,
                     history_turns=history_turns if valid_history_turns(history_turns) else 2,
                     crop_rule_slots=_crop_values(values.get("crop_rule_slots"), _DEFAULT_CROP_RULE_SLOTS),
-                    qwen_backend=backend,
                     translation_color=color if _valid_translation_color(color) else None,
                     post_translation_delay_ms=delay if valid_post_translation_delay(delay) else 0,
+                    qwen_quant=quant,
+                    qwen_thinking=values.get("qwen_thinking") is True,
+                    qwen_vision=(values.get("qwen_vision") is True and flow == FLOW_DIRECT
+                                 and supports_qwen_vision(qwen_model)),
                 )
         except (OSError, ValueError, TypeError):
             pass

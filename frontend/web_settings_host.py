@@ -27,7 +27,6 @@ class WebSettingsWindow:
         self._exit_seen = None
         self._ready = False
         self._bootstrapped = False
-        self._closing = False
         self._alive = True
         self._deadline = time.monotonic() + _STARTUP_TIMEOUT
         self._process = subprocess.Popen(
@@ -72,12 +71,14 @@ class WebSettingsWindow:
             except queue.Empty:
                 break
             self._dispatch(msg)
+            if not self._alive:
+                return
         exited = self._process.poll() is not None
         if exited and self._exit_seen is None:
             self._exit_seen = time.monotonic()
         drained = self._reader_done.is_set() or (self._exit_seen is not None and time.monotonic() - self._exit_seen >= 0.5)
         if (exited and drained) or (not self._ready and time.monotonic() >= self._deadline):
-            fallback = not self._ready and not self._closing
+            fallback = not self._ready
             self._finish()
             if fallback:
                 self._on_fallback()
@@ -89,7 +90,7 @@ class WebSettingsWindow:
         if not isinstance(msg, dict):
             return
         if msg.get('event') == 'closing':
-            self._closing = True
+            self.destroy()
             return
         request_id, method, draft = msg.get('id'), msg.get('method'), msg.get('draft')
         if not isinstance(request_id, int) or isinstance(request_id, bool):

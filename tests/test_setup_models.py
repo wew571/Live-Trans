@@ -18,7 +18,7 @@ def _isolated_environment(monkeypatch):
         "MANGALENS_LIVE_TRANSLATOR_MODEL", "MANGALENS_LIVE_TRANSLATOR_FACTORY",
         "MANGALENS_LIVE_DET_DIR", "MANGALENS_LIVE_REC_DIR", "HF_HOME", "HF_HUB_CACHE",
         "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE", "PADDLE_PDX_CACHE_HOME", "HF_TOKEN", "HF_ENDPOINT",
-        "XDG_CACHE_HOME",
+        "XDG_CACHE_HOME", "MANGALENS_OCR_ENGINE",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -34,6 +34,17 @@ def _items(root):
     return {item.key: item for item in model_items(root)}
 
 
+def _mitsua_source_item(root):
+    from core import setup_models as setup
+    from core.setup_types import InstallationItem
+
+    model = setup._model_specs(root)["translate-ja-en"]
+    env = setup.read_setup_environment(root)
+    return InstallationItem(model.key, model.label, "model",
+                            lambda: setup._ready_path(root, env, model) is not None,
+                            lambda progress: setup._install(root, env, model, progress))
+
+
 def test_default_inventory_and_scan_stay_offline(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HOME", str(tmp_path / "cache"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
@@ -47,32 +58,80 @@ def test_default_inventory_and_scan_stay_offline(tmp_path, monkeypatch):
 
 
 def test_startup_lists_addons_separately_from_required_models(tmp_path, monkeypatch):
-    from core.setup_models import model_items
+    from core.setup_models import QwenModelItem, model_items
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     items = model_items(tmp_path, include_optional=True)
-    assert {item.key for item in items if item.optional} == {
+    assert {item.key for item in items if item.optional and not isinstance(item, QwenModelItem)} == {
         "translate-ja-en-nllb", "translate-ja-vi-nllb-custom", "live-ocr-medium-det", "live-ocr-medium-rec",
-        "live-translate-qwen", "live-translate-qwen-2b", "live-qwen-runtime",
-        "live-translate-qwen-9b", "live-translate-qwen-27b", "live-qwen-cuda-runtime",
+        "live-qwen-runtime", "live-qwen-mmproj-2b",
+        "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
     }
+    assert all(item.optional for item in items if isinstance(item, QwenModelItem))
     assert {item.key for item in items if not item.optional} == {
         "translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec",
     }
 
 
 def test_direct_inventory_requires_qwen_and_its_runtime_instead_of_pivot_models(tmp_path):
-    from core.ocr_settings import PRESETS
+    from core.ocr_settings import OCRSettings, PRESETS
     from core.setup_models import available_model_settings, model_items
 
     settings = PRESETS["Ultra"]
     settings.save(tmp_path)
+    settings_path = OCRSettings._path(tmp_path)
+    legacy = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings_path.write_text(json.dumps(legacy | {"qwen_backend": "cuda-python"}), encoding="utf-8")
     direct = {"live-ocr-medium-det", "live-ocr-medium-rec", "live-translate-qwen", "live-qwen-runtime"}
-    assert {item.key for item in model_items(tmp_path, settings)} == direct
+    assert {item.key for item in model_items(tmp_path)} == direct
     startup = model_items(tmp_path, include_optional=True)
     assert {item.key for item in startup if not item.optional} == direct
     assert available_model_settings(tmp_path) == settings
 
+
+def test_qwen_quant_catalog_exposes_supported_files_and_legacy_default(tmp_path):
+    from core import setup_models
+
+    quants = setup_models.qwen_quant_options
+    assert quants("2b") == ("IQ3_XS", "IQ4_XS", "IQ4_NL", "Q4_K_M", "Q6_K", "Q8_0")
+    assert quants("27b") == ("IQ4_XS", "Q4_K_M", "Q6_K", "Q8_0")
+    assert setup_models.qwen_model_path(tmp_path, "2b") == tmp_path / "model/Qwen3.5-2B-Q4_K_M.gguf"
+    assert setup_models.qwen_model_path(tmp_path, "2b", "IQ3_XS") == tmp_path / "model/Qwen3.5-2B-IQ3_XS.gguf"
+    with pytest.raises(ValueError, match="IQ3_XS"):
+        setup_models.qwen_model_path(tmp_path, "27b", "IQ3_XS")
+
+
+@pytest.mark.parametrize("preset,variant,model_key,projector_file", [
+    ("High", "2b", "live-translate-qwen-2b", "mmproj-Qwen3.5-2B-f16.gguf"),
+    ("Ultra", "4b", "live-translate-qwen", "mmproj-Qwen3.5-4B-BF16.gguf"),
+    ("Extreme", "9b", "live-translate-qwen-9b", "mmproj-F16.gguf"),
+    ("Ultimate", "27b", "live-translate-qwen-27b", "mmproj-Qwen3.8-27B-BF16.gguf"),
+])
+def test_vision_inventory_requires_selected_quant_projector_vulkan_and_detection_only(
+    tmp_path, preset, variant, model_key, projector_file,
+):
+    from dataclasses import replace
+
+    from core.ocr_settings import OCRSettings, PRESETS
+    from core.setup_models import model_items, qwen_mmproj_path
+
+    settings = replace(PRESETS[preset], qwen_quant="Q8_0", qwen_vision=True)
+    settings.save(tmp_path)
+    assert OCRSettings.load(tmp_path) == settings
+    projector_key = f"live-qwen-mmproj-{variant}"
+    assert qwen_mmproj_path(tmp_path, variant) == tmp_path / "model" / projector_file
+    required = {f"{model_key}-q8_0", projector_key, "live-qwen-runtime", "live-ocr-medium-det"}
+    direct = model_items(tmp_path, settings)
+    assert {item.key for item in direct} == required
+    inventory = {item.key: item for item in model_items(tmp_path, settings, include_optional=True)}
+    assert {key for key, item in inventory.items() if not item.optional} == required
+    assert {key for key in inventory if key.startswith("live-qwen-mmproj-")} == {
+        "live-qwen-mmproj-2b", "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
+    }
+    assert inventory[model_key].optional
+    assert inventory["live-ocr-medium-rec"].optional
+    assert inventory["translate-ja-en-nllb"].optional
+    assert inventory["translate-ja-vi-nllb-custom"].optional
 
 
 @pytest.mark.parametrize("variant,key,filename", [
@@ -84,18 +143,19 @@ def test_direct_inventory_requires_qwen_and_its_runtime_instead_of_pivot_models(
 def test_direct_inventory_selects_only_requested_qwen_variant(tmp_path, variant, key, filename):
     from dataclasses import replace
     from core.ocr_settings import PRESETS
-    from core.setup_models import model_items, qwen_model_path
+    from core.setup_models import QwenModelItem, model_items, qwen_model_path
 
     settings = replace(PRESETS["Ultra"], qwen_model=variant)
     selected = model_items(tmp_path, settings)
     assert {item.key for item in selected if item.key.startswith("live-translate-qwen")} == {key}
     assert not {"translate-ja-en", "live-translate-en-vi"} & {item.key for item in selected}
     all_items = model_items(tmp_path, settings, include_optional=True)
-    qwen = {item.key: item for item in all_items if item.key.startswith("live-translate-qwen")}
-    assert set(qwen) == {
+    qwen = {item.key: item for item in all_items if isinstance(item, QwenModelItem)}
+    assert {entry.key for entry in qwen.values() if entry.quant == "Q4_K_M"} == {
         "live-translate-qwen", "live-translate-qwen-2b",
         "live-translate-qwen-9b", "live-translate-qwen-27b",
     }
+    assert len(qwen) == 22
     assert not qwen[key].optional
     assert all(item.optional for other, item in qwen.items() if other != key)
     assert qwen_model_path(tmp_path, variant) == tmp_path / "model" / filename
@@ -126,64 +186,6 @@ def test_qwen_runtime_installs_from_verified_zip_and_detects_missing_dll(tmp_pat
     assert not runtime.is_ready()
 
 
-def test_cuda_backend_requires_only_its_runtime_and_remains_optional_for_vulkan(tmp_path):
-    from dataclasses import replace
-
-    from core.ocr_settings import PRESETS
-    from core.setup_models import model_items
-
-    default = PRESETS["Ultra"]
-    selected = replace(default, qwen_backend="cuda-python")
-    default_items = {item.key: item for item in model_items(tmp_path, default, include_optional=True)}
-    assert default_items["live-qwen-cuda-runtime"].optional
-    assert not default_items["live-qwen-runtime"].optional
-    direct = {item.key for item in model_items(tmp_path, selected)}
-    assert "live-qwen-cuda-runtime" in direct
-    assert "live-qwen-runtime" not in direct
-    all_items = {item.key: item for item in model_items(tmp_path, selected, include_optional=True)}
-    assert all_items["live-qwen-runtime"].optional
-    assert not all_items["live-qwen-cuda-runtime"].optional
-
-
-def test_cuda_runtime_installs_avx2_dlls_in_private_package(tmp_path, monkeypatch):
-    from zipfile import ZipFile
-
-    from core import setup_libraries, setup_models
-
-    directory = setup_models.qwen_cuda_runtime_path(tmp_path)
-    wheel = directory.parent / setup_models._QWEN_CUDA_WHEEL
-    archive = directory.parent / setup_models._QWEN_CUDA_CPU_ZIP
-    _asset(wheel, b"local wheel fixture")
-    expected = {name: name.encode() for name in setup_models._QWEN_CUDA_CPU_FILES}
-    with ZipFile(archive, "w") as bundle:
-        for name, data in expected.items():
-            bundle.writestr(name, data)
-        bundle.writestr("../outside.dll", b"ignored")
-    for key, asset in (("_QWEN_CUDA_WHEEL_ASSET", wheel), ("_QWEN_CUDA_CPU_ASSET", archive)):
-        data = asset.read_bytes()
-        monkeypatch.setattr(setup_models, key, setup_models._RemoteFile(len(data), sha256(data).hexdigest()))
-
-    def fake_pip(executable, args, root, progress, label, log):
-        package = Path(args[args.index("--target") + 1])
-        assert not package.is_relative_to(directory) and "--no-deps" in args and str(wheel) in args
-        for name in setup_models._QWEN_CUDA_REQUIRED:
-            if Path(name).name not in {"libomp.dll", "LICENSE-LLVM-OpenMP"}:
-                _asset(package.parent / name, b"original from wheel")
-
-    monkeypatch.setattr(setup_libraries, "_pip", fake_pip)
-    items = {item.key: item for item in setup_models.model_items(tmp_path, include_optional=True)}
-    item = items["live-qwen-cuda-runtime"]
-    assert not item.is_ready()
-    item.install(lambda _completed, _total: None)
-    assert item.is_ready()
-    native = directory / "python" / "llama_cpp" / "lib"
-    assert (native / "ggml-cpu.dll").read_bytes() == expected["ggml-cpu-haswell.dll"]
-    assert (native / "libomp.dll").read_bytes() == expected["libomp.dll"]
-    assert not list(tmp_path.rglob("outside.dll"))
-    (native / "ggml-cuda.dll").unlink()
-    assert not item.is_ready()
-
-
 def test_missing_saved_addons_fall_back_without_overwriting_saved_selection(tmp_path, monkeypatch):
     from core.ocr_settings import OCRSettings
     from core.setup_models import available_model_settings
@@ -191,12 +193,9 @@ def test_missing_saved_addons_fall_back_without_overwriting_saved_selection(tmp_
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     saved = OCRSettings("medium", "medium", "nllb")
     saved.save(tmp_path)
-    installed = tmp_path / "models" / "live-ocr" / "PP-OCRv6_medium_det_safetensors"
-    for name in ("config.json", "preprocessor_config.json", "inference.yml", "model.safetensors"):
+    installed = tmp_path / "models" / "live-ocr" / "PP-OCRv6_medium_det_onnx"
+    for name in ("inference.yml", "inference.onnx"):
         _asset(installed / name, b"{}")
-    # The existing model tests cover the weight format. This case needs a valid tiny container.
-    header = b'{"weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}'
-    _asset(installed / "model.safetensors", len(header).to_bytes(8, "little") + header + b"\0\0")
     assert available_model_settings(tmp_path) == OCRSettings("medium", "small", "mitsua")
     assert OCRSettings.load(tmp_path) == saved
 
@@ -211,7 +210,7 @@ def test_startup_scans_saved_combination_and_settings_can_scan_another(tmp_path)
     assert set(_items(tmp_path)) == {
         "translate-ja-en", "live-translate-en-vi", "live-ocr-medium-det", "live-ocr-rec",
     }
-    assert resolve_model(tmp_path, "live-ocr-medium-det").endswith("PP-OCRv6_medium_det_safetensors")
+    assert resolve_model(tmp_path, "live-ocr-medium-det").endswith("PP-OCRv6_medium_det_onnx")
     assert [item.key for item in model_items(tmp_path, OCRSettings("small", "medium")) if item.key.startswith("live-ocr")] == [
         "live-ocr-det", "live-ocr-medium-rec",
     ]
@@ -228,7 +227,8 @@ def test_incomplete_cache_cannot_hide_full_existing_snapshot(tmp_path):
     for file in ("config.json", "pytorch_model.bin", "tokenizer_config.json",
                  "source.spm", "target.spm", "vocab.json"):
         _asset(snapshot / file, b"{}" if file.endswith(".json") else b"model data")
-    assert _items(tmp_path)["translate-ja-en"].is_ready()
+    assert _mitsua_source_item(tmp_path).is_ready()
+    assert not _items(tmp_path)["translate-ja-en"].is_ready()
     assert resolve_model(tmp_path, "translate-ja-en") == str(snapshot)
 
 
@@ -265,7 +265,8 @@ def test_saved_nllb_selection_scans_its_own_checkpoint(tmp_path, monkeypatch):
     assert resolve_model(tmp_path, key) == str(snapshot)
 
 
-def test_live_model_dir_needs_all_four_transformers_files(tmp_path):
+def test_live_model_dir_needs_all_four_transformers_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
     override = tmp_path / "models" / "live-ocr" / "PP-OCRv6_small_rec_safetensors"
     _asset(override / "config.json", b"{}")
     _asset(override / "preprocessor_config.json", b"{}")
@@ -288,7 +289,7 @@ def test_old_model_settings_do_not_change_fixed_sources(tmp_path, monkeypatch):
     assert resolve_model(tmp_path, "translate-ja-en") == "Mitsua/elan-mt-bt-ja-en"
     assert resolve_model(tmp_path, "live-translate-en-vi") == "vinai/vinai-translate-en2vi-v2"
     assert resolve_model(tmp_path, "live-ocr-rec") == str(
-        tmp_path / "models" / "live-ocr" / "PP-OCRv6_small_rec_safetensors"
+        tmp_path / "models" / "live-ocr" / "PP-OCRv6_small_rec_onnx"
     )
     assert set(_items(tmp_path)) == {
         "translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec",
@@ -393,7 +394,7 @@ def test_model_download_preserves_a_verified_resume_candidate_and_reports_bytes(
     prefix_bytes = len(_MITSUA_FILES["config.json"])
     with _model_server(mode) as (endpoint, offsets):
         monkeypatch.setenv("HF_ENDPOINT", endpoint)
-        item = _items(tmp_path)["translate-ja-en"]
+        item = _mitsua_source_item(tmp_path)
         events = []
         with pytest.raises(DownloadInterrupted):
             item.install(lambda completed, total: events.append((completed, total)))
@@ -468,7 +469,7 @@ def test_model_request_reports_certificate_failures_without_network_retry(monkey
 def test_same_size_corrupt_download_is_never_published(tmp_path, monkeypatch):
     with _model_server("corrupt") as (endpoint, _):
         monkeypatch.setenv("HF_ENDPOINT", endpoint)
-        item = _items(tmp_path)["translate-ja-en"]
+        item = _mitsua_source_item(tmp_path)
         with pytest.raises(RuntimeError, match="checksum"):
             item.install(lambda _completed, _total: None)
     assert not item.is_ready()
@@ -478,7 +479,7 @@ def test_same_size_corrupt_download_is_never_published(tmp_path, monkeypatch):
 def test_invalid_endpoint_does_not_expose_credentials(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_ENDPOINT", "https://user:secret@127.0.0.1")
     with pytest.raises(RuntimeError, match="model server address") as error:
-        _items(tmp_path)["translate-ja-en"].install(lambda *_: None)
+        _mitsua_source_item(tmp_path).install(lambda *_: None)
     assert "secret" not in str(error.value)
 
 
@@ -494,7 +495,7 @@ def test_interruption_during_last_asset_keeps_snapshot_unready(tmp_path, monkeyp
         "generation_config.json": b"{}",
     }) as (endpoint, _):
         monkeypatch.setenv("HF_ENDPOINT", endpoint)
-        item = _items(tmp_path)["translate-ja-en"]
+        item = _mitsua_source_item(tmp_path)
         with pytest.raises(DownloadInterrupted):
             item.install(lambda _completed, _total: None)
         assert not item.is_ready()

@@ -1,0 +1,279 @@
+import gc
+import threading
+import tkinter as tk
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from core.setup_types import InstallationItem
+
+
+@dataclass
+class _Resource:
+    item: InstallationItem
+    path: Path
+    label: str
+    section: str = "models"
+    group: str = "Flash"
+    description: str = "Dịch Nhật → Việt"
+    expected_version: str | None = None
+    download_size: int | None = 200
+    installable: bool = True
+    removable: bool = False
+
+    def installed_version(self):
+        return None
+
+    def partial_size(self):
+        return 0
+
+    def remove(self):
+        self.path.unlink()
+
+
+class _Catalog:
+    def __init__(self, folder, *, first_run=True):
+        self.first_run = first_run
+        self.scan_threads = []
+        self.resources = tuple(
+            self._resource(folder, key, section, optional)
+            for key, section, optional in (
+                ("flash", "models", False), ("pywebview", "libraries", True),
+                ("qwen", "models", True),
+            )
+        )
+        self.required = (self.resources[0].item,)
+        self.quick_items = tuple(resource.item for resource in self.resources[:2])
+
+    def _resource(self, folder, key, section, optional):
+        path = folder / key
+
+        def is_ready():
+            self.scan_threads.append(threading.get_ident())
+            return path.is_file()
+
+        item = InstallationItem(key, key, "library" if section == "libraries" else "model",
+                                is_ready, lambda progress: path.touch(), optional=optional)
+        return _Resource(item, path, key, section)
+
+    def mark_initialized(self):
+        self.first_run = False
+
+
+@pytest.fixture(scope="module")
+def tk_root():
+    gc.collect()
+    try:
+        window = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(str(exc))
+    window.withdraw()
+    try:
+        yield window
+    finally:
+        window.destroy()
+        gc.collect()
+
+
+@pytest.fixture
+def root(tk_root):
+    yield tk_root
+    for child in tk_root.winfo_children():
+        child.destroy()
+
+
+def _widget_with_text(widget, label):
+    if "text" in widget.keys() and widget.cget("text") == label:
+        return widget
+    for child in widget.winfo_children():
+        match = _widget_with_text(child, label)
+        if match is not None:
+            return match
+    return None
+
+
+def test_ready_startup_initializes_without_tk(tmp_path, monkeypatch):
+    from frontend import model_manager
+
+    catalog = _Catalog(tmp_path)
+    catalog.resources[0].path.touch()
+
+    def unexpected_tk():
+        pytest.fail("A ready startup should not create a Tk window")
+
+    monkeypatch.setattr(model_manager.tk, "Tk", unexpected_tk)
+    assert model_manager.run_model_manager(catalog, startup=True)
+    assert catalog.first_run is False
+
+
+def test_quick_install_includes_optional_libraries_and_restores_grab(root, tmp_path, monkeypatch):
+    from frontend import model_manager
+
+    parent = tk.Toplevel(root)
+    parent.grab_set()
+    catalog = _Catalog(tmp_path)
+    observed = []
+
+    def install(items, *, parent, install_now, batch_progress, allow_pause):
+        observed.append(([(item.key, item.optional) for item in items], install_now, batch_progress, allow_pause))
+        for item in items:
+            item.install(lambda completed, total: None)
+        return True
+
+    def interact():
+        dialog = root.grab_current()
+        quick = _widget_with_text(dialog, "Cài nhanh Flash")
+        finished = _widget_with_text(dialog, "Flash đã sẵn sàng")
+        if quick is not None and not quick.instate(["disabled"]):
+            quick.invoke()
+        elif finished is not None and finished.winfo_viewable():
+            _widget_with_text(dialog, "Đóng").invoke()
+            return
+        root.after(30, interact)
+
+    def abort():
+        window = root.grab_current()
+        if window is not None and window != parent:
+            window.destroy()
+
+    monkeypatch.setattr(model_manager, "run_setup", install)
+    watchdog = root.after(3000, abort)
+    root.after(50, interact)
+    try:
+        model_manager.run_model_manager(catalog, parent=parent)
+        assert observed == [([("flash", False), ("pywebview", False)], True, True, True)]
+        assert not catalog.first_run
+        assert not catalog.resources[2].path.exists()
+        assert all(thread_id != threading.get_ident() for thread_id in catalog.scan_threads)
+        assert root.grab_current() == parent
+    finally:
+        root.after_cancel(watchdog)
+
+
+def test_startup_keeps_continue_disabled_after_quick_if_saved_pipeline_is_missing(root, tmp_path, monkeypatch):
+    from frontend import model_manager
+
+    parent = tk.Toplevel(root)
+    catalog = _Catalog(tmp_path)
+    catalog.required = (catalog.resources[2].item,)
+    seen = []
+
+    def install(items, **options):
+        for item in items:
+            item.install(lambda completed, total: None)
+        return True
+
+    def interact():
+        dialog = root.grab_current()
+        quick = _widget_with_text(dialog, "Cài nhanh Flash")
+        if quick is not None and quick.winfo_viewable():
+            quick.invoke()
+        elif _widget_with_text(dialog, "Tải") is not None:
+            detail = _widget_with_text(dialog, "qwen")
+            proceed = _widget_with_text(dialog, "Tiếp tục")
+            seen.append((detail is not None, proceed.instate(["disabled"])))
+            _widget_with_text(dialog, "Tải").invoke()
+        elif _widget_with_text(dialog, "Tiếp tục").instate(["!disabled"]):
+            _widget_with_text(dialog, "Tiếp tục").invoke()
+            return
+        root.after(35, interact)
+
+    def abort():
+        window = root.grab_current()
+        if window is not None:
+            window.destroy()
+
+    monkeypatch.setattr(model_manager, "run_setup", install)
+    watchdog = root.after(3000, abort)
+    root.after(75, interact)
+    try:
+        assert model_manager.run_model_manager(catalog, parent=parent, startup=True)
+        assert seen == [(True, True)]
+        assert not catalog.first_run
+    finally:
+        root.after_cancel(watchdog)
+
+
+@pytest.mark.parametrize("selected_for_translation", [False, True])
+def test_removal_requires_confirmation_and_idle_worker(root, tmp_path, monkeypatch, selected_for_translation):
+    from frontend import model_manager
+
+    parent = tk.Toplevel(root)
+    catalog = _Catalog(tmp_path, first_run=False)
+    qwen = catalog.resources[2]
+    qwen.path.touch()
+    qwen.removable = True
+    if selected_for_translation:
+        catalog.required += (qwen.item,)
+    decisions = iter([False, True, True])
+    gates = iter([False, True])
+    checkpoints = []
+
+    def interact():
+        dialog = root.grab_current()
+        remove = _widget_with_text(dialog, "Gỡ")
+        if remove is not None and remove.instate(["!disabled"]) and len(checkpoints) < 3:
+            remove.invoke()
+            checkpoints.append(qwen.path.exists())
+        elif len(checkpoints) == 3 and _widget_with_text(dialog, "Tải") is not None:
+            _widget_with_text(dialog, "Đóng").invoke()
+            return
+        else:
+            tree = next((widget for widget in _descendants(dialog)
+                         if widget.winfo_class() == "Treeview" and widget.exists("qwen")), None)
+            if tree is not None and tree.selection() != ("qwen",):
+                tree.selection_set("qwen")
+        root.after(35, interact)
+
+    def abort():
+        window = root.grab_current()
+        if window is not None:
+            window.destroy()
+
+    def confirm(_title, prompt, **_options):
+        assert ("Cấu hình hiện tại" in prompt) == selected_for_translation
+        return next(decisions)
+
+    monkeypatch.setattr(model_manager.messagebox, "askokcancel", confirm)
+    watchdog = root.after(3000, abort)
+    root.after(50, interact)
+    try:
+        model_manager.run_model_manager(catalog, parent=parent, prepare_change=lambda: next(gates))
+        assert checkpoints[:2] == [True, True]
+        assert len(checkpoints) == 3
+        assert not qwen.path.exists()
+    finally:
+        root.after_cancel(watchdog)
+
+
+def _descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from _descendants(child)
+
+
+def test_refresh_selected_resource_only(root, tmp_path):
+    from frontend import model_manager
+
+    catalog = _Catalog(tmp_path, first_run=False)
+    window = tk.Toplevel(root)
+    manager = model_manager._ModelManager(window, catalog, startup=False, lang="VI",
+                                          allow_remove=True, prepare_change=None, finish=lambda: None)
+    try:
+        window.after(90, window.quit)
+        window.mainloop()
+        assert manager.job is None
+        catalog.scan_threads.clear()
+        catalog.resources[0].path.touch()
+        manager.selection[manager.section] = "flash"
+        manager._check()
+        window.after(90, window.quit)
+        window.mainloop()
+        assert manager.job is None
+        assert len(catalog.scan_threads) == 1
+        assert manager.statuses["flash"].ready
+        assert "pywebview" in manager.statuses
+    finally:
+        manager.stop()
+        window.destroy()
