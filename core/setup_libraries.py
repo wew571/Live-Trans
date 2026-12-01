@@ -17,6 +17,7 @@ import subprocess
 import sys
 import sysconfig
 from tempfile import TemporaryDirectory, mkdtemp
+from time import sleep
 
 from core.config import APP_NAME
 from core.setup_environment import read_setup_environment
@@ -283,22 +284,35 @@ def _merge_live_wheels(runtime, staging, work):
     return merged
 
 
+def _rename_runtime(source, target):
+    # Windows can briefly deny a directory rename while another process scans its files.
+    for delay in (0.15, 0.3, 0.6, 1.2, 2.4):
+        try:
+            source.rename(target)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in {5, 32, 33}:
+                raise
+            sleep(delay)
+    source.rename(target)
+
+
 def _replace_runtime(runtime, staged):
     if not runtime.exists():
-        staged.rename(runtime)
+        _rename_runtime(staged, runtime)
         return
     backup = Path(mkdtemp(prefix=".live-runtime-backup-", dir=runtime.parent))
     previous = backup / runtime.name
     try:
-        runtime.rename(previous)
+        _rename_runtime(runtime, previous)
     except OSError:
         backup.rmdir()
         raise
     try:
-        staged.rename(runtime)
+        _rename_runtime(staged, runtime)
     except OSError:
         try:
-            previous.rename(runtime)
+            _rename_runtime(previous, runtime)
         except OSError as error:
             raise RuntimeError(f"Could not restore the live runtime. Its previous files are at {previous}.") from error
         backup.rmdir()

@@ -148,6 +148,45 @@ def test_live_install_preserves_other_packages_and_replaces_stale_metadata(tmp_p
     assert not (runtime / "transformers-4.57.1.dist-info").exists()
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_live_runtime_swap_handles_windows_rename_contention(tmp_path, monkeypatch, persistent):
+    from core import setup_libraries as setup
+
+    runtime = tmp_path / "live-runtime"
+    runtime.mkdir()
+    (runtime / "old-wheel").touch()
+    staging = tmp_path / "merged"
+    staging.mkdir()
+    (staging / "new-wheel").touch()
+    rename = Path.rename
+    attempts = 0
+
+    def rename_with_contention(source, target):
+        nonlocal attempts
+        if source == staging:
+            attempts += 1
+            if attempts == 1 or persistent:
+                error = PermissionError("Live runtime directory is busy")
+                error.winerror = 5
+                raise error
+        return rename(source, target)
+
+    monkeypatch.setattr(Path, "rename", rename_with_contention)
+    monkeypatch.setattr(setup, "sleep", lambda _: None, raising=False)
+
+    if persistent:
+        with pytest.raises(PermissionError, match="directory is busy"):
+            setup._replace_runtime(runtime, staging)
+        assert (runtime / "old-wheel").is_file()
+        assert (staging / "new-wheel").is_file()
+    else:
+        setup._replace_runtime(runtime, staging)
+        assert (runtime / "new-wheel").is_file()
+        assert not (runtime / "old-wheel").exists()
+    assert attempts > 1
+    assert not list(tmp_path.glob(".live-runtime-backup-*"))
+
+
 def test_live_scan_uses_configured_dotenv_overlay(tmp_path, monkeypatch):
     from core import setup_libraries as setup
 
