@@ -71,10 +71,66 @@ def test_dashboard_uses_live_trans_name_and_transparent_assets(panel):
     dashboard, _, _ = panel
     assert dashboard.title() == "Live Trans"
     assert dashboard.logo_label.cget("text") == "Live Trans"
-    for widget in (dashboard.logo_label, dashboard.btn_pick_window, dashboard.btn_settings):
+    for widget in (dashboard.logo_label, dashboard.btn_pick_window, dashboard.btn_settings,
+                   dashboard.btn_setup, dashboard.btn_guide):
         im = widget.cget("image").cget("light_image")
         assert im.mode == "RGBA"
         assert im.getchannel("A").getextrema() == (0, 255)
+
+
+def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
+    dashboard, _, _ = panel
+    sidebar = dashboard.sidebar_frame.pack_slaves()
+    assert sidebar[sidebar.index(dashboard.btn_setup) + 1] is dashboard.btn_guide
+    assert dashboard.btn_setup.cget("text") == "Quản lý mô hình"
+
+    try:
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        assert guide.title() == "Hướng dẫn Live Trans"
+        assert len(guide.chapter_bodies) == 7
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [0]
+        guide.chapter_buttons[2].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[2].winfo_ismapped()
+        assert not any(widget.grid_slaves() for widget in guide.chapter_bodies[2].winfo_children())
+        assert "Cấu hình tham khảo" in guide.chapter_buttons[3].cget("text")
+        guide.chapter_buttons[3].invoke()
+        dashboard.update()
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [3]
+        assert any(len(widget.grid_slaves()) == 28 for widget in guide.chapter_bodies[3].winfo_children())
+        assert "Lượng tử Qwen" in guide.chapter_buttons[4].cget("text")
+        guide.chapter_buttons[4].invoke()
+        dashboard.update()
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [4]
+        quantization = [widget.cget("text") for widget in guide.chapter_bodies[4].winfo_children()]
+        assert any("Q4_K_M" in text and "IQ3_XS" in text and "Q8_0" in text for text in quantization)
+        advanced = [widget.cget("text") for widget in guide.chapter_bodies[5].winfo_children()]
+        assert not any("Q4_K_M" in text for text in advanced)
+        assert guide.grab_current() is guide
+        dashboard.btn_guide.invoke()
+        assert dashboard._guide_window is guide
+        guide.close_button.invoke()
+        assert not guide.winfo_exists()
+        assert dashboard.grab_current() is None
+
+        dashboard._change_language("EN")
+        assert dashboard.btn_setup.cget("text") == "Model Manager"
+        assert dashboard.btn_guide.cget("text") == "Guide"
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        assert guide.title() == "Live Trans Guide"
+        assert "Quick start" in guide.chapter_buttons[0].cget("text")
+        assert "Hardware estimates" in guide.chapter_buttons[3].cget("text")
+        assert "Qwen quantization" in guide.chapter_buttons[4].cget("text")
+        assert guide.chapter_bodies[0].winfo_ismapped()
+    finally:
+        guide = getattr(dashboard, "_guide_window", None)
+        if guide is not None and guide.winfo_exists():
+            guide.destroy()
+        dashboard._change_language("VI")
 
 
 def test_text_hook_switch_replaces_the_ocr_controls_without_losing_regions(panel):
@@ -417,7 +473,7 @@ def test_settings_ultra_saves_only_when_required_items_are_ready(panel, tmp_path
 
     if not ready:
         assert "Qwen GGUF" in dialog.status.cget("text")
-        assert "Thiết lập" in dialog.status.cget("text")
+        assert "Quản lý mô hình" in dialog.status.cget("text")
         assert dialog.winfo_exists()
         assert OCRSettings.load(tmp_path) == dashboard._ocr_settings == OCRSettings()
         session.close.assert_not_called()

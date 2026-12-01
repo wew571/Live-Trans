@@ -16,6 +16,7 @@ from core.ocr_settings import DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, IN
 from core.qwen_rules import load_rule_slots, parse_crop_rule
 from core.setup_models import available_model_settings, model_items
 from core.window_capture import list_windows, open_window_capture
+from frontend.guide_window import GuideWindow
 from frontend.live_overlay import LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion
 from frontend.ocr_settings_window import OCRSettingsWindow
 from frontend.web_settings import WebSettingsSession
@@ -42,7 +43,8 @@ LANG_TEXTS = {
         "btn_area": " Chọn vùng",
         "btn_clear": " Xóa đè",
         "btn_settings": " Cài đặt",
-        "btn_setup": "Thiết lập",
+        "btn_setup": "Quản lý mô hình",
+        "btn_guide": "Hướng dẫn",
         "btn_quit": " Đóng ứng dụng",
         "status_title": "TRẠNG THÁI",
         "hook_on": "Bật",
@@ -93,7 +95,7 @@ LANG_TEXTS = {
         "status_live_translating": "Đang dịch…",
         "status_live_running": "Đang dịch trực tiếp",
         "status_live_error": "Lỗi dịch trực tiếp",
-        "status_missing_models": "Mở Thiết lập để tải các mục còn thiếu",
+        "status_missing_models": "Mở Quản lý mô hình để tải các mục còn thiếu",
         "pick_area": "Kéo để chọn vùng dịch",
         "btn_cancel": "Hủy",
     },
@@ -102,7 +104,8 @@ LANG_TEXTS = {
         "btn_area": " Select Area",
         "btn_clear": " Clear Overlay",
         "btn_settings": " Settings",
-        "btn_setup": "Setup",
+        "btn_setup": "Model Manager",
+        "btn_guide": "Guide",
         "btn_quit": " Quit Application",
         "status_title": "STATUS",
         "hook_on": "On",
@@ -153,7 +156,7 @@ LANG_TEXTS = {
         "status_live_translating": "Translating…",
         "status_live_running": "Translating live",
         "status_live_error": "Live translation error",
-        "status_missing_models": "Open Setup to install the missing items",
+        "status_missing_models": "Open Model Manager to install the missing items",
         "pick_area": "Drag to select a translation area",
         "btn_cancel": "Cancel",
     }
@@ -289,6 +292,7 @@ class ControlPanel(ctk.CTk):
         self._active_qwen_context = self._ocr_settings.qwen_context
         self._token_count = 0
         self._settings_window = None
+        self._guide_window = None
         self._live_session_factory = live_session_factory or self._create_live_session
         self._live_overlay_factory = live_overlay_factory
         self._live_session = None
@@ -485,6 +489,13 @@ class ControlPanel(ctk.CTk):
         finally:
             self._setup_open = False
 
+    def _open_guide(self):
+        if self._guide_window is not None and self._guide_window.winfo_exists():
+            self._guide_window.lift()
+            self._guide_window.focus_set()
+            return
+        self._guide_window = GuideWindow(self, self.current_lang)
+
     def _prepare_setup_change(self):
         if (self._closing or self._live_region is not None or self._once_request_id is not None
                 or self._hook_session is not None):
@@ -630,13 +641,27 @@ class ControlPanel(ctk.CTk):
             command=self._open_ocr_settings,
         )
         self.btn_settings.pack(pady=5, padx=15, fill="x")
+        with Image.open(ASSETS_DIR / "setup-transparent.png") as asset:
+            setup_icon = ctk.CTkImage(asset.copy(), size=(19, 19))
         self.btn_setup = ctk.CTkButton(
             self.sidebar_frame, text=LANG_TEXTS[self.current_lang]["btn_setup"],
+            image=setup_icon, compound="left",
             font=ctk.CTkFont(family="Segoe UI", size=12),
             fg_color="#313244", text_color="#cdd6f4", hover_color="#45475a", height=32,
             command=self._open_model_setup,
         )
         self.btn_setup.pack(pady=5, padx=15, fill="x")
+
+        with Image.open(ASSETS_DIR / "guide-transparent.png") as asset:
+            guide_icon = ctk.CTkImage(asset.copy(), size=(19, 19))
+        self.btn_guide = ctk.CTkButton(
+            self.sidebar_frame, text=LANG_TEXTS[self.current_lang]["btn_guide"],
+            image=guide_icon, compound="left",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color="#293752", text_color="#cdd6f4", hover_color="#34496a", height=32,
+            command=self._open_guide,
+        )
+        self.btn_guide.pack(pady=5, padx=15, fill="x")
 
         self.btn_quit = ctk.CTkButton(
             self.sidebar_frame,
@@ -1010,6 +1035,7 @@ class ControlPanel(ctk.CTk):
         self.btn_clear.configure(text=texts["btn_clear"])
         self.btn_settings.configure(text=texts["btn_settings"])
         self.btn_setup.configure(text=texts["btn_setup"])
+        self.btn_guide.configure(text=texts["btn_guide"])
         self.btn_quit.configure(text=texts["btn_quit"])
         self.btn_fullscreen.configure(text=texts["btn_fullscreen"])
 

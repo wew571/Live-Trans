@@ -1,0 +1,42 @@
+#define AppName "Live Trans"
+#define AppRepository "https://github.com/wew571/Live-Trans"
+
+[Setup]
+AppId={{16DD6EC7-F4B3-4195-8966-B2C50E796C5D}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppPublisher=Live Trans
+AppPublisherURL={#AppRepository}
+AppSupportURL={#AppRepository}/issues
+AppUpdatesURL={#AppRepository}/releases
+VersionInfoVersion={#AppVersion}
+VersionInfoDescription=Live Trans Windows Setup
+VersionInfoProductTextVersion={#AppCommit}
+DefaultDirName={localappdata}\Programs\Live Trans
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.19041
+UninstallDisplayIcon={app}\frontend\assets\live-trans.ico
+SetupIconFile=..\frontend\assets\live-trans.ico
+OutputBaseFilename=Live-Trans-Setup-v{#AppVersion}-win-x64
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+
+[Files]
+Source: "..\main.py"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\requirements*.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\core\*"; DestDir: "{app}\core"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\frontend\*"; DestDir: "{app}\frontend"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\third_party\*"; DestDir: "{app}\third_party"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#RuntimeDir}\*"; DestDir: "{app}\runtime\python"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\Live Trans"; Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-E -s ""{app}\main.py"""; WorkingDir: "{app}"; IconFilename: "{app}\frontend\assets\live-trans.ico"
+
+[Run]
+Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-E -s ""{app}\main.py"""; WorkingDir: "{app}"; Description: "Open Live Trans"; Flags: nowait postinstall skipifsilent

@@ -20,7 +20,7 @@ Các tệp ZIP bên dưới đi cùng binary và là đầu vào của `prepare_
 
 `LunaAttach32.exe` và `LunaAttach64.exe` được build từ hàm attach của LunaTranslator cùng điểm vào `attach_main.cpp` của MangaLens. Helper xác thực đường dẫn game đã chọn và dùng module đi kèm đúng kiến trúc. Bản MangaLens bỏ phần vá kiểm tra chữ ký của engine Wolf trong hàm upstream.
 
-Host x64 dùng Microsoft Visual C++ Redistributable x64 đã cài trong Windows. Có thể cài runtime từ mục **Thiết lập** của MangaLens. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+Host x64 dùng Microsoft Visual C++ Redistributable x64 đã cài trong Windows. Có thể cài runtime từ mục **Quản lý mô hình** của MangaLens. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 
 ## Build lại bundle
 

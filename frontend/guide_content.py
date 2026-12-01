@@ -1,0 +1,131 @@
+from core.qwen_assets import DEFAULT_QWEN_QUANT, qwen_asset, qwen_quant_options
+
+
+HARDWARE_ROWS = (
+    ("Flash", "Mitsua + VinAI", "8 GB", None),
+    ("Medium", "NLLB Custom ONNX / VinAI", "8 GB", None),
+    ("High", "Qwen 2B", "16 GB", "~3 GB"),
+    ("Ultra", "Qwen 4B", "16 GB", "~5 GB"),
+    ("Extreme", "Qwen 9B", "16 GB", "~8 GB"),
+    ("Ultimate", "Qwen 27B", "32 GB", "~24 GB"),
+)
+
+
+def _quant_sizes(lang):
+    sizes = []
+    for quant in qwen_quant_options("9b"):
+        size = f"{qwen_asset('9b', quant).size / 1_000_000_000:.2f}"
+        if lang == "VI":
+            size = size.replace(".", ",")
+        sizes.append(f"{quant} ~{size} GB")
+    return " · ".join(sizes)
+
+
+GUIDE_TEXT = {
+    "VI": {
+        "title": "Hướng dẫn Live Trans",
+        "subtitle": "Chọn một mục để xem cách sử dụng.",
+        "close": "Đóng",
+        "hardware_headings": ("Mức", "Mô hình chính", "RAM máy", "VRAM trống"),
+        "cpu": "Dùng được CPU",
+        "hardware_note": (
+            f"Các mốc là ước tính, chưa benchmark trên từng cấu hình. Mốc VRAM áp dụng khi "
+            f"chạy Qwen chủ yếu trên GPU hỗ trợ Vulkan, với {DEFAULT_QWEN_QUANT}, context "
+            "3.000 token và Vision tắt. Tính theo VRAM còn trống khi game đang chạy. "
+            "Vision và context lớn có thể cần thêm bộ nhớ."
+        ),
+        "chapters": (
+            ("Bắt đầu nhanh", (
+                ("1. Chuẩn bị Flash", "Ở lần mở đầu, bấm Cài nhanh Flash. Khi báo sẵn sàng, bấm Tiếp tục."),
+                ("2. Chọn vùng chữ", "Chọn Dịch vùng màn hình, bấm Chọn vùng rồi khoanh quanh lời thoại hoặc phụ đề."),
+                ("3. Bắt đầu dịch", "Bấm Bắt đầu rồi quay lại ứng dụng hoặc game để xem phụ đề. Nhấn phím ` để bắt đầu hoặc dừng dịch. Dùng Xóa đè để dọn phụ đề đang hiện."),
+            )),
+            ("Các chế độ dịch", (
+                ("Dịch vùng màn hình", "Khoanh quanh phần chữ bằng Chọn vùng. Dùng Toàn màn hình để quét màn hình chính."),
+                ("Dịch cửa sổ để quay", "Bấm Chọn cửa sổ để chọn ứng dụng. Khoanh riêng hộp thoại hoặc dùng Toàn cửa sổ. Bắt đầu dịch rồi chuyển về cửa sổ đó để xem phụ đề."),
+                ("Dịch một lần", "Dùng cho một cảnh tĩnh, như menu hoặc ảnh. Chọn vùng rồi bấm Bắt đầu để chụp và dịch một lần. Bấm lại để chụp cảnh mới."),
+                ("Text Hook", "Mở game ở chế độ cửa sổ hoặc không viền. Bật Text Hook, chọn cửa sổ game hoặc tệp .exe rồi bấm Bắt đầu. Chuyển qua vài câu thoại, xem trước trong Chọn luồng chữ và bấm Dịch luồng này khi nội dung khớp với game."),
+            )),
+            ("Mức dịch và quản lý mô hình", (
+                ("Flash", "Dùng để bắt đầu và ưu tiên tốc độ."),
+                ("Medium", "Dùng bộ dò chữ Medium và dịch Nhật → Việt trực tiếp. Mô hình Nhật → Việt của mức này dành cho mục đích nghiên cứu."),
+                ("High, Ultra, Extreme, Ultimate", "Dùng Qwen. Mức cao hơn dùng mô hình lớn hơn và có thể cần thêm bộ nhớ."),
+                ("Tải và đổi mức", "Mở Cài đặt, chọn mức rồi bấm Lưu. Nếu báo thiếu, mở Quản lý mô hình rồi kiểm tra Mô hình, Bộ chạy và Thư viện theo thông báo. Tải xong, quay lại Cài đặt để chọn và lưu mức. Cấu hình áp dụng ở lần Bắt đầu tiếp theo."),
+            )),
+            ("Cấu hình tham khảo", None),
+            ("Lượng tử Qwen", (
+                (f"Mặc định · {DEFAULT_QWEN_QUANT}", "Bắt đầu với bản mặc định để cân bằng dung lượng và độ chính xác. Đổi lượng tử sẽ đổi cách lưu trọng số của cùng mô hình, ví dụ Qwen 9B vẫn là 9B."),
+                ("-- Nhẹ hơn · IQ4_NL, IQ4_XS", "Thử khi thiếu một ít bộ nhớ. So lại vài câu thoại quen thuộc sau khi đổi. Danh sách lựa chọn tùy theo mức Qwen."),
+                ("-- Nhẹ nhất · IQ3_XS", "Giảm thêm dung lượng, bản dịch có thể kém ổn định hơn. Có ở High, Ultra và Extreme."),
+                ("-- Nặng hơn · Q6_K, Q8_0", "Giữ trọng số gần bản gốc hơn và cần thêm bộ nhớ. Nếu còn dư bộ nhớ, thử Q6_K trước rồi so trên cùng đoạn thoại. Q8_0 là bản lớn nhất trong danh sách."),
+                ("Ví dụ dung lượng tải của Extreme (9B)", _quant_sizes("VI") + ". Khi chạy cần thêm bộ nhớ cho ngữ cảnh và xử lý."),
+            )),
+            ("Tùy chỉnh nâng cao", (
+                ("Nhiều vùng và ngữ cảnh", "Chọn từ một đến ba vùng trong Cài đặt rồi khoanh theo thứ tự trên màn hình chính. Dùng khung xem trước để kiểm tra. Khi sang đoạn hội thoại mới, bấm Xóa ngữ cảnh để bỏ các lượt thoại trước."),
+                ("OCR và luồng dịch", "Trong Nâng cao, det tìm vùng chữ và rec đọc chữ trong vùng. Có thể chọn mô hình riêng cho hai bước và chọn mô hình Nhật → Anh khi dùng luồng trung gian."),
+                ("Quy tắc Qwen", "Mở Quản lý quy tắc, lưu một bộ quy tắc có tên, chọn bộ đó rồi bấm Lưu trong Cài đặt. Với nhiều vùng, có thể dùng vai trò Tên người nói cho vùng tên."),
+                ("Vision và Thinking", "Vision cho Qwen đọc ảnh, khả dụng từ High. Cài llama.cpp Vulkan (Qwen), tệp mmproj đúng mức và PP-OCRv6 Medium Det. Thinking cho phép mô hình suy luận trước khi đưa câu trả lời cuối."),
+                ("Giao diện Cài đặt", "Tối giản mở trực tiếp trong app. Nâng cao dùng WebView2 và có tùy chọn Animation. Sau khi lưu, mở lại Cài đặt để xem giao diện đã chọn."),
+            )),
+            ("Lỗi thường gặp", (
+                ("Chưa thấy phụ đề", "Xem trạng thái trên màn hình chính. Nếu đang nạp mô hình, đợi phiên bắt đầu. Kiểm tra vùng chọn có chữ và đưa cửa sổ nguồn ra trước nếu đang dịch theo cửa sổ."),
+                ("OCR đọc sai", "Thử khoanh sát dòng chữ rồi kiểm tra lại bằng khung xem trước."),
+                ("Text Hook chưa có luồng chữ", "Kiểm tra game đang chạy, chuyển qua vài câu thoại rồi xem lại danh sách. Nếu chưa tìm được luồng phù hợp, tắt Text Hook để dùng OCR. Khi báo thiếu Visual C++, tìm mục cài đặt trong Quản lý mô hình → Thư viện → Windows."),
+                ("Thiếu mô hình, bộ chạy hoặc thư viện", "Tìm tên mục app báo thiếu trong Quản lý mô hình, tải hoặc cài, kiểm tra lại trạng thái rồi bắt đầu phiên mới."),
+            )),
+        ),
+    },
+    "EN": {
+        "title": "Live Trans Guide",
+        "subtitle": "Select a section to see how it works.",
+        "close": "Close",
+        "hardware_headings": ("Preset", "Main model", "System RAM", "Free VRAM"),
+        "cpu": "CPU supported",
+        "hardware_note": (
+            f"These estimates have yet to be benchmarked across configurations. Free VRAM estimates "
+            f"assume Qwen runs mostly on a Vulkan GPU, with {DEFAULT_QWEN_QUANT}, a 3,000-token "
+            "context, and Vision off. Check free VRAM while your game is running. Vision and "
+            "longer contexts can require more memory."
+        ),
+        "chapters": (
+            ("Quick start", (
+                ("1. Set up Flash", "On first launch, click Quick Flash Setup. Once Flash is ready, click Continue."),
+                ("2. Select the text area", "Choose Translate screen area, click Select Area, and draw around the dialogue or subtitles."),
+                ("3. Start translating", "Click Start and return to the app or game to see subtitles. Press ` to start or stop. Use Clear overlay to remove the current subtitles."),
+            )),
+            ("Translation modes", (
+                ("Translate screen area", "Use Select Area to draw around the text. Choose Full screen to scan the main display."),
+                ("Translate window for recording", "Click Choose window and select an app. Select a small area or use Whole window. Click Start and switch back to the source window."),
+                ("Translate once", "Use this for a still scene, such as a menu or an image. Select an area, then click Start to capture and translate once. Click again to capture a new scene."),
+                ("Text Hook", "Run the game in windowed or borderless mode. Enable Text Hook, select the game window or .exe file, then click Start. Advance through a few lines, preview the text in Choose text stream, and click Translate stream when it matches the dialogue."),
+            )),
+            ("Presets and Model Manager", (
+                ("Flash", "Start here when speed matters."),
+                ("Medium", "Uses the Medium text detector and translates Japanese directly into Vietnamese. Its Japanese-to-Vietnamese model is for research use."),
+                ("High, Ultra, Extreme, Ultimate", "Use Qwen. Higher presets use larger models and can require more memory."),
+                ("Install and switch presets", "Open Settings, select a preset, and click Save. If anything is missing, look under Models, Runtimes, or Libraries in Model Manager. After installing the missing items, select and save the preset in Settings. It takes effect the next time you click Start."),
+            )),
+            ("Hardware estimates", None),
+            ("Qwen quantization", (
+                (f"Default · {DEFAULT_QWEN_QUANT}", "Start with the default for a balance of size and fidelity. Quantization changes how the model weights are stored. Qwen 9B stays a 9B model."),
+                ("Smaller · IQ4_NL, IQ4_XS", "Try one if you are a little short on memory. Compare a few familiar lines afterward. Available options depend on the preset."),
+                ("Smallest · IQ3_XS", "Saves more memory, with potentially less consistent translations. Available for High, Ultra, and Extreme."),
+                ("Larger · Q6_K, Q8_0", "Preserve more weight precision and need more memory. If you have room, try Q6_K first and compare the same dialogue. Q8_0 is the largest option."),
+                ("Example download sizes for Extreme (9B)", _quant_sizes("EN") + ". The running model also needs memory for context and processing."),
+            )),
+            ("Advanced settings", (
+                ("Multiple regions and dialogue context", "Choose one to three regions in Settings, then draw them in order on the dashboard. Check the region preview. Use Clear context when a new conversation starts."),
+                ("OCR and translation flow", "In Advanced, det finds text regions and rec reads the text. You can select models for both and choose the Japanese-to-English model for pivot translation."),
+                ("Qwen rules", "Open Manage rules, save a named rule set, select it, and click Save in Settings. With multiple regions, you can assign the speaker-name role to the region containing the name."),
+                ("Vision and Thinking", "Vision lets Qwen read images and is available from High. Install llama.cpp Vulkan (Qwen), the matching mmproj file, and PP-OCRv6 Medium Det. Thinking lets the model reason before returning its final answer."),
+                ("Settings interface", "Minimal opens in the app. Advanced uses WebView2 and offers an Animation toggle. Save and reopen Settings to apply this choice."),
+            )),
+            ("Common issues", (
+                ("No subtitles yet", "Check the dashboard status. If a model is loading, wait for the session to start. Check that the selected area contains text, and bring the source window forward in window capture mode."),
+                ("OCR reads the wrong text", "Try a tighter region around the line and check the preview."),
+                ("Text Hook has no usable stream", "Check that the game is running and advance through a few lines. If no stream matches, turn off Text Hook to use OCR. If Visual C++ is missing, look under Model Manager → Libraries → Windows."),
+                ("Missing model, runtime, or library", "Find the item named in the message in Model Manager, download or install it, check its status, and start a new session."),
+            )),
+        ),
+    },
+}

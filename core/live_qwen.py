@@ -292,11 +292,11 @@ class QwenTranslator:
             self.report_phase("loading_qwen")
         self.close()
         if self._server_path is None or not self._server_path.is_file() or not self._model_path.is_file():
-            raise RuntimeError("Qwen model or llama.cpp is missing. Install them in Setup.")
+            raise RuntimeError("Qwen model or llama.cpp is missing. Install them in Model Manager.")
         projector = ["--no-mmproj"]
         if self._mmproj_path is not None:
             if not self._mmproj_path.is_file():
-                raise RuntimeError("The Qwen Vision projector is missing. Install it in Setup.")
+                raise RuntimeError("The Qwen Vision projector is missing. Install it in Model Manager.")
             image_tokens = min(1024, self._context_size // 3)
             projector = ["--mmproj", str(self._mmproj_path), "--image-max-tokens", str(image_tokens)]
         reasoning = ["--reasoning", "off"]

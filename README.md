@@ -13,13 +13,23 @@ Live Trans là ứng dụng Windows nhận dạng chữ tiếng Nhật hoặc ti
 
 ## Cài đặt và chạy trên Windows
 
-### 1. Cài Python
+### Cài bằng bộ cài Windows
+
+1. Tải `Live-Trans-Setup-…-win-x64.exe` từ [GitHub Releases](https://github.com/wew571/Live-Trans/releases) và chạy bộ cài.
+2. Mở **Live Trans** từ Start Menu. Bộ cài đã có Python 3.12 riêng cho ứng dụng.
+3. Bấm **Cài nhanh Flash** khi mở lần đầu. Bước này cần Internet để tải thư viện và mô hình. Sau khi tải xong, Flash có thể dịch ngoại tuyến.
+
+Nếu Windows chưa có **Microsoft Visual C++ v14 Redistributable (x64)**, hãy cài từ [Microsoft](https://aka.ms/vc14/vc_redist.x64.exe) để chạy ONNX Runtime. Đây là thư viện hệ thống mà OCR Flash sử dụng.
+
+### Chạy từ mã nguồn
+
+#### 1. Cài Python
 
 - Dùng **Windows 10 phiên bản 2004 trở lên hoặc Windows 11**, trên máy x64.
 - Cài **Python 3.12 bản 64-bit**. Nếu dùng bộ cài Python 3.12.10, chọn **Windows installer (64-bit)** và giữ các thành phần mặc định gồm `pip`, Tcl/Tk và Python Launcher. [Tải Python 3.12.10](https://www.python.org/downloads/release/python-31210/)
 - Chuẩn bị kết nối Internet và dung lượng trống để tải thư viện và mô hình trong lần thiết lập đầu. Ứng dụng có thể chạy trên CPU.
 
-### 2. Tải mã nguồn
+#### 2. Tải mã nguồn
 
 **Cách 1 — Tải ZIP**
 
@@ -36,7 +46,7 @@ git clone https://github.com/wew571/Live-Trans.git
 cd Live-Trans
 ```
 
-### 3. Mở ứng dụng và hoàn tất thiết lập
+#### 3. Mở ứng dụng và hoàn tất thiết lập
 
 Chạy lần lượt các lệnh dưới đây. Lệnh đầu cần in ra `Python 3.12.x`.
 
@@ -60,11 +70,13 @@ Trong cửa sổ **Thiết lập Live Trans**:
 
 1. Bấm **Cài nhanh Flash**. Live Trans cài các thư viện Python của dự án và bốn model Flash gồm PP-OCRv6 Small (Det và Rec), Mitsua ElanMT và VinAI Translate v2.
 2. Khi Flash báo sẵn sàng, bấm **Tiếp tục**. Trên màn hình chính, bấm **Chọn vùng**, khoanh vùng chữ rồi bấm **Bắt đầu** để dịch.
-3. Mở lại **Thiết lập** từ màn hình chính để quản lý từng mục trong **Mô hình**, **Bộ chạy** và **Thư viện**. Mở nhóm theo preset hoặc môi trường để xem các bản lượng tử, projector Vision, phiên bản và tình trạng cài đặt. Nút **Cài nhanh Flash** chỉ hiện trong lần thiết lập ban đầu.
+3. Mở lại **Quản lý mô hình** từ màn hình chính để quản lý từng mục trong **Mô hình**, **Bộ chạy** và **Thư viện**. Mở nhóm theo preset hoặc môi trường để xem các bản lượng tử, projector Vision, phiên bản và tình trạng cài đặt. Nút **Cài nhanh Flash** chỉ hiện trong lần thiết lập ban đầu.
 
 Những lần sau, mở PowerShell tại thư mục dự án và chạy lại `py -3.12 main.py`.
 
 ## Cách sử dụng
+
+Mở **Hướng dẫn** ngay dưới **Quản lý mô hình** để xem cách bắt đầu, chọn mức dịch theo cấu hình máy và xử lý lỗi ngay trong Live Trans.
 
 ### Dịch một vùng trên màn hình
 
@@ -88,7 +100,7 @@ Phím backtick (`` ` ``) dùng để bắt đầu hoặc dừng dịch. Bấm **
 
 Live Trans dùng LunaHook đi kèm để lấy chữ từ game Windows x86 và x64 mà phiên bản Hook này hỗ trợ. Text Hook dùng chung bước chuẩn hóa chữ và bộ dịch với OCR. Với cấu hình dịch có ngữ cảnh, phiên Hook sử dụng số lượt thoại đã chọn trong **Cài đặt**. ATRI có bộ lọc riêng để loại các bản sao của cùng lời thoại. Khi Hook chưa tìm được luồng chữ phù hợp, tắt **Text Hook** để trở lại OCR.
 
-Text Hook cần **Microsoft Visual C++ v14 Redistributable (x64)** trên Windows cho cả game x86 và x64. Nếu thiếu, mở **Thiết lập → Thư viện → Windows**, chọn mục Visual C++ và bấm **Mở trang tải**. Sau khi cài, bấm **Kiểm tra** để cập nhật trạng thái. [Bộ cài chính thức của Microsoft](https://aka.ms/vc14/vc_redist.x64.exe)
+Text Hook cần **Microsoft Visual C++ v14 Redistributable (x64)** trên Windows cho cả game x86 và x64. Nếu thiếu, mở **Quản lý mô hình → Thư viện → Windows**, chọn mục Visual C++ và bấm **Mở trang tải**. Sau khi cài, bấm **Kiểm tra** để cập nhật trạng thái. [Bộ cài chính thức của Microsoft](https://aka.ms/vc14/vc_redist.x64.exe)
 
 [Mã nguồn, giấy phép và cách dựng lại LunaHook](third_party/lunahook/README.md).
 
@@ -105,7 +117,7 @@ Ngữ cảnh mặc định giữ hai lượt thoại gần nhất, gồm tên ng
 Trong **Cài đặt**, chọn mức bằng thanh trượt.
 
 - **Flash** dùng OCR Small cho cả det và rec, Mitsua ElanMT và VinAI Translate v2. Cả hai chặng dịch chạy bằng CTranslate2. Nếu CUDA thiếu runtime hoặc gặp lỗi khi chạy, worker thử CTranslate2 trên CPU.
-- **Medium** dùng PP-OCRv6 Medium det và Small rec. NLLB Custom ONNX dịch trực tiếp Nhật → Việt, còn VinAI Translate v2 dịch Anh → Việt. Theo model card, NLLB Custom ONNX **chỉ dành cho mục đích nghiên cứu**. Tải **NLLB Custom ONNX** và **PP-OCRv6 Medium det** trong **Thiết lập** nếu chưa có. [Điều kiện sử dụng NLLB Custom ONNX](https://huggingface.co/belumind/nllb-trilingual-en-vi-ja-onnx#license)
+- **Medium** dùng PP-OCRv6 Medium det và Small rec. NLLB Custom ONNX dịch trực tiếp Nhật → Việt, còn VinAI Translate v2 dịch Anh → Việt. Theo model card, NLLB Custom ONNX **chỉ dành cho mục đích nghiên cứu**. Tải **NLLB Custom ONNX** và **PP-OCRv6 Medium det** trong **Quản lý mô hình** nếu chưa có. [Điều kiện sử dụng NLLB Custom ONNX](https://huggingface.co/belumind/nllb-trilingual-en-vi-ja-onnx#license)
 - **High** dùng OCR Medium cho cả det và rec, rồi dùng Qwen3.5-2B Q4_K_M để dịch trực tiếp cả tiếng Nhật lẫn tiếng Anh sang tiếng Việt.
 - **Ultra** dùng OCR Medium cho cả det và rec, rồi dùng Qwen3.5-4B Q4_K_M để dịch trực tiếp cả tiếng Nhật lẫn tiếng Anh sang tiếng Việt.
 - **Extreme** dùng OCR Medium cho det và rec, với Qwen3.5-9B Q4_K_M để dịch Nhật → Việt hoặc Anh → Việt.
@@ -113,21 +125,21 @@ Trong **Cài đặt**, chọn mức bằng thanh trượt.
 
 Mục **Nâng cao** cho phép chọn riêng det, rec và model Nhật → Anh khi dùng luồng trung gian. **Flash** dịch Nhật → Anh → Việt, còn **Medium** dịch Nhật → Việt trực tiếp. Cả hai gửi đầu vào tiếng Anh thẳng tới VinAI. **High**, **Ultra**, **Extreme** và **Ultimate** dùng chung tùy chọn context từ **1.000 đến 25.000 token**, mặc định **3.000**, và cùng thư viện quy tắc. Context lớn hơn có thể cần thêm VRAM.
 
-Qwen dùng **llama.cpp Vulkan** cho cả dịch văn bản và Vision. Cấu hình đã lưu với bộ chạy CUDA cũ tự chuyển sang Vulkan và dùng lại model GGUF hiện có. Nếu thiếu bộ chạy Vulkan, cài mục **llama.cpp Vulkan (Qwen)** trong **Thiết lập**.
+Qwen dùng **llama.cpp Vulkan** cho cả dịch văn bản và Vision. Cấu hình đã lưu với bộ chạy CUDA cũ tự chuyển sang Vulkan và dùng lại model GGUF hiện có. Nếu thiếu bộ chạy Vulkan, cài mục **llama.cpp Vulkan (Qwen)** trong **Quản lý mô hình**.
 
-Trong **Nâng cao**, **Lượng tử** chọn bản GGUF của model Qwen đang dùng và mặc định là `Q4_K_M`. **Thinking** mặc định tắt. Khi bật, Live Trans chỉ đưa phần trả lời cuối vào bản dịch. **Vision** hỗ trợ các mức High, Ultra, Extreme và Ultimate với bộ chạy llama.cpp Vulkan. Trong **Thiết lập**, cài tệp Vision (`mmproj`) đúng mức đã chọn và PP-OCRv6 Medium Det. Medium Det tìm các khung chữ và Qwen xác nhận, đọc, dịch ảnh từng cụm. Nếu không có cụm nào được xác nhận, Qwen thử đọc ảnh toàn vùng và app đặt bản dịch ở cuối vùng.
+Trong **Nâng cao**, **Lượng tử** chọn bản GGUF của model Qwen đang dùng và mặc định là `Q4_K_M`. **Thinking** mặc định tắt. Khi bật, Live Trans chỉ đưa phần trả lời cuối vào bản dịch. **Vision** hỗ trợ các mức High, Ultra, Extreme và Ultimate với bộ chạy llama.cpp Vulkan. Trong **Quản lý mô hình**, cài tệp Vision (`mmproj`) đúng mức đã chọn và PP-OCRv6 Medium Det. Medium Det tìm các khung chữ và Qwen xác nhận, đọc, dịch ảnh từng cụm. Nếu không có cụm nào được xác nhận, Qwen thử đọc ảnh toàn vùng và app đặt bản dịch ở cuối vùng.
 
 Trong luồng Qwen, mở **Quản lý quy tắc** để lưu từng bộ quy tắc theo slot có tên. Chọn slot hoặc chọn **Không dùng quy tắc**, rồi bấm **Lưu** trong **Cài đặt** để áp dụng ở lần **Bắt đầu** tiếp theo. Các slot được lưu cục bộ trong `models/live-ocr/qwen-rules/`.
 
-Khi Cài đặt báo thiếu model hoặc runtime, đóng cửa sổ đó, mở **Thiết lập** từ màn hình chính rồi tải các mục được liệt kê. Quay lại **Cài đặt** để chọn và lưu mức. Nếu đang dịch, Live Trans dừng phiên hiện tại và dùng cấu hình đã lưu ở lần **Bắt đầu** tiếp theo.
+Khi Cài đặt báo thiếu model hoặc runtime, đóng cửa sổ đó, mở **Quản lý mô hình** từ màn hình chính rồi tải các mục được liệt kê. Quay lại **Cài đặt** để chọn và lưu mức. Nếu đang dịch, Live Trans dừng phiên hiện tại và dùng cấu hình đã lưu ở lần **Bắt đầu** tiếp theo.
 
 Mục **Giao diện** có hai chế độ. **Tối giản** là mặc định và mở cửa sổ Cài đặt trực tiếp trong app. **Nâng cao** mở giao diện WebView2 với công tắc **Animation**. Sau khi bấm **Lưu**, cửa sổ dùng giao diện đã chọn ở lần mở tiếp theo.
 
-Chế độ **Nâng cao** dùng **pywebview** và **Microsoft Edge WebView2 Runtime**. Xem tình trạng của cả hai trong mục **Thư viện** của **Thiết lập**. Nếu máy thiếu WebView2 Runtime, có thể cài từ [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/#download-section). Giao diện dùng các file đi kèm app và chạy offline. Nếu WebView2 chưa sẵn sàng, app mở cửa sổ Cài đặt trực tiếp.
+Chế độ **Nâng cao** dùng **pywebview** và **Microsoft Edge WebView2 Runtime**. Xem tình trạng của cả hai trong mục **Thư viện** của **Quản lý mô hình**. Nếu máy thiếu WebView2 Runtime, có thể cài từ [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/#download-section). Giao diện dùng các file đi kèm app và chạy offline. Nếu WebView2 chưa sẵn sàng, app mở cửa sổ Cài đặt trực tiếp.
 
 ### OCR bằng ONNX Runtime CPU
 
-Live Trans mặc định chạy PP-OCRv6 bằng ONNX Runtime trên CPU. Setup chọn checkpoint ONNX Small hoặc Medium theo preset. Nếu đang cập nhật từ bản cũ, mở **Thiết lập** để tải các mục OCR còn thiếu. Các tệp OCR đã tải trước đó vẫn nằm trong bộ nhớ đệm.
+Live Trans mặc định chạy PP-OCRv6 bằng ONNX Runtime trên CPU. Setup chọn checkpoint ONNX Small hoặc Medium theo preset. Nếu đang cập nhật từ bản cũ, mở **Quản lý mô hình** để tải các mục OCR còn thiếu. Các tệp OCR đã tải trước đó vẫn nằm trong bộ nhớ đệm.
 
 App và Setup không cần PyTorch. PP-OCRv6 luôn dùng ONNX Runtime, kể cả khi `.env` còn cấu hình OCR cũ. Có thể cài thêm cuBLAS trong **Thư viện** để tăng tốc dịch CTranslate2 trên CUDA.
 
