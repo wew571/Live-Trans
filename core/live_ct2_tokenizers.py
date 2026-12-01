@@ -1,4 +1,4 @@
-"""Tokenizers for the two pinned Flash checkpoints, without Transformers."""
+"""Tokenizers for the pinned CTranslate2 checkpoints, without Transformers."""
 
 import json
 from pathlib import Path
@@ -84,23 +84,48 @@ class _VinAITokenizer:
         return self._tokenizer.decode([3 if token is None else token for token in ids], skip_special_tokens=True)
 
 
-def load_portable_tokenizer(checkpoint: Path, key: str, max_positions: int):
-    tokenizer_class = _MitsuaTokenizer if key == "translate-ja-en" else _VinAITokenizer
-    return tokenizer_class(checkpoint, max_positions)
-
-
-def load_nllb_onnx_tokenizer(path: Path, max_positions: int):
+def _japanese_nllb_tokenizer(path: Path, max_positions: int):
     from tokenizers import Tokenizer, processors
 
     tokenizer = Tokenizer.from_file(str(path))
     japanese = tokenizer.token_to_id("jpn_Jpan")
     eos = tokenizer.token_to_id("</s>")
-    pad_id = tokenizer.token_to_id("<pad>")
-    if japanese is None or eos is None or pad_id is None:
+    if japanese is None or eos is None or tokenizer.token_to_id("<pad>") is None:
         raise ValueError("NLLB tokenizer must define Japanese and sequence control tokens")
     tokenizer.post_processor = processors.TemplateProcessing(
         single="jpn_Jpan $A </s>", special_tokens=[("jpn_Jpan", japanese), ("</s>", eos)],
     )
     tokenizer.enable_truncation(max_length=max_positions)
-    tokenizer.enable_padding(pad_id=pad_id, pad_token="<pad>")
+    return tokenizer
+
+
+class _NLLBTokenizer:
+    def __init__(self, checkpoint: Path, max_positions: int):
+        self._tokenizer = _japanese_nllb_tokenizer(checkpoint / "tokenizer.json", max_positions)
+        if self._tokenizer.token_to_id("eng_Latn") is None:
+            raise ValueError("The NLLB tokenizer must define the eng_Latn target token")
+
+    def encode(self, text: str) -> list[str]:
+        return self._tokenizer.encode(text).tokens
+
+    def decode(self, tokens: list[str]) -> str:
+        unknown = self._tokenizer.token_to_id("<unk>")
+        ids = [self._tokenizer.token_to_id(token) for token in tokens]
+        return self._tokenizer.decode([unknown if token is None else token for token in ids], skip_special_tokens=True)
+
+
+_PORTABLE_TOKENIZERS = {
+    "translate-ja-en": _MitsuaTokenizer,
+    "live-translate-en-vi": _VinAITokenizer,
+    "translate-ja-en-nllb": _NLLBTokenizer,
+}
+
+
+def load_portable_tokenizer(checkpoint: Path, key: str, max_positions: int):
+    return _PORTABLE_TOKENIZERS[key](checkpoint, max_positions)
+
+
+def load_nllb_onnx_tokenizer(path: Path, max_positions: int):
+    tokenizer = _japanese_nllb_tokenizer(path, max_positions)
+    tokenizer.enable_padding(pad_id=tokenizer.token_to_id("<pad>"), pad_token="<pad>")
     return tokenizer

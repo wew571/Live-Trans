@@ -5,12 +5,10 @@ import json
 import logging
 from pathlib import Path
 import re
-import shutil
 import sys
-from tempfile import TemporaryDirectory
 from unicodedata import normalize
 
-from core.live_ct2_assets import FLASH_CT2_ASSETS, require_ct2_checkpoint
+from core.live_ct2_assets import CT2_ASSETS, require_ct2_checkpoint
 from core.live_ct2_tokenizers import load_nllb_onnx_tokenizer, load_portable_tokenizer as _load_portable_tokenizer
 from core.ocr_settings import DEFAULT_JA_MODEL, JA_MODEL_KEYS
 from core.setup_models import NLLB_CUSTOM_MODEL_KEY, NLLB_ONNX_FILES, resolve_model
@@ -18,7 +16,6 @@ from core.setup_models import NLLB_CUSTOM_MODEL_KEY, NLLB_ONNX_FILES, resolve_mo
 _ROOT = Path(__file__).resolve().parents[1]
 _BATCH_SIZE = 32
 _MAX_NEW_TOKENS = 96
-_CT2_SOURCE = "mangalens-source.json"
 _CUDA_BLAS_HANDLES = ()
 _LOG = logging.getLogger(__name__)
 _LATIN_SCRIPT = re.compile(r"[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f]")
@@ -29,16 +26,8 @@ _JAPANESE_SCRIPT = re.compile(
 )
 
 
-def _from_pretrained(loader, source, **kwargs):
-    # Local cache hits should work without waiting for a remote metadata check.
-    try:
-        return loader.from_pretrained(source, local_files_only=True, **kwargs)
-    except OSError:
-        return loader.from_pretrained(source, **kwargs)
-
-
 def _load_cuda_blas() -> bool:
-    """CTranslate2 links CUDA 12 cuBLAS, which PyTorch CUDA 13 builds do not include."""
+    """Load the CUDA 12 cuBLAS libraries used by CTranslate2 on Windows."""
     global _CUDA_BLAS_HANDLES
 
     if sys.platform != "win32":
@@ -63,124 +52,12 @@ def _load_cuda_blas() -> bool:
     return False
 
 
-def _convert_ctranslate2(model_id, tokenizer, output: Path) -> int:
-    import torch
-    from transformers import AutoModelForSeq2SeqLM
-
-    from core.build_live_ct2 import convert_ctranslate2
-
-    model = _from_pretrained(AutoModelForSeq2SeqLM, model_id, dtype=torch.float32)
-    return convert_ctranslate2(model, tokenizer, output)
-
-
-def _ctranslate2_checkpoint(model_id, tokenizer, name) -> tuple[Path, int]:
-    checkpoint = _ROOT / "models" / "live-ct2" / name
-    try:
-        source = json.loads((checkpoint / _CT2_SOURCE).read_bytes())
-        if source["model"] == model_id and type(source["max_positions"]) is int and (checkpoint / "model.bin").is_file():
-            return checkpoint, source["max_positions"]
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=checkpoint.parent, prefix=f".{name}-") as directory:
-        stage = Path(directory) / name
-        stage.mkdir()
-        max_positions = _convert_ctranslate2(model_id, tokenizer, stage)
-        (stage / _CT2_SOURCE).write_text(
-            json.dumps({"model": model_id, "max_positions": max_positions}), encoding="utf-8",
-        )
-        shutil.rmtree(checkpoint, ignore_errors=True)
-        stage.rename(checkpoint)
-    return checkpoint, max_positions
-
-
-def _load_ctranslate2(model_id, tokenizer, name, use_cuda, input_limit, generation_options):
-    try:
-        import ctranslate2
-    except ImportError:
-        return None
-    if use_cuda and not _load_cuda_blas():
-        return None
-    try:
-        checkpoint, max_length = _ctranslate2_checkpoint(model_id, tokenizer, name)
-        model = ctranslate2.Translator(str(checkpoint), device="cuda" if use_cuda else "cpu", intra_threads=4)
-    except Exception:
-        _LOG.warning("Could not initialize CTranslate2 for %s; using Transformers", model_id, exc_info=True)
-        return None
-    if input_limit is not None:
-        max_length = min(max_length, input_limit)
-    # Transformers' decoder start or forced first token both become CTranslate2's target prefix.
-    start = generation_options.get("decoder_start_token_id", generation_options.get("forced_bos_token_id"))
-    prefix = None if start is None else [tokenizer.convert_ids_to_tokens(start)]
-
-    def translate(texts: list[str]) -> list[str]:
-        batch = [
-            tokenizer.convert_ids_to_tokens(tokenizer(text, truncation=True, max_length=max_length)["input_ids"])
-            for text in texts
-        ]
-        results = model.translate_batch(
-            batch, target_prefix=None if prefix is None else [prefix] * len(batch), beam_size=1,
-            max_decoding_length=_MAX_NEW_TOKENS, max_batch_size=_BATCH_SIZE,
-            suppress_sequences=[[tokenizer.pad_token]],
-        )
-        return [
-            tokenizer.decode(tokenizer.convert_tokens_to_ids(result.hypotheses[0]), skip_special_tokens=True)
-            for result in results
-        ]
-
-    return translate
-
-
-def _load_batched_seq2seq(model_id, tokenizer, *, input_limit=None, ct2_name=None, **generation_options):
-    import torch
-
-    torch.set_num_threads(4)
-    use_cuda = torch.cuda.is_available()
-    if ct2_name is not None:
-        translate = _load_ctranslate2(model_id, tokenizer, ct2_name, use_cuda, input_limit, generation_options)
-        if translate is not None:
-            return translate
-
-    from transformers import AutoModelForSeq2SeqLM
-
-    device = "cuda:0" if use_cuda else "cpu"
-    model = _from_pretrained(
-        AutoModelForSeq2SeqLM, model_id, dtype=torch.float16 if use_cuda else torch.float32
-    ).eval().to(device)
-
-    max_length = model.config.max_position_embeddings
-    if input_limit is not None:
-        max_length = min(max_length, input_limit)
-
-    def translate(texts: list[str]) -> list[str]:
-        translations = []
-        with torch.inference_mode():
-            for first in range(0, len(texts), _BATCH_SIZE):
-                inputs = tokenizer(
-                    texts[first:first + _BATCH_SIZE],
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=max_length,
-                ).to(device)
-                outputs = model.generate(
-                    **inputs,
-                    **generation_options,
-                    max_new_tokens=_MAX_NEW_TOKENS,
-                    num_beams=1,
-                    do_sample=False,
-                )
-                translations.extend(tokenizer.batch_decode(outputs, skip_special_tokens=True))
-        return translations
-
-    return translate
-
-
-def _load_portable_ct2(key: str, target_token: str | None = None):
+def _load_portable_ct2(key: str, target_token: str | None = None, input_limit: int | None = None):
     import ctranslate2
 
     path = require_ct2_checkpoint(_ROOT, key)
-    tokenizer = _load_portable_tokenizer(path, key, FLASH_CT2_ASSETS[key].max_positions)
+    max_positions = CT2_ASSETS[key].max_positions
+    tokenizer = _load_portable_tokenizer(path, key, min(max_positions, input_limit or max_positions))
     model = None
     device = "cpu"
     try:
@@ -225,16 +102,7 @@ def _load_mitsua_translator():
 
 
 def _load_nllb_translator():
-    from transformers import AutoTokenizer
-
-    model_id = resolve_model(_ROOT, JA_MODEL_KEYS["nllb"])
-    tokenizer = _from_pretrained(AutoTokenizer, model_id, src_lang="jpn_Jpan")
-    english = tokenizer.convert_tokens_to_ids("eng_Latn")
-    if not isinstance(english, int) or english == tokenizer.unk_token_id:
-        raise ValueError("The selected NLLB tokenizer must define the eng_Latn target token")
-    return _load_batched_seq2seq(
-        model_id, tokenizer, input_limit=512, ct2_name="nllb-ja-en", forced_bos_token_id=english,
-    )
+    return _load_portable_ct2(JA_MODEL_KEYS["nllb"], target_token="eng_Latn", input_limit=512)
 
 
 def _load_custom_nllb_translator():

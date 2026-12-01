@@ -30,8 +30,6 @@ from core.ocr_settings import (
     supports_qwen_vision,
     valid_history_turns,
 )
-from core.setup_environment import use_onnx_ocr
-from core.setup_libraries import live_torch_ready, requires_legacy_translation_torch
 from core.setup_models import model_items, qwen_quant_options
 from frontend.preset_slider import PresetSlider
 from frontend.qwen_rules_window import QwenRulesWindow
@@ -155,8 +153,6 @@ def selection_status(root, settings, texts, *, original):
     if check_pipeline:
         try:
             missing = [item.label for item in model_items(root, settings) if not item.is_ready()]
-            if use_onnx_ocr(root) and requires_legacy_translation_torch(settings) and not live_torch_ready(root):
-                missing.append("PyTorch / torchvision (NLLB-200)")
         except Exception as error:
             return f"{texts['error']}\n{error}", "#f38ba8"
         if missing:

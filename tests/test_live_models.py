@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 import json
 import subprocess
 import sys
@@ -43,14 +42,6 @@ def test_invalid_or_empty_input_does_not_launch_worker(monkeypatch, client_type)
             client.translate([42])
     finally:
         client.close()
-
-
-def test_live_worker_skips_provider_probes_when_loading_local_weights(monkeypatch):
-    from core.live_models import _worker_environment
-
-    flag = "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"
-    monkeypatch.delenv(flag, raising=False)
-    assert _worker_environment()[flag] == "True"
 
 
 def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_path):
@@ -469,12 +460,14 @@ def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, c
 
         def checkpoint(actual_root, key):
             assert actual_root == root
-            name = live_translator.FLASH_CT2_ASSETS[key].name
+            name = live_translator.CT2_ASSETS[key].name
             return root / "models" / "live-ct2" / name
 
         def tokenizer(path, key, max_positions):
             if key == "translate-ja-en":
                 assert path.name == "mitsua-ja-en" and max_positions == 512
+            elif key == "translate-ja-en-nllb":
+                assert path.name == "nllb-ja-en" and max_positions == 512
             else:
                 assert key == "live-translate-en-vi"
                 assert path.name == "vinai-en-vi" and max_positions == 1024
@@ -500,6 +493,10 @@ def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, c
                     assert target_prefix is None
                     assert batch == [['いち'], ['に']]
                     texts = ['one', 'two']
+                elif self.model == 'nllb-ja-en':
+                    assert target_prefix == [['eng_Latn']] * 2
+                    assert batch == [['いち'], ['に']]
+                    texts = ['NLLB one', 'NLLB two']
                 else:
                     assert self.model == 'vinai-en-vi'
                     assert target_prefix == [['vi_VN']] * len(batch)
@@ -507,71 +504,8 @@ def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, c
                 return [SimpleNamespace(hypotheses=[[text]]) for text in texts]
     """)
 
-    if ja_model is None:
-        child_modules("torch", "raise AssertionError('Flash imported Torch')")
-        child_modules("transformers", "raise AssertionError('Flash imported Transformers')")
-    else:
-        child_modules("torch", """
-            from contextlib import nullcontext
-
-            float32 = 'torch.float32'
-            inference_mode = nullcontext
-
-            def set_num_threads(threads):
-                assert threads == 4
-
-            class cuda:
-                @staticmethod
-                def is_available():
-                    return False
-        """)
-        child_modules("transformers", """
-            class Inputs(dict):
-                def to(self, device):
-                    assert device == 'cpu'
-                    return self
-
-            class AutoTokenizer:
-                unk_token_id = 0
-
-                @classmethod
-                def from_pretrained(cls, name, **kwargs):
-                    assert 'nllb-200-distilled-600M' in name and kwargs['src_lang'] == 'jpn_Jpan'
-                    return cls()
-
-                def convert_tokens_to_ids(self, language):
-                    assert language == 'eng_Latn'
-                    return 42
-
-                def __call__(self, texts, **kwargs):
-                    assert kwargs['padding'] is True and kwargs['max_length'] == 512
-                    return Inputs(texts=texts)
-
-                def batch_decode(self, output, skip_special_tokens):
-                    assert skip_special_tokens is True
-                    return output
-
-            class AutoModelForSeq2SeqLM:
-                class config:
-                    max_position_embeddings = 1024
-
-                @classmethod
-                def from_pretrained(cls, name, **kwargs):
-                    assert 'nllb-200-distilled-600M' in name and kwargs['dtype'] == 'torch.float32'
-                    return cls()
-
-                def eval(self):
-                    return self
-
-                def to(self, device):
-                    assert device == 'cpu'
-                    return self
-
-                def generate(self, *, texts, num_beams, do_sample, forced_bos_token_id, **kwargs):
-                    assert num_beams == 1 and do_sample is False and forced_bos_token_id == 42
-                    assert texts == ['いち', 'に']
-                    return ['NLLB one', 'NLLB two']
-        """)
+    child_modules("torch", "raise AssertionError('CTranslate2 translation imported Torch')")
+    child_modules("transformers", "raise AssertionError('CTranslate2 translation imported Transformers')")
 
     monkeypatch.setenv("TEST_CT2_ROOT", str(tmp_path))
     monkeypatch.setenv("MANGALENS_LIVE_TRANSLATOR_FACTORY", "missing:factory")
@@ -590,199 +524,31 @@ def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, c
         client.close()
 
 
-def _ctranslate2_runtime(monkeypatch, tmp_path, *, use_cuda, blas=True):
-    from core import live_translator
-
-    calls = SimpleNamespace(conversions=[], translators=[], batches=[], max_lengths=[])
-
-    class Translator:
-        def __init__(self, path, **kwargs):
-            calls.translators.append((path, kwargs))
-
-        def translate_batch(self, batch, **kwargs):
-            calls.batches.append((batch, kwargs))
-            return [SimpleNamespace(hypotheses=[["dịch", *tokens]]) for tokens in batch]
-
-    def convert(model_id, tokenizer, output):
-        calls.conversions.append((model_id, output))
-        (output / "model.bin").write_bytes(b"weights")
-        return 1024
-
-    monkeypatch.setattr(live_translator, "_ROOT", tmp_path)
-    monkeypatch.setattr(live_translator, "_convert_ctranslate2", convert)
-    monkeypatch.setattr(live_translator, "_load_cuda_blas", lambda: blas)
-    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(Translator=Translator))
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
-        cuda=SimpleNamespace(is_available=lambda: use_cuda), set_num_threads=lambda _: None,
-    ))
-    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
-        AutoModelForSeq2SeqLM=SimpleNamespace(from_pretrained=lambda *_, **__: pytest.fail("Transformers loaded")),
-    ))
-
-    class Tokenizer:
-        pad_token = "<pad>"
-
-        def __call__(self, text, *, truncation, max_length):
-            assert truncation is True
-            calls.max_lengths.append(max_length)
-            return {"input_ids": text.split()}
-
-        def convert_ids_to_tokens(self, ids):
-            return {17: "vi_VN", 42: "eng_Latn"}[ids] if isinstance(ids, int) else list(ids)
-
-        def convert_tokens_to_ids(self, tokens):
-            return tokens
-
-        def decode(self, ids, *, skip_special_tokens):
-            assert skip_special_tokens is True
-            return " ".join(ids)
-
-    return live_translator, Tokenizer(), calls
-
-
-@pytest.mark.parametrize("use_cuda", [True, False])
-@pytest.mark.parametrize(
-    ("options", "prefix", "input_limit", "max_length"),
-    [
-        ({"forced_bos_token_id": 42}, ["eng_Latn"], 512, 512),
-        ({"decoder_start_token_id": 17}, ["vi_VN"], None, 1024),
-        ({}, None, None, 1024),
-    ],
-)
-def test_live_seq2seq_translates_with_a_cached_ctranslate2_conversion(
-    monkeypatch, tmp_path, use_cuda, options, prefix, input_limit, max_length,
-):
-    live_translator, tokenizer, calls = _ctranslate2_runtime(monkeypatch, tmp_path, use_cuda=use_cuda)
-
-    def load(model_id="example/model"):
-        return live_translator._load_batched_seq2seq(
-            model_id, tokenizer, ct2_name="example", input_limit=input_limit, **options,
-        )
-
-    assert load()(["một hai", "ba"]) == ["dịch một hai", "dịch ba"]
-    checkpoint = tmp_path / "models" / "live-ct2" / "example"
-    assert [model_id for model_id, _ in calls.conversions] == ["example/model"]
-    assert calls.translators == [(str(checkpoint), {"device": "cuda" if use_cuda else "cpu", "intra_threads": 4})]
-    batch, decoding = calls.batches[0]
-    assert batch == [["một", "hai"], ["ba"]]
-    assert decoding == {
-        "target_prefix": None if prefix is None else [prefix, prefix], "beam_size": 1,
-        "max_decoding_length": 96, "max_batch_size": 32, "suppress_sequences": [["<pad>"]],
-    }
-    assert calls.max_lengths == [max_length, max_length]
-
-    load()
-    assert len(calls.conversions) == 1
-    load("example/updated-model")
-    assert [model_id for model_id, _ in calls.conversions] == ["example/model", "example/updated-model"]
-    assert json.loads((checkpoint / "mangalens-source.json").read_text(encoding="utf-8")) == {
-        "model": "example/updated-model", "max_positions": 1024,
-    }
-    assert sorted(path.name for path in checkpoint.parent.iterdir()) == ["example"]
-
-
-def test_live_seq2seq_keeps_transformers_without_cuda_12_blas_or_a_working_conversion(monkeypatch, tmp_path):
-    live_translator, tokenizer, calls = _ctranslate2_runtime(monkeypatch, tmp_path, use_cuda=True, blas=False)
-
-    assert live_translator._load_ctranslate2("example/model", tokenizer, "example", True, None, {}) is None
-    assert not calls.conversions
-
-    def fail(*_):
-        raise NotImplementedError("unsupported architecture")
-
-    monkeypatch.setattr(live_translator, "_convert_ctranslate2", fail)
-    assert live_translator._load_ctranslate2("example/model", tokenizer, "example", False, None, {}) is None
-    assert not calls.translators
-    assert not (tmp_path / "models" / "live-ct2" / "example").exists()
-
-
-@pytest.mark.parametrize("transformers_available", [True, False])
-def test_live_seq2seq_falls_back_when_ctranslate2_cannot_open_checkpoint(
-    monkeypatch, tmp_path, caplog, transformers_available,
-):
-    live_translator, _, _ = _ctranslate2_runtime(monkeypatch, tmp_path, use_cuda=True)
-
-    def fail_ctranslate2(*_, **__):
-        raise RuntimeError("CTranslate2 cannot open the weights")
-
-    class Inputs(dict):
-        def to(self, device):
-            assert device == "cuda:0"
-            return self
-
-    class Model:
-        config = SimpleNamespace(max_position_embeddings=1024)
-
-        def eval(self):
-            return self
-
-        def to(self, device):
-            assert device == "cuda:0"
-            return self
-
-        def generate(self, *, texts, forced_bos_token_id, **kwargs):
-            assert forced_bos_token_id == 42
-            return [f"dịch {text}" for text in texts]
-
-    def load_transformers(*_, **__):
-        if not transformers_available:
-            raise RuntimeError("Transformers cannot load the weights")
-        return Model()
-
-    monkeypatch.setattr(sys.modules["ctranslate2"], "Translator", fail_ctranslate2)
-    monkeypatch.setattr(sys.modules["transformers"].AutoModelForSeq2SeqLM, "from_pretrained", load_transformers)
-    monkeypatch.setattr(sys.modules["torch"], "float16", "float16", raising=False)
-    monkeypatch.setattr(sys.modules["torch"], "inference_mode", nullcontext, raising=False)
-
-    class Tokenizer:
-        def __call__(self, texts, *, max_length, **kwargs):
-            assert max_length == 512
-            return Inputs(texts=texts)
-
-        def batch_decode(self, outputs, *, skip_special_tokens):
-            return outputs
-
-    def load():
-        return live_translator._load_batched_seq2seq(
-            "example/model", Tokenizer(), ct2_name="example", input_limit=512, forced_bos_token_id=42,
-        )
-
-    if transformers_available:
-        assert load()(["one"]) == ["dịch one"]
-    else:
-        with pytest.raises(RuntimeError, match="Transformers cannot load the weights"):
-            load()
-    assert "CTranslate2 cannot open the weights" in caplog.text
-
-
 @pytest.mark.parametrize("det,rec", [("small", "small"), ("medium", "small"), ("small", "medium"), ("medium", "medium")])
 def test_ocr_sends_noncontiguous_bgr_and_clips_local_boxes(client_type, child_modules, monkeypatch, det, rec):
-    from core.ocr_settings import OCRSettings
+    from core.ocr_settings import OCRSettings, ocr_model_key
 
     monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
-    child_modules("cv2", """
-        def setNumThreads(threads):
-            assert threads == 4
-    """)
-    child_modules("torch", """
-        def set_num_threads(threads):
-            assert threads == 4
+    child_modules("torch", "raise AssertionError('ONNX OCR imported torch')")
+    child_modules("paddleocr", "raise AssertionError('ONNX OCR imported PaddleOCR')")
+    child_modules("sitecustomize", """
+        from pathlib import Path
+        import sys
+        from types import ModuleType
 
-        class cuda:
-            @staticmethod
-            def is_available():
-                return False
-    """)
-    child_modules("paddleocr", """
-        class PaddleOCR:
-            def __init__(self, **kwargs):
-                assert kwargs['device'] == 'cpu'
-                assert kwargs['engine'] == 'transformers'
-                assert kwargs['engine_config']['dtype'] == 'float32'
-                assert kwargs['text_detection_model_name'] == 'PP-OCRv6_DET_SIZE_det'
-                assert kwargs['text_recognition_model_name'] == 'PP-OCRv6_REC_SIZE_rec'
-                assert kwargs['text_detection_model_dir'].endswith('PP-OCRv6_DET_SIZE_det_safetensors')
-                assert kwargs['text_recognition_model_dir'].endswith('PP-OCRv6_REC_SIZE_rec_safetensors')
+        from core import setup_models
+
+        def resolve_model(root, key):
+            folder = Path(__file__).parent / key
+            folder.mkdir(exist_ok=True)
+            for name in ('inference.onnx', 'inference.yml'):
+                (folder / name).touch()
+            return str(folder)
+
+        class OnnxOCR:
+            def __init__(self, det_path, rec_path):
+                assert det_path.name == 'DET_KEY'
+                assert rec_path.name == 'REC_KEY'
 
             def predict(self, frame, **kwargs):
                 assert kwargs == {'text_det_limit_side_len': 960, 'text_det_limit_type': 'max'}
@@ -796,7 +562,12 @@ def test_ocr_sends_noncontiguous_bgr_and_clips_local_boxes(client_type, child_mo
                         [[8, 8], [9, 8], [9, 9], [8, 9]],
                     ],
                 }]
-    """.replace("DET_SIZE", det).replace("REC_SIZE", rec))
+
+        setup_models.resolve_model = resolve_model
+        module = ModuleType('core.live_ocr_onnx')
+        module.OnnxOCR = OnnxOCR
+        sys.modules[module.__name__] = module
+    """.replace("DET_KEY", ocr_model_key("det", det)).replace("REC_KEY", ocr_model_key("rec", rec)))
     source = np.zeros((4, 10, 3), dtype=np.uint8)
     source[1, 2] = (19, 23, 29)
     client = client_type(ocr_settings=OCRSettings(det, rec))

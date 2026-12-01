@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 from zipfile import ZipFile, is_zipfile
 
-from core.live_ct2_assets import FLASH_CT2_ASSETS, ct2_checkpoint_ready, install_ct2_checkpoint
+from core.live_ct2_assets import CT2_ASSETS, ct2_checkpoint_ready, install_ct2_checkpoint
 from core.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, JA_MODEL_KEYS, OCR_SIZES,
     QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B,
@@ -28,7 +28,7 @@ from core.ocr_settings import (
 from core.qwen_assets import (
     DEFAULT_QWEN_QUANT, QwenAsset, qwen_asset, qwen_projector, qwen_projector_variants, qwen_quant_options,
 )
-from core.setup_environment import read_setup_environment, use_onnx_ocr
+from core.setup_environment import read_setup_environment
 from core.setup_types import DownloadCertificateError, DownloadInterrupted, InstallationItem, Progress
 
 
@@ -86,7 +86,6 @@ _PROFILES = {
         ("config.json", "tokenizer.json", "tokenizer_config.json", *NLLB_ONNX_FILES),
         optional=("special_tokens_map.json",),
     ),
-    "live-ocr": _Files(("config.json", "preprocessor_config.json", "inference.yml", "model.safetensors")),
     "live-ocr-onnx": _Files(("inference.onnx", "inference.yml")),
 }
 
@@ -159,15 +158,13 @@ def _model_specs(root: Path) -> dict[str, _Model]:
         _Model(NLLB_CUSTOM_MODEL_KEY, "Japanese → Vietnamese (NLLB Custom ONNX)", _NLLB_CUSTOM,
                _PROFILES["nllb-onnx"]),
     ]
-    onnx_ocr = use_onnx_ocr(root)
     for size in OCR_SIZES:
         for role in ("det", "rec"):
-            suffix = "onnx" if onnx_ocr else "safetensors"
-            name = f"PP-OCRv6_{size}_{role}_{suffix}"
+            name = f"PP-OCRv6_{size}_{role}_onnx"
             models.append(_Model(
                 ocr_model_key(role, size), f"Live OCR ({name})", f"PaddlePaddle/{name}",
-                _PROFILES["live-ocr-onnx" if onnx_ocr else "live-ocr"], root / "models" / "live-ocr" / name,
-                _OCR_ONNX_REVISIONS[(size, role)] if onnx_ocr else None,
+                _PROFILES["live-ocr-onnx"], root / "models" / "live-ocr" / name,
+                _OCR_ONNX_REVISIONS[(size, role)],
             ))
     return {model.key: model for model in models}
 
@@ -409,7 +406,7 @@ def model_items(
     for model in _model_specs(root).values():
         if model.key not in selected and not include_optional:
             continue
-        if model.key in FLASH_CT2_ASSETS:
+        if model.key in CT2_ASSETS:
             check_model = partial(ct2_checkpoint_ready, root, model.key)
             install_model = partial(install_ct2_checkpoint, root, model.key)
         else:

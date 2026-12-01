@@ -10,26 +10,6 @@ import pytest
 from core.setup_types import DownloadInterrupted
 
 
-def test_pytorch_inventory_keeps_matching_cuda_wheels(tmp_path, monkeypatch):
-    from core import setup_libraries as setup
-
-    monkeypatch.syspath_prepend(str(tmp_path))
-    _wheel(tmp_path, "torch", "2.11.0+cu130", "torch")
-    _wheel(tmp_path, "torchvision", "0.26.0+cu130", "torchvision", "torch ==2.11.0")
-
-    assert _items(setup, _root(tmp_path, "torch==2.11.0\ntorchvision==0.26.0"))["main:torch"].is_ready()
-
-
-def test_pytorch_inventory_rejects_mixed_cpu_and_cuda_wheels(tmp_path, monkeypatch):
-    from core import setup_libraries as setup
-
-    monkeypatch.syspath_prepend(str(tmp_path))
-    _wheel(tmp_path, "torch", "2.11.0+cu130", "torch")
-    _wheel(tmp_path, "torchvision", "0.26.0+cpu", "torchvision", "torch ==2.11.0")
-
-    assert not _items(setup, _root(tmp_path, "torch==2.11.0\ntorchvision==0.26.0"))["main:torch"].is_ready()
-
-
 def test_live_transformers_does_not_satisfy_main_transformers(tmp_path, monkeypatch):
     from core import setup_libraries as setup
 
@@ -76,29 +56,6 @@ def test_installer_only_passes_selected_package_to_pip(tmp_path, monkeypatch):
     assert "other-missing==7.0" not in commands[0]
 
 
-def test_resolving_other_packages_preserves_installed_cuda_pins(tmp_path, monkeypatch):
-    from core import setup_libraries as setup
-
-    monkeypatch.syspath_prepend(str(tmp_path))
-    _wheel(tmp_path, "torch", "2.10.0+cu128", "torch")
-    _wheel(tmp_path, "torchvision", "0.25.0+cu128", "torchvision", "torch ==2.10.0")
-    seen_constraints = []
-
-    def pip(command, **kwargs):
-        path = Path(command[command.index("--constraint") + 1])
-        seen_constraints.extend(path.read_text(encoding="utf-8").splitlines())
-        return subprocess.CompletedProcess(command, 0, stdout="success")
-
-    _mock_pip(monkeypatch, setup, pip)
-    root = _root(tmp_path, "torch==2.11.0\ntorchvision==0.26.0\nnumpy==2.3.5\npaddlex[ocr-core]==3.7.1")
-    _items(setup, root)["main:paddlex"].install(lambda *_: None)
-
-    assert "torch==2.10.0+cu128" in seen_constraints
-    assert "torchvision==0.25.0+cu128" in seen_constraints
-    assert "numpy==2.3.5" in seen_constraints
-    assert "paddlex==3.7.1" in seen_constraints
-
-
 def test_main_scan_rejects_multiple_opencv_wheels_in_the_same_directory(tmp_path, monkeypatch):
     from core import setup_libraries as setup
 
@@ -135,23 +92,6 @@ def test_opencv_reinstalls_the_required_wheel_locally_when_shared_copy_conflicts
 
     assert item.is_ready()
     assert (shared / "opencv_python_headless-4.13.0.92.dist-info").is_dir()
-
-
-def test_matching_paddle_cuda_wheel_satisfies_both_modes(tmp_path, monkeypatch):
-    from core import setup_libraries as setup
-
-    monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
-
-    monkeypatch.delenv("LIVE_PYTHONPATH", raising=False)
-    monkeypatch.delenv("MANGALENS_LIVE_PYTHON", raising=False)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    _wheel(tmp_path, "paddlepaddle-gpu", "3.3.1", "paddle")
-    root = _root(tmp_path, "paddlepaddle==3.3.1", "paddlepaddle==3.3.1")
-
-    items = _items(setup, root)
-
-    assert items["main:paddlepaddle"].is_ready()
-    assert items["live:paddlepaddle"].is_ready()
 
 
 def test_pip_success_without_staged_payload_preserves_previous_live_runtime(tmp_path, monkeypatch):
@@ -242,18 +182,16 @@ def test_live_scan_checks_the_libraries_of_native_only_wheels(tmp_path, monkeypa
     assert not item.is_ready()
 
 
-def test_live_worker_checks_the_alternate_interpreters_torch_pair(tmp_path, monkeypatch):
+def test_live_worker_checks_the_alternate_interpreters_packages(tmp_path, monkeypatch):
     from core import setup_libraries as setup
 
     monkeypatch.delenv("LIVE_PYTHONPATH", raising=False)
     monkeypatch.delenv("MANGALENS_LIVE_PYTHON", raising=False)
     monkeypatch.syspath_prepend(str(tmp_path))
-    _wheel(tmp_path, "torch", "2.11.0+cpu", "torch")
-    _wheel(tmp_path, "torchvision", "0.26.0+cpu", "torchvision", "torch ==2.11.0")
-    root = _root(tmp_path, "torch==2.11.0\ntorchvision==0.26.0", "transformers==5.23.0")
+    root = _root(tmp_path, "", "onnxruntime==1.26.0")
     (root / ".env").write_text("MANGALENS_LIVE_PYTHON=worker/python.exe\n", encoding="utf-8")
     external = tmp_path / "external-site-packages"
-    _wheel(external, "transformers", "5.23.0", "transformers")
+    _wheel(external, "onnxruntime", "1.26.0", "onnxruntime")
 
     def inspect(command, **kwargs):
         import json
@@ -264,9 +202,7 @@ def test_live_worker_checks_the_alternate_interpreters_torch_pair(tmp_path, monk
     monkeypatch.setattr(setup.subprocess, "run", inspect)
     items = _items(setup, root)
 
-    assert items["main:torch"].is_ready()
-    assert not items["live:torch"].is_ready()
-    assert items["live:transformers"].is_ready()
+    assert items["live:onnxruntime"].is_ready()
 
 
 @pytest.mark.parametrize(
@@ -343,16 +279,22 @@ def test_payload_check_filters_wheel_record_before_building_metadata_paths(tmp_p
     assert not setup._has_payload(distribution)
 
 
-def test_onnx_profile_does_not_install_legacy_ocr_dependencies(tmp_path, monkeypatch):
-    from core import setup_libraries as setup
+def test_setup_manifests_exclude_legacy_dependencies_for_old_settings(tmp_path, monkeypatch):
     from core.ocr_settings import OCRSettings
     from core.setup_catalog import build_setup_catalog
 
-    monkeypatch.delenv("MANGALENS_OCR_ENGINE", raising=False)
-    root = _root(tmp_path, "torch==2.11.0\ntorchvision==0.26.0", "paddleocr==3.7.0\nonnxruntime==1.26.0\npyclipper==1.3.0")
-    items = _items(setup, root)
-    assert set(items) == {"main:torch", "live:onnxruntime", "live:pyclipper"}
-    assert items["main:torch"].optional
-    assert "main:torch" not in {item.key for item in build_setup_catalog(root).quick_items}
+    root = tmp_path / "repo"
+    root.mkdir()
+    project = Path(__file__).resolve().parents[1]
+    for filename in ("requirements.txt", "requirements-nodeps.txt", "requirements-live.txt"):
+        (root / filename).write_bytes((project / filename).read_bytes())
+    monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
     OCRSettings(ja_model="nllb").save(root)
-    assert not _items(setup, root)["main:torch"].optional
+    catalog = build_setup_catalog(root)
+
+    excluded = {"torch", "torchvision", "transformers", "paddleocr", "paddlex", "paddlepaddle"}
+    packages = {resource.item.key.split(":", 1)[1] for resource in catalog.resources if resource.section == "libraries"}
+    assert packages.isdisjoint(excluded)
+    assert {"onnxruntime", "ctranslate2", "nvidia-cublas-cu12"} <= packages
+    for items in (catalog.required, catalog.quick_items):
+        assert "live:nvidia-cublas-cu12" not in {item.key for item in items}

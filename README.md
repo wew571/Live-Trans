@@ -45,13 +45,16 @@ py -3.12 --version
 py -3.12 main.py
 ```
 
-Setup tự tải hai gói CTranslate2 của Flash từ [wew571/elan-mt-bt-ja-en](https://huggingface.co/wew571/elan-mt-bt-ja-en) và [wew571/vinai-translate-en2vi-v2](https://huggingface.co/wew571/vinai-translate-en2vi-v2) theo commit đã ghim, rồi kiểm tra checksum của từng tệp. Để cài offline, đặt hai thư mục `mitsua-ja-en` và `vinai-en-vi` vào `models/live-ct2-assets/`. Để dùng nguồn HTTPS khác, đặt `MANGALENS_CT2_BUNDLE_URL` sao cho hai thư mục đó nằm trực tiếp dưới URL. Máy dùng để chuẩn bị gói có thể tạo chúng từ cache hiện có hoặc tải revision gốc đã ghim:
+Setup tự tải các gói CTranslate2 từ [wew571/elan-mt-bt-ja-en](https://huggingface.co/wew571/elan-mt-bt-ja-en), [wew571/vinai-translate-en2vi-v2](https://huggingface.co/wew571/vinai-translate-en2vi-v2) và, khi chọn NLLB, [wew571/nllb-200-distilled-600M](https://huggingface.co/wew571/nllb-200-distilled-600M) theo commit đã ghim, rồi kiểm tra checksum của từng tệp. Để cài offline, đặt các thư mục `mitsua-ja-en`, `vinai-en-vi` và `nllb-ja-en` vào `models/live-ct2-assets/`. Để dùng nguồn HTTPS khác, đặt `MANGALENS_CT2_BUNDLE_URL` sao cho các thư mục đó nằm trực tiếp dưới URL. Để tạo lại bundle từ trọng số gốc, dùng một môi trường Python riêng cho công cụ chuyển đổi:
 
 ```powershell
-py -3.12 -m core.build_live_ct2 --download
+$ct2BuildEnv = Join-Path $env:TEMP "mangalens-ct2-build"
+py -3.12 -m venv $ct2BuildEnv
+& "$ct2BuildEnv/Scripts/python.exe" -m pip install torch==2.11.0 transformers==5.23.0 ctranslate2==4.8.5 sentencepiece==0.2.1
+& "$ct2BuildEnv/Scripts/python.exe" -m core.build_live_ct2 --download
 ```
 
-Lệnh chuyển mới cần PyTorch, Transformers, CTranslate2 và các thư viện tokenizer trên máy chuẩn bị. Máy người dùng chạy bản CTranslate2 đã chuyển bằng CTranslate2 và SentencePiece. Xem giấy phép khi phân phối các checkpoint. [Mitsua ElanMT](https://huggingface.co/Mitsua/elan-mt-bt-ja-en) · [VinAI Translate](https://huggingface.co/vinai/vinai-translate-en2vi-v2)
+PyTorch và Transformers chỉ dùng trong môi trường tạo bundle. App đọc các bundle đã chuyển bằng CTranslate2, SentencePiece và Tokenizers. Xem giấy phép khi phân phối các checkpoint. [Mitsua ElanMT](https://huggingface.co/Mitsua/elan-mt-bt-ja-en) · [VinAI Translate](https://huggingface.co/vinai/vinai-translate-en2vi-v2) · [NLLB-200 Distilled 600M](https://huggingface.co/facebook/nllb-200-distilled-600M)
 
 Trong cửa sổ **Thiết lập Live Trans**:
 
@@ -114,7 +117,7 @@ Chế độ **Nâng cao** dùng **pywebview** và **Microsoft Edge WebView2 Runt
 
 Live Trans mặc định chạy PP-OCRv6 bằng ONNX Runtime trên CPU. Setup chọn checkpoint ONNX Small hoặc Medium theo preset. Nếu đang cập nhật từ bản cũ, mở **Thiết lập** để tải các mục OCR còn thiếu. Các tệp OCR đã tải trước đó vẫn nằm trong bộ nhớ đệm.
 
-Các preset mặc định chạy được khi máy chưa cài PyTorch. Có thể cài thêm cuBLAS trong **Thư viện** để tăng tốc dịch CTranslate2 trên CUDA. Riêng tùy chọn nâng cao **NLLB-200 Nhật → Anh** vẫn cần PyTorch. Đặt `MANGALENS_OCR_ENGINE=transformers` trong `.env` nếu cần quay về OCR Transformers.
+App và Setup không cần PyTorch. PP-OCRv6 luôn dùng ONNX Runtime, kể cả khi `.env` còn cấu hình OCR cũ. Có thể cài thêm cuBLAS trong **Thư viện** để tăng tốc dịch CTranslate2 trên CUDA.
 
 ## Ảnh minh họa
 
@@ -133,7 +136,7 @@ Phụ đề tiếng Việt hiển thị trên lời thoại tiếng Nhật trong
 ## Mô hình và giới hạn
 
 1. **PP-OCRv6** phát hiện vùng chữ và đọc nội dung trong ảnh. Mặc định dùng Small cho cả hai bước. [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)
-2. **Mitsua ElanMT** hoặc **NLLB-200 Distilled 600M** dịch tiếng Nhật sang tiếng Anh. NLLB là lựa chọn bổ sung, tải khoảng 2,46 GB trọng số khi chưa có trong bộ nhớ đệm. Meta phát hành NLLB theo giấy phép **CC BY-NC 4.0** cho mục đích nghiên cứu. [Mitsua ElanMT](https://huggingface.co/Mitsua/elan-mt-bt-ja-en) · [NLLB-200 Distilled 600M](https://huggingface.co/facebook/nllb-200-distilled-600M)
+2. **Mitsua ElanMT** hoặc **NLLB-200 Distilled 600M** dịch tiếng Nhật sang tiếng Anh. NLLB là lựa chọn bổ sung, tải khoảng 1,26 GB bản CTranslate2 float16 và không cần PyTorch. Meta phát hành NLLB theo giấy phép **CC BY-NC 4.0** cho mục đích nghiên cứu. [Mitsua ElanMT](https://huggingface.co/Mitsua/elan-mt-bt-ja-en) · [NLLB-200 Distilled 600M](https://huggingface.co/facebook/nllb-200-distilled-600M)
 3. **VinAI Translate v2** dịch sang tiếng Việt từ văn bản tiếng Anh gốc hoặc từ kết quả Nhật → Anh của model đã chọn. Trọng số model được phát hành theo giấy phép **AGPL-3.0**. [VinAI Translate v2 trên Hugging Face](https://huggingface.co/vinai/vinai-translate-en2vi-v2)
 4. **Qwen** chạy cục bộ qua llama.cpp. Các tệp GGUF nằm trong `model/`. Bản mặc định `Q4_K_M` khoảng 1,31 GB cho 2B, 3,03 GB cho 4B, 5,68 GB cho 9B và 19,4 GB cho 27B. [2B của SoAIHQ](https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF) · [4B của ggml-org](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [9B của Unsloth](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [27B của ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF)
 5. **NLLB Custom ONNX** dùng bản INT8 chạy trên CPU qua ONNX Runtime, tải khoảng 1,9 GB. Model card ghi chỉ dùng cho nghiên cứu. [NLLB Custom ONNX trên Hugging Face](https://huggingface.co/belumind/nllb-trilingual-en-vi-ja-onnx)

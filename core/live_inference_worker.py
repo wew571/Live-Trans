@@ -15,7 +15,6 @@ from core.ocr_settings import (
     QWEN_CONTEXT_DEFAULT, OCRSettings, ocr_model_key,
 )
 from core.qwen_assets import DEFAULT_QWEN_QUANT
-from core.setup_environment import use_onnx_ocr
 from core.setup_models import resolve_model
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -29,50 +28,9 @@ def _onnx_ocr_path(role, size):
 
 
 def _load_ocr(settings: OCRSettings = OCRSettings()):
-    if use_onnx_ocr(_ROOT):
-        from core.live_ocr_onnx import OnnxOCR
+    from core.live_ocr_onnx import OnnxOCR
 
-        return OnnxOCR(_onnx_ocr_path("det", settings.det), _onnx_ocr_path("rec", settings.rec))
-
-    try:
-        import cv2
-        import torch
-        from paddleocr import PaddleOCR
-    except ImportError as error:
-        raise RuntimeError(f"Install the live PaddleOCR 3.7 and Transformers 5.23 runtime: {error}") from error
-
-    cv2.setNumThreads(4)
-    torch.set_num_threads(4)
-    detection = f"PP-OCRv6_{settings.det}_det"
-    recognition = f"PP-OCRv6_{settings.rec}_rec"
-    use_cuda = torch.cuda.is_available()
-    ocr = PaddleOCR(
-        device="gpu:0" if use_cuda else "cpu",
-        text_detection_model_name=detection,
-        text_detection_model_dir=resolve_model(_ROOT, ocr_model_key("det", settings.det)),
-        text_recognition_model_name=recognition,
-        text_recognition_model_dir=resolve_model(_ROOT, ocr_model_key("rec", settings.rec)),
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-        text_recognition_batch_size=8,
-        cpu_threads=4,
-        enable_mkldnn=False,
-        engine="transformers",
-        engine_config={"dtype": "float16" if use_cuda else "float32"},
-    )
-    if use_cuda:
-        processor = ocr.paddlex_pipeline._pipeline.text_det_model.image_processor
-        postprocess = processor.post_process_object_detection
-
-        def postprocess_fp32(predictions, *args, **kwargs):
-            # The OpenCV contour scoring routine requires a float32 probability map.
-            predictions.last_hidden_state = predictions.last_hidden_state.float()
-            return postprocess(predictions, *args, **kwargs)
-
-        processor.post_process_object_detection = postprocess_fp32
-
-    return ocr
+    return OnnxOCR(_onnx_ocr_path("det", settings.det), _onnx_ocr_path("rec", settings.rec))
 
 
 def _decode_frame(request, pixels):
@@ -91,22 +49,9 @@ def _decode_frame(request, pixels):
 
 
 def _load_text_detector():
-    if use_onnx_ocr(_ROOT):
-        from core.live_ocr_onnx import OnnxTextDetector
+    from core.live_ocr_onnx import OnnxTextDetector
 
-        return OnnxTextDetector(_onnx_ocr_path("det", "medium"))
-
-    import cv2
-    import torch
-    from paddleocr import TextDetection
-
-    cv2.setNumThreads(4)
-    torch.set_num_threads(4)
-    return TextDetection(
-        model_name="PP-OCRv6_medium_det",
-        model_dir=resolve_model(_ROOT, ocr_model_key("det", "medium")),
-        engine="transformers", device="cpu", engine_config={"dtype": "float32"},
-    )
+    return OnnxTextDetector(_onnx_ocr_path("det", "medium"))
 
 
 def _locate_text(detector, frame):

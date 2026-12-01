@@ -10,5 +10,3 @@ def configure_runtime():
 
     load_dotenv(os.path.join(ROOT_DIR, ".env"), encoding="utf-8-sig")
     os.environ.setdefault("HF_HOME", MODELS_DIR)
-    os.environ.setdefault("PADDLE_PDX_CACHE_HOME", os.path.join(MODELS_DIR, "paddlex"))
-    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")

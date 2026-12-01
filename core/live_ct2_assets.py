@@ -1,4 +1,4 @@
-"""Portable Flash translation checkpoints and their Setup installer."""
+"""Portable CTranslate2 translation checkpoints and their Setup installer."""
 
 from contextlib import suppress
 from dataclasses import dataclass
@@ -39,7 +39,7 @@ class CT2Asset:
         return (*_CT2_FILES, *self.tokenizer_files)
 
 
-FLASH_CT2_ASSETS = {
+CT2_ASSETS = {
     "translate-ja-en": CT2Asset(
         "mitsua-ja-en", "Mitsua/elan-mt-bt-ja-en", "539f80eb05306e27a166b45e4264c7fa2eb4de97", 512,
         ("vocab.json", "source.spm", "target.spm"),
@@ -66,11 +66,23 @@ FLASH_CT2_ASSETS = {
         (231, 1152829, 846413420, 1411795),
         "wew571/vinai-translate-en2vi-v2", "9aefe636c890ff64b224921c301fa3b6ae83f3b2",
     ),
+    "translate-ja-en-nllb": CT2Asset(
+        "nllb-ja-en", "facebook/nllb-200-distilled-600M", "f8d333a098d19b4fd9a8b18f94170487ad3f821d", 1024,
+        ("tokenizer.json",),
+        (
+            "72901fbd8abd89fb5cf4a388f26fc681f5c4c58a1e1a88b30b879f107270e7ee",
+            "768aa4170693765cb4c62fc485ea4fd954cd3e5a44bc645d11d83f41f2393776",
+            "5e1cca2df761cb7e5bd9c15cd485d4267f6ccf53fcd92d0903816f4a543f00fd",
+            "e316b82de11d0f951f370943b3c438311629547285129b0b81dadabd01bca665",
+        ),
+        (233, 6177383, 1232266703, 17331176),
+        "wew571/nllb-200-distilled-600M", "c99008571eb38c415c3fa3dd2885aa04b4a44bd7",
+    ),
 }
 
 
 def ct2_checkpoint_path(root: Path, key: str) -> Path:
-    return root / "models" / "live-ct2" / FLASH_CT2_ASSETS[key].name
+    return root / "models" / "live-ct2" / CT2_ASSETS[key].name
 
 
 def _identity(asset: CT2Asset) -> dict:
@@ -127,15 +139,22 @@ def _bundle_files(directory: Path, asset: CT2Asset) -> dict:
 
 def ct2_checkpoint_ready(root: Path, key: str) -> bool:
     try:
-        _bundle_files(ct2_checkpoint_path(root, key), FLASH_CT2_ASSETS[key])
+        _bundle_files(ct2_checkpoint_path(root, key), CT2_ASSETS[key])
     except RuntimeError:
         return False
     return True
 
 
+def ct2_checkpoint_files(root: Path, key: str) -> tuple[Path, ...]:
+    # The manifest goes first so a partial removal never looks ready.
+    directory = ct2_checkpoint_path(root, key)
+    paths = (directory / _MANIFEST, *(directory / name for name in CT2_ASSETS[key].files))
+    return tuple(path for path in paths if path.is_file())
+
+
 def require_ct2_checkpoint(root: Path, key: str) -> Path:
     if not ct2_checkpoint_ready(root, key):
-        raise RuntimeError(f"Install the {FLASH_CT2_ASSETS[key].name} CTranslate2 model in Setup before translating.")
+        raise RuntimeError(f"Install the {CT2_ASSETS[key].name} CTranslate2 model in Setup before translating.")
     return ct2_checkpoint_path(root, key)
 
 
@@ -154,7 +173,7 @@ def cached_snapshot(
 
 def stage_legacy_bundle(root: Path, key: str, stage: Path, cache: Path | None = None) -> bool:
     """Export a local conversion only if its bytes match the verified reference."""
-    asset = FLASH_CT2_ASSETS[key]
+    asset = CT2_ASSETS[key]
     legacy = ct2_checkpoint_path(root, key)
     snapshot = cached_snapshot(root, asset, cache)
     if snapshot is None:
@@ -174,7 +193,7 @@ def stage_legacy_bundle(root: Path, key: str, stage: Path, cache: Path | None = 
 
 
 def ct2_bundle_url(root: Path, key: str) -> str:
-    asset = FLASH_CT2_ASSETS[key]
+    asset = CT2_ASSETS[key]
     endpoint = read_setup_environment(root).get(_BUNDLE_URL_ENV, "").rstrip("/")
     if not endpoint:
         return f"https://huggingface.co/{asset.bundle_repository}/resolve/{asset.bundle_revision}"
@@ -201,11 +220,11 @@ def _remote_inventory(asset: CT2Asset) -> dict:
 
 
 def _download_directory(root: Path, key: str) -> Path:
-    return ct2_checkpoint_path(root, key).parent / ".downloads" / FLASH_CT2_ASSETS[key].name
+    return ct2_checkpoint_path(root, key).parent / ".downloads" / CT2_ASSETS[key].name
 
 
 def ct2_download_size(key: str) -> int:
-    return sum(file.size for file in _remote_inventory(FLASH_CT2_ASSETS[key]).values())
+    return sum(file.size for file in _remote_inventory(CT2_ASSETS[key]).values())
 
 
 def ct2_downloaded_bytes(root: Path, key: str) -> int | None:
@@ -213,7 +232,7 @@ def ct2_downloaded_bytes(root: Path, key: str) -> int | None:
 
     directory = _download_directory(root, key)
     downloaded = 0
-    for name, info in _remote_inventory(FLASH_CT2_ASSETS[key]).items():
+    for name, info in _remote_inventory(CT2_ASSETS[key]).items():
         target = directory / name
         for path in (target, _download_partial_path(target, info)):
             try:
@@ -240,7 +259,7 @@ def _publish_bundle(stage: Path, destination: Path, asset: CT2Asset) -> None:
 def _download_bundle(root: Path, key: str, url: str, progress: Progress) -> None:
     from core.setup_models import _download
 
-    asset = FLASH_CT2_ASSETS[key]
+    asset = CT2_ASSETS[key]
     stage = _download_directory(root, key)
     files = _remote_inventory(asset)
     total = sum(info.size for info in files.values())
@@ -253,7 +272,7 @@ def _download_bundle(root: Path, key: str, url: str, progress: Progress) -> None
 
 
 def install_ct2_checkpoint(root: Path, key: str, progress: Progress) -> None:
-    asset = FLASH_CT2_ASSETS[key]
+    asset = CT2_ASSETS[key]
     destination = ct2_checkpoint_path(root, key)
     bundle = root / "models" / "live-ct2-assets" / asset.name
     with _INSTALL_LOCK:

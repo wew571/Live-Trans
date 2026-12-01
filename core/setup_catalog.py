@@ -17,11 +17,11 @@ from typing import Literal
 from core import setup_libraries as libraries
 from core import setup_models as models
 from core.live_ct2_assets import (
-    FLASH_CT2_ASSETS, ct2_bundle_url, ct2_checkpoint_path, ct2_download_size, ct2_downloaded_bytes,
+    CT2_ASSETS, ct2_bundle_url, ct2_checkpoint_files, ct2_checkpoint_path, ct2_download_size, ct2_downloaded_bytes,
 )
 from core.ocr_settings import FLOW_DIRECT, OCRSettings, OCR_SIZES, PRESETS, ocr_model_key
 from core.qwen_assets import QwenAsset, qwen_asset, qwen_projector, qwen_projector_variants
-from core.setup_environment import read_setup_environment, use_onnx_ocr
+from core.setup_environment import read_setup_environment
 from core.setup_types import InstallationItem
 
 
@@ -47,10 +47,7 @@ _QWEN_GROUPS = {
 _MODEL_GROUP_ORDER = {
     group: rank for rank, group in enumerate((_FLASH_GROUP, _OCR_GROUP, _NLLB_GROUP, *_QWEN_GROUPS.values()))
 }
-_LIVE_OCR_PACKAGES = {
-    "paddleocr", "paddlex", "paddlepaddle", "numpy", "opencv-contrib-python",
-    "pyyaml", "imagesize", "pyclipper", "pypdfium2", "python-bidi", "shapely",
-}
+_LIVE_OCR_PACKAGES = {"numpy", "opencv-contrib-python", "pyyaml", "pyclipper"}
 
 
 @dataclass(frozen=True)
@@ -354,20 +351,22 @@ def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
                 root, item, models.qwen_mmproj_path(root, variant), qwen_projector(variant),
                 _QWEN_GROUPS[variant], "Bộ chiếu ảnh dùng cùng phiên bản Qwen tương ứng trên Vulkan.",
             )
-        elif item.key in FLASH_CT2_ASSETS:
-            asset = FLASH_CT2_ASSETS[item.key]
+        elif item.key in CT2_ASSETS:
+            asset = CT2_ASSETS[item.key]
             try:
                 bundle_source = ct2_bundle_url(root, item.key)
             except RuntimeError:
                 bundle_source = None  # The installer reports an invalid mirror when requested.
+            flash = item.key in _FLASH_KEYS
             resource = SetupResource(
-                item, "models", _FLASH_GROUP, _TRANSLATION_LABELS[item.key],
+                item, "models", _FLASH_GROUP if flash else _NLLB_GROUP, _TRANSLATION_LABELS[item.key],
                 "Bản model CTranslate2 dùng cho Live Trans.", expected_version=asset.revision,
                 download_size=ct2_download_size(item.key),
                 source=bundle_source or f"https://huggingface.co/{asset.repository}/tree/{asset.revision}",
                 _location=ct2_checkpoint_path(root, item.key),
                 _version=partial(_recorded_version, item, asset.revision),
                 _partial=partial(ct2_downloaded_bytes, root, item.key),
+                _local_files=None if flash else partial(ct2_checkpoint_files, root, item.key),
             )
         elif item.key in specs:
             resource = _hf_resource(root, item, specs[item.key])
@@ -389,46 +388,36 @@ def _library_resources(root: Path, items) -> tuple[SetupResource, ...]:
     def live_paths():
         return libraries._live_paths(root, runtime)
 
-    def distributions(names: tuple[str, ...], live: bool):
-        paths = live_paths() if live else None
-        for name in names:
-            distribution = libraries._distribution(name, paths)
-            if name == libraries._PADDLE_CPU:
-                gpu = libraries._distribution(libraries._PADDLE_GPU, paths)
-                if gpu is not None and (distribution is None or libraries._provides("paddle", gpu, paths)):
-                    distribution = gpu
-            if distribution is not None:
-                yield distribution
+    def distribution(name, live):
+        return libraries._distribution(name, live_paths() if live else None)
 
-    def version_for(names, live):
-        values = tuple(distribution.version for distribution in distributions(names, live))
-        return " / ".join(version for version in values if version) or None
+    def version_for(name, live):
+        wheel = distribution(name, live)
+        return wheel.version if wheel is not None else None
 
-    def path_for(names, live):
-        distribution = next(distributions(names, live), None)
-        if distribution is not None:
-            return Path(distribution.locate_file("")).resolve()
+    def path_for(name, live):
+        wheel = distribution(name, live)
+        if wheel is not None:
+            return Path(wheel.locate_file("")).resolve()
         return runtime if live else Path(sysconfig.get_path("purelib"))
 
     resources = []
     for item in items:
         environment, name = item.key.split(":", 1)
         live = environment == "live"
-        pins = live_pins if live and name != "torch" else main_pins
-        names = ("torch", "torchvision") if name == "torch" else (name,)
-        version = " / ".join(pins[package].version for package in names if package in pins)
+        pins = live_pins if live else main_pins
+        version = pins[name].version if name in pins else None
         if not live:
             group = "Python của app"
         elif name in _LIVE_OCR_PACKAGES:
             group = "Live Trans · OCR và xử lý ảnh"
         else:
             group = "Live Trans · Dịch và suy luận"
-        label = "PyTorch và torchvision" if name == "torch" else name
         purpose = "Gói Python cho tiến trình dịch trực tiếp." if live else "Gói Python cho ứng dụng MangaLens."
         resources.append(SetupResource(
-            item, "libraries", group, label, purpose, expected_version=version or None,
-            source=f"https://pypi.org/project/{name}/", _location=partial(path_for, names, live),
-            _version=partial(version_for, names, live),
+            item, "libraries", group, name, purpose, expected_version=version,
+            source=f"https://pypi.org/project/{name}/", _location=partial(path_for, name, live),
+            _version=partial(version_for, name, live),
         ))
     return tuple(resources)
 
@@ -496,10 +485,7 @@ def build_setup_catalog(root: Path) -> SetupCatalog:
     settings = OCRSettings.load(root)
     library_items = tuple(libraries.library_items(root))
     required_libraries = tuple(item for item in library_items if not item.optional)
-    quick_libraries = library_items
-    if use_onnx_ocr(root):
-        excluded = {"main:torch", "live:torch", "live:nvidia-cublas-cu12"}
-        quick_libraries = tuple(item for item in library_items if item.key not in excluded)
+    quick_libraries = tuple(item for item in library_items if item.key != f"live:{libraries._CT2_CUDA}")
     active_models = tuple(models.model_items(root, settings))
     flash_models = active_models if settings == PRESETS["Flash"] else tuple(models.model_items(root, PRESETS["Flash"]))
     active = {item.key: item for item in active_models}

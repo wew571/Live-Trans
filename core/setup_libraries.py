@@ -19,19 +19,13 @@ import sysconfig
 from tempfile import TemporaryDirectory, mkdtemp
 
 from core.config import APP_NAME
-from core.ocr_settings import FLOW_PIVOT, OCRSettings
-from core.setup_environment import read_setup_environment, use_onnx_ocr
+from core.setup_environment import read_setup_environment
 from core.setup_types import DownloadInterrupted, InstallationItem, InstallLog, Progress
 
 
 _PIN = re.compile(r"([\w.-]+)(\[[\w,-]+\])?==([\w.+-]+)")
 _OPENCV = "opencv-contrib-python"
 _OTHER_OPENCV = ("opencv-python", "opencv-python-headless", "opencv-contrib-python-headless")
-_PADDLE = {"paddleocr", "paddlex", _OPENCV}
-_PADDLE_CPU = "paddlepaddle"
-_PADDLE_GPU = "paddlepaddle-gpu"
-_TORCH = {"torch", "torchvision"}
-_PADDLE_OCR_ONLY = {"paddleocr", "paddlex", "paddlepaddle", "imagesize", "pypdfium2", "python-bidi", "shapely"}
 _CT2_CUDA = "nvidia-cublas-cu12"
 _OPTIONAL_MAIN = {"pywebview"}
 _NETWORK_FAILURE = re.compile(
@@ -99,10 +93,6 @@ def _has_payload(distribution: metadata.Distribution) -> bool:
 
 def _pinned(pin: _Pin, paths=None) -> bool:
     distribution = _distribution(pin.name, paths)
-    if pin.name == _PADDLE_CPU:
-        providers = (distribution, _distribution(_PADDLE_GPU, paths))
-        active = [wheel for wheel in providers if wheel is not None and _provides("paddle", wheel, paths)]
-        distribution = active[0] if len(active) == 1 else None
     if distribution is None or not _matches(pin.version, distribution.version):
         return False
     if pin.name == _OPENCV:
@@ -125,28 +115,6 @@ def _matches(expected: str, actual: str | None) -> bool:
     if actual is None:
         return False
     return expected.lower() == (actual if "+" in expected else actual.split("+", 1)[0]).lower()
-
-
-def _torch_pair(paths=None) -> tuple[str, str] | None:
-    torch = _distribution("torch", paths)
-    vision = _distribution("torchvision", paths)
-    if torch is None or vision is None or not torch.version or not vision.version:
-        return None
-    torch_release, _, torch_build = torch.version.partition("+")
-    vision_build = vision.version.partition("+")[2]
-    release = re.fullmatch(r"(\d+)\.(\d+)\.\d+", torch_release)
-    if release is None or tuple(map(int, release.groups())) < (2, 6) or torch_build != vision_build:
-        return None
-    required_torch = [
-        match[1]
-        for requirement in vision.requires or ()
-        if (match := re.fullmatch(r"torch\s*\(?\s*==\s*([\w.+-]+)\s*\)?", requirement))
-    ]
-    if not required_torch or not _matches(required_torch[0], torch.version):
-        return None
-    if not _has_payload(torch) or not _has_payload(vision):
-        return None
-    return torch.version, vision.version
 
 
 def _pip(executable, arguments, root, progress: Progress, label, log: InstallLog | None):
@@ -193,61 +161,31 @@ def _check_opencv_install_directory():
         wheels = " ".join([*conflicts, _OPENCV])
         raise RuntimeError(
             "OpenCV wheels share the same cv2 files. Remove the existing variants from this "
-            f"Python environment before installing PaddleOCR/OpenCV:\n{sys.executable} -m pip uninstall {wheels}"
+            f"Python environment before installing OpenCV:\n{sys.executable} -m pip uninstall {wheels}"
         )
 
 
-def _install_main(root, label, selected, constraints, no_deps, progress, log=None):
-    torch_selected = all(pin.name in _TORCH for pin in selected)
-    ready = bool(_torch_pair()) if torch_selected else all(_pinned(pin) for pin in selected)
-    if ready:
+def _install_main(root, label, pin, constraints, no_deps, progress, log=None):
+    if _pinned(pin):
         progress(1, 1)
         return
-    if any(pin.name in _PADDLE for pin in selected):
+    if pin.name == _OPENCV:
         _check_opencv_install_directory()
-    if any(pin.name == _PADDLE_CPU for pin in selected) and _distribution(
-        _PADDLE_GPU, {sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}
-    ):
-        raise RuntimeError(
-            f"Install the matching PaddlePaddle GPU version or remove the existing GPU wheel "
-            f"before installing {label}. Both wheels write to the same paddle package."
-        )
+        # NumPy is installed and checked by its own pinned Setup item.
+        no_deps = True
     with TemporaryDirectory(prefix="mangalens-pip-") as directory:
         constraint_file = Path(directory) / "constraints.txt"
-        compatible_torch = _torch_pair()
-        versions = dict(zip(("torch", "torchvision"), compatible_torch or (), strict=False))
         constraint_file.write_text(
-            "\n".join(f"{pin.name}=={versions.get(pin.name, pin.version)}" for pin in constraints),
+            "\n".join(f"{entry.name}=={entry.version}" for entry in constraints),
             encoding="utf-8",
         )
         arguments = ["--constraint", str(constraint_file)]
-        # An inherited matching wheel can still be unusable because another wheel owns cv2 there.
-        # Install the OpenCV wheel locally and let the separately pinned NumPy item manage NumPy.
-        if len(selected) == 1 and selected[0].name == _OPENCV:
+        if no_deps:
             arguments.append("--no-deps")
-            if (wheel := _distribution(_OPENCV)) is not None and _matches(selected[0].version, wheel.version):
-                arguments.append("--force-reinstall")
-        elif no_deps:
-            arguments.append("--no-deps")
-        elif any(
-            pin.name in _TORCH and (wheel := _distribution(pin.name)) is not None
-            and _matches(pin.version, wheel.version)
-            for pin in selected
-        ):
-            # Reinstall the pair together when one exact-version wheel has an incompatible build.
+        wheel = _distribution(pin.name)
+        if wheel is not None and _matches(pin.version, wheel.version) and (no_deps or not _has_payload(wheel)):
             arguments.append("--force-reinstall")
-        else:
-            for pin in selected:
-                wheel = _distribution(pin.name)
-                if wheel is not None and _matches(pin.version, wheel.version) and not _has_payload(wheel):
-                    arguments.append("--force-reinstall")
-                    break
-        if no_deps and any(
-            (wheel := _distribution(pin.name)) is not None and _matches(pin.version, wheel.version)
-            for pin in selected
-        ):
-            arguments.append("--force-reinstall")
-        _pip(sys.executable, [*arguments, *(pin.requirement for pin in selected)], root, progress, label, log)
+        _pip(sys.executable, [*arguments, pin.requirement], root, progress, label, log)
     progress(1, 1)
 
 
@@ -331,8 +269,6 @@ def _merge_live_wheels(runtime, staging, work):
     }
     if _OPENCV in updated_names:
         updated_names.update(_OTHER_OPENCV)
-    if _PADDLE_CPU in updated_names:
-        updated_names.add(_PADDLE_GPU)
     for directory in installed_wheels:
         wheel = metadata.PathDistribution(directory)
         name = wheel.metadata.get("Name")
@@ -370,13 +306,6 @@ def _replace_runtime(runtime, staged):
     shutil.rmtree(backup, ignore_errors=True)
 
 
-def _install_worker_torch(root, torch_pins, label, progress, log=None):
-    executable = _live_executable(root, read_setup_environment(root))
-    command = ["--force-reinstall", *(pin.requirement for pin in torch_pins)]
-    _pip(executable, command, root, progress, label, log)
-    progress(1, 1)
-
-
 def _library_item(key, label, is_ready, install, *, optional=False):
     return InstallationItem(key, label, "library", is_ready, install, install_with_log=install, optional=optional)
 
@@ -385,7 +314,7 @@ def _main_library_item(root, pin, constraints, no_deps=False):
     label = f"{pin.name} ({APP_NAME})"
     return _library_item(
         f"main:{pin.name}", label, partial(_pinned, pin),
-        partial(_install_main, root, label, [pin], constraints, no_deps),
+        partial(_install_main, root, label, pin, constraints, no_deps),
         optional=pin.name in _OPTIONAL_MAIN,
     )
 
@@ -396,51 +325,19 @@ def optional_library_items(root: Path) -> list[InstallationItem]:
     return [_main_library_item(root, pin, pins) for pin in pins if pin.name in _OPTIONAL_MAIN]
 
 
-def requires_legacy_translation_torch(settings: OCRSettings) -> bool:
-    return settings.flow == FLOW_PIVOT and settings.ja_model == "nllb"
-
-
-def live_torch_ready(root: Path) -> bool:
-    return _torch_pair(_live_paths(root, root / "models" / "live-runtime")) is not None
-
-
 def library_items(root: Path) -> list[InstallationItem]:
     """Use the same pin manifests for validation and for pip's resolver."""
     main_pins = _read_pins(root / "requirements.txt")
     no_deps_pins = _read_pins(root / "requirements-nodeps.txt")
     live_pins = _read_pins(root / "requirements-live.txt")
-    onnx_ocr = use_onnx_ocr(root)
-    if onnx_ocr:
-        live_pins = [pin for pin in live_pins if pin.name not in _PADDLE_OCR_ONLY]
-    torch_optional = onnx_ocr and not requires_legacy_translation_torch(OCRSettings.load(root))
-    separate_worker = _live_executable(root, read_setup_environment(root)) != sys.executable
-    items = []
-    torch_pins = [pin for pin in main_pins if pin.name in _TORCH]
-    if torch_pins:
-        label = f"PyTorch and torchvision ({APP_NAME})"
+    items = [_main_library_item(root, pin, main_pins) for pin in main_pins]
+    items.extend(_main_library_item(root, pin, main_pins, no_deps=True) for pin in no_deps_pins)
+    runtime = root / "models" / "live-runtime"
+    for pin in live_pins:
+        label = f"{pin.name} (Live Translation)"
         items.append(_library_item(
-            "main:torch", label, lambda: _torch_pair() is not None,
-            partial(_install_main, root, label, torch_pins, main_pins, False),
-            optional=torch_optional or (onnx_ocr and separate_worker),
+            f"live:{pin.name}", label, partial(_live_ready, root, runtime, pin),
+            partial(_install_live, root, runtime, pin, live_pins, label),
+            optional=pin.name == _CT2_CUDA,
         ))
-    for pin in [*main_pins, *no_deps_pins]:
-        if pin.name in _TORCH:
-            continue
-        items.append(_main_library_item(root, pin, main_pins, pin in no_deps_pins))
-    if live_pins:
-        runtime = root / "models" / "live-runtime"
-        if torch_pins and separate_worker:
-            label = "PyTorch and torchvision (Live Translation)"
-            items.append(_library_item(
-                "live:torch", label, lambda: _torch_pair(_live_paths(root, runtime)) is not None,
-                partial(_install_worker_torch, root, torch_pins, label),
-                optional=torch_optional,
-            ))
-        for pin in live_pins:
-            label = f"{pin.name} (Live Translation)"
-            items.append(_library_item(
-                f"live:{pin.name}", label, partial(_live_ready, root, runtime, pin),
-                partial(_install_live, root, runtime, pin, live_pins, label),
-                optional=onnx_ocr and pin.name == _CT2_CUDA,
-            ))
     return items

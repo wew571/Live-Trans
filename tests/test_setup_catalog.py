@@ -57,7 +57,7 @@ def test_quick_inventory_includes_optional_project_libraries_before_only_flash_m
 
 def test_catalog_lists_all_models_and_separates_optional_system_inventory(project):
     (project / "requirements.txt").write_text("pywebview==6.2.1\n", encoding="utf-8")
-    (project / "requirements-live.txt").write_text("paddleocr==3.7.0\nctranslate2==4.8.5\n", encoding="utf-8")
+    (project / "requirements-live.txt").write_text("onnxruntime==1.26.0\nctranslate2==4.8.5\n", encoding="utf-8")
     resources = _resources(_catalog(project))
     assert set(resource.section for resource in resources.values()) == {"models", "runtimes", "libraries"}
     assert sum(key.startswith("live-translate-qwen") for key in resources) == 22
@@ -70,7 +70,7 @@ def test_catalog_lists_all_models_and_separates_optional_system_inventory(projec
     assert resources["system:webview2"].section == "libraries"
     assert resources["system:webview2"].group == "Windows"
     assert resources["system:live-python"].installable is False
-    assert "live:paddleocr" not in resources
+    assert resources["live:onnxruntime"].group == "Live Trans · Dịch và suy luận"
     assert resources["live:ctranslate2"].group == "Live Trans · Dịch và suy luận"
     assert {resources[key].group for key in (
         "translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec",
@@ -193,13 +193,17 @@ def test_linked_model_directory_is_not_removable(project, tmp_path):
 
 
 def test_hf_snapshot_stays_read_only_and_exposes_source_revision(project, tmp_path, monkeypatch):
+    from core import setup_models
+
+    key = setup_models.NLLB_CUSTOM_MODEL_KEY
     cache = tmp_path / "hf"
     monkeypatch.setenv("HF_HUB_CACHE", str(cache))
     revision = "a" * 40
-    snapshot = cache / "models--facebook--nllb-200-distilled-600M" / "snapshots" / revision
-    for name, content in (("config.json", b"{}"), ("tokenizer.json", b"{}"), ("pytorch_model.bin", b"data")):
-        _write(snapshot / name, content)
-    resource = _resources(_catalog(project))["translate-ja-en-nllb"]
+    spec = setup_models._model_specs(project)[key]
+    snapshot = setup_models._cache_repo(cache, spec.source) / "snapshots" / revision
+    for name in spec.files.required:
+        _write(snapshot / name, b"{}")
+    resource = _resources(_catalog(project))[key]
 
     assert resource.path == snapshot
     assert resource.installed_version() == revision
@@ -246,26 +250,20 @@ def test_optional_medium_ocr_can_be_removed_while_its_preset_is_selected(project
     assert not resource.item.is_ready()
 
 
-@pytest.mark.parametrize("folder,key", [
-    ("models", "translate-ja-vi-nllb-custom"),
-    ("model", "translate-ja-en-nllb"),
-])
-def test_project_cached_nllb_can_be_removed_and_downloaded_again(project, monkeypatch, folder, key):
+@pytest.mark.parametrize("folder", ["models", "model"])
+def test_project_cached_nllb_can_be_removed_and_downloaded_again(project, monkeypatch, folder):
     from core import setup_models
 
     PRESETS["Medium"].save(project)
+    key = setup_models.NLLB_CUSTOM_MODEL_KEY
     spec = setup_models._model_specs(project)[key]
     cache = project / folder / "hub"
     monkeypatch.setenv("HF_HUB_CACHE", str(cache))
     repo = setup_models._cache_repo(cache, spec.source)
     snapshot = repo / "snapshots" / ("a" * 40)
 
-    names = spec.files.required if key == setup_models.NLLB_CUSTOM_MODEL_KEY else (
-        *spec.files.required, "tokenizer.json", "pytorch_model.bin",
-    )
-
     def install(*_args):
-        for name in names:
+        for name in spec.files.required:
             _write(snapshot / name, b"{}")
 
     monkeypatch.setattr(setup_models, "_install", install)
@@ -284,34 +282,39 @@ def test_project_cached_nllb_can_be_removed_and_downloaded_again(project, monkey
 def test_external_nllb_cache_is_protected(project, tmp_path, monkeypatch):
     from core import setup_models
 
-    key = "translate-ja-en-nllb"
+    key = setup_models.NLLB_CUSTOM_MODEL_KEY
     cache = tmp_path / "external-cache"
     monkeypatch.setenv("HF_HUB_CACHE", str(cache))
     spec = setup_models._model_specs(project)[key]
     snapshot = setup_models._cache_repo(cache, spec.source) / "snapshots" / ("b" * 40)
-    for name in ("config.json", "tokenizer.json", "pytorch_model.bin"):
+    for name in spec.files.required:
         _write(snapshot / name, b"{}")
     resource = _resources(_catalog(project))[key]
 
     assert resource.item.is_ready() and not resource.removable
     with pytest.raises(PermissionError):
         resource.remove()
-    assert (snapshot / "pytorch_model.bin").is_file()
+    assert all((snapshot / name).is_file() for name in spec.files.required)
 
 
 def test_project_nllb_removal_leaves_hugging_face_blobs_intact(project):
-    repo = project / "models/hub/models--facebook--nllb-200-distilled-600M"
+    from core import setup_models
+
+    key = setup_models.NLLB_CUSTOM_MODEL_KEY
+    spec = setup_models._model_specs(project)[key]
+    repo = setup_models._cache_repo(project / "models" / "hub", spec.source)
     snapshot = repo / "snapshots" / ("a" * 40)
     blob = repo / "blobs" / ("b" * 64)
     _write(blob, b"weights")
-    for name in ("config.json", "tokenizer.json"):
+    *names, linked = spec.files.required
+    for name in names:
         _write(snapshot / name, b"{}")
-    weights = snapshot / "pytorch_model.bin"
+    weights = snapshot / linked
     try:
         weights.symlink_to(blob)
     except OSError as exc:
         pytest.skip(f"File symlinks unavailable: {exc}")
-    resource = _resources(_catalog(project))["translate-ja-en-nllb"]
+    resource = _resources(_catalog(project))[key]
 
     assert resource.item.is_ready() and resource.removable
     resource.remove()
@@ -375,23 +378,49 @@ def test_default_ocr_uses_pinned_onnx_weights(project, monkeypatch):
     assert len(spec.revision) == 40
 
 
+def test_nllb_uses_a_removable_ct2_checkpoint_in_its_own_group(project, monkeypatch):
+    from core import setup_models
+    from core.live_ct2_assets import CT2_ASSETS, ct2_checkpoint_path, write_bundle_manifest
+
+    key = "translate-ja-en-nllb"
+    asset = CT2_ASSETS[key]
+    asset = replace(asset, sha256s=(sha256(b"weights").hexdigest(),) * len(asset.files), sizes=(7,) * len(asset.files))
+    monkeypatch.setitem(CT2_ASSETS, key, asset)
+    bundle = project / "models" / "live-ct2-assets" / asset.name
+    for name in asset.files:
+        _write(bundle / name, b"weights")
+    write_bundle_manifest(bundle, asset)
+    item = next(item for item in setup_models.model_items(project, include_optional=True) if item.key == key)
+    resource = _resources(_catalog(project))[key]
+    assert resource.group == "Dịch thuật · NLLB" and not resource.removable
+
+    item.install(lambda *_: None)
+    checkpoint = ct2_checkpoint_path(project, key)
+    _write(checkpoint / "user-notes.txt", b"keep")
+    assert resource.item.is_ready() and resource.removable
+    assert resource.installed_version() == asset.revision
+    resource.remove()
+    assert not resource.item.is_ready()
+    assert [path.name for path in checkpoint.iterdir()] == ["user-notes.txt"]
+
+
 def test_flash_setup_uses_portable_checkpoint_instead_of_upstream_weights(project, monkeypatch):
     from core import setup_models
-    from core.live_ct2_assets import FLASH_CT2_ASSETS, ct2_checkpoint_path, write_bundle_manifest
+    from core.live_ct2_assets import CT2_ASSETS, ct2_checkpoint_path, write_bundle_manifest
 
     key = "translate-ja-en"
-    asset = FLASH_CT2_ASSETS[key]
+    asset = CT2_ASSETS[key]
     hashes = (sha256(b"checkpoint").hexdigest(),) * len(asset.files)
     asset = replace(asset, sha256s=hashes, sizes=(len(b"checkpoint"),) * len(asset.files))
-    monkeypatch.setitem(FLASH_CT2_ASSETS, key, asset)
+    monkeypatch.setitem(CT2_ASSETS, key, asset)
     item = next(item for item in setup_models.model_items(project) if item.key == key)
     bundle = project / "models" / "live-ct2-assets" / "mitsua-ja-en"
-    for name in FLASH_CT2_ASSETS[key].files:
+    for name in CT2_ASSETS[key].files:
         _write(bundle / name, b"checkpoint")
-    write_bundle_manifest(bundle, FLASH_CT2_ASSETS[key])
+    write_bundle_manifest(bundle, CT2_ASSETS[key])
     assert not item.is_ready()
     item.install(lambda *_: None)
     assert item.is_ready()
     resource = _resources(_catalog(project))[key]
     assert resource.path == ct2_checkpoint_path(project, key)
-    assert resource.installed_version() == FLASH_CT2_ASSETS[key].revision
+    assert resource.installed_version() == CT2_ASSETS[key].revision

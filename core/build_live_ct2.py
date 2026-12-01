@@ -1,16 +1,15 @@
-"""Prepare Flash CTranslate2 bundles offline from pinned MangaLens model snapshots.
+"""Prepare portable CTranslate2 bundles offline from pinned MangaLens model snapshots.
 
 Run `py -3.12 -m core.build_live_ct2 --help` for the cache and output options.
-Only building new weights requires PyTorch and Transformers.
+Run this maintenance command in a separate Python environment with the conversion dependencies.
 """
 
 import argparse
 from pathlib import Path
 from shutil import copyfile
-import sys
 from tempfile import TemporaryDirectory
 
-from core.live_ct2_assets import FLASH_CT2_ASSETS, cached_snapshot, stage_legacy_bundle, write_bundle_manifest
+from core.live_ct2_assets import CT2_ASSETS, cached_snapshot, stage_legacy_bundle, write_bundle_manifest
 
 
 def convert_ctranslate2(model, tokenizer, output: Path) -> int:
@@ -47,7 +46,7 @@ def _build_from_snapshot(root: Path, key: str, stage: Path, cache: Path | None, 
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-    asset = FLASH_CT2_ASSETS[key]
+    asset = CT2_ASSETS[key]
     weights = "model.safetensors" if key == "translate-ja-en" else "pytorch_model.bin"
     required = ("config.json", weights, *asset.tokenizer_files)
     snapshot = cached_snapshot(root, asset, cache, required=required)
@@ -78,7 +77,7 @@ def main() -> None:
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--cache", type=Path, help="Override the Hugging Face hub cache searched for pinned snapshots.")
     parser.add_argument("--output", type=Path, help="Bundle directory. Defaults to ROOT/models/live-ct2-assets.")
-    parser.add_argument("--model", choices=FLASH_CT2_ASSETS, action="append", help="Model key. Defaults to both models.")
+    parser.add_argument("--model", choices=CT2_ASSETS, action="append", help="Model key. Defaults to every model.")
     parser.add_argument("--download", action="store_true", help="Fetch missing pinned source snapshots from Hugging Face.")
     parser.add_argument("--rebuild", action="store_true", help="Reconvert upstream weights even if a verified CT2 cache exists.")
     args = parser.parse_args()
@@ -88,11 +87,8 @@ def main() -> None:
     if output == root / "models" / "live-ct2":
         parser.error("Select a separate output directory for portable bundles.")
     output.mkdir(parents=True, exist_ok=True)
-    runtime = root / "models" / "live-runtime"
-    if runtime.is_dir():
-        sys.path.insert(0, str(runtime))
-    for key in dict.fromkeys(args.model or FLASH_CT2_ASSETS):
-        asset = FLASH_CT2_ASSETS[key]
+    for key in dict.fromkeys(args.model or CT2_ASSETS):
+        asset = CT2_ASSETS[key]
         destination = output / asset.name
         if destination.exists():
             parser.error(f"Bundle already exists: {destination}. Select a new --output directory.")

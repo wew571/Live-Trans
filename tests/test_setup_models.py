@@ -243,8 +243,8 @@ def test_medium_requires_custom_onnx_instead_of_japanese_to_english_weights(tmp_
 
 
 def test_saved_nllb_selection_scans_its_own_checkpoint(tmp_path, monkeypatch):
+    from core.live_ct2_assets import ct2_checkpoint_path
     from core.ocr_settings import OCRSettings
-    from core.setup_models import resolve_model
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     old_settings = tmp_path / "models" / "live-ocr" / "settings.json"
@@ -253,29 +253,18 @@ def test_saved_nllb_selection_scans_its_own_checkpoint(tmp_path, monkeypatch):
 
     OCRSettings("medium", "small", "nllb").save(tmp_path)
     key = "translate-ja-en-nllb"
-    source = "facebook/nllb-200-distilled-600M"
     assert set(_items(tmp_path)) == {key, "live-translate-en-vi", "live-ocr-medium-det", "live-ocr-rec"}
-    assert resolve_model(tmp_path, key) == source
-    snapshot = tmp_path / "models" / "hub" / "models--facebook--nllb-200-distilled-600M" / "snapshots" / ("a" * 40)
-    _asset(snapshot / "config.json", b"{}")
-    _asset(snapshot / "pytorch_model.bin")
+    assert ct2_checkpoint_path(tmp_path, key).name == "nllb-ja-en"
+    upstream = tmp_path / "models" / "hub" / "models--facebook--nllb-200-distilled-600M" / "snapshots" / ("a" * 40)
+    for name in ("config.json", "tokenizer.json", "pytorch_model.bin"):
+        _asset(upstream / name, b"{}")
     assert not _items(tmp_path)[key].is_ready()
-    _asset(snapshot / "tokenizer.json", b"{}")
-    assert _items(tmp_path)[key].is_ready()
-    assert resolve_model(tmp_path, key) == str(snapshot)
 
 
-def test_live_model_dir_needs_all_four_transformers_files(tmp_path, monkeypatch):
-    monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
-    override = tmp_path / "models" / "live-ocr" / "PP-OCRv6_small_rec_safetensors"
-    _asset(override / "config.json", b"{}")
-    _asset(override / "preprocessor_config.json", b"{}")
-    _asset(override / "inference.yml")
-    _asset(override / "model.safetensors", b"version https://git-lfs.github.com/spec/v1\n")
-    assert not _items(tmp_path)["live-ocr-rec"].is_ready()
 
 
 def test_old_model_settings_do_not_change_fixed_sources(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
     from core.setup_models import resolve_model
 
     (tmp_path / ".env").write_text(

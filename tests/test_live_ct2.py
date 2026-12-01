@@ -52,12 +52,12 @@ def test_flash_uses_cpu_when_cuda_fails_at_first_inference(monkeypatch):
 
 def test_bundle_is_validated_and_can_be_moved(tmp_path, monkeypatch):
     from core.live_ct2_assets import (
-        FLASH_CT2_ASSETS, ct2_checkpoint_path, ct2_checkpoint_ready, install_ct2_checkpoint, write_bundle_manifest,
+        CT2_ASSETS, ct2_checkpoint_path, ct2_checkpoint_ready, install_ct2_checkpoint, write_bundle_manifest,
     )
 
     key = "translate-ja-en"
-    asset = replace(FLASH_CT2_ASSETS[key], sha256s=(sha256(b"fixture data").hexdigest(),) * 6, sizes=(12,) * 6)
-    monkeypatch.setitem(FLASH_CT2_ASSETS, key, asset)
+    asset = replace(CT2_ASSETS[key], sha256s=(sha256(b"fixture data").hexdigest(),) * 6, sizes=(12,) * 6)
+    monkeypatch.setitem(CT2_ASSETS, key, asset)
     drop = tmp_path / "models" / "live-ct2-assets" / asset.name
     drop.mkdir(parents=True)
     for name in asset.files:
@@ -114,11 +114,11 @@ def test_remote_bundle_resumes_pinned_files_without_sending_hf_credentials(tmp_p
     from core.setup_types import DownloadInterrupted
 
     key = "live-translate-en-vi"
-    asset = live_ct2_assets.FLASH_CT2_ASSETS[key]
+    asset = live_ct2_assets.CT2_ASSETS[key]
     fixture = b"portable asset bytes"
     checksums = (sha256(fixture).hexdigest(),) * len(asset.files)
     asset = replace(asset, sha256s=checksums, sizes=(len(fixture),) * len(asset.files))
-    monkeypatch.setitem(live_ct2_assets.FLASH_CT2_ASSETS, key, asset)
+    monkeypatch.setitem(live_ct2_assets.CT2_ASSETS, key, asset)
     monkeypatch.setenv("MANGALENS_CT2_BUNDLE_URL", "https://models.example.test/releases/")
     monkeypatch.setenv("HF_TOKEN", "not-for-this-host")
     source = tmp_path / "source"
@@ -163,13 +163,33 @@ def test_remote_bundle_resumes_pinned_files_without_sending_hf_credentials(tmp_p
 
 
 def test_fresh_clone_downloads_flash_bundles_from_pinned_hugging_face_repos(tmp_path, monkeypatch):
-    from core.live_ct2_assets import FLASH_CT2_ASSETS, ct2_bundle_url
+    from core.live_ct2_assets import CT2_ASSETS, ct2_bundle_url
 
     monkeypatch.delenv("MANGALENS_CT2_BUNDLE_URL", raising=False)
-    for key, asset in FLASH_CT2_ASSETS.items():
+    for key, asset in CT2_ASSETS.items():
         assert len(asset.bundle_revision) == 40
         assert ct2_bundle_url(tmp_path, key) == (
             f"https://huggingface.co/{asset.bundle_repository}/resolve/{asset.bundle_revision}"
         )
     monkeypatch.setenv("MANGALENS_CT2_BUNDLE_URL", "https://mirror.example.test/ct2/")
     assert ct2_bundle_url(tmp_path, "translate-ja-en") == "https://mirror.example.test/ct2/mitsua-ja-en"
+
+
+def test_nllb_ct2_tokenizer_marks_japanese_and_drops_target_language_without_torch(tmp_path, monkeypatch):
+    from tokenizers import Tokenizer, pre_tokenizers
+    from tokenizers.models import WordLevel
+
+    from core.live_ct2_tokenizers import load_portable_tokenizer
+
+    vocabulary = {"<unk>": 0, "<pad>": 1, "</s>": 2, "eng_Latn": 3, "jpn_Jpan": 4, "one": 5}
+    backend = Tokenizer(WordLevel(vocabulary, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.add_special_tokens(["<unk>", "<pad>", "</s>", "eng_Latn", "jpn_Jpan"])
+    backend.save(str(tmp_path / "tokenizer.json"))
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    monkeypatch.setitem(sys.modules, "torch", None)
+
+    tokenizer = load_portable_tokenizer(tmp_path, "translate-ja-en-nllb", max_positions=4)
+    assert tokenizer.encode("one") == ["jpn_Jpan", "one", "</s>"]
+    assert tokenizer.encode("one one one one") == ["jpn_Jpan", "one", "one", "</s>"]
+    assert tokenizer.decode(["eng_Latn", "one", "missing", "</s>"]) == "one"
