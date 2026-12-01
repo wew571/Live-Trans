@@ -3,17 +3,15 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 import queue
-import tkinter as tk
+from tkinter import filedialog
 import customtkinter as ctk
 from PIL import Image
-import threading
 import keyboard
-from win32api import GetSystemMetrics
 from win32gui import error as Win32Error
 
 from core import configure_runtime
 from core.config import APP_ICON_PATH, APP_NAME, ASSETS_DIR
-from core.live_translation import WindowCrop
+from core.live_translation import LiveUpdate, TranslatedLine, WindowCrop
 from core.ocr_settings import DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL
 from core.qwen_rules import load_rule_slots, parse_crop_rule
 from core.setup_models import available_model_settings, model_items
@@ -47,8 +45,21 @@ LANG_TEXTS = {
         "btn_setup": "Thiết lập",
         "btn_quit": " Đóng ứng dụng",
         "status_title": "TRẠNG THÁI",
-        "auto_title": "TỰ ĐỘNG DỊCH",
-        "auto_switch": "Theo dõi",
+        "hook_on": "Bật",
+        "hook_off": "Tắt",
+        "btn_pick_game": "Chọn game (.exe)",
+        "hook_game_dialog": "Chọn tệp .exe chạy game trong thư mục cài đặt",
+        "status_pick_game": "Hãy chọn game đang chạy hoặc tệp .exe",
+        "status_hook_waiting": "Đang chờ lời thoại…",
+        "status_hook_pick_stream": "Chọn luồng lời thoại để bắt đầu dịch",
+        "status_hook_unsupported": "Game chưa hỗ trợ Text Hook",
+        "status_hook_not_running": "Hãy mở game rồi bấm Bắt đầu",
+        "status_hook_error": "Lỗi Text Hook",
+        "hook_pick_running_game": "Chọn cửa sổ game",
+        "hook_pick_stream": "Chọn luồng chữ",
+        "hook_use_stream": "Dịch luồng này",
+        "hook_stream_waiting": "Hiện lời thoại trong game để tìm luồng chữ.",
+        "hook_stream_idle": "Bắt đầu Text Hook để tìm luồng chữ trong game.",
         "area_fullscreen": "Vùng: Toàn màn hình",
         "area_prefix": "Phân vùng quét",
         "history_title": "BẢNG ĐỐI CHIẾU CÂU DỊCH",
@@ -94,8 +105,21 @@ LANG_TEXTS = {
         "btn_setup": "Setup",
         "btn_quit": " Quit Application",
         "status_title": "STATUS",
-        "auto_title": "AUTO TRANSLATE",
-        "auto_switch": "Monitor",
+        "hook_on": "On",
+        "hook_off": "Off",
+        "btn_pick_game": "Choose game (.exe)",
+        "hook_game_dialog": "Choose the game's .exe in its installation folder",
+        "status_pick_game": "Choose a running game or its .exe",
+        "status_hook_waiting": "Waiting for dialogue…",
+        "status_hook_pick_stream": "Choose a dialogue stream to start translating",
+        "status_hook_unsupported": "Text Hook does not support this game",
+        "status_hook_not_running": "Open the game and press Start",
+        "status_hook_error": "Text Hook error",
+        "hook_pick_running_game": "Choose game window",
+        "hook_pick_stream": "Choose text stream",
+        "hook_use_stream": "Translate stream",
+        "hook_stream_waiting": "Display dialogue in the game to find text streams.",
+        "hook_stream_idle": "Start Text Hook to find text streams in the game.",
         "area_fullscreen": "Area: Fullscreen",
         "area_prefix": "Scan area",
         "history_title": "TRANSLATION COMPARISON",
@@ -233,6 +257,12 @@ class FloatingWidget(ctk.CTkToplevel):
     def show_live_activity(self, active):
         self.btn_quick_scan.configure(fg_color="#f38ba8" if active else "#313244")
 
+    def show_area_control(self, visible):
+        if not visible:
+            self.btn_area.pack_forget()
+        elif not self.btn_area.winfo_manager():
+            self.btn_area.pack(before=self.btn_quick_scan, side="right", padx=2)
+
 
 class ControlPanel(ctk.CTk):
     def __init__(self, *, live_session_factory=None, live_overlay_factory=LiveOverlay):
@@ -276,6 +306,17 @@ class ControlPanel(ctk.CTk):
         self._live_window_paused = False
         self._last_live_pairs = set()
         self._excluded_controls = []
+        self._hook_session = None
+        self._hook_target = None
+        self._hook_region = None
+        self._hook_pair = None
+        self._hook_revision = 0
+        self._hook_game_window = None
+        self._hook_stream_choice = None
+        self._hook_stream_ids = {}
+        from core.live_text_hook import load_game_path
+
+        self._hook_game_path = load_game_path(_ROOT)
 
         self._build_ui()
         self._sync_capture_widgets()
@@ -390,13 +431,19 @@ class ControlPanel(ctk.CTk):
         regions_changed = settings.crop_count != previous.crop_count
         history_changed = settings.history_turns != previous.history_turns
         delay_changed = settings.post_translation_delay_ms != previous.post_translation_delay_ms
-        pipeline_changed = not settings.same_pipeline_as(previous)
+        rules_changed = settings.crop_rule_slots != previous.crop_rule_slots
+        hook = self._hook_session
+        pipeline_settings = replace(settings, crop_rule_slots=previous.crop_rule_slots) if hook is not None else settings
+        pipeline_changed = not pipeline_settings.same_pipeline_as(previous)
         if pipeline_changed:
             self._stop_live()
             self._close_live_session()
         self._ocr_settings = settings
-        if not pipeline_changed and (regions_changed or history_changed or delay_changed):
-            self._apply_live_configuration(regions_changed)
+        if not pipeline_changed:
+            if hook is not None and settings.flow == FLOW_DIRECT and (history_changed or rules_changed or regions_changed):
+                hook.configure_context(history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings))
+            elif regions_changed or history_changed or delay_changed:
+                self._apply_live_configuration(regions_changed)
         if pipeline_changed or history_changed:
             self._sync_token_card()
         if settings.translation_color != previous.translation_color:
@@ -439,7 +486,8 @@ class ControlPanel(ctk.CTk):
             self._setup_open = False
 
     def _prepare_setup_change(self):
-        if self._closing or self._live_region is not None or self._once_request_id is not None:
+        if (self._closing or self._live_region is not None or self._once_request_id is not None
+                or self._hook_session is not None):
             return False
         self._close_live_session()
         if self._retired_live_sessions:
@@ -520,6 +568,13 @@ class ControlPanel(ctk.CTk):
             command=self.trigger_scan,
         )
         self.btn_scan.pack(pady=10, padx=15, fill="x")
+
+        self.btn_pick_game = ctk.CTkButton(
+            self.sidebar_frame, text=LANG_TEXTS[self.current_lang]["btn_pick_game"],
+            font=ctk.CTkFont(family="Segoe UI", size=12), height=32,
+            fg_color="#313244", text_color="#cdd6f4", hover_color="#45475a",
+            command=self._pick_hook_game,
+        )
 
         self.btn_area = ctk.CTkButton(
             self.sidebar_frame,
@@ -634,23 +689,23 @@ class ControlPanel(ctk.CTk):
         )
         self.status_label.pack(padx=12, pady=(0, 8), anchor="w")
 
-        # Auto Switch Box
-        self.auto_card = ctk.CTkFrame(self.top_row, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244")
-        self.auto_card.grid(row=0, column=1, sticky="nsew", padx=5)
+        # Text Hook controls
+        self.hook_card = ctk.CTkFrame(self.top_row, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244")
+        self.hook_card.grid(row=0, column=1, sticky="nsew", padx=5)
         
-        self.card3_title = ctk.CTkLabel(
-            self.auto_card, text=LANG_TEXTS[self.current_lang]["auto_title"], 
+        self.hook_title = ctk.CTkLabel(
+            self.hook_card, text="Text Hook",
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#7f849c"
         )
-        self.card3_title.pack(padx=12, pady=(8, 3), anchor="w")
+        self.hook_title.pack(padx=12, pady=(8, 3), anchor="w")
 
-        self.auto_switch = ctk.CTkSwitch(
-            self.auto_card, text=LANG_TEXTS[self.current_lang]["auto_switch"],
-            command=self.handle_auto_switch,
+        self.hook_switch = ctk.CTkSwitch(
+            self.hook_card, text=LANG_TEXTS[self.current_lang]["hook_off"],
+            command=self._toggle_text_hook,
             font=ctk.CTkFont(family="Segoe UI", size=11),
             progress_color="#89b4fa"
         )
-        self.auto_switch.pack(padx=12, pady=(0, 8), anchor="w")
+        self.hook_switch.pack(padx=12, pady=(0, 8), anchor="w")
 
         self.token_card = ctk.CTkFrame(
             self.top_row, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244",
@@ -700,6 +755,31 @@ class ControlPanel(ctk.CTk):
         self.crop_panel = ctk.CTkFrame(self.main_frame, fg_color="#1e1e2e")
         self.crop_panel.pack(fill="x", pady=4)
 
+        self.hook_stream_card = ctk.CTkFrame(
+            self.main_frame, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244",
+        )
+        stream_controls = ctk.CTkFrame(self.hook_stream_card, fg_color="transparent")
+        stream_controls.pack(fill="x", padx=10, pady=(7, 0))
+        self.btn_pick_running_game = ctk.CTkButton(
+            stream_controls, width=124, height=27, font=("Segoe UI", 11), fg_color="#313244",
+            command=self._pick_running_hook_game,
+        )
+        self.btn_pick_running_game.pack(side="left", padx=(0, 5))
+        self.btn_use_hook_stream = ctk.CTkButton(
+            stream_controls, width=108, height=27, font=("Segoe UI", 11), command=self._use_hook_stream,
+        )
+        self.btn_use_hook_stream.pack(side="right", padx=(5, 0))
+        self.hook_stream_picker = ctk.CTkOptionMenu(
+            stream_controls, width=124, height=27, font=("Segoe UI", 11), dynamic_resizing=False,
+            command=self._preview_hook_stream, values=[], state="disabled",
+        )
+        self.hook_stream_picker.pack(side="left", fill="x", expand=True)
+        self.hook_stream_preview = ctk.CTkLabel(
+            self.hook_stream_card, anchor="w", justify="left", height=25,
+            wraplength=395, font=("Segoe UI", 11), text_color="#a6adc8",
+        )
+        self.hook_stream_preview.pack(fill="x", padx=10, pady=(2, 6))
+
         # ── KHU VỰC BẢNG ĐỐI CHIẾU CÂU DỊCH (Translation History) ────────────
         self.history_card = ctk.CTkFrame(self.main_frame, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244")
         self.history_card.pack(fill="both", expand=True, pady=(10, 5))
@@ -730,14 +810,14 @@ class ControlPanel(ctk.CTk):
             self.btn_clear_context.pack_forget()
         if self._ocr_settings.flow == FLOW_DIRECT:
             self.top_row.grid_columnconfigure(2, weight=1, uniform="dashboard_cards")
-            self.auto_card.grid_configure(padx=5)
+            self.hook_card.grid_configure(padx=5)
             self.token_card.grid()
             self._update_token_meter(self._token_count)
         else:
             self._hide_token_tooltip()
             self.token_card.grid_remove()
             self.top_row.grid_columnconfigure(2, weight=0, uniform="")
-            self.auto_card.grid_configure(padx=(5, 0))
+            self.hook_card.grid_configure(padx=(5, 0))
 
     def _update_token_meter(self, count):
         self._token_count = count
@@ -759,7 +839,7 @@ class ControlPanel(ctk.CTk):
         self.token_tooltip.place_forget()
 
     def start_area_selection(self, crop_index=None, *, preview=False):
-        if self._picker is not None:
+        if self._picker is not None or self.hook_switch.get():
             return
         count = self._ocr_settings.crop_count
         indices = [crop_index] if crop_index is not None else list(range(count))
@@ -850,6 +930,9 @@ class ControlPanel(ctk.CTk):
             pick_next()
 
     def _pick_live_window(self):
+        self._open_window_picker("btn_pick_window", self._select_live_window)
+
+    def _open_window_picker(self, title_key, select):
         texts = LANG_TEXTS[self.current_lang]
         try:
             windows = list_windows(os.getpid())
@@ -863,7 +946,7 @@ class ControlPanel(ctk.CTk):
         self.restore_dashboard()
         picker = ctk.CTkToplevel(self)
         self._picker = picker
-        picker.title(texts["btn_pick_window"])
+        picker.title(texts[title_key])
         picker.iconbitmap(str(APP_ICON_PATH))
         picker.geometry("460x340")
         picker.transient(self)
@@ -875,7 +958,7 @@ class ControlPanel(ctk.CTk):
             self._picker = None
             picker.destroy()
             if target is not None:
-                self._select_live_window(target)
+                select(target)
 
         for target in windows:
             title = target.title if len(target.title) <= 55 else target.title[:54] + "…"
@@ -903,7 +986,8 @@ class ControlPanel(ctk.CTk):
                 return
 
     def _set_live_capture_mode(self, mode):
-        if self._live_region is not None or self._once_request_id is not None or self._picker is not None:
+        if (self.hook_switch.get() or self._live_region is not None or self._once_request_id is not None
+                or self._picker is not None):
             self._sync_capture_widgets()
             return
         if mode != "once" and self._once_mode and self._once_region is not None:
@@ -930,8 +1014,6 @@ class ControlPanel(ctk.CTk):
         self.btn_fullscreen.configure(text=texts["btn_fullscreen"])
 
         self.card1_title.configure(text=texts["status_title"])
-        self.card3_title.configure(text=texts["auto_title"])
-        self.auto_switch.configure(text=texts["auto_switch"])
         self.history_title.configure(text=texts["history_title"])
 
         self._sync_capture_widgets()
@@ -1096,7 +1178,10 @@ class ControlPanel(ctk.CTk):
         self._apply_ocr_settings(settings)
 
     def _clear_crop_context(self):
-        if self._live_session is not None:
+        if self._hook_session is not None:
+            self._hook_session.clear_context()
+            self._reset_hook_subtitle()
+        elif self._live_session is not None:
             self._live_session.clear_context()
 
     def _reset_area(self):
@@ -1136,13 +1221,16 @@ class ControlPanel(ctk.CTk):
         active = self._live_region is not None
         busy = self._once_request_id is not None
         window_mode = self._live_capture_mode == "window"
+        hook_enabled = bool(self.hook_switch.get())
+        hook_active = self._hook_session is not None
+        self._sync_hook_controls(hook_enabled, hook_active, texts)
         self.live_capture_picker.configure(
             values=[texts[f"live_capture_{mode}"] for mode in ("desktop", "window", "once")],
             state="disabled" if active or busy else "normal",
         )
         mode = "once" if self._once_mode else self._live_capture_mode
         self.live_capture_picker.set(texts[f"live_capture_{mode}"])
-        if window_mode:
+        if window_mode and not hook_enabled:
             self.btn_pick_window.configure(
                 text=texts["btn_pick_window"], state="disabled" if active or busy else "normal",
             )
@@ -1150,7 +1238,7 @@ class ControlPanel(ctk.CTk):
                 self.btn_pick_window.pack(before=self.btn_area, pady=5, padx=15, fill="x")
         else:
             self.btn_pick_window.pack_forget()
-        can_stop = active or busy
+        can_stop = active or busy or hook_active
         label = "btn_live_stop" if can_stop else "btn_live_start"
         self.btn_scan.configure(
             text=texts[label], fg_color="#f38ba8" if can_stop else "#a6e3a1",
@@ -1158,26 +1246,145 @@ class ControlPanel(ctk.CTk):
         )
         if self.floating_widget:
             self.floating_widget.show_live_activity(can_stop)
+            self.floating_widget.show_area_control(not hook_enabled)
 
-    def _set_monitor(self, active):
-        if active:
-            self.auto_switch.select()
+    def _sync_hook_controls(self, enabled, active, texts):
+        self.hook_switch.configure(text=texts["hook_on" if enabled else "hook_off"])
+        label = self._hook_game_path.name if self._hook_game_path else texts["btn_pick_game"]
+        if len(label) > 24:
+            label = f"{label[:23]}…"
+        self.btn_pick_game.configure(text=label, state="disabled" if active else "normal")
+        controls = (
+            (self.live_capture_picker, self.top_row, {"pady": (0, 8)}),
+            (self.area_card, self.history_card, {"pady": 5}),
+            (self.crop_panel, self.history_card, {"pady": 4}),
+            (self.btn_area, self.btn_clear, {"pady": 5, "padx": 15}),
+        )
+        if enabled:
+            self.btn_pick_running_game.configure(
+                text=texts["hook_pick_running_game"], state="disabled" if active else "normal",
+            )
+            self.btn_use_hook_stream.configure(text=texts["hook_use_stream"])
+            self.btn_clear_context.configure(state="normal" if active else "disabled")
+            self._sync_hook_stream_controls()
+            if not self.hook_stream_card.winfo_manager():
+                self.hook_stream_card.pack(before=self.history_card, fill="x", pady=5)
+            for control, _, _ in controls:
+                control.pack_forget()
+            if not self.btn_pick_game.winfo_manager():
+                self.btn_pick_game.pack(before=self.btn_clear, pady=5, padx=15, fill="x")
         else:
-            self.auto_switch.deselect()
+            self.btn_clear_context.configure(state="normal")
+            self.hook_stream_card.pack_forget()
+            self.btn_pick_game.pack_forget()
+            for control, anchor, options in controls:
+                if not control.winfo_manager():
+                    control.pack(before=anchor, fill="x", **options)
+
+    def _sync_hook_stream_controls(self):
+        texts = LANG_TEXTS[self.current_lang]
+        session = self._hook_session
+        streams = session.streams() if session is not None else ()
+        selected = session.selected_stream if session is not None else None
+        ids = {
+            f"{index}. {' '.join(stream.label.split())[:48]}": stream.id
+            for index, stream in enumerate(streams, start=1)
+        }
+        previews = {stream.id: stream.preview for stream in streams}
+        if self._hook_stream_choice not in previews:
+            self._hook_stream_choice = selected
+        choice = self._hook_stream_choice
+        if ids != self._hook_stream_ids:
+            self._hook_stream_ids = ids
+            self.hook_stream_picker.configure(values=list(ids), state="normal" if ids else "disabled")
+        label = next((label for label, stream_id in ids.items() if stream_id == choice), texts["hook_pick_stream"])
+        if self.hook_stream_picker.get() != label:
+            self.hook_stream_picker.set(label)
+        if choice in previews:
+            preview = previews[choice][:240]
+        elif not streams:
+            preview = texts["hook_stream_waiting" if session is not None else "hook_stream_idle"]
+        else:
+            preview = texts["status_hook_pick_stream"]
+        if self.hook_stream_preview.cget("text") != preview:
+            self.hook_stream_preview.configure(text=preview)
+        use_state = "normal" if choice in previews and choice != selected else "disabled"
+        if self.btn_use_hook_stream.cget("state") != use_state:
+            self.btn_use_hook_stream.configure(state=use_state)
+        return bool(streams)
+
+    def _preview_hook_stream(self, label):
+        self._hook_stream_choice = self._hook_stream_ids.get(label)
+        self._sync_hook_stream_controls()
+
+    def _use_hook_stream(self):
+        session = self._hook_session
+        choice = self._hook_stream_choice
+        if session is None or choice is None or choice == session.selected_stream:
+            return
+        try:
+            session.select_stream(choice)
+        except (OSError, ValueError) as error:
+            self._set_status("status_hook_error", "#f38ba8", str(error))
+            self._sync_hook_stream_controls()
+            return
+        self._reset_hook_subtitle()
+        self._sync_hook_stream_controls()
+        self._set_status("status_hook_waiting", "#f9e2af")
+
+    def _reset_hook_subtitle(self):
+        self._hook_pair = None
+        self._last_live_pairs.clear()
+        if self._live_overlay is not None:
+            self._live_overlay.clear()
+
+    def _toggle_text_hook(self):
+        self._stop_live()
+        if self.hook_switch.get():
+            self._close_live_session()
+        self._sync_token_card()
+
+    def _pick_hook_game(self):
+        texts = LANG_TEXTS[self.current_lang]
+        options = {"initialdir": self._hook_game_path.parent} if self._hook_game_path else {}
+        filename = filedialog.askopenfilename(
+            parent=self, title=texts["hook_game_dialog"], filetypes=[("Windows (.exe)", "*.exe")], **options,
+        )
+        if filename:
+            self._save_hook_game(Path(filename))
+
+    def _pick_running_hook_game(self):
+        self._open_window_picker("hook_pick_running_game", self._select_hook_game_window)
+
+    def _select_hook_game_window(self, target):
+        from core.live_text_hook import _window_executable
+
+        path = _window_executable(target.pid)
+        if path is None:
+            self._set_status("status_hook_not_running", "#f9e2af")
+            return
+        self._save_hook_game(path, target)
+
+    def _save_hook_game(self, path, target=None):
+        from core.live_text_hook import save_game_path
+
+        try:
+            save_game_path(_ROOT, path)
+        except (OSError, ValueError) as error:
+            self._set_status("status_hook_error", "#f38ba8", str(error))
+            return
+        self._hook_game_path = path
+        self._hook_game_window = target
+        self._sync_capture_widgets()
+        self._set_status("status_ready", "#a6e3a1")
 
     def trigger_scan(self):
         if self._picker is not None or self.attributes("-disabled"):
             return
-        if self._live_region is not None or self._once_request_id is not None:
+        if self._live_region is not None or self._once_request_id is not None or self._hook_session is not None:
             self._cancel_live()
         else:
             self._start_live()
-
-    def handle_auto_switch(self):
-        if self.auto_switch.get():
-            self._start_live()
-        else:
-            self._cancel_live()
 
     def _cancel_live(self):
         phase = getattr(self._live_session, "inference_phase", None)
@@ -1186,7 +1393,10 @@ class ControlPanel(ctk.CTk):
             self._close_live_session()
 
     def clear_screen(self):
-        if self._live_region is not None:
+        if self._hook_session is not None:
+            self._hook_session.clear()
+            self._reset_hook_subtitle()
+        elif self._live_region is not None:
             self._live_session.clear()
             self._live_overlay.clear()
         elif self._once_region is not None and self._once_request_id is None:
@@ -1198,11 +1408,128 @@ class ControlPanel(ctk.CTk):
     def _desktop_capture_region(self):
         return (self._desktop_area if self._ocr_settings.crop_count == 1 else None) or self.fullscreen_region()
 
+    @staticmethod
+    def _hook_dialogue_rules(settings):
+        slot_ids = settings.crop_rule_slots[:settings.crop_count]
+        if settings.flow != FLOW_DIRECT or not any(slot_ids):
+            return ""
+        slots = {rule.id: parse_crop_rule(rule.text) for rule in load_rule_slots(_ROOT)}
+        for slot_id in slot_ids:
+            role, rules = slots.get(slot_id, ("dialogue", ""))
+            if role == "dialogue" and rules.strip():
+                return rules
+        return ""
+
+    def _start_text_hook(self):
+        from core.live_models import LiveModelClient
+        from core.live_text_hook import HookError, LiveTextHookSession, _window_executable, find_game_window
+
+        if self._hook_session is not None:
+            return
+        if self._hook_game_path is None:
+            self._set_status("status_pick_game", "#f9e2af")
+            return
+        try:
+            target = self._hook_game_window
+            if target is not None and _window_executable(target.pid) != self._hook_game_path:
+                target = None
+            if target is None:
+                target = find_game_window(self._hook_game_path)
+            region = target.bounds()
+            if region is None:
+                self._set_status("status_restore_window", "#f9e2af")
+                return
+            if self._live_overlay is None:
+                self._live_overlay = self._live_overlay_factory(self)
+                self._live_overlay.set_translation_color(self._ocr_settings.translation_color)
+            self._live_overlay.prepare(region, exclude_from_capture=False)
+            self._live_overlay.set_visible(target.is_foreground())
+            settings = replace(self._ocr_settings, qwen_context=self._active_qwen_context, qwen_vision=False)
+            models = partial(LiveModelClient, ocr_settings=settings)
+            detector = partial(LiveModelClient, ocr_settings=settings, request_timeout=4)
+            self._hook_session = LiveTextHookSession(
+                _ROOT, target, models, detector_factory=detector, detector_size=settings.det,
+                game_path=self._hook_game_path, contextual=settings.flow == FLOW_DIRECT,
+                history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings),
+            )
+            self._hook_session.start()
+        except HookError as error:
+            self._stop_live()
+            if error.code == "unsupported":
+                self._set_status("status_hook_unsupported", "#f9e2af", self._hook_game_path.name)
+            elif error.code == "not_running":
+                self._set_status(f"status_hook_{error.code}", "#f9e2af")
+            else:
+                self._set_status("status_hook_error", "#f38ba8", str(error))
+            return
+        except (OSError, RuntimeError, Win32Error, ValueError) as error:
+            self._stop_live()
+            self._set_status("status_hook_error", "#f38ba8", str(error))
+            return
+        self._hook_target = target
+        self._hook_region = region
+        self._sync_capture_widgets()
+        self._set_status("status_hook_waiting", "#f9e2af")
+
+    def _poll_text_hook(self):
+        try:
+            region = self._hook_target.bounds()
+            revision = self._hook_session.source_revision
+            subtitle = self._hook_session.poll()
+            has_streams = self._sync_hook_stream_controls()
+            if self._status[0] in ("status_hook_waiting", "status_hook_pick_stream"):
+                needs_stream = has_streams and self._hook_session.selected_stream is None
+                waiting = "status_hook_pick_stream" if needs_stream else "status_hook_waiting"
+                if waiting != self._status[0]:
+                    self._set_status(waiting, "#f9e2af")
+            visible = region is not None and self._hook_target.is_foreground()
+            resized = region is not None and region[2:] != self._hook_region[2:]
+            if region is not None and region != self._hook_region:
+                if resized:
+                    self._live_overlay.prepare(region, exclude_from_capture=False)
+                else:
+                    self._live_overlay.move(region)
+                self._hook_region = region
+            self._live_overlay.set_visible(visible)
+        except (OSError, RuntimeError, Win32Error) as error:
+            self._stop_live()
+            self._set_status("status_hook_error", "#f38ba8", str(error))
+            return
+        if revision != self._hook_revision:
+            self._hook_revision = revision
+            self._hook_pair = None
+            self._live_overlay.clear()
+        if subtitle is not None:
+            self._hook_pair = subtitle
+            self._set_status("status_live_running", "#a6e3a1")
+        if self._hook_pair is not None and (subtitle is not None or resized):
+            _, _, width, height = self._hook_region
+            line = self._hook_pair
+            detected = line.box if line.size == (width, height) else None
+            margin = width // 16
+            box = detected or (margin, height * 4 // 5, width - margin, height * 9 // 10)
+            translated = TranslatedLine(box, line.source, line.translation,
+                                        compact_background=detected is None, cover_source=detected is not None)
+            update = LiveUpdate(self._hook_region, (translated,), token_count=self._hook_session.token_count)
+            self._render_live_update(update, self._hook_region)
+
+    def _close_text_hook(self):
+        if self._hook_session is not None:
+            self._hook_session.close()
+        self._hook_session = None
+        self._hook_target = None
+        self._hook_region = None
+        self._hook_pair = None
+        self._hook_revision = 0
+        self._hook_stream_choice = None
+
     def _start_live(self, *, reset_context=True):
         if self._once_request_id is not None:
             return
         if self._closing or self._setup_open or self._live_region is not None or self._picker is not None:
-            self._set_monitor(self._live_region is not None)
+            return
+        if self.hook_switch.get():
+            self._start_text_hook()
             return
         once = self._once_mode
         settings = self._ocr_settings
@@ -1210,17 +1537,14 @@ class ControlPanel(ctk.CTk):
                 or "medium" in (settings.det, settings.rec)):
             missing = [item.label for item in model_items(_ROOT, settings) if not item.is_ready()]
             if missing:
-                self._set_monitor(False)
                 self._set_status("status_missing_models", "#f9e2af", ", ".join(missing))
                 return
         window_mode = self._live_capture_mode == "window"
         overlay_visible = True
         if window_mode and self._live_window is None:
-            self._set_monitor(False)
             self._set_status("status_pick_window", "#f9e2af")
             return
         if self._ocr_settings.crop_count > 1 and not self._crop_regions():
-            self._set_monitor(False)
             hint = "Hãy chọn ít nhất một vùng dịch." if self.current_lang == "VI" else "Select at least one region."
             self._set_status("status_live_error", "#f9e2af", hint)
             return
@@ -1242,7 +1566,6 @@ class ControlPanel(ctk.CTk):
                         self._select_live_window(None)
                     raise
                 if region is None:
-                    self._set_monitor(False)
                     self._set_status("status_restore_window", "#f9e2af")
                     return
                 self._live_overlay.prepare(region, exclude_from_capture=False)
@@ -1279,17 +1602,16 @@ class ControlPanel(ctk.CTk):
         if once:
             self._once_region = region
             self._once_request_id = request_id
-            self._set_monitor(True)
             self._sync_capture_widgets()
             self._set_status("status_once_busy", "#f9e2af")
             return
         self._live_region = region
-        self._set_monitor(True)
         self._sync_capture_widgets()
         if not overlay_visible:
             self._set_status("status_live_focus_window", "#f9e2af")
 
     def _stop_live(self, *, reset_context=True):
+        self._close_text_hook()
         if self._live_session is not None and (self._live_region is not None or self._once_region is not None):
             if reset_context:
                 self._live_session.stop()
@@ -1305,7 +1627,6 @@ class ControlPanel(ctk.CTk):
         if self._live_overlay is not None:
             self._live_overlay.hide()
         self._restore_capture_controls()
-        self._set_monitor(False)
         self._sync_capture_widgets()
         self._set_status("status_ready", "#a6e3a1")
 
@@ -1339,6 +1660,9 @@ class ControlPanel(ctk.CTk):
             self._set_status(status, "#f9e2af")
 
     def _poll_live(self):
+        if self._hook_session is not None:
+            self._poll_text_hook()
+            return
         if self._once_region is not None:
             self._poll_live_once()
             return
@@ -1415,7 +1739,6 @@ class ControlPanel(ctk.CTk):
             return
         self._once_request_id = None
         self._restore_capture_controls()
-        self._set_monitor(False)
         self._sync_capture_widgets()
         if update.error:
             self._once_region = None
@@ -1499,6 +1822,7 @@ class ControlPanel(ctk.CTk):
                 self._picker.close()
             else:
                 self._picker.destroy()
+        self._close_text_hook()
         self._close_live_session()
         if self._live_overlay is not None:
             self._live_overlay.close()

@@ -48,6 +48,9 @@ _MODEL_GROUP_ORDER = {
     group: rank for rank, group in enumerate((_FLASH_GROUP, _OCR_GROUP, _NLLB_GROUP, *_QWEN_GROUPS.values()))
 }
 _LIVE_OCR_PACKAGES = {"numpy", "opencv-contrib-python", "pyyaml", "pyclipper"}
+VC_REDIST_X64_KEY = "system:vc-redist-x64"
+_VC_REDIST_X64_MINIMUM = (14, 44, 35207)
+_VC_REDIST_X64_URL = "https://aka.ms/vc14/vc_redist.x64.exe"
 
 
 @dataclass(frozen=True)
@@ -440,6 +443,30 @@ def _webview2_version() -> str | None:
     return None
 
 
+def _vc_redist_x64_version() -> str | None:
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    key = r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as handle:
+            installed, _ = winreg.QueryValueEx(handle, "Installed")
+            version, _ = winreg.QueryValueEx(handle, "Version")
+    except OSError:
+        return None
+    if installed == 1 and isinstance(version, str):
+        return version.strip().removeprefix("v")
+    return None
+
+
+def _vc_redist_x64_ready() -> bool:
+    version = _vc_redist_x64_version()
+    if not version or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?", version):
+        return False
+    return tuple(map(int, version.split(".")[:3])) >= _VC_REDIST_X64_MINIMUM
+
+
 def _system_resources(root: Path) -> tuple[SetupResource, ...]:
     def worker_path():
         env = read_setup_environment(root)
@@ -460,6 +487,10 @@ def _system_resources(root: Path) -> tuple[SetupResource, ...]:
         "system:webview2", "Microsoft Edge WebView2", "library",
         lambda: _webview2_version() is not None, read_only, optional=True,
     )
+    vc_redist = InstallationItem(
+        VC_REDIST_X64_KEY, "Microsoft Visual C++ v14 Redistributable (x64)", "library",
+        _vc_redist_x64_ready, read_only, optional=True,
+    )
     worker = InstallationItem(
         "system:live-python", "Python của Live Trans", "library",
         lambda: worker_path() is not None, read_only, optional=True,
@@ -470,6 +501,12 @@ def _system_resources(root: Path) -> tuple[SetupResource, ...]:
             "Bộ chạy của Windows cho cửa sổ cài đặt WebView.",
             installable=False, _version=_webview2_version,
             source="https://developer.microsoft.com/microsoft-edge/webview2/",
+        ),
+        SetupResource(
+            vc_redist, "libraries", "Windows", vc_redist.label,
+            "Runtime cho Text Hook. Tải và cài bằng bộ cài chính thức của Microsoft nếu máy chưa có.",
+            expected_version="≥ " + ".".join(map(str, _VC_REDIST_X64_MINIMUM)),
+            installable=False, _version=_vc_redist_x64_version, source=_VC_REDIST_X64_URL,
         ),
         SetupResource(
             worker, "runtimes", "Môi trường Live Trans", worker.label,

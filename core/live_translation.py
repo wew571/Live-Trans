@@ -10,18 +10,17 @@ from math import isfinite
 from threading import Condition, Thread
 from time import perf_counter, sleep
 from typing import Callable, Protocol
-from unicodedata import normalize
 
 import numpy as np
 from numpy.typing import NDArray
 
 from core.live_ocr_gate import CropOcrGate
+from core.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
 
 
 Region = tuple[int, int, int, int]  # x, y, width, height in screen pixels
 Box = tuple[int, int, int, int]  # left, top, right, bottom, relative to region
 Frame = NDArray[np.uint8]
-_CACHE_SIZE = 1024
 _DIALOGUE_EXTENSION_SECONDS = 3
 _LOG = logging.getLogger(__name__)
 
@@ -76,6 +75,7 @@ class TranslatedLine:
     source: str
     translation: str
     compact_background: bool = False
+    cover_source: bool = False
 
 
 @dataclass(frozen=True)
@@ -895,16 +895,7 @@ class LiveTranslationSession:
             if history[index].continues(crop_index, box, speaker, text, recent, now)
         ), None)
 
-    @staticmethod
-    def _normalize(source, preserve_line_breaks):
-        normalized = normalize("NFC", source)
-        if preserve_line_breaks:
-            text = "\n".join(" ".join(line.split()) for line in normalized.splitlines() if line.strip())
-        else:
-            text = " ".join(normalized.split())
-        return text if any(character.isalpha() for character in text) and sum(
-            character.isalnum() for character in text
-        ) >= 2 else ""
+    _normalize = staticmethod(normalize_live_text)
 
     @staticmethod
     def _translate(
@@ -922,11 +913,11 @@ class LiveTranslationSession:
             if not text:
                 continue
             entries.append((box, source, text))
-            if text in cache:
-                cache.move_to_end(text)
-                translations[text] = cache[text]
-            else:
+            cached = read_cached_translation(cache, text)
+            if cached is None:
                 missing[text] = None
+            else:
+                translations[text] = cached
 
         token_count = None
         if missing:
@@ -935,9 +926,7 @@ class LiveTranslationSession:
             for text, translation in zip(missing, results, strict=True):
                 translations[text] = translation
             for text in missing:
-                cache[text] = translations[text]
-                if len(cache) > _CACHE_SIZE:
-                    cache.popitem(last=False)
+                remember_translation(cache, text, translations[text])
 
         lines = tuple(
             TranslatedLine(box, source, translations[text])

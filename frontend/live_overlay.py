@@ -69,7 +69,7 @@ class LiveOverlay:
         self.window.attributes("-transparentcolor", transparent)
         self.window.configure(background=transparent)
         self.canvas.configure(background=transparent)
-        self.canvas.itemconfigure("all", fill=color)
+        self.canvas.itemconfigure("subtitle_text", fill=color)
 
     @staticmethod
     def _create_layer(parent):
@@ -144,9 +144,10 @@ class LiveOverlay:
                 continue
             left, top, right, bottom = canvas_box(line.box, region, size)
             self._draw_label(line.translation, (left, top, right, bottom), size,
-                             compact_background=getattr(line, "compact_background", False))
+                             compact_background=getattr(line, "compact_background", False),
+                             cover_source=getattr(line, "cover_source", False))
 
-    def _draw_label(self, translation, box, size, *, compact_background=False):
+    def _draw_label(self, translation, box, size, *, compact_background=False, cover_source=False):
         left, top, right, bottom = box
         canvas_width, canvas_height = size
         font_size = max(11, min(24, round((bottom - top) * 0.75)))
@@ -156,7 +157,7 @@ class LiveOverlay:
         y = max(padding, top + padding)
         text = self.canvas.create_text(
             x, y, text=translation, anchor="nw", width=width,
-            font=("Segoe UI", -font_size), fill=self._translation_color,
+            font=("Segoe UI", -font_size), fill=self._translation_color, tags=("subtitle_text",),
         )
         text_x1, text_y1, text_x2, text_y2 = self.canvas.bbox(text)
         limit = min(bottom, canvas_height) if compact_background else canvas_height
@@ -164,13 +165,16 @@ class LiveOverlay:
         self.canvas.move(text, 0, -offset)
         if compact_background:
             left, top, right, bottom = text_x1, text_y1 - offset, text_x2, text_y2 - offset
-        self.background_canvas.create_rectangle(
+        layer = self.canvas if cover_source else self.background_canvas
+        tile = layer.create_rectangle(
             max(0, min(left, text_x1 - padding)),
             max(0, min(top, text_y1 - padding - offset)),
             min(canvas_width, max(right, text_x2 + padding)),
             min(canvas_height, max(bottom, text_y2 + padding - offset)),
             fill="#161925", outline="",
         )
+        if cover_source:
+            layer.tag_lower(tile, text)
 
     def clear(self):
         self.canvas.delete("all")

@@ -3,6 +3,7 @@ import threading
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -91,6 +92,27 @@ def _widget_with_text(widget, label):
         if match is not None:
             return match
     return None
+
+
+def test_missing_hook_runtime_opens_the_official_download(root, monkeypatch):
+    from frontend import model_manager
+
+    opened = []
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    actions = tk.Frame(root)
+    window = SimpleNamespace(
+        _text=lambda vi, en: vi, detail_actions=actions, job=None, changing=False,
+        _check=lambda: None, allow_remove=False,
+    )
+    resource = SimpleNamespace(
+        item=SimpleNamespace(key="system:vc-redist-x64"), installable=False,
+        source="https://aka.ms/vc14/vc_redist.x64.exe",
+    )
+
+    model_manager._ModelManager._render_actions(window, resource, model_manager._ResourceStatus())
+    _widget_with_text(actions, "Mở trang tải").invoke()
+
+    assert opened == [resource.source]
 
 
 def test_ready_startup_initializes_without_tk(tmp_path, monkeypatch):

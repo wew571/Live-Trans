@@ -2,12 +2,14 @@
 
 import logging
 import tkinter as tk
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import messagebox, ttk
 
 from core.config import APP_ICON_PATH, APP_NAME
+from core.setup_catalog import VC_REDIST_X64_KEY
 from core.setup_models import model_readiness_snapshot
 from frontend.setup_window import _configure_styles, _scan, run_setup
 from frontend.windows_shell import set_process_app_id
@@ -493,6 +495,9 @@ class _ModelManager:
                 caption = tr("Tải", "Download")
             ttk.Button(actions, text=caption, style="Install.TButton", state=state, width=0,
                        command=lambda: self._install((resource.item,))).pack(side="left", padx=(0, 5))
+        elif status and not status.ready and key == VC_REDIST_X64_KEY:
+            ttk.Button(actions, text=tr("Mở trang tải", "Open download"), state=state, width=0,
+                       command=lambda: webbrowser.open(resource.source)).pack(side="left", padx=(0, 5))
         ttk.Button(actions, text=tr("Kiểm tra", "Check"), state=state, width=0,
                    command=self._check).pack(side="left", padx=(0, 5))
         if (status and (status.ready or status.partial) and self.allow_remove

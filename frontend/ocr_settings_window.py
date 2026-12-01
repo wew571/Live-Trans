@@ -18,7 +18,6 @@ from core.ocr_settings import (
     FLOW_NLLB_VINAI,
     FLOW_PIVOT,
     HISTORY_TURNS_MAX,
-    POST_TRANSLATION_DELAY_MAX,
     valid_post_translation_delay,
     INTERFACE_ADVANCED,
     INTERFACE_MINIMAL,

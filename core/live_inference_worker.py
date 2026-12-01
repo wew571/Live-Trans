@@ -48,10 +48,10 @@ def _decode_frame(request, pixels):
     return np.frombuffer(pixels, dtype=np.uint8).reshape((height, width, 3))
 
 
-def _load_text_detector():
+def _load_text_detector(size):
     from core.live_ocr_onnx import OnnxTextDetector
 
-    return OnnxTextDetector(_onnx_ocr_path("det", "medium"))
+    return OnnxTextDetector(_onnx_ocr_path("det", size))
 
 
 def _locate_text(detector, frame):
@@ -138,7 +138,7 @@ def _translation_context(context):
 
 def _serve(input_stream, output_stream, resources):
     ocr = None
-    detector = None
+    detectors = {}
     translator = None
 
     def report_phase(phase):
@@ -159,11 +159,14 @@ def _serve(input_stream, output_stream, resources):
                 result = _recognize(ocr, frame)
             elif operation == "detect_text":
                 frame = _decode_frame(request, binary)
-                if detector is None:
+                size = request.get("det", "medium")
+                if size not in ("small", "medium"):
+                    raise ValueError("Unsupported text detection size")
+                if size not in detectors:
                     report_phase("loading_ocr")
-                    detector = _load_text_detector()
+                    detectors[size] = _load_text_detector(size)
                 report_phase("recognizing")
-                result = _locate_text(detector, frame)
+                result = _locate_text(detectors[size], frame)
             elif operation == "translate_image":
                 if request.get("flow") != FLOW_DIRECT or request.get("qwen_vision") is not True:
                     raise ValueError("Live image translation requires Qwen Vision")

@@ -80,6 +80,26 @@ def test_catalog_lists_all_models_and_separates_optional_system_inventory(projec
     assert list(groups)[:3] == ["Flash · Model cơ bản", "OCR · Model bổ sung", "Dịch thuật · NLLB"]
 
 
+@pytest.mark.parametrize(("version", "ready"), [
+    (None, False), ("14.43.34808.00", False), ("14.44.35207.00", True),
+    ("14.51.36247.00", True), ("invalid", False),
+])
+def test_catalog_detects_the_text_hook_runtime_without_requiring_it_for_ocr(project, monkeypatch, version, ready):
+    from core import setup_catalog
+
+    monkeypatch.setattr(setup_catalog, "_vc_redist_x64_version", lambda: version)
+    catalog = _catalog(project)
+    resource = _resources(catalog)["system:vc-redist-x64"]
+
+    assert resource.section == "libraries"
+    assert resource.group == "Windows"
+    assert resource.item.is_ready() is ready
+    assert resource.installed_version() == version
+    assert resource.installable is False
+    assert resource.source == "https://aka.ms/vc14/vc_redist.x64.exe"
+    assert resource.item not in (*catalog.required, *catalog.quick_items)
+
+
 def test_markerless_ready_flash_is_established_even_with_missing_active_optional_models(project, monkeypatch):
     from core import setup_models
 

@@ -1,7 +1,6 @@
 """Isolated pywebview settings window and its private line-based bridge."""
 
 import json
-import os
 from pathlib import Path
 import queue
 import subprocess

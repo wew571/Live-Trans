@@ -77,7 +77,231 @@ def test_dashboard_uses_live_trans_name_and_transparent_assets(panel):
         assert im.getchannel("A").getextrema() == (0, 255)
 
 
-def test_token_card_shows_latest_qwen_usage_to_the_right_of_auto_translate(panel):
+def test_text_hook_switch_replaces_the_ocr_controls_without_losing_regions(panel):
+    dashboard, session, _ = panel
+    dashboard._set_area((10, 20, 100, 80))
+    controls = (dashboard.live_capture_picker, dashboard.btn_area, dashboard.area_card, dashboard.crop_panel)
+    assert all(control.winfo_manager() for control in controls)
+    assert not dashboard.btn_pick_game.winfo_manager()
+
+    try:
+        dashboard.hook_switch.toggle()
+        assert dashboard.hook_title.cget("text") == "Text Hook"
+        assert dashboard.btn_pick_game.winfo_manager() == "pack"
+        sidebar = dashboard.sidebar_frame.pack_slaves()
+        assert sidebar[sidebar.index(dashboard.btn_scan) + 1] is dashboard.btn_pick_game
+        assert not any(control.winfo_manager() for control in controls)
+        assert dashboard.hook_stream_card.winfo_manager() == "pack"
+        assert dashboard.hook_stream_card.master is dashboard.main_frame
+        cards = dashboard.main_frame.pack_slaves()
+        assert cards.index(dashboard.top_row) < cards.index(dashboard.hook_stream_card) < cards.index(dashboard.history_card)
+        assert dashboard.hook_stream_picker.cget("state") == "disabled"
+        session.start.assert_not_called()
+    finally:
+        dashboard.hook_switch.toggle()
+
+    assert not dashboard.btn_pick_game.winfo_manager()
+    assert not dashboard.hook_stream_card.winfo_manager()
+    assert all(control.winfo_manager() for control in controls)
+    assert dashboard.btn_preview_regions.cget("state") == "normal"
+    assert dashboard._desktop_area == (10, 20, 100, 80)
+
+
+def test_text_hook_starts_from_saved_exe_and_renders_subtitle_without_ocr(panel, monkeypatch, tmp_path):
+    from core import live_text_hook
+    from frontend import ui
+
+    dashboard, ocr_session, overlay = panel
+    game = tmp_path / "other_game.exe"
+    picker = Mock(return_value=str(game))
+    save = Mock()
+    target = Mock()
+    target.bounds.return_value = (50, 60, 800, 600)
+    target.is_foreground.return_value = True
+    find_window = Mock(return_value=target)
+    hook = Mock()
+    hook.streams.return_value = ()
+    hook.selected_stream = "dialogue"
+    hook.poll.return_value = live_text_hook.HookSubtitle("ありがとう", "Cảm ơn")
+    hook.token_count = 25
+    hook.source_revision = 1
+    make_session = Mock(return_value=hook)
+
+    monkeypatch.setattr(ui.filedialog, "askopenfilename", picker)
+    monkeypatch.setattr(live_text_hook, "save_game_path", save)
+    monkeypatch.setattr(live_text_hook, "find_game_window", find_window)
+    monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_session)
+    monkeypatch.setattr(dashboard, "_hook_game_path", None)
+    monkeypatch.setattr(ui, "model_items", Mock(side_effect=AssertionError("Requested OCR setup")))
+    dashboard.hook_switch.toggle()
+    try:
+        dashboard.btn_scan.invoke()
+        assert dashboard._status[0] == "status_pick_game"
+        dashboard.btn_pick_game.invoke()
+        assert "tệp .exe" in picker.call_args.kwargs["title"]
+        save.assert_called_once_with(ui._ROOT, game)
+        assert dashboard.btn_pick_game.cget("text") == game.name
+
+        find_window.side_effect = live_text_hook.HookError("not_running", "Game has not started")
+        dashboard.btn_scan.invoke()
+        assert dashboard._status[0] == "status_hook_not_running"
+        ocr_session.start.assert_not_called()
+
+        find_window.side_effect = None
+        find_window.reset_mock()
+        dashboard.btn_scan.invoke()
+        find_window.assert_called_once_with(game)
+        assert make_session.call_args.args[:2] == (ui._ROOT, target)
+        assert make_session.call_args.kwargs["game_path"] == game
+        hook.start.assert_called_once()
+        ocr_session.start.assert_not_called()
+        assert dashboard._status[0] == "status_hook_waiting"
+        overlay.prepare.assert_called_with(target.bounds.return_value, exclude_from_capture=False)
+
+        dashboard._poll_live()
+        region, (line,) = overlay.render.call_args.args
+        assert region == (50, 60, 800, 600)
+        assert line.box == (50, 480, 750, 540)
+        assert (line.source, line.translation) == ("ありがとう", "Cảm ơn")
+        assert not line.cover_source
+        hook.poll.return_value = live_text_hook.HookSubtitle(
+            "ありがとう", "Cảm ơn", (800, 600), (120, 420, 550, 452),
+        )
+        dashboard._poll_live()
+        _, (line,) = overlay.render.call_args.args
+        assert line.box == (120, 420, 550, 452) and line.cover_source
+        hook.source_revision = 2
+        hook.poll.return_value = None
+        overlay.clear.reset_mock()
+        dashboard._poll_live()
+        overlay.clear.assert_called_once()
+        assert dashboard._hook_pair is None
+        dashboard.clear_screen()
+        hook.clear.assert_called_once()
+        dashboard.btn_scan.invoke()
+        hook.close.assert_called_once()
+        assert dashboard.hook_switch.get()
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_text_hook_reports_a_missing_executable(panel, monkeypatch, tmp_path):
+    dashboard, ocr_session, _ = panel
+    game = tmp_path / "missing_game.exe"
+    monkeypatch.setattr(dashboard, "_hook_game_path", game)
+    dashboard.hook_switch.toggle()
+    try:
+        dashboard.btn_scan.invoke()
+        assert dashboard._status[0] == "status_hook_unsupported"
+        assert game.name in dashboard.status_label.cget("text")
+        assert "ATRI" not in dashboard.status_label.cget("text")
+        assert dashboard.hook_stream_picker.cget("state") == "disabled"
+        ocr_session.start.assert_not_called()
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_text_hook_previews_and_selects_a_candidate_stream(panel, monkeypatch):
+    dashboard, _, overlay = panel
+    selected = SimpleNamespace(id="menu", label="Engine", preview="スタート")
+    dialogue = SimpleNamespace(id="dialogue", label="Engine", preview="Hello from the game")
+    hook = Mock(selected_stream=None)
+    hook.streams.return_value = (selected, dialogue)
+    hook.select_stream.side_effect = lambda stream_id: setattr(hook, "selected_stream", stream_id)
+    dashboard.hook_switch.toggle()
+    monkeypatch.setattr(dashboard, "_hook_session", hook)
+    dashboard._live_overlay = overlay
+    try:
+        dashboard._sync_hook_stream_controls()
+        menu_label, dialogue_label = dashboard.hook_stream_picker.cget("values")
+        assert menu_label != dialogue_label
+        assert dashboard.hook_stream_picker.cget("state") == "normal"
+        assert dashboard.btn_use_hook_stream.cget("state") == "disabled"
+
+        dashboard._preview_hook_stream(dialogue_label)
+        assert dashboard.hook_stream_preview.cget("text") == dialogue.preview
+        hook.select_stream.assert_not_called()
+        dashboard.btn_use_hook_stream.invoke()
+        hook.select_stream.assert_called_once_with(dialogue.id)
+        assert dashboard.hook_stream_picker.get() == dialogue_label
+        assert dashboard.btn_use_hook_stream.cget("state") == "disabled"
+        overlay.clear.assert_called_once()
+        dashboard._hook_stream_choice = None
+        dashboard._sync_hook_stream_controls()
+        assert dashboard.hook_stream_picker.get() == dialogue_label
+        assert dashboard.hook_stream_preview.cget("text") == dialogue.preview
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_text_hook_uses_the_selected_running_window_and_context_settings(panel, monkeypatch, tmp_path):
+    from core import live_text_hook
+    from core.ocr_settings import OCRSettings
+    from core.qwen_rules import QwenRule
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    game = tmp_path / "novel.exe"
+    target = Mock(pid=720)
+    target.bounds.return_value = (50, 60, 800, 600)
+    hook = Mock(selected_stream=None)
+    hook.streams.return_value = ()
+    make_session = Mock(return_value=hook)
+    save = Mock()
+    executable = Mock(return_value=game)
+    find = Mock(side_effect=AssertionError("Expected the chosen window to take priority"))
+    monkeypatch.setattr(live_text_hook, "_window_executable", executable)
+    monkeypatch.setattr(live_text_hook, "find_game_window", find)
+    monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_session)
+    monkeypatch.setattr(live_text_hook, "save_game_path", save)
+    monkeypatch.setattr(dashboard, "_hook_game_path", None)
+    monkeypatch.setattr(dashboard, "_hook_game_window", None)
+    speaker = QwenRule("a" * 32, "Name", "Role: speaker\nKeep the original name")
+    dialogue = QwenRule("b" * 32, "Dialogue", "Role: dialogue\nUse natural dialogue")
+    monkeypatch.setattr(ui, "load_rule_slots", lambda _: [speaker, dialogue])
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(
+        flow="direct", history_turns=4, crop_count=2, crop_rule_slots=(speaker.id, dialogue.id, ""),
+    ))
+    dashboard.hook_switch.toggle()
+    try:
+        dashboard._select_hook_game_window(target)
+        assert save.call_args.args[1] == game
+        dashboard.btn_scan.invoke()
+        assert make_session.call_args.args[1] is target
+        assert make_session.call_args.kwargs["contextual"] is True
+        assert make_session.call_args.kwargs["history_turns"] == 4
+        assert make_session.call_args.kwargs["rules"] == "Use natural dialogue"
+        dashboard.btn_clear_context.invoke()
+        hook.clear_context.assert_called_once()
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_active_text_hook_updates_dialogue_settings_without_reconnecting(panel, monkeypatch):
+    from dataclasses import replace
+    from core.ocr_settings import OCRSettings
+    from core.qwen_rules import QwenRule
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    hook = Mock(selected_stream="dialogue")
+    hook.streams.return_value = ()
+    rule = QwenRule("a" * 32, "Dialogue", "Role: dialogue\nKeep honorifics")
+    previous = OCRSettings(flow="direct", history_turns=4)
+    monkeypatch.setattr(ui, "load_rule_slots", lambda _: [rule])
+    monkeypatch.setattr(dashboard, "_ocr_settings", previous)
+    dashboard.hook_switch.toggle()
+    monkeypatch.setattr(dashboard, "_hook_session", hook)
+    try:
+        dashboard._apply_ocr_settings(replace(previous, history_turns=2, crop_rule_slots=(rule.id, "", "")))
+        assert dashboard._hook_session is hook
+        hook.configure_context.assert_called_once_with(history_turns=2, rules="Keep honorifics")
+        hook.close.assert_not_called()
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_token_card_shows_latest_qwen_usage_to_the_right_of_text_hook(panel):
     from core.live_translation import LiveUpdate
     from core.ocr_settings import OCRSettings
 
@@ -86,8 +310,8 @@ def test_token_card_shows_latest_qwen_usage_to_the_right_of_auto_translate(panel
     try:
         dashboard._apply_ocr_settings(OCRSettings(flow="direct", qwen_context=3000))
         dashboard.update_idletasks()
-        assert dashboard.token_card.master is dashboard.auto_card.master
-        assert dashboard.token_card.winfo_x() >= dashboard.auto_card.winfo_x() + dashboard.auto_card.winfo_width()
+        assert dashboard.token_card.master is dashboard.hook_card.master
+        assert dashboard.token_card.winfo_x() >= dashboard.hook_card.winfo_x() + dashboard.hook_card.winfo_width()
         assert dashboard.token_percent.cget("text") == "0%"
         dashboard._live_session = session
         dashboard._live_overlay = overlay
@@ -159,14 +383,14 @@ def test_token_card_only_uses_dashboard_space_with_qwen_presets(panel):
             dashboard._apply_ocr_settings(PRESETS[qwen_preset])
             dashboard.update_idletasks()
             assert dashboard.token_card.winfo_manager() == "grid"
-            qwen_auto_width = dashboard.auto_card.winfo_width()
+            qwen_hook_width = dashboard.hook_card.winfo_width()
             dashboard._show_token_tooltip()
 
             dashboard._apply_ocr_settings(PRESETS[pivot_preset])
             dashboard.update_idletasks()
             assert not dashboard.token_card.winfo_manager()
             assert not dashboard.token_tooltip.winfo_manager()
-            assert dashboard.auto_card.winfo_width() > qwen_auto_width
+            assert dashboard.hook_card.winfo_width() > qwen_hook_width
     finally:
         dashboard._apply_ocr_settings(previous_settings)
 
@@ -950,19 +1174,19 @@ def test_region_picker_escape_cancels_selection_and_preview(gui, preview):
             picker.close()
 
 
-def test_scan_button_toggles_the_same_live_session_as_monitor(panel):
+def test_scan_button_starts_and_stops_ocr_while_text_hook_is_off(panel):
     dashboard, session, overlay = panel
     assert not hasattr(dashboard, "mode_picker")
 
     dashboard.btn_scan.invoke()
 
     session.start.assert_called_once_with(dashboard.fullscreen_region())
-    assert dashboard.auto_switch.get() == 1
-    dashboard.auto_switch.toggle()
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
+    dashboard.btn_scan.invoke()
 
     session.stop.assert_called_once()
     overlay.hide.assert_called()
-    assert dashboard.auto_switch.get() == 0
+    assert dashboard.btn_scan.cget("text").strip().startswith("Bắt đầu")
 
 
 def test_translate_once_is_a_mode_and_scan_ignores_unrelated_updates(panel, monkeypatch):
@@ -987,7 +1211,6 @@ def test_translate_once_is_a_mode_and_scan_ignores_unrelated_updates(panel, monk
         dashboard.btn_scan.invoke()
         region = dashboard.fullscreen_region()
         session.request_once.assert_called_once_with(region)
-        assert dashboard.auto_switch.get() == 1
         assert dashboard._status[0] == "status_once_busy"
         assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
         dashboard._start_live()
@@ -1003,12 +1226,12 @@ def test_translate_once_is_a_mode_and_scan_ignores_unrelated_updates(panel, monk
         dashboard._poll_live()
         overlay.render.assert_called_once_with(region, (line,))
         assert dashboard.btn_scan.cget("state") == "normal"
-        assert dashboard.auto_switch.get() == 0
+        assert dashboard.btn_scan.cget("text").strip().startswith("Bắt đầu")
         assert dashboard.token_percent.cget("text") == "75%"
         assert dashboard.token_tooltip.cget("text") == "2255/3000 token"
         assert "VI First" in dashboard.history_box.get("1.0", "end")
 
-        dashboard.auto_switch.toggle()
+        dashboard.btn_scan.invoke()
         assert session.request_once.call_count == 2
         session.poll.return_value = LiveUpdate(region, (), request_id=12)
         dashboard._poll_live()
@@ -1228,7 +1451,7 @@ def test_fullscreen_reset_restarts_the_active_crop(panel):
 
     assert session.start.call_args.args == (dashboard.fullscreen_region(),)
     assert overlay.prepare.call_args.args == (dashboard.fullscreen_region(),)
-    assert dashboard.auto_switch.get() == 1
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
 
 
 def test_recording_can_select_or_clear_a_region_inside_the_window(panel, monkeypatch):
@@ -1248,12 +1471,12 @@ def test_recording_can_select_or_clear_a_region_inside_the_window(panel, monkeyp
     assert picker.call_args.kwargs["region"] == target.bounds.return_value
     picker.call_args.args[1]((-250, 125, 100, 50))
     assert dashboard._live_window_crop.box(400, 200) == (100, 50, 300, 150)
-    assert dashboard.auto_switch.get() == 1
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
     assert dashboard.btn_fullscreen.cget("state") == "normal"
 
     dashboard.btn_fullscreen.invoke()
     assert dashboard._live_window_crop is None
-    assert dashboard.auto_switch.get() == 1
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
 
 
 def test_three_crops_are_selected_in_order_and_previewed_without_editing(panel, monkeypatch, tmp_path):
@@ -1356,7 +1579,7 @@ def test_stop_hides_live_and_ignores_late_update(panel):
     session.stop.assert_called_once()
     overlay.hide.assert_called()
     overlay.render.assert_not_called()
-    assert dashboard.auto_switch.get() == 0
+    assert dashboard.btn_scan.cget("text").strip().startswith("Bắt đầu")
 
 
 def test_overlay_coordinates_are_crop_local_and_scaled_to_canvas():
@@ -1425,7 +1648,7 @@ def test_live_does_not_start_if_visible_controls_cannot_be_excluded(panel, monke
 
     session.start.assert_not_called()
     overlay.hide.assert_called()
-    assert dashboard.auto_switch.get() == 0
+    assert dashboard.btn_scan.cget("text").strip().startswith("Bắt đầu")
     assert "capture exclusion unavailable" in dashboard.status_label.cget("text")
 
 def test_qwen_rule_manager_saves_slots_and_applies_selected_snapshot(panel, tmp_path, monkeypatch):
@@ -1705,7 +1928,7 @@ def test_live_start_displays_worker_progress_until_stopped(panel):
     session.inference_phase = None
     dashboard.trigger_scan()
     assert dashboard._status[0] == 'status_live_starting'
-    assert dashboard.auto_switch.get()
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
 
     for phase in ('loading_ocr', 'recognizing', 'loading_qwen', 'translating'):
         session.inference_phase = phase
@@ -1715,7 +1938,7 @@ def test_live_start_displays_worker_progress_until_stopped(panel):
     dashboard.trigger_scan()
     dashboard._poll_live()
     assert dashboard._status[0] == 'status_ready'
-    assert not dashboard.auto_switch.get()
+    assert not dashboard.hook_switch.get()
 
 
 def test_stop_during_cold_start_releases_worker_before_restart(panel):

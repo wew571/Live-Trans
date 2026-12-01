@@ -319,12 +319,6 @@ def _main_library_item(root, pin, constraints, no_deps=False):
     )
 
 
-def optional_library_items(root: Path) -> list[InstallationItem]:
-    manifest = root / "requirements.txt"
-    pins = _read_pins(manifest) if manifest.is_file() else []
-    return [_main_library_item(root, pin, pins) for pin in pins if pin.name in _OPTIONAL_MAIN]
-
-
 def library_items(root: Path) -> list[InstallationItem]:
     """Use the same pin manifests for validation and for pip's resolver."""
     main_pins = _read_pins(root / "requirements.txt")

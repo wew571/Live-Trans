@@ -80,6 +80,18 @@ Những lần sau, mở PowerShell tại thư mục dự án và chạy lại `p
 
 Phím backtick (`` ` ``) dùng để bắt đầu hoặc dừng dịch. Bấm **Xóa đè** để xóa phụ đề đang hiển thị hoặc **Hủy** để thoát thao tác chọn vùng.
 
+### Text Hook cho game Windows
+
+1. Mở game ở chế độ cửa sổ hoặc cửa sổ không viền. Bật **Text Hook** trong Live Trans. Bấm **Chọn cửa sổ game** hoặc **Chọn game (.exe)**.
+2. Bấm **Bắt đầu**, trở lại game và chuyển qua một vài câu thoại. Trong **Chọn luồng chữ**, tìm luồng có phần xem trước khớp với lời thoại rồi bấm **Dịch luồng này**. Live Trans ghi nhớ lựa chọn cho lần mở game sau.
+3. Bản dịch hiện trên cửa sổ game. Khi phát hiện được vị trí hộp thoại, phụ đề có thể hiện tại vị trí đó. Nếu thiếu tọa độ, phụ đề hiện gần đáy cửa sổ.
+
+Live Trans dùng LunaHook đi kèm để lấy chữ từ game Windows x86 và x64 mà phiên bản Hook này hỗ trợ. Text Hook dùng chung bước chuẩn hóa chữ và bộ dịch với OCR. Với cấu hình dịch có ngữ cảnh, phiên Hook sử dụng số lượt thoại đã chọn trong **Cài đặt**. ATRI có bộ lọc riêng để loại các bản sao của cùng lời thoại. Khi Hook chưa tìm được luồng chữ phù hợp, tắt **Text Hook** để trở lại OCR.
+
+Text Hook cần **Microsoft Visual C++ v14 Redistributable (x64)** trên Windows cho cả game x86 và x64. Nếu thiếu, mở **Thiết lập → Thư viện → Windows**, chọn mục Visual C++ và bấm **Mở trang tải**. Sau khi cài, bấm **Kiểm tra** để cập nhật trạng thái. [Bộ cài chính thức của Microsoft](https://aka.ms/vc14/vc_redist.x64.exe)
+
+[Mã nguồn, giấy phép và cách dựng lại LunaHook](third_party/lunahook/README.md).
+
 ### Dịch nhiều vùng và giữ ngữ cảnh
 
 Chọn từ một đến ba vùng trong **Cài đặt**. Trên màn chính, chọn vùng theo thứ tự và dùng khung xem trước để kiểm tra vị trí. Bạn có thể sửa từng vùng riêng. Vùng trống hoặc chưa đổi chữ được bỏ qua, còn bản dịch mới hiện ngay tại vùng tương ứng.

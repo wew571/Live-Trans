@@ -138,9 +138,9 @@ class LiveModelClient:
     def translate(self, texts: list[str]) -> list[str]:
         return self._translate(texts)
 
-    def detect_text(self, frame: np.ndarray):
+    def detect_text(self, frame: np.ndarray, *, size="medium"):
         height, width, binary = self._frame_packet(frame, "text detection")
-        rows = self._request({"op": "detect_text", "height": height, "width": width}, binary)
+        rows = self._request({"op": "detect_text", "height": height, "width": width, "det": size}, binary)
         if not isinstance(rows, list):
             self._invalid_response("invalid text detection result")
         boxes = []
