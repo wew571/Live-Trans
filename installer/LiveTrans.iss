@@ -26,6 +26,9 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
 [Files]
 Source: "..\main.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -37,6 +40,8 @@ Source: "{#RuntimeDir}\*"; DestDir: "{app}\runtime\python"; Excludes: "*.pdb"; F
 
 [Icons]
 Name: "{autoprograms}\Live Trans"; Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-E -s ""{app}\main.py"""; WorkingDir: "{app}"; IconFilename: "{app}\frontend\assets\live-trans.ico"
+Name: "{autodesktop}\Live Trans"; Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-E -s ""{app}\main.py"""; WorkingDir: "{app}"; IconFilename: "{app}\frontend\assets\live-trans.ico"; Tasks: desktopicon
+Name: "{autoprograms}\Uninstall Live Trans"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-E -s ""{app}\main.py"""; WorkingDir: "{app}"; Description: "Open Live Trans"; Flags: nowait postinstall skipifsilent
