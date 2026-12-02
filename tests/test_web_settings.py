@@ -209,3 +209,18 @@ def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch
     assert not _request(session, "validate", draft | {"flow": "pivot"})["ok"]
     assert not _request(session, "validate", draft | {"qwen_quant": "invalid"})["ok"]
     assert not _request(session, "validate", draft | {"qwen_thinking": "false"})["ok"]
+
+
+def test_update_controls_delegate_without_saving_ocr_settings(tmp_path):
+    from frontend.web_settings import WebSettingsSession
+    from core.ocr_settings import OCRSettings
+
+    calls = []
+    replies = []
+    session = WebSettingsSession(
+        None, tmp_path, OCRSettings(), "VI", lambda _: pytest.fail("Unexpected OCR settings save"),
+        on_update=lambda action: calls.append(action) or {"enabled": True},
+    )
+    session.request("updates", "check", replies.append)
+    assert calls == ["check"]
+    assert replies == [{"enabled": True}]

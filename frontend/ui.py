@@ -10,12 +10,14 @@ import keyboard
 from win32gui import error as Win32Error
 
 from core import configure_runtime
+from core import app_update
 from core.config import APP_ICON_PATH, APP_NAME, ASSETS_DIR
 from core.live_translation import LiveUpdate, TranslatedLine, WindowCrop
 from core.ocr_settings import DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL
 from core.qwen_rules import load_rule_slots, parse_crop_rule
 from core.setup_models import available_model_settings, model_items
 from core.window_capture import list_windows, open_window_capture
+from frontend.app_update import AppUpdates, LABELS as UPDATE_LABELS
 from frontend.guide_window import GuideWindow
 from frontend.live_overlay import LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion
 from frontend.ocr_settings_window import OCRSettingsWindow
@@ -321,8 +323,10 @@ class ControlPanel(ctk.CTk):
         from core.live_text_hook import load_game_path
 
         self._hook_game_path = load_game_path(_ROOT)
+        self._app_updates = AppUpdates(_ROOT, self.post_ui, self._show_update_notice, self._install_update)
 
         self._build_ui()
+        self._show_update_notice()
         self._sync_capture_widgets()
         self._update_area_label()
         set_taskbar_window(self)
@@ -331,6 +335,7 @@ class ControlPanel(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self.quit_all)
         self._translation_hotkey = keyboard.add_hotkey("`", lambda: self.post_ui(self.trigger_scan))
         self._poll_id = self.after(33, self._poll_activity)
+        self.after_idle(self._app_updates.check_automatically)
 
     def _create_live_session(self, *, capture_factory=None, frame_crop=None):
         from core.live_models import LiveModelClient
@@ -396,7 +401,10 @@ class ControlPanel(ctk.CTk):
         if self._ocr_settings.settings_interface == INTERFACE_MINIMAL:
             self._open_native_ocr_settings()
             return
-        session = WebSettingsSession(self, _ROOT, self._ocr_settings, self.current_lang, self._apply_ocr_settings)
+        session = WebSettingsSession(
+            self, _ROOT, self._ocr_settings, self.current_lang, self._apply_ocr_settings,
+            on_update=self._update_action,
+        )
         was_topmost = self.attributes("-topmost")
         was_disabled = self.attributes("-disabled")
 
@@ -428,7 +436,28 @@ class ControlPanel(ctk.CTk):
     def _open_native_ocr_settings(self):
         self._settings_window = OCRSettingsWindow(
             self, _ROOT, self._ocr_settings, self.current_lang, self._apply_ocr_settings,
+            on_update=self._update_action,
         )
+
+    def _update_action(self, action):
+        return self._app_updates.action(action, self.current_lang)
+
+    def _show_update_notice(self):
+        update = self._app_updates.update
+        if update is None:
+            self.btn_app_update.pack_forget()
+            return
+        self.btn_app_update.configure(text=UPDATE_LABELS[self.current_lang]["available"].format(version=update.version))
+        if not self.btn_app_update.winfo_manager():
+            self.btn_app_update.pack(pady=5, padx=15, fill="x")
+
+    def _install_update(self, update):
+        if self._closing or self._setup_open:
+            raise app_update.UpdateError("Close resource setup before installing")
+        settings = self._settings_window
+        pids = (settings.process_id,) if isinstance(settings, WebSettingsWindow) and settings.winfo_exists() else ()
+        app_update.launch_installer(_ROOT, update, extra_pids=pids)
+        self.after_idle(self.quit_all)
 
     def _apply_ocr_settings(self, settings):
         previous = self._ocr_settings
@@ -665,6 +694,7 @@ class ControlPanel(ctk.CTk):
         )
         self.btn_guide.pack(pady=5, padx=15, fill="x")
 
+        self.btn_app_update = ctk.CTkButton(self.sidebar_frame, command=self._open_ocr_settings, height=28)
         self.btn_quit = ctk.CTkButton(
             self.sidebar_frame,
             image=ctk.CTkImage(
@@ -1039,6 +1069,7 @@ class ControlPanel(ctk.CTk):
         self.btn_setup.configure(text=texts["btn_setup"])
         self.btn_guide.configure(text=texts["btn_guide"])
         self.btn_quit.configure(text=texts["btn_quit"])
+        self._show_update_notice()
         self.btn_fullscreen.configure(text=texts["btn_fullscreen"])
 
         self.card1_title.configure(text=texts["status_title"])

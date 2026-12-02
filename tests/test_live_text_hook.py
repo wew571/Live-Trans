@@ -409,3 +409,27 @@ def test_dialogue_box_combines_adjacent_lines_and_ignores_menu_text():
     ]
     assert live_text_hook.dialogue_box(detections, 1000, 900) == (160, 690, 790, 765)
     assert live_text_hook.dialogue_box(detections[:1], 1000, 900) is None
+
+
+def test_text_hook_cleanup_keeps_python_alive_until_runtime_children_exit(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from core import live_text_hook
+
+    shutdowns = []
+    monkeypatch.setattr(
+        live_text_hook, "Thread",
+        lambda *, target, args=(), name=None, daemon: SimpleNamespace(
+            start=lambda: shutdowns.append((target, daemon)),
+        ),
+    )
+    monkeypatch.setattr(live_text_hook, "_HELPER_SHUTDOWNS", {})
+    session = live_text_hook.LiveTextHookSession(tmp_path, SimpleNamespace(pid=1234), lambda: None)
+    session._helper = object()
+    session._models = SimpleNamespace(close=lambda: None)
+    session._detector = SimpleNamespace(close=lambda: None)
+
+    session.close()
+
+    assert len(shutdowns) == 3
+    assert all(not daemon for _, daemon in shutdowns)

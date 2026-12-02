@@ -10,7 +10,7 @@ import time
 
 _ROOT = Path(__file__).resolve().parent.parent
 _STARTUP_TIMEOUT = 20.0
-_METHODS = {'bootstrap', 'validate', 'save', 'manage_rules'}
+_METHODS = {'bootstrap', 'validate', 'save', 'manage_rules', 'updates'}
 
 
 class WebSettingsWindow:
@@ -111,6 +111,10 @@ class WebSettingsWindow:
     def winfo_exists(self):
         return self._alive
 
+    @property
+    def process_id(self):
+        return self._process.pid
+
     def focus_set(self):
         self._send({'command': 'focus'})
 
@@ -196,6 +200,9 @@ class _ChildBridge:
 
     def save(self, draft):
         return self._request('save', draft)
+
+    def updates(self, action):
+        return self._request('updates', action)
 
     def manage_rules(self, theme_preset=None):
         self._rules_open.set()

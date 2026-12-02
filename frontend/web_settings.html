@@ -151,6 +151,7 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .interface-row[hidden] { display:none; }
 .interface-row select, .interface-row input { flex:0 0 136px; min-width:0; padding:4px 8px; border:1px solid var(--edge); border-radius:6px; background:var(--control); color:#f2f3fa; font:inherit; }
 .color-controls { display:flex; align-items:center; gap:6px; }
+#app-updates[hidden], #update-install[hidden] { display:none; }
 .color-controls input[type="color"] { flex:0 0 auto; width:48px; height:28px; padding:2px 4px; cursor:pointer; }
 .animation-row input { appearance:none; display:grid; align-items:center; width:32px; height:18px; margin:0; padding:2px; border:1px solid #626477; border-radius:10px; background:#3a3a4b; cursor:pointer; }
 .animation-row input::before { content:""; width:12px; height:12px; border-radius:50%; background:white; }
@@ -419,6 +420,16 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
             </div>
           </div>
         </details>
+        <div id="app-updates" hidden>
+          <label class="animation-row"><span id="update-automatic-label"></span>
+            <input id="update-automatic" type="checkbox" role="switch">
+          </label>
+          <div class="color-controls">
+            <button id="update-check" class="settings-action" type="button"></button>
+            <button id="update-install" class="settings-action" type="button" hidden></button>
+          </div>
+          <p id="update-status" class="settings-note" role="status"></p>
+        </div>
         <div class="settings-footer">
           <p class="settings-note" id="preview-note" role="status">Áp dụng ở lần Bắt đầu tiếp theo.</p>
           <button class="settings-action" id="save" type="button">Lưu</button>
@@ -449,6 +460,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     const colorInput = $('#translation-color'), colorReset = $('#reset-translation-color');
     let translationColor = null;
     let boot = null, ruleName = null, qwenModel = '4b', locked = false, busy = false, serial = 0;
+    let updateTimer, updatePending = false;
     const hasQwen = () => flow.value === 'direct';
     const hasCustomNllb = () => flow.value === 'nllb-vinai';
     const qwenLabel = () => `${boot.qwen_models[qwenModel]} ${quant.value}`;
@@ -457,6 +469,33 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       EN: {title:'Live Trans settings', advanced:'Advanced', det:'Find text regions (det)', rec:'Read text (rec)', flow:'Translation flow', ja:'Japanese → English model', pivot:'Japanese → English → Vietnamese · English → Vietnamese', direct:'Japanese → Vietnamese · English → Vietnamese', rule:'Shared rule', ruleHint:'Applies to all regions when using Qwen. Select Save to apply.', none:'None', manage:'Manage rules', save:'Save', guide:'Applies the next time you press Start.', custom:'Custom', error:'Settings could not be saved.'}
     };
     let T = labels.VI;
+    function renderUpdate(data) {
+      if (!data) return;
+      $('#app-updates').hidden = false;
+      $('#update-automatic-label').textContent = data.labels.automatic;
+      $('#update-automatic').checked = data.enabled;
+      $('#update-check').textContent = data.labels.check;
+      $('#update-check').disabled = data.busy;
+      $('#update-install').textContent = data.labels.install;
+      $('#update-install').disabled = data.busy;
+      $('#update-install').hidden = !data.ready;
+      $('#update-status').textContent = data.status;
+      if (data.busy) updateTimer = setTimeout(() => updateAction('status'), 500);
+    }
+    async function updateAction(action) {
+      if (updatePending) return;
+      clearTimeout(updateTimer);
+      updatePending = true;
+      $('#update-automatic').disabled = true;
+      try { renderUpdate(await window.pywebview.api.updates(action)); }
+      finally {
+        updatePending = false;
+        $('#update-automatic').disabled = false;
+      }
+    }
+    $('#update-automatic').addEventListener('change', event => updateAction(event.target.checked ? 'on' : 'off'));
+    $('#update-check').addEventListener('click', () => updateAction('check'));
+    $('#update-install').addEventListener('click', () => updateAction('install'));
     const draft = () => ({
       det:det.value, rec:rec.value, ja_model:jaModel.value, flow:flow.value, qwen_model:qwenModel,
       qwen_context:context.value,
@@ -560,6 +599,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     });
     async function bootstrap() {
       if (boot) return; const data = await window.pywebview.api.bootstrap(); boot = data; T = labels[data.language] || labels.EN;
+      renderUpdate(data.updates);
       document.documentElement.lang = data.language.toLowerCase(); document.title = T.title;
       $('.xm-title span').textContent = T.title; $('.advanced summary span').textContent = T.advanced;
       const fields = [...host.querySelectorAll('.settings-form > .field')];

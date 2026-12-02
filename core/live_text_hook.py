@@ -507,12 +507,13 @@ class LiveTextHookSession:
                 with _SHUTDOWNS_LOCK:
                     _HELPER_SHUTDOWNS.setdefault(pid, set()).add(detached)
             self._condition.notify_all()
-        if helper is not None:
-            Thread(target=self._stop_helper, args=(pid, helper, detached), daemon=True).start()
-        if models is not None:
-            Thread(target=models.close, daemon=True).start()
-        if detector is not None:
-            Thread(target=detector.close, daemon=True).start()
+            # Finish reaping children before Python exits. Setup can replace its runtime after that.
+            if helper is not None:
+                Thread(target=self._stop_helper, args=(pid, helper, detached), daemon=False).start()
+            if models is not None:
+                Thread(target=models.close, daemon=False).start()
+            if detector is not None:
+                Thread(target=detector.close, daemon=False).start()
 
     def _wait_for_previous_helper(self):
         while not self._stop.is_set():

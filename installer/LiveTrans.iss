@@ -30,6 +30,7 @@ WizardStyle=modern
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+Source: "app-version.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\main.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\requirements*.txt"; DestDir: "{app}"; Flags: ignoreversion

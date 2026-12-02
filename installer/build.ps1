@@ -51,6 +51,7 @@ try {
     $source = Join-Path $stage 'source'
     Expand-Archive -LiteralPath $sourceArchive -DestinationPath $source
     $definition = Join-Path $source 'installer/LiveTrans.iss'
+    Set-Content -LiteralPath (Join-Path $source 'installer/app-version.txt') -Encoding ASCII -Value $Version
     & $compiler /Q "/DAppVersion=$Version" "/DAppCommit=$commit" "/DRuntimeDir=$stage\python" "/O$stage" $definition
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
 

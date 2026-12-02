@@ -33,13 +33,14 @@ def _preset_fields(settings):
 
 
 class WebSettingsSession:
-    def __init__(self, parent, root, settings, language, on_save):
+    def __init__(self, parent, root, settings, language, on_save, *, on_update=None):
         self._parent = parent
         self._root = root
         self._original = settings
         self._language = language
         self._texts = _LABELS[language]
         self._on_save = on_save
+        self._on_update = on_update
         self._selected_rule = settings.qwen_rule
         self._rules_window = None
 
@@ -48,6 +49,8 @@ class WebSettingsSession:
             reply(self._bootstrap())
         elif method == "manage_rules":
             self._manage_rules(draft, reply)
+        elif method == "updates" and self._on_update is not None:
+            reply(self._on_update(draft))
         elif method in {"validate", "save"}:
             reply(self._check(draft, save=(method == "save")))
 
@@ -61,6 +64,7 @@ class WebSettingsSession:
     def _bootstrap(self):
         return {
             "language": self._language,
+            "updates": self._on_update("status") if self._on_update is not None else None,
             "settings": {
                 **_preset_fields(self._original),
                 "qwen_context": self._original.qwen_context,

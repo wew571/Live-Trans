@@ -161,7 +161,7 @@ def selection_status(root, settings, texts, *, original):
 
 
 class OCRSettingsWindow(ctk.CTkToplevel):
-    def __init__(self, parent, root, settings, language, on_save):
+    def __init__(self, parent, root, settings, language, on_save, *, on_update=None):
         super().__init__(parent)
         self._root_path = root
         self._original = settings
@@ -319,6 +319,11 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.manage_rules_button = ctk.CTkButton(self.context_frame, text=self._texts["manage_rules"], command=self._manage_rules)
         self.manage_rules_button.pack(fill="x")
         self._update_rule_label()
+
+        if on_update is not None and (update_state := on_update("status")) is not None:
+            from frontend.app_update import UpdateSettings
+
+            UpdateSettings(content, on_update, update_state).pack(fill="x", pady=(8, 0))
 
         self.guide = ctk.CTkLabel(content, text=self._texts["guide"], text_color="#bac2de")
         self.guide.pack(anchor="w", pady=(8, 2))

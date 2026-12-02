@@ -11,3 +11,9 @@ Trên Windows có Git và [Inno Setup 6](https://jrsoftware.org/isdl.php), chạ
 Trước khi phát hành, cài trên Windows sạch với tài khoản thường, mở shortcut, chạy **Cài nhanh Flash** và dịch thử Nhật → Việt. Cài đè cùng thư mục để kiểm tra model và cấu hình còn dùng được. Khi gỡ app, Inno Setup giữ các tệp model và cấu hình do app tạo trong thư mục cài đặt.
 
 Chọn đúng commit đã build khi tạo tag GitHub, rồi đính kèm `.exe` và `.exe.sha256` vào release.
+
+## Cập nhật trong ứng dụng
+
+Bản cài có mục tự động kiểm tra và tải trong **Cài đặt**, mặc định bật. Ứng dụng kiểm tra GitHub Releases khi mở, tối đa một lần mỗi 24 giờ, và có nút **Kiểm tra ngay**. Sau khi tải và kiểm SHA-256, ứng dụng chờ người dùng bấm **Thoát và cập nhật** để mở Setup tại thư mục đang cài.
+
+Giữ tag theo dạng `v<version>`, khớp với `-Version` lúc build, và đính kèm đúng cặp tệp `Live-Trans-Setup-v<version>-win-x64.exe` và `.exe.sha256`. Người dùng bản 0.1.3 trở về trước cần chạy bộ cài có tính năng này một lần để nhận các bản cập nhật tiếp theo trong ứng dụng.
