@@ -230,6 +230,7 @@ class _ModelManager:
         self.feedback.bind("<Configure>", lambda event: self.feedback.configure(wraplength=event.width))
         self.close_button = ttk.Button(footer, text=tr("Đóng", "Close"), command=self._close)
         self.close_button.pack(side="right")
+        ttk.Button(footer, text=tr("Hướng dẫn", "Guide"), command=self._show_guide).pack(side="right", padx=(0, 8))
         self.continue_button = ttk.Button(footer, text=tr("Tiếp tục", "Continue"), command=self._continue,
                                           style="Install.TButton", state="disabled")
         if self.startup:
@@ -239,6 +240,25 @@ class _ModelManager:
         width = max(1, event.width)
         for label in (self.banner_note, self.banner_extra):
             label.configure(wraplength=width)
+
+    def _show_guide(self):
+        tr = self._text
+        messagebox.showinfo(
+            tr("Hướng dẫn thiết lập và quản lý mô hình", "Setup and model manager guide"),
+            tr(
+                "Thiết lập lần đầu: bấm Cài nhanh Flash, đợi cài xong rồi bấm Tiếp tục.\n\n"
+                "Quản lý tài nguyên: chọn thẻ Mô hình, Bộ chạy hoặc Thư viện, rồi chọn một mục để xem chi tiết và trạng thái. "
+                "Bấm Tải hoặc Cài đặt để bổ sung; dùng Kiểm tra để cập nhật trạng thái.\n\n"
+                "Để đổi mức dịch, chọn và lưu mức trong Cài đặt. Nếu thiếu tài nguyên, cài các mục được thông báo trong cửa sổ này. "
+                "Có thể dùng Gỡ với các mục cho phép và tải lại sau.",
+                "First setup: click Quick Flash Setup, wait for installation, then click Continue.\n\n"
+                "Manage resources: select Models, Runtimes, or Libraries, then select an item to see its details and status. "
+                "Use Download or Install to add it, and Check to refresh its status.\n\n"
+                "To change the translation level, choose and save it in Settings. If resources are missing, install the listed items here. "
+                "Removable items can be removed and downloaded again later.",
+            ),
+            parent=self.window,
+        )
 
     def _submit(self, work, done):
         self.job = self.executor.submit(work)

@@ -442,6 +442,8 @@ class ControlPanel(ctk.CTk):
         if pipeline_changed:
             self._stop_live()
             self._close_live_session()
+            if settings.flow == FLOW_DIRECT and settings.qwen_model != previous.qwen_model:
+                self._active_qwen_context = settings.qwen_context
         self._ocr_settings = settings
         if not pipeline_changed:
             if hook is not None and settings.flow == FLOW_DIRECT and (history_changed or rules_changed or regions_changed):

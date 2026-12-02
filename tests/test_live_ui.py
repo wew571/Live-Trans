@@ -38,6 +38,7 @@ def gui():
 @pytest.fixture
 def panel(gui):
     dashboard, session, overlay, _ = gui
+    active_context = dashboard._active_qwen_context
     dashboard._stop_live()
     dashboard._set_live_capture_mode("desktop")
     dashboard._set_area(None)
@@ -45,7 +46,8 @@ def panel(gui):
     session.poll.return_value = None
     session.inference_phase = None
     overlay.reset_mock()
-    return dashboard, session, overlay
+    yield dashboard, session, overlay
+    dashboard._active_qwen_context = active_context
 
 
 def test_live_capture_fps_uses_the_environment_setting(monkeypatch):
@@ -1800,7 +1802,7 @@ def test_restarting_with_an_edited_crop_rule_recreates_session(panel, tmp_path, 
         dashboard._close_live_session()
 
 
-def test_context_limit_waits_for_app_restart_while_history_applies_to_live(panel, monkeypatch):
+def test_context_limit_stays_fixed_while_history_applies_to_active_worker(panel, monkeypatch):
     from dataclasses import replace
 
     from core.ocr_settings import OCRSettings
@@ -1825,6 +1827,62 @@ def test_context_limit_waits_for_app_restart_while_history_applies_to_live(panel
         session.stop.assert_not_called()
     finally:
         dashboard._stop_live()
+        dashboard._apply_ocr_settings(previous)
+
+
+@pytest.mark.parametrize("change_model", [False, True], ids=["context-only", "ultra-to-high"])
+def test_qwen_context_after_saving_settings_with_worker_stopped(panel, tmp_path, monkeypatch, change_model):
+    from dataclasses import replace
+
+    from core import live_translation
+    from core.ocr_settings import OCRSettings, PRESETS
+    from frontend import ocr_settings_window, ui
+
+    dashboard, session, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ui, "model_items", lambda *_: [])
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(dashboard, "_active_qwen_context", 1500)
+    try:
+        dashboard._apply_ocr_settings(replace(PRESETS["Ultra"], qwen_context=1500))
+        dashboard._start_live()
+        assert dashboard._live_session is session
+        dashboard._update_token_meter(240)
+        dashboard._stop_live()
+        assert dashboard.token_tooltip.cget("text") == "0/1500 token"
+        session.close.reset_mock()
+
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        dialog.context_text.set("1000")
+        if change_model:
+            dialog.preset_buttons[tuple(PRESETS).index("High")].invoke()
+        dialog.save_button.invoke()
+
+        saved = OCRSettings.load(tmp_path)
+        assert saved.qwen_context == 1000
+        assert saved.qwen_model == PRESETS["High" if change_model else "Ultra"].qwen_model
+        assert dashboard.token_tooltip.cget("text") == f"0/{1000 if change_model else 1500} token"
+
+        new_session = Mock(poll=Mock(return_value=None), inference_phase=None)
+        create_session = Mock(return_value=new_session)
+        monkeypatch.setattr(live_translation, "LiveTranslationSession", create_session)
+        monkeypatch.setattr(dashboard, "_live_session_factory", dashboard._create_live_session)
+        dashboard._start_live()
+
+        if change_model:
+            session.close.assert_called_once()
+            assert dashboard._live_session is new_session
+            worker_settings = create_session.call_args.args[0].keywords["ocr_settings"]
+            assert (worker_settings.qwen_model, worker_settings.qwen_context) == (saved.qwen_model, 1000)
+        else:
+            session.close.assert_not_called()
+            create_session.assert_not_called()
+            assert dashboard._live_session is session
+    finally:
+        dashboard._stop_live()
+        dashboard._close_live_session()
         dashboard._apply_ocr_settings(previous)
 
 

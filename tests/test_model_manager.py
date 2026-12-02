@@ -94,6 +94,25 @@ def _widget_with_text(widget, label):
     return None
 
 
+@pytest.mark.parametrize("startup,lang,label", [(True, "VI", "Hướng dẫn"), (False, "EN", "Guide")])
+def test_manager_guide_available_before_and_after_setup(root, tmp_path, monkeypatch, startup, lang, label):
+    from frontend import model_manager
+
+    window = tk.Toplevel(root)
+    messages = []
+    monkeypatch.setattr(model_manager.messagebox, "showinfo", lambda title, text, **kwargs: messages.append((title, text, kwargs)))
+    manager = model_manager._ModelManager(window, _Catalog(tmp_path), startup=startup, lang=lang,
+                                          allow_remove=True, prepare_change=None, finish=lambda: None)
+    try:
+        _widget_with_text(window, label).invoke()
+        assert len(messages) == 1
+        assert messages[0][2]["parent"] is window
+        assert ("Flash" in messages[0][1] and ("Mô hình" if lang == "VI" else "Models") in messages[0][1])
+    finally:
+        manager.stop()
+        window.destroy()
+
+
 def test_missing_hook_runtime_opens_the_official_download(root, monkeypatch):
     from frontend import model_manager
 
