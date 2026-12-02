@@ -16,8 +16,9 @@ Live Trans là ứng dụng Windows nhận dạng chữ tiếng Nhật hoặc ti
 ### Cài bằng bộ cài Windows
 
 1. Tải `Live-Trans-Setup-…-win-x64.exe` từ [GitHub Releases](https://github.com/wew571/Live-Trans/releases) và chạy bộ cài.
-2. Mở **Live Trans** từ Start Menu. Bộ cài đã có Python 3.12 riêng cho ứng dụng.
-3. Bấm **Cài nhanh Flash** khi mở lần đầu. Bước này cần Internet để tải thư viện và mô hình. Sau khi tải xong, Flash có thể dịch ngoại tuyến.
+2. Chọn thư mục cài, ví dụ `D:\Apps\Live Trans`. Khi nâng cấp, giữ thư mục cài trước để dùng lại model và cấu hình đã lưu.
+3. Mở **Live Trans** từ Start Menu. Bộ cài đã có Python 3.12 riêng cho ứng dụng.
+4. Bấm **Cài nhanh Flash** khi mở lần đầu. Bước này cần Internet để tải thư viện và mô hình. Sau khi tải xong, Flash có thể dịch ngoại tuyến.
 
 Nếu Windows chưa có **Microsoft Visual C++ v14 Redistributable (x64)**, hãy cài từ [Microsoft](https://aka.ms/vc14/vc_redist.x64.exe) để chạy ONNX Runtime. Đây là thư viện hệ thống mà OCR Flash sử dụng.
 
