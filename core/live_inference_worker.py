@@ -117,7 +117,7 @@ def serve(input_stream, output_stream):
         _serve(input_stream, output_stream, resources)
 
 
-def _translation_context(context):
+def _translation_context(context, *, allow_glossary=False):
     if not isinstance(context, dict):
         raise ValueError("Contextual translation expects a context object")
     role, rules, speaker, history = (context.get(key) for key in ("role", "rules", "speaker", "history"))
@@ -133,7 +133,18 @@ def _translation_context(context):
         )
     ):
         raise ValueError("Invalid live translation context")
-    return {"role": role, "rules": rules, "speaker": speaker, "history": history}
+    result = {"role": role, "rules": rules, "speaker": speaker, "history": history}
+    if "glossary" in context:
+        glossary = context["glossary"]
+        if not allow_glossary or role != "dialogue" or not isinstance(glossary, list) or any(
+            not isinstance(entry, list) or len(entry) != 2
+            or any(not isinstance(part, str) or not part.strip() for part in entry)
+            for entry in glossary
+        ):
+            raise ValueError("Invalid live translation glossary")
+        if glossary:
+            result["glossary"] = glossary
+    return result
 
 
 def _serve(input_stream, output_stream, resources):
@@ -150,7 +161,20 @@ def _serve(input_stream, output_stream, resources):
         try:
             operation = request.get("op")
             token_count = None
-            if operation == "ocr":
+            if operation == "prepare":
+                if binary or request.get("flow") != FLOW_DIRECT:
+                    raise ValueError("Live model preparation requires Qwen settings")
+                if translator is None:
+                    translator = _load_translation(request, resources)
+                    translator.report_phase = report_phase
+                    report_phase("loading_qwen")
+                    # llama-server loads its weights while this worker initializes OCR.
+                    translator.launch()
+                if ocr is None and not request.get("qwen_vision"):
+                    report_phase("loading_ocr")
+                    ocr = _load_ocr(OCRSettings(request.get("det", "small"), request.get("rec", "small")))
+                result = None
+            elif operation == "ocr":
                 frame = _decode_frame(request, binary)
                 if ocr is None:
                     report_phase("loading_ocr")
@@ -198,7 +222,9 @@ def _serve(input_stream, output_stream, resources):
                 if context is not None and request.get("flow") == FLOW_DIRECT:
                     if len(texts) != 1:
                         raise ValueError("Contextual translation expects one input")
-                    result = [translator.translate_contextual(texts[0], **_translation_context(context))]
+                    result = [translator.translate_contextual(
+                        texts[0], **_translation_context(context, allow_glossary=True),
+                    )]
                 else:
                     result = translator(texts)
                 if not _is_translation_batch(result, len(texts)):

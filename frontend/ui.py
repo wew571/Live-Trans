@@ -12,13 +12,18 @@ from win32gui import error as Win32Error
 from core import configure_runtime
 from core import app_update
 from core.config import APP_ICON_PATH, APP_NAME, ASSETS_DIR
+from core.live_game_dictionary import (
+    GameDictionary, desktop_game_id, game_dictionary_path, list_game_dictionaries, window_game_id,
+)
 from core.live_translation import LiveUpdate, TranslatedLine, WindowCrop
 from core.ocr_settings import DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL
 from core.qwen_rules import load_rule_slots, parse_crop_rule
 from core.setup_models import available_model_settings, model_items
 from core.window_capture import list_windows, open_window_capture
 from frontend.app_update import AppUpdates, LABELS as UPDATE_LABELS
+from frontend.game_dictionary_window import GameDictionaryWindow, SpeakerLabelWindow, LABELS as DICTIONARY_LABELS
 from frontend.guide_window import GuideWindow
+from frontend.live_game_layout import load_desktop_selection, load_layout, save_desktop_selection, save_layout
 from frontend.live_overlay import LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion
 from frontend.ocr_settings_window import OCRSettingsWindow
 from frontend.web_settings import WebSettingsSession
@@ -284,6 +289,7 @@ class ControlPanel(ctk.CTk):
 
         self.current_lang = "VI"
         self._desktop_area = None
+        self._desktop_speaker_box = None
         self._picker = None
         self._closing = False
         self._setup_open = False
@@ -294,6 +300,18 @@ class ControlPanel(ctk.CTk):
         self._active_qwen_context = self._ocr_settings.qwen_context
         self._token_count = 0
         self._settings_window = None
+        self._dictionary_window = None
+        self._speaker_editor = None
+        self._layout_root = game_dictionary_path("region-layouts").parent / "region-layouts"
+        self._desktop_dictionary_id = load_desktop_selection(self._layout_root)
+        if self._desktop_dictionary_id is not None:
+            try:
+                game_dictionary_path(self._desktop_dictionary_id)
+            except ValueError:
+                self._desktop_dictionary_id = None
+        self._window_dictionary_id = None
+        self._active_dictionary = None
+        self._active_dictionary_id = None
         self._guide_window = None
         self._live_session_factory = live_session_factory or self._create_live_session
         self._live_overlay_factory = live_overlay_factory
@@ -304,6 +322,8 @@ class ControlPanel(ctk.CTk):
         self._live_region = None
         self._once_region = None
         self._once_request_id = None
+        self._completed_once_id = None
+        self._rendered_lines = ()
         self._once_mode = False
         self._live_capture_mode = "desktop"
         self._live_window = None
@@ -323,6 +343,7 @@ class ControlPanel(ctk.CTk):
         from core.live_text_hook import load_game_path
 
         self._hook_game_path = load_game_path(_ROOT)
+        self._restore_game_layout("desktop", self._desktop_dictionary_id)
         self._app_updates = AppUpdates(_ROOT, self.post_ui, self._show_update_notice, self._install_update)
 
         self._build_ui()
@@ -349,12 +370,21 @@ class ControlPanel(ctk.CTk):
         crops = self._live_session_crops
         if crops is None:
             crops = self._session_crops()
+        dictionary = None
+        if settings.uses_game_dictionary:
+            game_id = getattr(self, "_current_dictionary_id", lambda: None)()
+            game_label = self._live_window.title if game_id and self._live_capture_mode == "window" else None
+            dictionary = self._load_game_dictionary(game_id, game_label) if game_id else GameDictionary()
+            self._active_dictionary = dictionary
+            self._active_dictionary_id = game_id
         return LiveTranslationSession(
             partial(LiveModelClient, ocr_settings=replace(settings, qwen_context=self._active_qwen_context)),
             capture_fps=int(fps), capture_factory=capture_factory, frame_crop=frame_crop if not crops else None,
             group_dialogue=direct, frame_crops=crops, history_turns=settings.history_turns if direct else 0,
             post_translation_delay_ms=settings.post_translation_delay_ms,
             use_vision=direct and settings.qwen_vision,
+            prepare_models=direct,
+            game_dictionary=dictionary,
         )
 
     def _configure_live_session(self, crops=None):
@@ -376,12 +406,15 @@ class ControlPanel(ctk.CTk):
         slots = {rule.id: parse_crop_rule(rule.text) for rule in load_rule_slots(_ROOT)} if (
             settings.flow == FLOW_DIRECT
         ) else {}
-        if settings.crop_count == 1 and settings.crop_rule_slots[0] not in slots:
+        regions = self._crop_regions()
+        combined = settings.uses_game_dictionary
+        if (settings.crop_count == 1 and settings.crop_rule_slots[0] not in slots
+                and not (combined and any(crop.speaker_box is not None for _, crop in regions))):
             return ()
         if settings.crop_count == 1 and self._live_capture_mode == "desktop":
-            regions = ((0, WindowCrop(0, 0, 1, 1)),)
+            speaker_box = self._desktop_speaker_box if combined else None
+            regions = ((0, WindowCrop(0, 0, 1, 1, speaker_box=speaker_box)),)
         else:
-            regions = self._crop_regions()
             if settings.crop_count == 1 and not regions:
                 regions = ((0, WindowCrop(0, 0, 1, 1)),)
         return tuple(
@@ -404,6 +437,7 @@ class ControlPanel(ctk.CTk):
         session = WebSettingsSession(
             self, _ROOT, self._ocr_settings, self.current_lang, self._apply_ocr_settings,
             on_update=self._update_action,
+            on_dictionary=self._open_game_dictionary,
         )
         was_topmost = self.attributes("-topmost")
         was_disabled = self.attributes("-disabled")
@@ -437,7 +471,133 @@ class ControlPanel(ctk.CTk):
         self._settings_window = OCRSettingsWindow(
             self, _ROOT, self._ocr_settings, self.current_lang, self._apply_ocr_settings,
             on_update=self._update_action,
+            on_dictionary=self._open_game_dictionary,
         )
+
+    def _current_dictionary_id(self):
+        return self._window_dictionary_id if self._live_capture_mode == "window" else self._desktop_dictionary_id
+
+    def _load_game_dictionary(self, game_id, label=None):
+        if game_id == self._active_dictionary_id and self._active_dictionary is not None:
+            return self._active_dictionary
+        return GameDictionary(game_dictionary_path(game_id), label=label)
+
+    def _create_game_dictionary(self, label):
+        game_id = desktop_game_id(label)
+        dictionary = self._load_game_dictionary(game_id, label)
+        if not game_dictionary_path(game_id).exists():
+            dictionary.replace(())
+        return game_id, label
+
+    def _open_game_dictionary(self, parent=None):
+        window = self._dictionary_window
+        if window is not None and window.winfo_exists():
+            window.focus_force()
+            return window
+        catalog = dict(list_game_dictionaries())
+        if self._window_dictionary_id and self._live_window is not None:
+            catalog.setdefault(self._window_dictionary_id, self._live_window.title)
+        active_id = self._current_dictionary_id()
+        window = GameDictionaryWindow(
+            parent or self, self.current_lang, catalog, active_id, self._desktop_dictionary_id,
+            self._load_game_dictionary, self._create_game_dictionary, self._select_desktop_dictionary,
+            self._refresh_game_dictionary,
+        )
+        self._dictionary_window = window
+        window.show()
+        if self._live_region is not None and self._live_capture_mode == "desktop":
+            self._exclude_control(window)
+        return window
+
+    def _select_desktop_dictionary(self, game_id):
+        if game_id == self._desktop_dictionary_id:
+            return
+        if game_id is not None:
+            self._load_game_dictionary(game_id)
+        save_desktop_selection(self._layout_root, game_id)
+        previous = self._desktop_dictionary_id
+        self._desktop_dictionary_id = game_id
+        desktop_active = self._live_capture_mode == "desktop" and self._hook_session is None
+        was_live = desktop_active and self._live_region is not None
+        if desktop_active and self._live_session is not None:
+            self._stop_live()
+            self._close_live_session()
+        if not self._restore_game_layout("desktop", game_id, clear=(previous is not None or not game_id)):
+            if desktop_active and self._desktop_speaker_box is not None:
+                self._persist_game_layout()
+        if desktop_active:
+            self._update_area_label()
+            if was_live:
+                self._start_live()
+                if self._dictionary_window is not None and self._dictionary_window.winfo_exists():
+                    self._exclude_control(self._dictionary_window)
+
+    def _restore_game_layout(self, mode, game_id, *, clear=True):
+        try:
+            if game_id:
+                game_dictionary_path(game_id)  # Validate persisted profile IDs before using them as filenames.
+            crops = load_layout(self._layout_root, game_id, mode) if game_id else {}
+        except ValueError:
+            crops = {}
+        if not crops and not clear:
+            return False
+        primary = crops.pop(0, None)
+        self._extra_crops[mode] = crops
+        if mode == "window":
+            self._live_window_crop = primary
+        else:
+            self._desktop_area = self._crop_screen_region(primary, self.fullscreen_region()) if primary else None
+            self._desktop_speaker_box = primary.speaker_box if primary else None
+        return True
+
+    def _persist_game_layout(self):
+        game_id = self._current_dictionary_id()
+        if game_id:
+            try:
+                game_dictionary_path(game_id)
+                save_layout(self._layout_root, game_id, self._live_capture_mode, dict(self._crop_regions()))
+            except (OSError, ValueError) as error:
+                self._set_status("status_live_error", "#f38ba8", str(error))
+
+    def _refresh_game_dictionary(self, dictionary):
+        if dictionary is self._active_dictionary and self._live_session is not None:
+            request_id = self._live_session.refresh_game_dictionary()
+            if type(request_id) is int and self._once_region is not None and self._once_request_id is None:
+                self._completed_once_id = request_id
+
+    def _open_speaker_editor(self, line):
+        if self._settings_window is not None and self._settings_window.winfo_exists():
+            return
+        if self._active_dictionary_id is None:
+            self._open_game_dictionary()
+            self._dictionary_window.status.configure(text=DICTIONARY_LABELS[self.current_lang]["select_dictionary"])
+            return
+        if self._speaker_editor is not None and self._speaker_editor.winfo_exists():
+            self._speaker_editor.focus_force()
+            return
+        dictionary = self._active_dictionary
+        window = SpeakerLabelWindow(
+            self, self.current_lang, line,
+            lambda target, include_dialogue: self._save_speaker_label(dictionary, line, target, include_dialogue),
+        )
+        self._speaker_editor = window
+        window.show()
+        window.target.focus_set()
+        if self._live_region is not None and self._live_capture_mode == "desktop":
+            self._exclude_control(window)
+
+    def _save_speaker_label(self, dictionary, line, target, include_dialogue):
+        dictionary.confirm_speaker(line.source, target, include_dialogue=include_dialogue)
+        if dictionary is not self._active_dictionary:
+            return
+        region = self._live_region or self._once_region
+        if region is not None and any(current is line for current in self._rendered_lines):
+            self._rendered_lines = tuple(
+                replace(current, translation=target.strip()) if current is line else current
+                for current in self._rendered_lines
+            )
+            self._live_overlay.render(region, self._rendered_lines)
+        self._refresh_game_dictionary(dictionary)
 
     def _update_action(self, action):
         return self._app_updates.action(action, self.current_lang)
@@ -468,13 +628,18 @@ class ControlPanel(ctk.CTk):
         hook = self._hook_session
         pipeline_settings = replace(settings, crop_rule_slots=previous.crop_rule_slots) if hook is not None else settings
         pipeline_changed = not pipeline_settings.same_pipeline_as(previous)
-        if pipeline_changed:
+        dictionary_changed = (
+            hook is None and self._live_session is not None
+            and settings.uses_game_dictionary != previous.uses_game_dictionary
+        )
+        resume_live = dictionary_changed and not pipeline_changed and self._live_region is not None
+        if pipeline_changed or dictionary_changed:
             self._stop_live()
             self._close_live_session()
             if settings.flow == FLOW_DIRECT and settings.qwen_model != previous.qwen_model:
                 self._active_qwen_context = settings.qwen_context
         self._ocr_settings = settings
-        if not pipeline_changed:
+        if not pipeline_changed and not dictionary_changed:
             if hook is not None and settings.flow == FLOW_DIRECT and (history_changed or rules_changed or regions_changed):
                 hook.configure_context(history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings))
             elif regions_changed or history_changed or delay_changed:
@@ -486,6 +651,8 @@ class ControlPanel(ctk.CTk):
             if self._live_overlay is not None:
                 self._live_overlay.set_translation_color(settings.translation_color)
         self._update_area_label()
+        if resume_live:
+            self._start_live()
 
     def _apply_live_configuration(self, regions_changed):
         if self._live_session is None:
@@ -895,8 +1062,15 @@ class ControlPanel(ctk.CTk):
     def _hide_token_tooltip(self, _event=None):
         self.token_tooltip.place_forget()
 
-    def start_area_selection(self, crop_index=None, *, preview=False):
+    @staticmethod
+    def _crop_screen_region(crop, source):
+        left, top, right, bottom = crop.box(*source[2:])
+        return source[0] + left, source[1] + top, right - left, bottom - top
+
+    def start_area_selection(self, crop_index=None, *, preview=False, speaker=False):
         if self._picker is not None or self.hook_switch.get():
+            return
+        if speaker and not self._ocr_settings.uses_game_dictionary:
             return
         count = self._ocr_settings.crop_count
         indices = [crop_index] if crop_index is not None else list(range(count))
@@ -922,6 +1096,16 @@ class ControlPanel(ctk.CTk):
                 else:
                     self._set_status("status_focus_window", "#f9e2af")
                 return
+        source = bounds or self.fullscreen_region()
+        parent_crop = dict(self._crop_regions()).get(crop_index)
+        if speaker:
+            if parent_crop is None:
+                if count != 1 or crop_index != 0:
+                    return
+                parent_crop = WindowCrop(0, 0, 1, 1)
+            picker_bounds = self._crop_screen_region(parent_crop, source)
+        else:
+            picker_bounds = bounds
         was_live = self._live_region is not None
         dashboard_visible = self.state() == "normal"
         if (was_live or self._once_region is not None) and not preview:
@@ -937,12 +1121,14 @@ class ControlPanel(ctk.CTk):
             self._picker = None
             if self._closing:
                 return
-            if not preview and region is not None:
+            if speaker and region is not None:
+                speaker_box = WindowCrop.from_selection(region, picker_bounds)
+                self._store_speaker_box(crop_index, parent_crop, speaker_box)
+            elif not preview and region is not None:
                 selections.append((indices[len(selections)], region))
                 if len(selections) < len(indices):
                     pick_next()
                     return
-                source = bounds or self.fullscreen_region()
                 for index, selection in selections:
                     if index == 0 and bounds is None:
                         self._set_area(selection)
@@ -952,8 +1138,10 @@ class ControlPanel(ctk.CTk):
                             self._live_window_crop = crop
                         else:
                             self._extra_crops[self._live_capture_mode][index] = crop
+            if not preview and region is not None:
                 self._configure_live_session()
                 self._update_area_label()
+                self._persist_game_layout()
             if dashboard_visible:
                 self.restore_dashboard()
             elif self.floating_widget:
@@ -964,10 +1152,12 @@ class ControlPanel(ctk.CTk):
         texts = LANG_TEXTS[self.current_lang]
         def pick_next():
             prompt = texts["pick_area"]
-            if count > 1:
+            if speaker:
+                prompt = "Đánh dấu ô tên người nói" if self.current_lang == "VI" else "Mark the speaker name box"
+            elif count > 1:
                 prompt = f"Crop {indices[len(selections)] + 1} · {prompt}"
             try:
-                self._picker = RegionPicker(self, finish, prompt, texts["btn_cancel"], region=bounds)
+                self._picker = RegionPicker(self, finish, prompt, texts["btn_cancel"], region=picker_bounds)
             except (OSError, RuntimeError, Win32Error) as error:
                 finish(None)
                 self._set_status("status_live_error", "#f38ba8", str(error))
@@ -1029,8 +1219,11 @@ class ControlPanel(ctk.CTk):
     def _select_live_window(self, target):
         if self._live_window != target:
             self._close_live_session()
-            self._live_window_crop = None
-            self._extra_crops["window"].clear()
+            if target is not None and type(getattr(target, "pid", None)) is int:
+                self._window_dictionary_id = window_game_id(target.pid)
+            else:
+                self._window_dictionary_id = None
+            self._restore_game_layout("window", self._window_dictionary_id)
         self._live_window = target
         self._update_area_label()
         self._set_status("status_ready", "#a6e3a1")
@@ -1176,8 +1369,10 @@ class ControlPanel(ctk.CTk):
         regions = dict(self._extra_crops[mode])
         if mode == "window" and self._live_window_crop is not None:
             regions[0] = self._live_window_crop
-        elif mode == "desktop" and self._desktop_area is not None:
-            regions[0] = WindowCrop.from_selection(self._desktop_area, self.fullscreen_region())
+        elif mode == "desktop" and (self._desktop_area is not None or self._desktop_speaker_box is not None):
+            source = self.fullscreen_region()
+            crop = WindowCrop.from_selection(self._desktop_area or source, source)
+            regions[0] = replace(crop, speaker_box=self._desktop_speaker_box)
         return tuple(sorted((index, crop) for index, crop in regions.items()
                             if index < self._ocr_settings.crop_count))
 
@@ -1202,9 +1397,11 @@ class ControlPanel(ctk.CTk):
                 anchor="w", justify="left", wraplength=410,
             ).pack(fill="x", padx=8, pady=(0, 3))
         slots = {inherit: ""}
+        slot_roles = {}
         for rule in load_rule_slots(_ROOT) if direct else ():
             label = rule.name if rule.name not in slots else f"{rule.name} ({rule.id[-6:]})"
             slots[label] = rule.id
+            slot_roles[rule.id] = parse_crop_rule(rule.text)[0]
         slot_labels = {value: label for label, value in slots.items()}
         for index in range(settings.crop_count):
             row = ctk.CTkFrame(self.crop_panel, fg_color="transparent")
@@ -1221,6 +1418,35 @@ class ControlPanel(ctk.CTk):
                 )
                 rule.set(slot_labels.get(settings.crop_rule_slots[index], inherit))
                 rule.pack(side="left", fill="x", expand=True, padx=(6, 0))
+                crop = regions.get(index)
+                can_mark = (settings.uses_game_dictionary and (crop is not None or settings.crop_count == 1)
+                            and slot_roles.get(settings.crop_rule_slots[index]) != "speaker")
+                if can_mark:
+                    marked = crop is not None and crop.speaker_box is not None
+                    ctk.CTkButton(
+                        row, text=("Vùng này có tên người nói" if vi else "Region contains speaker name")
+                        + (" ✓" if marked else ""), height=25, fg_color="#313244",
+                        command=lambda i=index: self.start_area_selection(i, speaker=True),
+                    ).pack(side="left", padx=(6, 0))
+                    if marked:
+                        ctk.CTkButton(
+                            row, text="✕", width=25, height=25, fg_color="#313244",
+                            command=lambda i=index, c=crop: self._clear_speaker_box(i, c),
+                        ).pack(side="left", padx=(3, 0))
+
+    def _store_speaker_box(self, index, crop, speaker_box):
+        if index == 0 and self._live_capture_mode == "desktop":
+            self._desktop_speaker_box = speaker_box
+        elif index == 0:
+            self._live_window_crop = replace(crop, speaker_box=speaker_box)
+        else:
+            self._extra_crops[self._live_capture_mode][index] = replace(crop, speaker_box=speaker_box)
+
+    def _clear_speaker_box(self, index, crop):
+        self._store_speaker_box(index, crop, None)
+        self._apply_live_configuration(regions_changed=True)
+        self._update_area_label()
+        self._persist_game_layout()
 
     def _save_crop_rule(self, index, value):
         slots = list(self._ocr_settings.crop_rule_slots)
@@ -1247,7 +1473,7 @@ class ControlPanel(ctk.CTk):
         window_mode = self._live_capture_mode == "window"
         primary_crop = self._live_window_crop if window_mode else self._desktop_area
         extra = self._extra_crops[self._live_capture_mode]
-        if primary_crop is None and not extra:
+        if primary_crop is None and not extra and (window_mode or self._desktop_speaker_box is None):
             return
         was_live = self._live_region is not None
         if was_live or self._once_region is not None:
@@ -1256,9 +1482,11 @@ class ControlPanel(ctk.CTk):
         if window_mode:
             self._live_window_crop = None
         else:
+            self._desktop_speaker_box = None
             self._set_area(None)
         self._configure_live_session()
         self._update_area_label()
+        self._persist_game_layout()
         if was_live:
             self._start_live()
 
@@ -1266,6 +1494,7 @@ class ControlPanel(ctk.CTk):
         if self._desktop_area == area:
             return
         self._desktop_area = area
+        self._desktop_speaker_box = None
         self._update_area_label()
         if self._live_region is not None:
             self._stop_live()
@@ -1440,6 +1669,8 @@ class ControlPanel(ctk.CTk):
     def trigger_scan(self):
         if self._picker is not None or self.attributes("-disabled"):
             return
+        if any(window is not None and window.winfo_exists() for window in (self._dictionary_window, self._speaker_editor)):
+            return
         if self._live_region is not None or self._once_request_id is not None or self._hook_session is not None:
             self._cancel_live()
         else:
@@ -1448,10 +1679,11 @@ class ControlPanel(ctk.CTk):
     def _cancel_live(self):
         phase = getattr(self._live_session, "inference_phase", None)
         self._stop_live()
-        if phase in _MODEL_STARTUP_PHASES:
+        if self._live_session is not None and phase in _MODEL_STARTUP_PHASES:
             self._close_live_session()
 
     def clear_screen(self):
+        self._rendered_lines = ()
         if self._hook_session is not None:
             self._hook_session.clear()
             self._reset_hook_subtitle()
@@ -1462,6 +1694,7 @@ class ControlPanel(ctk.CTk):
             self._live_overlay.clear()
             self._live_overlay.hide()
             self._once_region = None
+            self._completed_once_id = None
             self._last_live_pairs.clear()
 
     def _desktop_capture_region(self):
@@ -1617,6 +1850,10 @@ class ControlPanel(ctk.CTk):
             if self._live_overlay is None:
                 self._live_overlay = self._live_overlay_factory(self)
                 self._live_overlay.set_translation_color(self._ocr_settings.translation_color)
+            self._live_overlay.set_speaker_editor(
+                self._open_speaker_editor if settings.uses_game_dictionary else None,
+                DICTIONARY_LABELS[self.current_lang]["edit_speaker"],
+            )
             if window_mode:
                 try:
                     region = self._live_window.bounds()
@@ -1661,6 +1898,7 @@ class ControlPanel(ctk.CTk):
         if once:
             self._once_region = region
             self._once_request_id = request_id
+            self._completed_once_id = None
             self._sync_capture_widgets()
             self._set_status("status_once_busy", "#f9e2af")
             return
@@ -1669,8 +1907,9 @@ class ControlPanel(ctk.CTk):
         if not overlay_visible:
             self._set_status("status_live_focus_window", "#f9e2af")
 
-    def _stop_live(self, *, reset_context=True):
+    def _stop_live(self, *, reset_context=True, close_pending_models=True):
         self._close_text_hook()
+        startup_pending = getattr(self._live_session, "model_startup_pending", False) is True
         if self._live_session is not None and (self._live_region is not None or self._once_region is not None):
             if reset_context:
                 self._live_session.stop()
@@ -1679,6 +1918,10 @@ class ControlPanel(ctk.CTk):
         self._live_region = None
         self._once_region = None
         self._once_request_id = None
+        self._completed_once_id = None
+        self._rendered_lines = ()
+        if close_pending_models and startup_pending:
+            self._close_live_session()
         self._live_window_paused = False
         self._last_live_pairs.clear()
         self._hide_token_tooltip()
@@ -1691,6 +1934,8 @@ class ControlPanel(ctk.CTk):
 
     def _restore_capture_controls(self):
         for control in self._excluded_controls:
+            if not control.winfo_exists():
+                continue
             try:
                 set_capture_exclusion(control, False)
             except (OSError, RuntimeError, Win32Error):
@@ -1790,19 +2035,28 @@ class ControlPanel(ctk.CTk):
             except (OSError, RuntimeError, Win32Error) as error:
                 self._abort_live(error)
                 return
-        if self._once_request_id is None:
+        replay = self._once_request_id is None
+        request_id = self._completed_once_id if replay else self._once_request_id
+        if request_id is None:
             return
         update = self._live_session.poll()
-        if update is None or getattr(update, "request_id", None) != self._once_request_id:
-            self._show_inference_status("status_once_busy")
+        if update is None or getattr(update, "request_id", None) != request_id:
+            if not replay:
+                self._show_inference_status("status_once_busy")
             return
         self._once_request_id = None
+        self._completed_once_id = None
+        if replay and update.error:
+            self._set_status("status_live_error", "#f38ba8", str(update.error))
+            return
         self._restore_capture_controls()
         self._sync_capture_widgets()
         if update.error:
             self._once_region = None
             self._last_live_pairs.clear()
             self._live_overlay.hide()
+            if getattr(self._live_session, "model_startup_pending", False) is True:
+                self._close_live_session()
             self._set_status("status_live_error", "#f38ba8", str(update.error))
             return
         if update.lines and self._live_capture_mode == "desktop":
@@ -1824,6 +2078,7 @@ class ControlPanel(ctk.CTk):
         token_count = getattr(update, "token_count", None)
         if token_count is not None and token_count != self._token_count:
             self._update_token_meter(token_count)
+        self._rendered_lines = update.lines
         self._live_overlay.render(region, update.lines)
         pairs = set()
         for line in update.lines:
@@ -1837,7 +2092,10 @@ class ControlPanel(ctk.CTk):
         region = self._live_window.bounds()
         if region is None:
             if not self._live_window_paused:
-                self._live_session.stop()
+                if self._active_dictionary is not None:
+                    self._live_session.stop(reset_context=False)
+                else:
+                    self._live_session.stop()
                 self._live_overlay.hide()
                 self._live_window_paused = True
                 self._set_status("status_window_paused", "#f9e2af")
@@ -1845,7 +2103,10 @@ class ControlPanel(ctk.CTk):
         if self._live_window_paused or region != self._live_region:
             if self._live_window_paused or region[2:] != self._live_region[2:]:
                 self._live_overlay.prepare(region, exclude_from_capture=False)
-                self._live_session.start(region)
+                if self._live_window_paused and self._active_dictionary is not None:
+                    self._live_session.start(region, reset_context=False)
+                else:
+                    self._live_session.start(region)
                 self._set_status("status_live_waiting", "#f9e2af")
             else:
                 self._live_overlay.move(region)
@@ -1861,13 +2122,15 @@ class ControlPanel(ctk.CTk):
             session for session in self._retired_live_sessions if not session.model_shutdown_complete
         ]
         if self._once_region is not None:
-            self._stop_live()
+            self._stop_live(close_pending_models=False)
         if self._live_session is not None:
             self._live_session.close()
             if not self._live_session.model_shutdown_complete:
                 self._retired_live_sessions.append(self._live_session)
             self._live_session = None
         self._live_session_crops = None
+        self._active_dictionary = None
+        self._active_dictionary_id = None
 
     def quit_all(self):
         if self._closing:

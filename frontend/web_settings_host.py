@@ -10,7 +10,7 @@ import time
 
 _ROOT = Path(__file__).resolve().parent.parent
 _STARTUP_TIMEOUT = 20.0
-_METHODS = {'bootstrap', 'validate', 'save', 'manage_rules', 'updates'}
+_METHODS = {'bootstrap', 'validate', 'save', 'manage_rules', 'manage_dictionary', 'updates'}
 
 
 class WebSettingsWindow:
@@ -205,15 +205,18 @@ class _ChildBridge:
         return self._request('updates', action)
 
     def manage_rules(self, theme_preset=None):
+        return self._open_editor('manage_rules', {"theme_preset": theme_preset})
+
+    def manage_dictionary(self):
+        return self._open_editor('manage_dictionary', {})
+
+    def _open_editor(self, method, draft):
         self._rules_open.set()
         try:
             native = self._window.native
-            draft = {}
             if native is not None:
                 draft["settings_hwnd"] = native.Handle.ToInt64()
-            if theme_preset is not None:
-                draft["theme_preset"] = theme_preset
-            result = self._request('manage_rules', draft)
+            result = self._request(method, draft)
             # The editor belongs to a different process. Activate the existing
             # WebView explicitly after that editor releases focus.
             self._window.show()

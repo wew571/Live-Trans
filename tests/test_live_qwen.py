@@ -4,6 +4,39 @@ from unittest.mock import Mock
 import pytest
 
 
+def test_prelaunched_qwen_waits_for_readiness_before_first_translation(tmp_path, monkeypatch):
+    from core import live_qwen
+
+    model, server = tmp_path / "model.gguf", tmp_path / "llama-server.exe"
+    model.touch()
+    server.touch()
+    process = Mock()
+    process.poll.return_value = None
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(live_qwen.subprocess, "Popen", popen)
+    monkeypatch.setattr(live_qwen, "_kill_with_worker", lambda _: None)
+    requests = []
+
+    def request(endpoint, payload=None, *, timeout=90):
+        requests.append(endpoint)
+        if endpoint == "/health":
+            return {"status": "ok"}
+        assert requests[0] == "/health"
+        return {"choices": [{"message": {"content": "Cài đặt"}}]}
+
+    translator = live_qwen.QwenTranslator(model, server, 3000)
+    monkeypatch.setattr(translator, "_request", request)
+    try:
+        translator.launch()
+        assert requests == []
+        assert translator(["設定"]) == ["Cài đặt"]
+        assert translator(["設定"]) == ["Cài đặt"]
+        assert requests == ["/health", "/v1/chat/completions", "/v1/chat/completions"]
+        popen.assert_called_once()
+    finally:
+        translator.close()
+
+
 def test_qwen_sends_text_without_thinking_and_preserves_positions(monkeypatch):
     from core.live_qwen import QwenTranslator
 
@@ -109,6 +142,23 @@ def test_contextual_speaker_requests_a_name(monkeypatch):
         "カレンブーケドール", role="speaker", rules="", speaker="", history=(),
     ) == "Curren Bouquetd'or"
     assert "chỉ trả về tên" in request.call_args.args[1]["messages"][-1]["content"].lower()
+
+
+def test_contextual_dialogue_preserves_ocr_text_and_supplied_spelling(monkeypatch):
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    request = Mock(return_value={"choices": [{"message": {"content": "Buena Vista…!"}}]})
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", request)
+
+    assert translator.translate_contextual(
+        "ブエナビスタ……！", role="dialogue", rules="", speaker="", history=(),
+        glossary=(("ブエナビスタ", "Buena Vista"),),
+    ) == "Buena Vista…!"
+    current = request.call_args.args[1]["messages"][-1]["content"]
+    assert '"ブエナビスタ", "Buena Vista"' in current
+    assert current.endswith("Lời thoại OCR:\nブエナビスタ……！")
 
 
 def test_contextual_qwen_retries_context_overflow_without_the_oldest_turn(monkeypatch):

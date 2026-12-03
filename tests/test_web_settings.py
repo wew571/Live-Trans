@@ -9,7 +9,7 @@ def _draft(settings):
     return {key: getattr(settings, key) for key in
             ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "animation_enabled",
              "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms",
-             "qwen_quant", "qwen_thinking", "qwen_vision")}
+             "qwen_quant", "qwen_thinking", "qwen_vision", "game_dictionary_enabled")}
 
 
 def _request(session, method, draft=None):
@@ -31,6 +31,7 @@ def test_animation_defaults_off_for_existing_settings_and_persists(tmp_path, mon
     session = WebSettingsSession(Mock(), tmp_path, original, "VI", applied)
     initial = _request(session, "bootstrap")["settings"]
     assert initial["animation_enabled"] is False
+    assert initial["game_dictionary_enabled"] is False
     assert initial["settings_interface"] == "minimal"
     draft = _draft(original) | {"animation_enabled": True, "settings_interface": "advanced"}
     assert _request(session, "validate", draft)["ok"]
@@ -171,12 +172,21 @@ def test_web_hot_settings_and_restart_context_save_without_rechecking_models(tmp
     inventory = Mock()
     monkeypatch.setattr(ocr_settings_window, "model_items", inventory)
     session = WebSettingsSession(Mock(), tmp_path, original, "EN", Mock())
-    draft = _draft(original) | {"qwen_context": "8000", "history_turns": 4, "crop_count": 2}
+    assert _request(session, "bootstrap")["settings"]["game_dictionary_enabled"] is False
+    draft = _draft(original) | {
+        "qwen_context": "8000", "history_turns": 4, "crop_count": 2, "game_dictionary_enabled": True,
+    }
 
     assert _request(session, "save", draft)["ok"]
     inventory.assert_not_called()
     saved = OCRSettings.load(tmp_path)
     assert (saved.qwen_context, saved.history_turns, saved.crop_count) == (8000, 4, 2)
+    assert saved.game_dictionary_enabled is True
+    reopened = WebSettingsSession(Mock(), tmp_path, saved, "EN", Mock())
+    assert _request(reopened, "bootstrap")["settings"]["game_dictionary_enabled"] is True
+    assert _request(reopened, "save", draft | {"game_dictionary_enabled": False})["ok"]
+    assert OCRSettings.load(tmp_path).game_dictionary_enabled is False
+    assert not _request(session, "validate", draft | {"game_dictionary_enabled": "false"})["ok"]
 
 
 def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch):

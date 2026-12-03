@@ -32,6 +32,10 @@ class LiveModelError(RuntimeError):
     """The live inference worker could not complete a request."""
 
 
+class LiveWorkerDisconnected(LiveModelError):
+    """The worker's pipe closed before it could finish the request."""
+
+
 def read_packet(stream):
     header = stream.read(_HEADER.size)
     if not header:
@@ -89,6 +93,8 @@ class LiveModelClient:
         self._lock = Lock()
         self._process = None
         self._closed = False
+        # A prepare reply precedes readiness. The first Qwen translation confirms it.
+        self.qwen_startup_pending = ocr_settings.flow == FLOW_DIRECT
         self.inference_phase: str | None = None
         self.last_token_count: int | None = None
 
@@ -135,6 +141,17 @@ class LiveModelClient:
             result.append(((left, top, right, bottom), text))
         return result
 
+    def prepare(self) -> None:
+        """Launch Qwen and, in text mode, initialize the OCR models."""
+        if self._ocr_settings.flow != FLOW_DIRECT:
+            return
+        result = self._request({
+            "op": "prepare", "det": self._ocr_settings.det, "rec": self._ocr_settings.rec,
+            **self._qwen_metadata(),
+        })
+        if result is not None:
+            self._invalid_response("invalid model preparation result")
+
     def translate(self, texts: list[str]) -> list[str]:
         return self._translate(texts)
 
@@ -157,8 +174,13 @@ class LiveModelClient:
             boxes.append(((left, top, right, bottom), score))
         return boxes
 
-    def translate_contextual(self, text: str, *, role: str, rules: str, speaker: str, history) -> str:
+    def translate_contextual(
+        self, text: str, *, role: str, rules: str, speaker: str, history,
+        glossary: tuple[tuple[str, str], ...] = (),
+    ) -> str:
         context = {"role": role, "rules": rules, "speaker": speaker, "history": history}
+        if glossary:
+            context["glossary"] = glossary
         return self._translate([text], context)[0]
 
     def translate_image(self, frame: np.ndarray, *, role: str, rules: str, speaker: str, history) -> tuple[str, str]:
@@ -259,6 +281,8 @@ class LiveModelClient:
                     with self._lock:
                         if self._process is process:
                             self.inference_phase = phase
+                            if phase == "translating":
+                                self.qwen_startup_pending = False
             except (OSError, ValueError) as error:
                 reply.put(error)
 
@@ -271,10 +295,12 @@ class LiveModelClient:
             raise LiveModelError(f"Live {operation} timed out") from None
         if isinstance(response, Exception):
             self.close()
-            raise LiveModelError(f"Live {operation} connection failed: {response}") from response
+            error_type = (LiveWorkerDisconnected if isinstance(response, (BrokenPipeError, ConnectionResetError))
+                          else LiveModelError)
+            raise error_type(f"Live {operation} connection failed: {response}") from response
         if response is None:
             self.close()
-            raise LiveModelError(
+            raise LiveWorkerDisconnected(
                 f"Live inference worker exited during {operation}. Check the live runtime setup."
             )
         message, data = response

@@ -58,6 +58,14 @@ class LiveOverlay:
         self.window, self.canvas = self._create_layer(parent)
         self.region = None
         self._translation_color = DEFAULT_TRANSLATION_COLOR
+        self._edit_speaker = None
+        self._edit_buttons = []
+        self._edit_label = ""
+        self._exclude_edit_buttons = False
+
+    def set_speaker_editor(self, callback, label):
+        self._edit_speaker = callback
+        self._edit_label = label
 
     def set_translation_color(self, color):
         color = (color or DEFAULT_TRANSLATION_COLOR).lower()
@@ -85,6 +93,11 @@ class LiveOverlay:
 
     def prepare(self, region, *, exclude_from_capture=True):
         self.hide()
+        if exclude_from_capture != self._exclude_edit_buttons:
+            for window, _button, _position in self._edit_buttons:
+                window.destroy()
+            self._edit_buttons.clear()
+        self._exclude_edit_buttons = exclude_from_capture
         x, y, width, height = region
         try:
             for window in (self.background_window, self.window):
@@ -122,6 +135,9 @@ class LiveOverlay:
             hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
             self._position(hwnd, x, y)
         self.region = region
+        for window, _button, position in self._edit_buttons:
+            if position is not None:
+                self._position_edit_button(window, position)
 
     def set_visible(self, visible):
         if visible and self.window.state() == "withdrawn":
@@ -131,21 +147,36 @@ class LiveOverlay:
         elif not visible and self.window.state() != "withdrawn":
             self.window.withdraw()
             self.background_window.withdraw()
+        for window, _button, position in self._edit_buttons:
+            if visible and position is not None:
+                if window.state() == "withdrawn":
+                    window.deiconify()
+                    self._position_edit_button(window, position)
+            elif window.state() != "withdrawn":
+                window.withdraw()
 
     def render(self, region, lines):
         if region != self.region:
             return
-        self.clear()
+        self.canvas.delete("all")
+        self.background_canvas.delete("all")
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         # Tk reports 1px for a canvas before its first layout pass.
         size = (width if width > 1 else region[2], height if height > 1 else region[3])
+        edit_count = 0
         for line in lines:
             if not line.translation.strip():
                 continue
             left, top, right, bottom = canvas_box(line.box, region, size)
-            self._draw_label(line.translation, (left, top, right, bottom), size,
-                             compact_background=getattr(line, "compact_background", False),
-                             cover_source=getattr(line, "cover_source", False))
+            visible_box = self._draw_label(
+                line.translation, (left, top, right, bottom), size,
+                compact_background=getattr(line, "compact_background", False),
+                cover_source=getattr(line, "cover_source", False),
+            )
+            if self._edit_speaker is not None and getattr(line, "role", "") == "speaker":
+                if self._draw_edit_button(edit_count, line, visible_box, size):
+                    edit_count += 1
+        self._hide_edit_buttons(edit_count)
 
     def _draw_label(self, translation, box, size, *, compact_background=False, cover_source=False):
         left, top, right, bottom = box
@@ -175,10 +206,67 @@ class LiveOverlay:
         )
         if cover_source:
             layer.tag_lower(tile, text)
+        return self.canvas.bbox(text)
+
+    def _draw_edit_button(self, index, line, box, size):
+        button_width, button_height = 78, 23
+        if index == len(self._edit_buttons):
+            window = tk.Toplevel(self.window.master)
+            window.withdraw()
+            window.overrideredirect(True)
+            window.attributes("-topmost", True)
+            window.geometry(f"{button_width}x{button_height}")
+            button = tk.Button(
+                window, bg="#313244", fg="#f8fafc", activebackground="#45475a", activeforeground="#fff",
+                relief="flat", font=("Segoe UI", 9), cursor="hand2", takefocus=False,
+            )
+            button.pack(fill="both", expand=True)
+            window.update_idletasks()
+            hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
+            # Only this small control receives input. Subtitle layers remain click-through.
+            styles = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, styles | win32con.WS_EX_NOACTIVATE)
+            if self._exclude_edit_buttons:
+                try:
+                    set_capture_exclusion(window)
+                except (OSError, RuntimeError, win32gui.error):
+                    window.destroy()
+                    return False
+            self._edit_buttons.append((window, button, None))
+        window, button, _position = self._edit_buttons[index]
+        button.configure(text=self._edit_label, command=lambda selected=line: self._edit_speaker(selected))
+        scale_x, scale_y = self.region[2] / size[0], self.region[3] / size[1]
+        x = round(box[2] * scale_x) + 7
+        y = round(box[1] * scale_y)
+        if x + button_width > self.region[2]:
+            x = max(0, round(box[0] * scale_x) - button_width - 7)
+        position = x, max(0, min(y, self.region[3] - button_height))
+        self._edit_buttons[index] = window, button, position
+        if self.window.state() != "withdrawn":
+            if window.state() == "withdrawn":
+                window.deiconify()
+            self._position_edit_button(window, position)
+        return True
+
+    def _position_edit_button(self, window, position):
+        hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
+        x, y = position
+        win32gui.SetWindowPos(
+            hwnd, win32con.HWND_TOPMOST, self.region[0] + x, self.region[1] + y, 0, 0,
+            win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
+        )
+
+    def _hide_edit_buttons(self, start=0):
+        for index in range(start, len(self._edit_buttons)):
+            window, button, position = self._edit_buttons[index]
+            if position is not None:
+                window.withdraw()
+                self._edit_buttons[index] = window, button, None
 
     def clear(self):
         self.canvas.delete("all")
         self.background_canvas.delete("all")
+        self._hide_edit_buttons()
 
     def hide(self):
         self.clear()
@@ -187,6 +275,8 @@ class LiveOverlay:
         self.region = None
 
     def close(self):
+        for window, _button, _position in self._edit_buttons:
+            window.destroy()
         self.window.destroy()
         self.background_window.destroy()
 
@@ -256,6 +346,12 @@ class RegionPicker:
                 left + 8, top + 5, text=f"Crop {index}", anchor="nw",
                 fill="#89b4fa", font=("Segoe UI", 16, "bold"), tags="crop-preview",
             )
+            if crop.speaker_box is not None:
+                name_left, name_top, name_right, name_bottom = crop.speaker_box.box(right - left, bottom - top)
+                self.canvas.create_rectangle(
+                    left + name_left, top + name_top, left + name_right, top + name_bottom,
+                    outline="#f9e2af", width=3, tags="crop-preview",
+                )
 
     def _press(self, event):
         self.start = (event.x, event.y)

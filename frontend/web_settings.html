@@ -419,6 +419,12 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
               <button class="settings-action" id="manage-rules" type="button"><span class="tier-text">Quản lý quy tắc</span></button>
             </div>
           </div>
+          <div class="settings-subset" id="game-dictionary-settings" hidden>
+            <label class="animation-row"><span id="game-dictionary-label">Bật từ điển game</span>
+              <input id="game-dictionary-enabled" type="checkbox" role="switch">
+            </label>
+            <button class="settings-action" id="manage-dictionary" type="button" hidden><span class="tier-text">Từ điển game</span></button>
+          </div>
         </details>
         <div id="app-updates" hidden>
           <label class="animation-row"><span id="update-automatic-label"></span>
@@ -452,6 +458,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
 
     const det = $('#det'), rec = $('#rec'), flow = $('#flow'), jaModel = $('#ja-model');
     const context = $('#context'), note = $('#preview-note'), save = $('#save');
+    const dictionaryEnabled = $('#game-dictionary-enabled'), manageDictionary = $('#manage-dictionary');
     const quant = $('#qwen-quant');
     const thinking = $('#qwen-thinking'), vision = $('#qwen-vision');
     const animation = $('#animation-enabled');
@@ -502,7 +509,8 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       qwen_quant:quant.value, qwen_thinking:thinking.checked, qwen_vision:vision.checked,
       animation_enabled:animation.checked, settings_interface:settingsInterface.value,
       crop_count:Number(cropCount.value), history_turns:historyTurns.value === '' ? null : historyTurns.valueAsNumber,
-      post_translation_delay_ms:delay.value, translation_color:translationColor
+      post_translation_delay_ms:delay.value, translation_color:translationColor,
+      game_dictionary_enabled:dictionaryEnabled.checked
     });
     function sameRoute(p, d) { return p.flow === d.flow && (d.flow === 'nllb-vinai' || (d.flow === 'direct' ? p.qwen_model === d.qwen_model : p.ja_model === d.ja_model)); }
     function match(d) { return boot.presets.find(p => p.det === d.det && p.rec === d.rec && sameRoute(p, d)); }
@@ -586,6 +594,15 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
         renderFields(); validate();
       }
     });
+    function syncDictionaryButton() { manageDictionary.hidden = !dictionaryEnabled.checked; }
+    dictionaryEnabled.addEventListener('change', syncDictionaryButton);
+    manageDictionary.addEventListener('click', async () => {
+      if (busy) return;
+      busy = win.inert = true;
+      try { await window.pywebview.api.manage_dictionary(); }
+      catch (error) { note.textContent = T.error; }
+      finally { busy = win.inert = false; }
+    });
     document.addEventListener('keydown', async e => {
       if (e.key !== 'Escape' || !boot || busy || win.inert) return;
       e.preventDefault(); busy = true;
@@ -600,6 +617,11 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     async function bootstrap() {
       if (boot) return; const data = await window.pywebview.api.bootstrap(); boot = data; T = labels[data.language] || labels.EN;
       renderUpdate(data.updates);
+      $('#game-dictionary-settings').hidden = !data.game_dictionary;
+      dictionaryEnabled.checked = data.settings.game_dictionary_enabled;
+      syncDictionaryButton();
+      $('#game-dictionary-label').textContent = data.language === 'VI' ? 'Bật từ điển game' : 'Enable game dictionary';
+      $('#manage-dictionary span').textContent = data.language === 'VI' ? 'Từ điển game' : 'Game dictionary';
       document.documentElement.lang = data.language.toLowerCase(); document.title = T.title;
       $('.xm-title span').textContent = T.title; $('.advanced summary span').textContent = T.advanced;
       const fields = [...host.querySelectorAll('.settings-form > .field')];

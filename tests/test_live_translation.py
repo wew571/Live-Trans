@@ -17,6 +17,70 @@ BOX = (1, 0, 4, 3)
 
 
 @pytest.mark.parametrize("once", [False, True])
+def test_prepares_models_while_the_first_frame_is_unavailable(once):
+    prepared = threading.Event()
+    closed = threading.Event()
+    allow_capture = threading.Event()
+    screen = Screen()
+
+    @contextmanager
+    def open_screen():
+        if not allow_capture.wait(5):
+            raise TimeoutError("test did not release capture")
+        yield screen
+
+    class StartupModels(Models):
+        def prepare(self):
+            prepared.set()
+
+        def close(self):
+            closed.set()
+
+    session = LiveTranslationSession(
+        StartupModels, capture_factory=open_screen, prepare_models=True,
+    )
+    try:
+        assert not prepared.is_set()
+        if once:
+            assert session.request_once(REGION) is not None
+        else:
+            session.start(REGION)
+        assert prepared.wait(3)
+    finally:
+        allow_capture.set()
+        session.close()
+    assert closed.wait(3)
+
+
+def test_stop_before_model_factory_returns_skips_preparation():
+    opened, release, prepared, closed = (threading.Event() for _ in range(4))
+
+    class StartupModels(Models):
+        def prepare(self):
+            prepared.set()
+
+        def close(self):
+            closed.set()
+
+    def create_models():
+        opened.set()
+        assert release.wait(5)
+        return StartupModels()
+
+    session = LiveTranslationSession(create_models, capture_factory=Screen().open, prepare_models=True)
+    try:
+        session.start(REGION)
+        assert opened.wait(3)
+        session.stop()
+        release.set()
+        assert closed.wait(3)
+        assert not prepared.is_set()
+    finally:
+        release.set()
+        session.close()
+
+
+@pytest.mark.parametrize("once", [False, True])
 def test_ordered_crops_keep_speaker_and_recent_dialogue(once):
     from contextlib import nullcontext
 

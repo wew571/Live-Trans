@@ -102,6 +102,7 @@ class QwenTranslator:
         self._api_key = token_urlsafe(32)
         self._base_url = ""
         self._process = None
+        self._ready = False
         self._job = None
         self._log = None
         self.last_token_count: int | None = None
@@ -122,7 +123,10 @@ class QwenTranslator:
             translations[index] = self._translate(text)
         return translations
 
-    def translate_contextual(self, text: str, *, role: str, rules: str, speaker: str, history) -> str:
+    def translate_contextual(
+        self, text: str, *, role: str, rules: str, speaker: str, history,
+        glossary: tuple[tuple[str, str], ...] = (),
+    ) -> str:
         self.last_token_count = None
         if not _SOURCE_SCRIPT.search(text):
             return ""
@@ -138,6 +142,12 @@ class QwenTranslator:
             if role == "speaker"
             else f"Người nói: {speaker or '(không rõ)'}\nLời thoại OCR:\n{text}"
         )
+        if role == "dialogue" and glossary:
+            current = (
+                "Dùng cách viết đã xác nhận cho các thuật ngữ dưới đây trong lời thoại hiện tại. "
+                "Mỗi cặp gồm chữ gốc và cách viết mong muốn.\n"
+                f"{json.dumps(glossary, ensure_ascii=False)}\n\n{current}"
+            )
         current = self._with_crop_rules(current, rules)
         prefix = [{"role": "system", "content": system}]
         for old_speaker, source, translation in history:
@@ -286,10 +296,23 @@ class QwenTranslator:
             return json.load(response)
 
     def _start(self):
-        if self._process is not None and self._process.poll() is None:
+        if self._ready and self._process.poll() is None:
             return
         if self.report_phase is not None:
             self.report_phase("loading_qwen")
+        if self._process is None or self._ready:
+            self.launch()
+        try:
+            self._wait_until_ready()
+            self._ready = True
+        except BaseException:
+            self.close()
+            raise
+
+    def launch(self):
+        """Start loading Qwen in its own process without waiting for readiness."""
+        if self._process is not None and self._process.poll() is None:
+            return
         self.close()
         if self._server_path is None or not self._server_path.is_file() or not self._model_path.is_file():
             raise RuntimeError("Qwen model or llama.cpp is missing. Install them in Model Manager.")
@@ -325,7 +348,6 @@ class QwenTranslator:
             )
             if os.name == "nt":
                 self._job = _kill_with_worker(self._process)
-            self._wait_until_ready()
         except BaseException:
             self.close()
             raise
@@ -344,6 +366,7 @@ class QwenTranslator:
         raise RuntimeError(f"Could not start Qwen. Check the runtime and available GPU memory. {detail}")
 
     def close(self):
+        self._ready = False
         job, self._job = self._job, None
         process, self._process = self._process, None
         log, self._log = self._log, None

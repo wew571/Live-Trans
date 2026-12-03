@@ -161,7 +161,7 @@ def selection_status(root, settings, texts, *, original):
 
 
 class OCRSettingsWindow(ctk.CTkToplevel):
-    def __init__(self, parent, root, settings, language, on_save, *, on_update=None):
+    def __init__(self, parent, root, settings, language, on_save, *, on_update=None, on_dictionary=None):
         super().__init__(parent)
         self._root_path = root
         self._original = settings
@@ -320,6 +320,21 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.manage_rules_button.pack(fill="x")
         self._update_rule_label()
 
+        self.game_dictionary_switch = None
+        if on_dictionary is not None:
+            from frontend.game_dictionary_window import LABELS as DICTIONARY_LABELS
+
+            dictionary_texts = DICTIONARY_LABELS[language]
+            self.game_dictionary_switch = ctk.CTkSwitch(
+                self.advanced_scroll, text=dictionary_texts["enabled"], command=self._sync_game_dictionary_button,
+            )
+            if settings.game_dictionary_enabled:
+                self.game_dictionary_switch.select()
+            self.game_dictionary_switch.pack(anchor="w", pady=(8, 0))
+            self.game_dictionary_button = ctk.CTkButton(
+                self.advanced_scroll, text=dictionary_texts["title"], command=lambda: on_dictionary(self),
+            )
+            self._sync_game_dictionary_button()
         if on_update is not None and (update_state := on_update("status")) is not None:
             from frontend.app_update import UpdateSettings
 
@@ -341,6 +356,12 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.geometry(f"+{parent.winfo_x() + 35}+{parent.winfo_y() + 60}")
         self.grab_set()
         self.focus_set()
+
+    def _sync_game_dictionary_button(self):
+        if self.game_dictionary_switch.get():
+            self.game_dictionary_button.pack(fill="x", pady=(4, 0), after=self.game_dictionary_switch)
+        else:
+            self.game_dictionary_button.pack_forget()
 
     def _model_menu(self, parent, role, value, options):
         label = ctk.CTkLabel(parent, text=self._texts[role])
@@ -566,6 +587,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             qwen_quant=self.quant_menu.get(),
             qwen_thinking=bool(self.thinking_checkbox.get()),
             qwen_vision=bool(self.vision_checkbox.get()),
+            game_dictionary_enabled=(bool(self.game_dictionary_switch.get()) if self.game_dictionary_switch is not None
+                                     else self._original.game_dictionary_enabled),
             animation_enabled=bool(self.animation_switch.get()),
             settings_interface=self._interface(),
             crop_count=int(self.crop_count_menu.get()),

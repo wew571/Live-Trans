@@ -33,7 +33,7 @@ def _preset_fields(settings):
 
 
 class WebSettingsSession:
-    def __init__(self, parent, root, settings, language, on_save, *, on_update=None):
+    def __init__(self, parent, root, settings, language, on_save, *, on_update=None, on_dictionary=None):
         self._parent = parent
         self._root = root
         self._original = settings
@@ -41,14 +41,18 @@ class WebSettingsSession:
         self._texts = _LABELS[language]
         self._on_save = on_save
         self._on_update = on_update
+        self._on_dictionary = on_dictionary
         self._selected_rule = settings.qwen_rule
         self._rules_window = None
+        self._dictionary_window = None
 
     def request(self, method, draft, reply):
         if method == "bootstrap":
             reply(self._bootstrap())
         elif method == "manage_rules":
             self._manage_rules(draft, reply)
+        elif method == "manage_dictionary":
+            self._manage_dictionary(draft, reply)
         elif method == "updates" and self._on_update is not None:
             reply(self._on_update(draft))
         elif method in {"validate", "save"}:
@@ -57,6 +61,8 @@ class WebSettingsSession:
     def close(self):
         if self._rules_window is not None:
             self._rules_window.destroy()
+        if self._dictionary_window is not None:
+            self._dictionary_window.destroy()
 
     def _rule_name(self):
         return self._selected_rule.name if self._selected_rule else None
@@ -65,6 +71,7 @@ class WebSettingsSession:
         return {
             "language": self._language,
             "updates": self._on_update("status") if self._on_update is not None else None,
+            "game_dictionary": self._on_dictionary is not None,
             "settings": {
                 **_preset_fields(self._original),
                 "qwen_context": self._original.qwen_context,
@@ -75,6 +82,7 @@ class WebSettingsSession:
                 "settings_interface": self._original.settings_interface,
                 "crop_count": self._original.crop_count,
                 "history_turns": self._original.history_turns,
+                "game_dictionary_enabled": self._original.game_dictionary_enabled,
                 "post_translation_delay_ms": self._original.post_translation_delay_ms,
                 "translation_color": self._original.translation_color,
                 "rule_name": self._rule_name(),
@@ -140,6 +148,7 @@ class WebSettingsSession:
                 animation_enabled=draft.get("animation_enabled", self._original.animation_enabled),
                 settings_interface=draft.get("settings_interface", self._original.settings_interface),
                 crop_count=draft.get("crop_count", self._original.crop_count),
+                game_dictionary_enabled=draft.get("game_dictionary_enabled", self._original.game_dictionary_enabled),
                 history_turns=history,
                 post_translation_delay_ms=delay,
                 translation_color=draft.get("translation_color", self._original.translation_color),
@@ -199,3 +208,30 @@ class WebSettingsSession:
 
     def _select_rule(self, rule):
         self._selected_rule = rule
+
+    def _manage_dictionary(self, draft, reply):
+        if self._on_dictionary is None or self._dictionary_window is not None:
+            reply({})
+            return
+        window = self._on_dictionary()
+        self._dictionary_window = window
+        settings_hwnd = draft.get("settings_hwnd") if isinstance(draft, dict) else None
+        if type(settings_hwnd) is not int or settings_hwnd <= 0:
+            settings_hwnd = None
+
+        def closed(event):
+            if event.widget is window:
+                self._dictionary_window = None
+                if settings_hwnd:
+                    try:
+                        raise_settings_window(settings_hwnd)
+                    except (Win32Error, OverflowError):
+                        pass
+                reply({})
+
+        window.bind("<Destroy>", closed, add="+")
+        if settings_hwnd:
+            try:
+                place_window_beside(window, settings_hwnd)
+            except (Win32Error, OverflowError):
+                pass

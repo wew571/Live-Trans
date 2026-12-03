@@ -69,6 +69,7 @@ class OCRSettings:
     qwen_quant: str = DEFAULT_QWEN_QUANT
     qwen_thinking: bool = False
     qwen_vision: bool = False
+    game_dictionary_enabled: bool = False
 
     def __post_init__(self):
         if self.det not in OCR_SIZES or self.rec not in OCR_SIZES:
@@ -85,6 +86,8 @@ class OCRSettings:
             raise ValueError("Unknown Qwen translation model.")
         if not isinstance(self.animation_enabled, bool):
             raise ValueError("Animation must be enabled or disabled.")
+        if type(self.game_dictionary_enabled) is not bool:
+            raise ValueError("Game dictionary must be enabled or disabled.")
         if self.settings_interface not in _SETTINGS_INTERFACES:
             raise ValueError("Unknown settings interface.")
         if type(self.crop_count) is not int or self.crop_count not in CROP_COUNTS:
@@ -109,7 +112,12 @@ class OCRSettings:
             self, animation_enabled=other.animation_enabled, settings_interface=other.settings_interface,
             translation_color=other.translation_color, post_translation_delay_ms=other.post_translation_delay_ms,
             crop_count=other.crop_count, history_turns=other.history_turns, qwen_context=other.qwen_context,
+            game_dictionary_enabled=other.game_dictionary_enabled,
         ) == other
+
+    @property
+    def uses_game_dictionary(self) -> bool:
+        return self.game_dictionary_enabled and self.flow == FLOW_DIRECT and not self.qwen_vision
 
     @property
     def preset(self) -> str | None:
@@ -166,6 +174,7 @@ class OCRSettings:
                     qwen_thinking=values.get("qwen_thinking") is True,
                     qwen_vision=(values.get("qwen_vision") is True and flow == FLOW_DIRECT
                                  and supports_qwen_vision(qwen_model)),
+                    game_dictionary_enabled=values.get("game_dictionary_enabled") is True,
                 )
         except (OSError, ValueError, TypeError):
             pass

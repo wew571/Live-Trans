@@ -1,6 +1,5 @@
 """Read and translate text streams from a selected Windows game."""
 
-import ctypes
 import hashlib
 import json
 import os
@@ -9,7 +8,6 @@ import subprocess
 import sys
 from collections import OrderedDict, deque
 from contextlib import closing, suppress
-from ctypes import wintypes
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -23,6 +21,7 @@ from core.live_text_processing import normalize_live_text, read_cached_translati
 from core.live_translation import Box, _vision_text_regions
 from core.ocr_settings import valid_history_turns
 from core.window_capture import list_windows, open_window_capture
+from core.window_capture import window_executable as _window_executable
 
 
 _ATRI_EXE = "atri-mydearmoments-.exe"
@@ -81,26 +80,6 @@ def _load_stream_setting(path: Path) -> str | None:
         return stream if isinstance(stream, str) and stream else None
     except (OSError, ValueError):
         return None
-
-
-def _window_executable(pid: int) -> Path | None:
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.QueryFullProcessImageNameW.argtypes = (
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
-    )
-    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
-        return None
-    try:
-        path = ctypes.create_unicode_buffer(32768)
-        size = wintypes.DWORD(len(path))
-        return Path(path.value) if kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)) else None
-    finally:
-        kernel.CloseHandle(handle)
 
 
 def supports_text_hook(path: Path) -> bool:

@@ -133,6 +133,73 @@ def test_saved_backend_is_ignored_and_preserves_qwen_settings(tmp_path, previous
     assert "qwen_backend" not in json.loads(settings_path.read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("vision", [False, True])
+def test_worker_prepares_qwen_before_waiting_for_a_frame(monkeypatch, tmp_path, client_type, child_modules, vision):
+    from dataclasses import replace
+
+    from core import live_models
+    from core.ocr_settings import PRESETS
+
+    child_modules("prepare_worker", """
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker as worker
+
+        events = []
+
+        class Translator:
+            def launch(self):
+                events.append("qwen launched")
+
+            def __call__(self, texts):
+                assert events == ["qwen launched", "ocr loaded", "ocr ran"]
+                self.report_phase("translating")
+                return ["Cài đặt"]
+
+            def translate_image(self, frame, **context):
+                assert events == ["qwen launched"]
+                self.report_phase("translating")
+                return "設定", "Cài đặt"
+
+        def load_ocr(settings):
+            assert events == ["qwen launched"]
+            assert (settings.det, settings.rec) == ("medium", "medium")
+            events.append("ocr loaded")
+            return sentinel
+
+        def recognize(ocr, frame):
+            assert ocr is sentinel
+            events.append("ocr ran")
+            return [[[0, 0, 2, 2], "設定"]]
+
+        translator = Translator()
+        sentinel = object()
+
+        worker._load_translation = lambda request, resources: translator
+        worker._load_ocr = load_ocr
+        worker._recognize = recognize
+        worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "prepare_worker.py")
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    client = client_type(ocr_settings=replace(PRESETS["Ultra"], qwen_vision=vision))
+    try:
+        client.prepare()
+        assert client.qwen_startup_pending
+        if vision:
+            assert client.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == (
+                "設定", "Cài đặt",
+            )
+        else:
+            assert client.ocr(frame) == [((0, 0, 2, 2), "設定")]
+            assert client.translate(["設定"]) == ["Cài đặt"]
+        assert not client.qwen_startup_pending
+    finally:
+        client.close()
+
+
 @pytest.mark.parametrize("variant", ["2b", "4b", "9b", "27b"])
 def test_worker_routes_both_languages_directly_to_qwen(monkeypatch, tmp_path, client_type, child_modules, variant):
     from core import live_models
@@ -164,13 +231,16 @@ def test_worker_routes_both_languages_directly_to_qwen(monkeypatch, tmp_path, cl
             def close(self):
                 pass
 
-            def translate_contextual(self, text, *, role, rules, speaker, history):
+            def translate_contextual(self, text, *, role, rules, speaker, history, glossary=()):
                 assert text == "バラを少しだけ"
                 assert role == "dialogue"
                 assert rules == "Giọng nhẹ nhàng."
                 assert speaker == "Curren Bouquetd'or"
                 assert history == [[speaker, f"水やり {{index}}", f"Tưới nước {{index}}."] for index in range(50)]
                 self.last_token_count = 245
+                if glossary:
+                    assert glossary == [["バラ", "hoa hồng"]]
+                    return "Ưu tiên hoa hồng."
                 return "Cho xin vài bông hồng nhé."
 
         def unexpected_pivot(*args, **kwargs):
@@ -198,6 +268,10 @@ def test_worker_routes_both_languages_directly_to_qwen(monkeypatch, tmp_path, cl
             history=history,
         ) == "Cho xin vài bông hồng nhé."
         assert client.last_token_count == 245
+        assert client.translate_contextual(
+            "バラを少しだけ", role="dialogue", rules="Giọng nhẹ nhàng.", speaker="Curren Bouquetd'or",
+            history=history, glossary=(("バラ", "hoa hồng"),),
+        ) == "Ưu tiên hoa hồng."
         with pytest.raises(live_models.LiveModelError, match="Invalid live translation context"):
             client.translate_contextual(
                 "バラを少しだけ", role="dialogue", rules="Giọng nhẹ nhàng.", speaker="Curren Bouquetd'or",
@@ -624,6 +698,23 @@ def test_worker_timeout_reaps_running_child(client_type, worker_translator):
             client.translate(["second"])
     finally:
         client.close()
+
+
+def test_worker_exit_is_classified_as_a_disconnect(client_type, worker_translator):
+    from core import live_models
+
+    worker_translator("""
+        import os
+
+        def build():
+            return lambda texts: os._exit(1)
+    """)
+    worker = client_type()
+    try:
+        with pytest.raises(live_models.LiveWorkerDisconnected, match="worker exited"):
+            worker.translate(["first"])
+    finally:
+        worker.close()
 
 
 def test_close_interrupts_started_inference(monkeypatch, client_type, worker_translator, tmp_path):

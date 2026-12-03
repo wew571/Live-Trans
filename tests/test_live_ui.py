@@ -69,6 +69,56 @@ def test_live_capture_fps_uses_the_environment_setting(monkeypatch):
     assert create_session.call_args.args[0].keywords["ocr_settings"].qwen_context == 3000
 
 
+@pytest.mark.parametrize(("preset", "ocr_size", "prepares_models"), [
+    ("Flash", None, False), ("Medium", None, False), ("High", None, True),
+    ("Ultra", None, True), ("Extreme", None, True), ("Ultimate", None, True),
+    ("High", "small", True), ("Flash", "medium", False), ("Medium", "small", False),
+])
+def test_live_model_preparation_depends_on_translation_flow(monkeypatch, preset, ocr_size, prepares_models):
+    from dataclasses import replace
+
+    from core import live_translation
+    from core.ocr_settings import PRESETS
+
+    create_session = Mock()
+    monkeypatch.setattr(live_translation, "LiveTranslationSession", create_session)
+    settings = PRESETS[preset]
+    if ocr_size is not None:
+        settings = replace(settings, det=ocr_size, rec=ocr_size)
+    dashboard = SimpleNamespace(
+        _ocr_settings=settings, _active_qwen_context=3000,
+        _live_session_crops=(),
+    )
+    ControlPanel._create_live_session(dashboard)
+    assert create_session.call_args.kwargs.get("prepare_models", False) is prepares_models
+
+
+@pytest.mark.parametrize("resize", [False, True])
+def test_cancel_releases_qwen_even_after_the_prepare_request_returns(panel, monkeypatch, resize):
+    dashboard, session, _ = panel
+    session.request_once.return_value = 42
+    monkeypatch.setattr(session, "model_startup_pending", True)
+    if resize:
+        target = Mock(title="Test window")
+        target.bounds.return_value = (10, 20, 200, 300)
+        target.is_foreground.return_value = True
+        monkeypatch.setattr(dashboard, "_live_window", target)
+        monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+        dashboard._set_live_capture_mode("window")
+    dashboard._set_live_capture_mode("once")
+    dashboard.btn_scan.invoke()
+    assert dashboard._once_request_id == 42
+
+    if resize:
+        target.bounds.return_value = (10, 20, 220, 300)
+        dashboard._poll_live()
+    else:
+        dashboard._cancel_live()
+
+    assert dashboard._once_request_id is None
+    session.close.assert_called_once_with()
+
+
 def test_dashboard_uses_live_trans_name_and_transparent_assets(panel):
     dashboard, _, _ = panel
     assert dashboard.title() == "Live Trans"
@@ -91,7 +141,7 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         guide = dashboard._guide_window
         dashboard.update()
         assert guide.title() == "Hướng dẫn Live Trans"
-        assert len(guide.chapter_bodies) == 7
+        assert len(guide.chapter_bodies) == 8
         assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [0]
         guide.chapter_buttons[2].invoke()
         dashboard.update()
@@ -110,6 +160,13 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         assert any("Q4_K_M" in text and "IQ3_XS" in text and "Q8_0" in text for text in quantization)
         advanced = [widget.cget("text") for widget in guide.chapter_bodies[5].winfo_children()]
         assert not any("Q4_K_M" in text for text in advanced)
+        assert "Từ điển game" in guide.chapter_buttons[6].cget("text")
+        guide.chapter_buttons[6].invoke()
+        dashboard.update()
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [6]
+        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
+        assert any("Cài đặt → Nâng cao" in text and "gạt Bật từ điển game" in text for text in dictionary)
+        assert any("Vùng này có tên người nói" in text for text in dictionary)
         assert guide.grab_current() is guide
         dashboard.btn_guide.invoke()
         assert dashboard._guide_window is guide
@@ -128,6 +185,13 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         assert "Hardware estimates" in guide.chapter_buttons[3].cget("text")
         assert "Qwen quantization" in guide.chapter_buttons[4].cget("text")
         assert guide.chapter_bodies[0].winfo_ismapped()
+        assert "Game dictionary" in guide.chapter_buttons[6].cget("text")
+        guide.chapter_buttons[6].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[6].winfo_ismapped()
+        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
+        assert any("Settings → Advanced" in text and "turn on Enable game dictionary" in text for text in dictionary)
+        assert any("Region contains speaker name" in text for text in dictionary)
     finally:
         guide = getattr(dashboard, "_guide_window", None)
         if guide is not None and guide.winfo_exists():
@@ -1535,6 +1599,130 @@ def test_recording_can_select_or_clear_a_region_inside_the_window(panel, monkeyp
     dashboard.btn_fullscreen.invoke()
     assert dashboard._live_window_crop is None
     assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
+
+
+def test_dictionary_settings_and_one_shot_speaker_edit(panel, monkeypatch, tmp_path):
+    from core.live_game_dictionary import GameDictionary, game_dictionary_path
+    from core.live_translation import LiveUpdate, TranslatedLine, WindowCrop
+    from core.ocr_settings import OCRSettings
+    from frontend import ocr_settings_window
+    from frontend.live_overlay import LiveOverlay
+
+    dashboard, session, _ = panel
+    overlay = LiveOverlay(dashboard)
+    previous_settings = dashboard._ocr_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    monkeypatch.setattr(dashboard, "_desktop_dictionary_id", None)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"desktop": {}, "window": {}})
+    monkeypatch.setattr(dashboard, "_live_overlay", overlay)
+    monkeypatch.setattr("frontend.ui.model_items", lambda *_: [])
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr("frontend.game_dictionary_window.messagebox.askyesno", lambda *_a, **_kw: True)
+
+    try:
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct"))
+        dashboard.btn_settings.invoke()
+        settings_window = dashboard._settings_window
+        assert settings_window.game_dictionary_button.master is settings_window.advanced_scroll
+        assert not settings_window.advanced_frame.winfo_manager()
+        settings_window.advanced_button.invoke()
+        assert settings_window.advanced_frame.winfo_manager() == "pack"
+        assert not settings_window.game_dictionary_switch.get()
+        assert not settings_window.game_dictionary_button.winfo_manager()
+        settings_window.game_dictionary_switch.toggle()
+        assert settings_window.game_dictionary_button.winfo_manager() == "pack"
+        settings_window.game_dictionary_switch.toggle()
+        assert settings_window._selection().game_dictionary_enabled is False
+        assert not settings_window.game_dictionary_button.winfo_manager()
+        settings_window.game_dictionary_switch.toggle()
+        settings_window.game_dictionary_button.invoke()
+        editor = dashboard._dictionary_window
+        editor.profile_name.insert(0, "Test game")
+        editor._create_profile()
+        editor._use_for_desktop()
+        game_id = dashboard._desktop_dictionary_id
+        editor.source.insert(0, "ブエナ")
+        editor.target.insert(0, "Buena")
+        editor.scope.set(editor.texts["both"])
+        editor.variants.insert("1.0", "ブェナ")
+        editor.save_button.invoke()
+        dictionary = GameDictionary(game_dictionary_path(game_id))
+        assert [(term.source, term.target, term.scope, term.variants) for term in dictionary.entries] == [
+            ("ブエナ", "Buena", "both", ("ブェナ",)),
+        ]
+        editor.rows.winfo_children()[0].invoke()
+        editor.target.delete(0, "end")
+        editor.target.insert(0, "Buena Vista")
+        editor.save_button.invoke()
+        assert GameDictionary(game_dictionary_path(game_id)).entries[0].target == "Buena Vista"
+        editor.rows.winfo_children()[0].invoke()
+        editor.delete_button.invoke()
+        dictionary = GameDictionary(game_dictionary_path(game_id))
+        assert dictionary.entries == ()
+        editor.destroy()
+        dashboard._settings_window.destroy()
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_dictionary_enabled=True))
+
+        region = (20, 20, 320, 150)
+        dashboard._set_area(region)
+        with monkeypatch.context() as patch:
+            picker = Mock()
+            patch.setattr("frontend.ui.RegionPicker", picker)
+            dashboard.start_area_selection(0, speaker=True)
+            assert picker.call_args.kwargs["region"] == region
+            picker.call_args.args[1]((20, 35, 80, 30))
+        (crop, role, _rules), = dashboard._session_crops()
+        assert crop == WindowCrop(0, 0, 1, 1, speaker_box=WindowCrop(0, .1, .25, .3))
+        assert role == "dialogue"
+        dashboard._set_live_capture_mode("once")
+        session.request_once.return_value = 91
+        dashboard.btn_scan.invoke()
+        monkeypatch.setattr(dashboard, "_active_dictionary", dictionary)
+        monkeypatch.setattr(dashboard, "_active_dictionary_id", game_id)
+        label = TranslatedLine((10, 25, 110, 46), " ブエナ ", "Bue Na", role="speaker")
+        session.poll.return_value = LiveUpdate(region, (label,), request_id=91)
+        dashboard._poll_live()
+        window, action, _position = overlay._edit_buttons[0]
+        assert window.state() != "withdrawn"
+        action.invoke()
+        speaker = dashboard._speaker_editor
+        assert speaker.winfo_exists()
+        assert speaker.target.get() == "Bue Na"
+        assert not speaker.include_dialogue.get()
+        speaker.target.delete(0, "end")
+        speaker.target.insert(0, "Buena")
+        session.refresh_game_dictionary.return_value = 91
+        speaker.save_button.invoke()
+        assert dashboard._rendered_lines[0].translation == "Buena"
+        assert dashboard._once_request_id is None
+        assert dashboard._completed_once_id == 91
+        assert GameDictionary(game_dictionary_path(game_id)).entries[0].scope == "speaker"
+        session.poll.return_value = LiveUpdate(region, dashboard._rendered_lines, request_id=91)
+        dashboard._poll_live()
+        assert dashboard._completed_once_id is None
+        assert dashboard._rendered_lines[0].translation == "Buena"
+
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_dictionary_enabled=False))
+        assert not dashboard._session_crops()
+        assert dashboard._once_region is None
+        assert GameDictionary(game_dictionary_path(game_id)).speaker("ブエナ") == "Buena"
+        with monkeypatch.context() as patch:
+            factory = Mock()
+            patch.setattr("core.live_translation.LiveTranslationSession", factory)
+            dashboard._create_live_session()
+            assert factory.call_args.kwargs["game_dictionary"] is None
+            dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_dictionary_enabled=True))
+            dashboard._create_live_session()
+            assert factory.call_args.kwargs["game_dictionary"].speaker("ブエナ") == "Buena"
+    finally:
+        for window in (dashboard._speaker_editor, dashboard._dictionary_window, dashboard._settings_window):
+            if window is not None and window.winfo_exists():
+                window.destroy()
+        dashboard._stop_live()
+        dashboard._close_live_session()
+        dashboard._apply_ocr_settings(previous_settings)
+        overlay.close()
 
 
 def test_three_crops_are_selected_in_order_and_previewed_without_editing(panel, monkeypatch, tmp_path):

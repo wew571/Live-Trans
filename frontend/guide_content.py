@@ -67,6 +67,13 @@ GUIDE_TEXT = {
                 ("Vision và Thinking", "Vision cho Qwen đọc ảnh, khả dụng từ High. Cài llama.cpp Vulkan (Qwen), tệp mmproj đúng mức và PP-OCRv6 Medium Det. Thinking cho phép mô hình suy luận trước khi đưa câu trả lời cuối."),
                 ("Giao diện Cài đặt", "Tối giản mở trực tiếp trong app. Nâng cao dùng WebView2 và có tùy chọn Animation. Sau khi lưu, mở lại Cài đặt để xem giao diện đã chọn."),
             )),
+            ("Từ điển game", (
+                ("Bật và chọn từ điển", "Trong Cài đặt → Nâng cao, gạt Bật từ điển game để hiện nút Từ điển game, rồi bấm Lưu để áp dụng khi dịch. Tính năng mặc định tắt và dùng với OCR văn bản → Qwen khi tắt Vision. Chọn cửa sổ game trước nếu dịch theo cửa sổ. Nếu dịch vùng màn hình, tạo hoặc chọn từ điển rồi bấm Dùng từ điển đã chọn cho vùng desktop."),
+                ("Thêm hoặc sửa mục từ", "Bấm Mục mới, nhập chữ OCR gốc và cách viết mong muốn, ví dụ ブエナビスタ → Buena Vista. Chọn phạm vi Tên người nói, Lời thoại hoặc Tên và lời thoại. Nhập mỗi biến thể OCR đã xác nhận trên một dòng rồi bấm Lưu. Bấm vào mục có sẵn để sửa hoặc xóa."),
+                ("Đánh dấu vùng tên", "Với vùng tên riêng, chọn quy tắc có vai trò Tên người nói. Nếu tên và lời thoại nằm chung một vùng, chọn Vùng này có tên người nói rồi khoanh riêng ô tên bên trong vùng đó."),
+                ("Sửa tên ngay trên phụ đề", "Bấm Sửa tên cạnh nhãn người nói, kiểm tra chữ OCR gốc, nhập tên đúng rồi bấm Lưu. Nhãn đổi ngay cả khi ảnh đứng yên. Chọn Cũng áp dụng cho lời thoại nếu muốn dùng cách viết đó trong câu dịch."),
+                ("Dùng lại tên đã dịch", "Đặt Lượt thoại trong ngữ cảnh về 0 để dùng lại tên Qwen đã dịch trong cùng phiên. Các mục từ đã lưu vẫn áp dụng khi bật lịch sử hội thoại."),
+            )),
             ("Lỗi thường gặp", (
                 ("Chưa thấy phụ đề", "Xem trạng thái trên màn hình chính. Nếu đang nạp mô hình, đợi phiên bắt đầu. Kiểm tra vùng chọn có chữ và đưa cửa sổ nguồn ra trước nếu đang dịch theo cửa sổ."),
                 ("OCR đọc sai", "Thử khoanh sát dòng chữ rồi kiểm tra lại bằng khung xem trước."),
@@ -119,6 +126,13 @@ GUIDE_TEXT = {
                 ("Qwen rules", "Open Manage rules, save a named rule set, select it, and click Save in Settings. With multiple regions, you can assign the speaker-name role to the region containing the name."),
                 ("Vision and Thinking", "Vision lets Qwen read images and is available from High. Install llama.cpp Vulkan (Qwen), the matching mmproj file, and PP-OCRv6 Medium Det. Thinking lets the model reason before returning its final answer."),
                 ("Settings interface", "Minimal opens in the app. Advanced uses WebView2 and offers an Animation toggle. Save and reopen Settings to apply this choice."),
+            )),
+            ("Game dictionary", (
+                ("Enable and choose a dictionary", "In Settings → Advanced, turn on Enable game dictionary to reveal the Game dictionary button. Click Save to apply the change to translation. This feature is off by default and works with text OCR → Qwen with Vision off. Choose the game window first for window capture. For screen-area capture, create or select a dictionary and click Use selected dictionary for desktop capture."),
+                ("Add or edit a term", "Click New term and enter the original OCR text and preferred spelling, for example ブエナビスタ → Buena Vista. Choose Speaker name, Dialogue, or Speaker name and dialogue. Enter each confirmed OCR variant on a separate line, then click Save. Select an existing term to edit or delete it."),
+                ("Mark the speaker-name area", "For a separate name region, select a rule with the speaker-name role. If the name and dialogue share a region, click Region contains speaker name and draw around the name inside that region."),
+                ("Correct a name on the overlay", "Click Edit name beside the speaker label, check the original OCR text, enter the correct name, and click Save. The label changes even on a still frame. Select Also apply to dialogue to use that spelling in translated lines."),
+                ("Reuse translated names", "Set dialogue history to 0 to reuse names translated by Qwen in the same session. Saved dictionary entries also apply when dialogue history is enabled."),
             )),
             ("Common issues", (
                 ("No subtitles yet", "Check the dashboard status. If a model is loading, wait for the session to start. Check that the selected area contains text, and bring the source window forward in window capture mode."),
