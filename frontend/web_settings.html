@@ -384,13 +384,13 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
         <details class="advanced">
           <summary><span class="tier-text">Nâng cao</span></summary>
           <div class="settings-form">
-            <label class="field"><span class="tier-text">Dò vùng chữ (det)</span>
-              <select id="det"><option value="small">PP-OCRv6 Small</option><option value="medium">PP-OCRv6 Medium</option></select>
+            <label class="field"><span class="tier-text" id="det-label">Dò vùng chữ (det)</span>
+              <select id="det"><option value="tiny">PP-OCRv6 Tiny</option><option value="small">PP-OCRv6 Small</option><option value="medium">PP-OCRv6 Medium</option></select>
             </label>
-            <label class="field"><span class="tier-text">Đọc nội dung (rec)</span>
-              <select id="rec"><option value="small">PP-OCRv6 Small</option><option value="medium">PP-OCRv6 Medium</option></select>
+            <label class="field"><span class="tier-text" id="rec-label">Đọc nội dung (rec)</span>
+              <select id="rec"><option value="tiny">PP-OCRv6 Tiny</option><option value="small">PP-OCRv6 Small</option><option value="medium">PP-OCRv6 Medium</option></select>
             </label>
-            <label class="field"><span class="tier-text">Luồng dịch</span>
+            <label class="field"><span class="tier-text" id="flow-label">Luồng dịch</span>
               <select id="flow">
                 <option value="pivot">Nhật → Anh → Việt · Anh → Việt</option>
                 <option value="direct">Nhật → Việt · Anh → Việt</option>
@@ -424,6 +424,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
               <input id="game-dictionary-enabled" type="checkbox" role="switch">
             </label>
             <button class="settings-action" id="manage-dictionary" type="button" hidden><span class="tier-text">Từ điển game</span></button>
+            <button class="settings-action" id="manage-speaker-boxes" type="button" hidden><span class="tier-text">Ô tên người nói</span></button>
           </div>
         </details>
         <div id="app-updates" hidden>
@@ -459,6 +460,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     const det = $('#det'), rec = $('#rec'), flow = $('#flow'), jaModel = $('#ja-model');
     const context = $('#context'), note = $('#preview-note'), save = $('#save');
     const dictionaryEnabled = $('#game-dictionary-enabled'), manageDictionary = $('#manage-dictionary');
+    const manageSpeakerBoxes = $('#manage-speaker-boxes');
     const quant = $('#qwen-quant');
     const thinking = $('#qwen-thinking'), vision = $('#qwen-vision');
     const animation = $('#animation-enabled');
@@ -532,7 +534,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('#history-row').hidden = !hasQwen();
       $('.animation-row').hidden = settingsInterface.value === 'minimal';
       settingsInterface.disabled = animation.disabled = cropCount.disabled = historyTurns.disabled = delay.disabled = busy;
-      quant.disabled = thinking.disabled = busy;
+      det.disabled = rec.disabled = quant.disabled = thinking.disabled = busy;
       syncQwenOptions();
       colorInput.disabled = busy;
       colorReset.disabled = busy || translationColor === null;
@@ -594,15 +596,20 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
         renderFields(); validate();
       }
     });
-    function syncDictionaryButton() { manageDictionary.hidden = !dictionaryEnabled.checked; }
+    function syncDictionaryButton() {
+      manageDictionary.hidden = !dictionaryEnabled.checked;
+      manageSpeakerBoxes.hidden = !dictionaryEnabled.checked || !boot?.speaker_boxes;
+    }
     dictionaryEnabled.addEventListener('change', syncDictionaryButton);
-    manageDictionary.addEventListener('click', async () => {
+    async function openGameEditor(method) {
       if (busy) return;
       busy = win.inert = true;
-      try { await window.pywebview.api.manage_dictionary(); }
+      try { await window.pywebview.api[method](); }
       catch (error) { note.textContent = T.error; }
       finally { busy = win.inert = false; }
-    });
+    }
+    manageDictionary.addEventListener('click', () => openGameEditor('manage_dictionary'));
+    manageSpeakerBoxes.addEventListener('click', () => openGameEditor('manage_speaker_boxes'));
     document.addEventListener('keydown', async e => {
       if (e.key !== 'Escape' || !boot || busy || win.inert) return;
       e.preventDefault(); busy = true;
@@ -622,10 +629,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       syncDictionaryButton();
       $('#game-dictionary-label').textContent = data.language === 'VI' ? 'Bật từ điển game' : 'Enable game dictionary';
       $('#manage-dictionary span').textContent = data.language === 'VI' ? 'Từ điển game' : 'Game dictionary';
+      $('#manage-speaker-boxes span').textContent = data.speaker_boxes_label;
       document.documentElement.lang = data.language.toLowerCase(); document.title = T.title;
       $('.xm-title span').textContent = T.title; $('.advanced summary span').textContent = T.advanced;
-      const fields = [...host.querySelectorAll('.settings-form > .field')];
-      fields[0].querySelector('span').textContent = T.det; fields[1].querySelector('span').textContent = T.rec; fields[2].querySelector('span').textContent = T.flow;
+      $('#det-label').textContent = T.det; $('#rec-label').textContent = T.rec; $('#flow-label').textContent = T.flow;
       $('#pivot-fields .field span').textContent = T.ja; flow.options[0].textContent = T.pivot; flow.options[1].textContent = T.direct;
       flow.options[2].textContent = `${T.direct} (NLLB + VinAI)`;
       $('#rule-label').textContent = T.rule; $('#rule-hint').textContent = T.ruleHint;
@@ -683,7 +690,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       if (!boot) return; const preset = match(draft());
       const model = hasQwen() ? [qwenLabel()]
         : [hasCustomNllb() ? 'NLLB Custom ONNX' : jaModel.selectedOptions[0].textContent, 'VinAI v2'];
-      const ocr = ['PP-OCRv6', det.value === 'medium' ? 'Medium det' : 'Small det', rec.value === 'medium' ? 'Medium rec' : 'Small rec'];
+      const ocr = ['PP-OCRv6', ...[det, rec].map(field => {
+        const tier = field.selectedOptions[0].textContent.split(' ').at(-1);
+        return tier + ' ' + field.id;
+      })];
       slider.setAttribute('aria-valuenow', st.index); slider.setAttribute('aria-valuetext', preset ? preset.name : T.custom);
       const tok = (key, text) => {
         const cls = `xm-tok${pickU.has(key) ? ' on-u' : ''}${pickX.has(key) ? ' on-x' : ''}`;

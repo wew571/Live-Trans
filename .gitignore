@@ -17,5 +17,6 @@ __pycache__/
 .superpowers/
 outputs/
 nul
+/.archify/
 
 AGENTS.md

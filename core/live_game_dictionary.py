@@ -18,6 +18,8 @@ from core.config import APP_NAME
 _GAME_ID = re.compile(r"[a-zA-Z0-9_-]{1,100}")
 _DOS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9])", re.IGNORECASE)
 _LATIN_WORD_CHARACTER = r"[a-z0-9_\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff]"
+_SPEAKER_ROW = re.compile(r"((?:\\[\\=]|\\(?![\\=])|[^\\=])*)=(.*)")
+_ESCAPED_NAME_CHAR = re.compile(r"\\([\\=])")
 
 
 def normalize_name(text: str) -> str:
@@ -72,6 +74,37 @@ class GameTerm:
     variants: tuple[str, ...] = ()
 
 
+class SpeakerListError(ValueError):
+    def __init__(self, line: int, reason: str):
+        super().__init__(f"Invalid speaker list line {line}: {reason}")
+        self.line = line
+        self.reason = reason
+
+
+def _escape_speaker_source(source: str) -> str:
+    return source.replace("\\", "\\\\").replace("=", "\\=")
+
+
+def _parse_speaker_list(text: str) -> dict[str, tuple[int, GameTerm]]:
+    parsed = {}
+    for line, row in enumerate(text.splitlines(), start=1):
+        if not row.strip():
+            continue
+        match = _SPEAKER_ROW.fullmatch(row)
+        if match is None:
+            raise SpeakerListError(line, "separator")
+        source, target = match.groups()
+        source = _ESCAPED_NAME_CHAR.sub(r"\1", source.strip())
+        target = target.strip()
+        key = normalize_name(source)
+        if not key or not target:
+            raise SpeakerListError(line, "empty")
+        if key in parsed:
+            raise SpeakerListError(line, "duplicate")
+        parsed[key] = line, GameTerm(source, target)
+    return parsed
+
+
 @dataclass(frozen=True)
 class _DictionaryState:
     entries: tuple[GameTerm, ...]
@@ -79,6 +112,8 @@ class _DictionaryState:
     speakers: dict[str, GameTerm]
     dialogue_forms: dict[str, tuple[str, GameTerm]]
     dialogue_pattern: re.Pattern[str] | None
+    glossary_forms: dict[str, tuple[str, GameTerm]]
+    glossary_pattern: re.Pattern[str] | None
 
 
 class GameDictionary:
@@ -112,17 +147,68 @@ class GameDictionary:
                 self._write(state.entries)
             self._state = state
 
+    @property
+    def is_saved(self) -> bool:
+        return self._path is not None and self._path.is_file()
+
+    def delete(self) -> None:
+        with self._write_lock:
+            state = _compile_terms((), revision=self.revision + 1)
+            if self._path is not None:
+                self._path.unlink(missing_ok=True)
+            self._state = state
+
     def speaker(self, text: str) -> str | None:
         term = self._state.speakers.get(normalize_name(text))
         return term.target if term is not None else None
 
-    def dialogue(self, text: str) -> tuple[tuple[str, str], ...]:
+    def speaker_list_text(self) -> str:
+        return "\n".join(
+            f"{_escape_speaker_source(term.source)} = {term.target}"
+            for term in self.entries if term.scope != "dialogue"
+        )
+
+    def replace_speaker_list(self, text: str) -> int:
+        rows = _parse_speaker_list(text)
+        with self._write_lock:
+            entries = self.entries
+            old_speakers = {normalize_name(term.source): term for term in entries if term.scope != "dialogue"}
+            speakers = []
+            shared = set()
+            for key, (_, term) in rows.items():
+                old = old_speakers.get(key)
+                if old is not None:
+                    for variant in old.variants:
+                        other = rows.get(normalize_name(variant))
+                        if other is not None:
+                            raise SpeakerListError(other[0], "duplicate")
+                    if old.scope == "both" and old.target == term.target:
+                        shared.add(key)
+                        term = replace(term, scope="both", variants=old.variants)
+                    else:
+                        term = replace(term, variants=old.variants)
+                speakers.append(term)
+
+            dialogue = [
+                replace(term, scope="dialogue") for term in entries
+                if term.scope == "dialogue" or (term.scope == "both" and normalize_name(term.source) not in shared)
+            ]
+            updated = (*speakers, *dialogue)
+            if updated != entries or not self.is_saved:
+                self.replace(updated)
+        return len(rows)
+
+    def dialogue(self, text: str, *, include_speaker_names: bool = False) -> tuple[tuple[str, str], ...]:
         state = self._state
-        if state.dialogue_pattern is None:
+        if include_speaker_names:
+            forms, pattern = state.glossary_forms, state.glossary_pattern
+        else:
+            forms, pattern = state.dialogue_forms, state.dialogue_pattern
+        if pattern is None:
             return ()
         found = {}
-        for match in state.dialogue_pattern.finditer(normalize_name(text)):
-            source, term = state.dialogue_forms[match.group()]
+        for match in pattern.finditer(normalize_name(text)):
+            source, term = forms[match.group()]
             found[(source, term.target)] = None
         return tuple(found)
 
@@ -187,6 +273,7 @@ class GameDictionary:
 def _compile_terms(entries: Iterable[GameTerm], revision: int) -> _DictionaryState:
     validated = []
     speakers = {}
+    speaker_forms = {}
     dialogue_forms = {}
     for entry in entries:
         if not isinstance(entry, GameTerm) or entry.scope not in ("speaker", "dialogue", "both"):
@@ -210,14 +297,22 @@ def _compile_terms(entries: Iterable[GameTerm], revision: int) -> _DictionarySta
                 if key in speakers:
                     raise ValueError(f"Duplicate speaker name or variant: {form}")
                 speakers[key] = term
+                speaker_forms[key] = (form, term)
             if term.scope in ("dialogue", "both"):
                 if key in dialogue_forms:
                     raise ValueError(f"Duplicate dialogue term or variant: {form}")
                 dialogue_forms[key] = (form, term)
 
-    alternatives = [_dialogue_alternative(key) for key in sorted(dialogue_forms, key=len, reverse=True)]
-    pattern = re.compile("|".join(alternatives)) if alternatives else None
-    return _DictionaryState(tuple(validated), revision, speakers, dialogue_forms, pattern)
+    glossary_forms = speaker_forms | dialogue_forms
+    return _DictionaryState(
+        tuple(validated), revision, speakers, dialogue_forms, _dialogue_pattern(dialogue_forms),
+        glossary_forms, _dialogue_pattern(glossary_forms),
+    )
+
+
+def _dialogue_pattern(forms):
+    alternatives = [_dialogue_alternative(key) for key in sorted(forms, key=len, reverse=True)]
+    return re.compile("|".join(alternatives)) if alternatives else None
 
 
 def _dialogue_alternative(key: str) -> str:

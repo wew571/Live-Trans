@@ -11,7 +11,7 @@ import sys
 from live_models import _is_image_translation, _is_translation_batch, read_packet, write_packet
 from live_translator import load_translator
 from core.ocr_settings import (
-    DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, HISTORY_TURNS_MAX, QWEN_4B,
+    DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, HISTORY_TURNS_MAX, OCR_SIZES, QWEN_4B,
     QWEN_CONTEXT_DEFAULT, OCRSettings, ocr_model_key,
 )
 from core.qwen_assets import DEFAULT_QWEN_QUANT
@@ -184,7 +184,7 @@ def _serve(input_stream, output_stream, resources):
             elif operation == "detect_text":
                 frame = _decode_frame(request, binary)
                 size = request.get("det", "medium")
-                if size not in ("small", "medium"):
+                if size not in OCR_SIZES:
                     raise ValueError("Unsupported text detection size")
                 if size not in detectors:
                     report_phase("loading_ocr")

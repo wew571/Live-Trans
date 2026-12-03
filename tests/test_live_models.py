@@ -133,14 +133,19 @@ def test_saved_backend_is_ignored_and_preserves_qwen_settings(tmp_path, previous
     assert "qwen_backend" not in json.loads(settings_path.read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("vision", [False, True])
-def test_worker_prepares_qwen_before_waiting_for_a_frame(monkeypatch, tmp_path, client_type, child_modules, vision):
+@pytest.mark.parametrize(("vision", "det", "rec"), [
+    (False, "medium", "medium"), (False, "tiny", "tiny"),
+    (False, "tiny", "small"), (True, "medium", "medium"),
+])
+def test_worker_prepares_qwen_before_waiting_for_a_frame(
+    monkeypatch, tmp_path, client_type, child_modules, vision, det, rec,
+):
     from dataclasses import replace
 
     from core import live_models
     from core.ocr_settings import PRESETS
 
-    child_modules("prepare_worker", """
+    child_modules("prepare_worker", f"""
         import sys
         from pathlib import Path
 
@@ -165,7 +170,7 @@ def test_worker_prepares_qwen_before_waiting_for_a_frame(monkeypatch, tmp_path, 
 
         def load_ocr(settings):
             assert events == ["qwen launched"]
-            assert (settings.det, settings.rec) == ("medium", "medium")
+            assert (settings.det, settings.rec) == ({det!r}, {rec!r})
             events.append("ocr loaded")
             return sentinel
 
@@ -184,7 +189,7 @@ def test_worker_prepares_qwen_before_waiting_for_a_frame(monkeypatch, tmp_path, 
     """)
     monkeypatch.setattr(live_models, "_WORKER", tmp_path / "prepare_worker.py")
     frame = np.zeros((2, 2, 3), dtype=np.uint8)
-    client = client_type(ocr_settings=replace(PRESETS["Ultra"], qwen_vision=vision))
+    client = client_type(ocr_settings=replace(PRESETS["Ultra"], det=det, rec=rec, qwen_vision=vision))
     try:
         client.prepare()
         assert client.qwen_startup_pending

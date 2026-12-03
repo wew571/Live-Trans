@@ -166,7 +166,8 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [6]
         dictionary = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
         assert any("Cài đặt → Nâng cao" in text and "gạt Bật từ điển game" in text for text in dictionary)
-        assert any("Vùng này có tên người nói" in text for text in dictionary)
+        assert any("Cài đặt → Nâng cao → Ô tên người nói" in text for text in dictionary)
+        assert any("Lượt thoại trong ngữ cảnh lớn hơn 0" in text for text in dictionary)
         assert guide.grab_current() is guide
         dashboard.btn_guide.invoke()
         assert dashboard._guide_window is guide
@@ -191,7 +192,8 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         assert guide.chapter_bodies[6].winfo_ismapped()
         dictionary = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
         assert any("Settings → Advanced" in text and "turn on Enable game dictionary" in text for text in dictionary)
-        assert any("Region contains speaker name" in text for text in dictionary)
+        assert any("Settings → Advanced → Speaker-name boxes" in text for text in dictionary)
+        assert any("Dialogue turns in context is above 0" in text for text in dictionary)
     finally:
         guide = getattr(dashboard, "_guide_window", None)
         if guide is not None and guide.winfo_exists():
@@ -255,6 +257,8 @@ def test_text_hook_starts_from_saved_exe_and_renders_subtitle_without_ocr(panel,
     monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_session)
     monkeypatch.setattr(dashboard, "_hook_game_path", None)
     monkeypatch.setattr(ui, "model_items", Mock(side_effect=AssertionError("Requested OCR setup")))
+    ready = False
+    monkeypatch.setattr(ui, "ocr_model_ready", lambda _root, role, size: ready and (role, size) == ("det", "tiny"))
     dashboard.hook_switch.toggle()
     try:
         dashboard.btn_scan.invoke()
@@ -270,11 +274,19 @@ def test_text_hook_starts_from_saved_exe_and_renders_subtitle_without_ocr(panel,
         ocr_session.start.assert_not_called()
 
         find_window.side_effect = None
+        dashboard.btn_scan.invoke()
+        assert dashboard._status[0] == "status_missing_models"
+        assert "Tiny Det" in dashboard.status_label.cget("text")
+        make_session.assert_not_called()
+        overlay.prepare.assert_not_called()
+
+        ready = True
         find_window.reset_mock()
         dashboard.btn_scan.invoke()
         find_window.assert_called_once_with(game)
         assert make_session.call_args.args[:2] == (ui._ROOT, target)
         assert make_session.call_args.kwargs["game_path"] == game
+        assert make_session.call_args.kwargs["detector_size"] == "tiny"
         hook.start.assert_called_once()
         ocr_session.start.assert_not_called()
         assert dashboard._status[0] == "status_hook_waiting"
@@ -381,6 +393,7 @@ def test_text_hook_uses_the_selected_running_window_and_context_settings(panel, 
     speaker = QwenRule("a" * 32, "Name", "Role: speaker\nKeep the original name")
     dialogue = QwenRule("b" * 32, "Dialogue", "Role: dialogue\nUse natural dialogue")
     monkeypatch.setattr(ui, "load_rule_slots", lambda _: [speaker, dialogue])
+    monkeypatch.setattr(ui, "ocr_model_ready", lambda _root, role, size: (role, size) == ("det", "tiny"))
     monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(
         flow="direct", history_turns=4, crop_count=2, crop_rule_slots=(speaker.id, dialogue.id, ""),
     ))
@@ -555,6 +568,24 @@ def test_settings_ultra_saves_only_when_required_items_are_ready(panel, tmp_path
     assert OCRSettings.load(tmp_path) == dashboard._ocr_settings == PRESETS["Ultra"]
     session.close.assert_called_once()
     assert dashboard._live_session is None
+
+
+def test_native_advanced_settings_expose_tiny_det_and_rec(panel, monkeypatch):
+    from frontend import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        assert not dialog.advanced_frame.winfo_manager()
+        for menu in (dialog.det_menu, dialog.rec_menu):
+            assert menu in dialog.advanced_scroll.pack_slaves()
+            assert "PP-OCRv6 Tiny" in menu.cget("values")
+        dialog._toggle_advanced()
+        assert dialog.advanced_frame.winfo_manager() == "pack"
+    finally:
+        dialog.destroy()
 
 
 def test_native_translation_color_updates_overlay_and_history(panel, tmp_path, monkeypatch):
@@ -739,6 +770,39 @@ def test_web_rules_quick_close_replies_and_cancels_window_timers(panel, tmp_path
     assert session._rules_window is None
     assert dashboard.grab_current() is None
     assert not timers.intersection(dashboard.tk.call("after", "info"))
+
+
+def test_web_rule_deletion_updates_the_settings_bridge(panel, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from tkinter import messagebox
+
+    from core.ocr_settings import OCRSettings
+    from core.qwen_rules import load_rule_slots, save_rule_slot
+    from frontend import web_settings
+
+    dashboard, _, _ = panel
+    rule = save_rule_slot(tmp_path, name="Shared rule", text="Old text")
+    original = OCRSettings(flow="direct", qwen_rule=rule, crop_rule_slots=(rule.id, "", ""))
+    original.save(tmp_path)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(web_settings, "selection_status", lambda *_args, **_kwargs: ("", ""))
+    applied = Mock()
+    session = web_settings.WebSettingsSession(dashboard, tmp_path, original, "EN", applied)
+    reply = Mock()
+    session.request("manage_rules", None, reply)
+    try:
+        session._rules_window.delete_button.invoke()
+    finally:
+        session.close()
+
+    reply.assert_called_once_with({"rule_name": None})
+    applied.assert_called_once_with(OCRSettings(flow="direct"))
+    assert not load_rule_slots(tmp_path)
+    bootstrap = Mock()
+    session.request("bootstrap", None, bootstrap)
+    draft = bootstrap.call_args.args[0]["settings"] | {"history_turns": 3}
+    session.request("save", draft, Mock())
+    assert OCRSettings.load(tmp_path) == replace(OCRSettings(flow="direct"), history_turns=3)
 
 
 @pytest.mark.parametrize("preset", [None, "Ultra", "Extreme", "Ultimate"])
@@ -1638,26 +1702,22 @@ def test_dictionary_settings_and_one_shot_speaker_edit(panel, monkeypatch, tmp_p
         settings_window.game_dictionary_switch.toggle()
         settings_window.game_dictionary_button.invoke()
         editor = dashboard._dictionary_window
-        editor.profile_name.insert(0, "Test game")
-        editor._create_profile()
+        editor._create_profile("Test game")
         editor._use_for_desktop()
         game_id = dashboard._desktop_dictionary_id
-        editor.source.insert(0, "ブエナ")
-        editor.target.insert(0, "Buena")
-        editor.scope.set(editor.texts["both"])
-        editor.variants.insert("1.0", "ブェナ")
+        editor.entries_box.insert("1.0", "ブエナ = Buena\nビスタ = Vista")
         editor.save_button.invoke()
         dictionary = GameDictionary(game_dictionary_path(game_id))
         assert [(term.source, term.target, term.scope, term.variants) for term in dictionary.entries] == [
-            ("ブエナ", "Buena", "both", ("ブェナ",)),
+            ("ブエナ", "Buena", "speaker", ()),
+            ("ビスタ", "Vista", "speaker", ()),
         ]
-        editor.rows.winfo_children()[0].invoke()
-        editor.target.delete(0, "end")
-        editor.target.insert(0, "Buena Vista")
+        editor.entries_box.delete("1.0", "end")
+        editor.entries_box.insert("1.0", "ブエナ = Buena Vista")
         editor.save_button.invoke()
         assert GameDictionary(game_dictionary_path(game_id)).entries[0].target == "Buena Vista"
-        editor.rows.winfo_children()[0].invoke()
-        editor.delete_button.invoke()
+        editor.entries_box.delete("1.0", "end")
+        editor.save_button.invoke()
         dictionary = GameDictionary(game_dictionary_path(game_id))
         assert dictionary.entries == ()
         editor.destroy()
@@ -1666,12 +1726,27 @@ def test_dictionary_settings_and_one_shot_speaker_edit(panel, monkeypatch, tmp_p
 
         region = (20, 20, 320, 150)
         dashboard._set_area(region)
+        dashboard.btn_settings.invoke()
+        settings_window = dashboard._settings_window
+        settings_window.advanced_button.invoke()
+        assert settings_window.speaker_boxes_button.master is settings_window.advanced_scroll
+        settings_window.speaker_boxes_button.invoke()
+        boxes = dashboard._speaker_boxes_window
         with monkeypatch.context() as patch:
             picker = Mock()
             patch.setattr("frontend.ui.RegionPicker", picker)
-            dashboard.start_area_selection(0, speaker=True)
+            boxes.mark_buttons[0].invoke()
             assert picker.call_args.kwargs["region"] == region
+            assert boxes.state() == settings_window.state() == "withdrawn"
+            picker.call_args.args[1](None)
+            assert boxes.state() == settings_window.state() == "normal"
+            assert boxes.clear_buttons[0].cget("state") == "disabled"
+            boxes.mark_buttons[0].invoke()
             picker.call_args.args[1]((20, 35, 80, 30))
+            assert boxes.state() == settings_window.state() == "normal"
+        assert boxes.clear_buttons[0].cget("state") == "normal"
+        boxes.destroy()
+        settings_window.destroy()
         (crop, role, _rules), = dashboard._session_crops()
         assert crop == WindowCrop(0, 0, 1, 1, speaker_box=WindowCrop(0, .1, .25, .3))
         assert role == "dialogue"
@@ -1738,12 +1813,13 @@ def test_three_crops_are_selected_in_order_and_previewed_without_editing(panel, 
     monkeypatch.setattr(dashboard, "fullscreen_region", lambda: (0, 0, 1000, 800))
     rule = save_rule_slot(tmp_path, name="Character names", text="Vai trò: Tên người nói\nKeep official names.")
     dashboard._apply_ocr_settings(replace(
-        dashboard._ocr_settings, crop_count=3, flow="direct",
+        dashboard._ocr_settings, crop_count=3, flow="direct", game_dictionary_enabled=True,
         crop_rule_slots=(rule.id, "", ""),
     ))
-    heading, note, *rows, _actions = dashboard.crop_panel.winfo_children()
+    heading, note, *rows = dashboard.crop_panel.winfo_children()
     assert heading.cget("text") == "Quy tắc riêng từng vùng"
     assert "ưu tiên" in note.cget("text")
+    assert len(rows) == 3
     for row in rows:
         assert len(row.winfo_children()) == 2
     rule_menu = rows[1].winfo_children()[1]
@@ -1930,6 +2006,123 @@ def test_qwen_rule_manager_saves_slots_and_applies_selected_snapshot(panel, tmp_
     assert OCRSettings.load(tmp_path).qwen_rule == load_rule_slots(tmp_path)[0]
     assert dashboard._ocr_settings.qwen_rule == load_rule_slots(tmp_path)[0]
 
+
+
+def test_deleting_rule_clears_shared_and_crop_references(panel, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from core.ocr_settings import PRESETS, OCRSettings
+    from core.qwen_rules import load_rule_slots, save_rule_slot
+    from tkinter import messagebox
+    from frontend import ocr_settings_window, ui
+
+    dashboard, _, _ = panel
+    rule = save_rule_slot(tmp_path, name="Delete me", text="Old text")
+    other = save_rule_slot(tmp_path, name="Keep me", text="New text")
+    settings = replace(PRESETS["High"], qwen_rule=rule, crop_rule_slots=(rule.id, other.id, ""))
+    settings.save(tmp_path)
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", settings)
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    confirm = Mock(side_effect=(False, True))
+    monkeypatch.setattr(messagebox, "askyesno", confirm)
+
+    dashboard._open_ocr_settings()
+    dialog = dashboard._settings_window
+    dialog._manage_rules()
+    manager = dialog._rules_window
+    try:
+        manager.delete_button.invoke()
+        assert load_rule_slots(tmp_path) == [rule, other]
+        assert OCRSettings.load(tmp_path) == settings
+        manager.delete_button.invoke()
+        assert load_rule_slots(tmp_path) == [other]
+        expected = replace(settings, qwen_rule=None, crop_rule_slots=("", other.id, ""))
+        assert OCRSettings.load(tmp_path) == dashboard._ocr_settings == dialog._selection() == expected
+        assert manager.delete_button.cget("state") == "disabled"
+    finally:
+        manager.destroy()
+        dialog.destroy()
+
+
+def test_dictionary_editor_keeps_save_visible_and_guides_first_use(panel, tmp_path, monkeypatch):
+    from frontend.game_dictionary_window import GameDictionaryWindow
+
+    dashboard, _, _ = panel
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    editor = GameDictionaryWindow(
+        dashboard, "VI", {}, None, None, dashboard._load_game_dictionary,
+        dashboard._create_game_dictionary, Mock(), Mock(), delete_profile=Mock(),
+    )
+    try:
+        editor.geometry("540x500")
+        editor.show()
+        editor.update()
+        assert editor.save_button.winfo_ismapped()
+        assert editor.save_button.winfo_rooty() + editor.save_button.winfo_height() <= (
+            editor.winfo_rooty() + editor.winfo_height()
+        )
+        editor.entries_box.insert("1.0", "ignored")
+        assert editor.entries_box.get("1.0", "end-1c") == ""
+        assert editor.profile_status.cget("text") == editor.texts["no_profile"]
+        assert not editor.desktop_button.winfo_manager()
+        editor.create_button.invoke()
+        editor._create_dialog.name_entry.insert(0, "Test game")
+        editor._create_dialog.create_button.invoke()
+        editor.update()
+        assert editor.save_button.cget("state") == "normal"
+        assert editor.entries_box.get("1.0", "end-1c") == ""
+        assert not editor.status.winfo_manager()
+        editor.entries_box.insert("1.0", "ブーケ = Bouquet\ninvalid")
+        editor.save_button.invoke()
+        assert "Dòng 2" in editor.status.cget("text")
+        assert editor.entries_box.get("1.0", "end-1c") == "ブーケ = Bouquet\ninvalid"
+        assert dashboard._load_game_dictionary(editor._game_id).entries == ()
+        editor.entries_box.delete("2.0", "end")
+        editor.save_button.invoke()
+        editor._choose_profile(editor.texts["none"])
+        editor._choose_profile("Test game")
+        assert editor.entries_box.get("1.0", "end-1c") == "ブーケ = Bouquet"
+    finally:
+        editor.destroy()
+
+
+def test_deleting_active_dictionary_keeps_the_current_capture_area(panel, tmp_path, monkeypatch):
+    from core.live_game_dictionary import GameDictionary, GameTerm, game_dictionary_path, list_game_dictionaries
+    from frontend import game_dictionary_window
+    from frontend.live_game_layout import load_desktop_selection, save_desktop_selection
+
+    dashboard, session, _ = panel
+    game_id, other_id = "delete-test", "keep-test"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    dictionary = GameDictionary(game_dictionary_path(game_id), label="Delete me")
+    term = GameTerm("Old", "New")
+    dictionary.replace((term,))
+    GameDictionary(game_dictionary_path(other_id), label="Keep me").replace(())
+    save_desktop_selection(dashboard._layout_root, game_id)
+    monkeypatch.setattr(dashboard, "_desktop_dictionary_id", game_id)
+    monkeypatch.setattr(dashboard, "_active_dictionary_id", game_id)
+    monkeypatch.setattr(dashboard, "_active_dictionary", dictionary)
+    monkeypatch.setattr(dashboard, "_live_session", session)
+    area = (20, 30, 200, 100)
+    dashboard._desktop_area = area
+    confirm = Mock(side_effect=(False, True))
+    monkeypatch.setattr(game_dictionary_window.messagebox, "askyesno", confirm)
+    window = dashboard._open_game_dictionary()
+    try:
+        window.delete_profile_button.invoke()
+        assert dictionary.entries == (term,)
+        assert load_desktop_selection(dashboard._layout_root) == game_id
+        window.delete_profile_button.invoke()
+        assert list_game_dictionaries() == ((other_id, "Keep me"),)
+        assert dictionary.entries == ()
+        assert dashboard._desktop_dictionary_id is dashboard._active_dictionary_id is None
+        assert load_desktop_selection(dashboard._layout_root) is None
+        assert dashboard._desktop_area == area
+        assert window.delete_profile_button.cget("state") == "disabled"
+        session.refresh_game_dictionary.assert_called_once()
+    finally:
+        window.destroy()
 
 
 def test_window_move_repositions_subtitles_without_restarting(panel, monkeypatch):

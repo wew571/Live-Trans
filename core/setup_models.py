@@ -53,7 +53,8 @@ _RUNTIME_REQUIRED = {
     "ggml-base.dll", "ggml-vulkan.dll", "ggml.dll", "mtmd.dll",
 }
 _OPTIONAL_MODEL_KEYS = {
-    JA_MODEL_KEYS["nllb"], ocr_model_key("det", "medium"), ocr_model_key("rec", "medium"),
+    JA_MODEL_KEYS["nllb"],
+    *(ocr_model_key(role, size) for size in OCR_SIZES if size != "small" for role in ("det", "rec")),
 }
 _CHUNK_SIZE = 1024 * 1024
 _PENDING_NAME = ".mangalens-setup.pending"
@@ -90,6 +91,8 @@ _PROFILES = {
 }
 
 _OCR_ONNX_REVISIONS = {
+    ("tiny", "det"): "2ba1506c0380b8f0b03dd142459aac66d4421f6c",
+    ("tiny", "rec"): "2612ab37152ae0a677521bae4e1e3d4fb4cf7c30",
     ("small", "det"): "28fe5895c24fd108c19eb3e8479f4ab385fbfc62",
     ("small", "rec"): "b8f84f0b80c529de40b4fbb3544b84fa7233a513",
     ("medium", "det"): "61323801669c338b7891481ec7bac61ce31b576a",
@@ -273,6 +276,12 @@ def _find_ready_path(caches: tuple[Path, ...], model: _Model) -> Path | None:
             if _has_files(location, model.files):
                 return location
     return None
+
+
+def ocr_model_ready(root: Path, role: str, size: str) -> bool:
+    root = root.resolve()
+    model = _model_specs(root)[ocr_model_key(role, size)]
+    return _ready_path(root, read_setup_environment(root), model) is not None
 
 
 def resolve_model(root: Path, key: str) -> str:

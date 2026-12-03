@@ -72,7 +72,7 @@ PyTorch và Transformers chỉ dùng trong môi trường tạo bundle. App đ�
 
 Trong cửa sổ **Thiết lập Live Trans**:
 
-1. Bấm **Cài nhanh Flash**. Live Trans cài các thư viện Python của dự án và bốn model Flash gồm PP-OCRv6 Small (Det và Rec), Mitsua ElanMT và VinAI Translate v2.
+1. Bấm **Cài nhanh Flash**. Live Trans cài các thư viện Python của dự án, PP-OCRv6 Small (Det và Rec), Mitsua ElanMT, VinAI Translate v2 và **PP-OCRv6 Tiny Det** để định vị phụ đề Text Hook.
 2. Khi Flash báo sẵn sàng, bấm **Tiếp tục**. Trên màn hình chính, bấm **Chọn vùng**, khoanh vùng chữ rồi bấm **Bắt đầu** để dịch.
 3. Mở lại **Quản lý mô hình** từ màn hình chính để quản lý từng mục trong **Mô hình**, **Bộ chạy** và **Thư viện**. Mở nhóm theo preset hoặc môi trường để xem các bản lượng tử, projector Vision, phiên bản và tình trạng cài đặt. Nút **Cài nhanh Flash** chỉ hiện trong lần thiết lập ban đầu.
 
@@ -102,7 +102,7 @@ Phím backtick (`` ` ``) dùng để bắt đầu hoặc dừng dịch. Bấm **
 2. Bấm **Bắt đầu**, trở lại game và chuyển qua một vài câu thoại. Trong **Chọn luồng chữ**, tìm luồng có phần xem trước khớp với lời thoại rồi bấm **Dịch luồng này**. Live Trans ghi nhớ lựa chọn cho lần mở game sau.
 3. Bản dịch hiện trên cửa sổ game. Khi phát hiện được vị trí hộp thoại, phụ đề có thể hiện tại vị trí đó. Nếu thiếu tọa độ, phụ đề hiện gần đáy cửa sổ.
 
-Live Trans dùng LunaHook đi kèm để lấy chữ từ game Windows x86 và x64 mà phiên bản Hook này hỗ trợ. Text Hook dùng chung bước chuẩn hóa chữ và bộ dịch với OCR. Với cấu hình dịch có ngữ cảnh, phiên Hook sử dụng số lượt thoại đã chọn trong **Cài đặt**. ATRI có bộ lọc riêng để loại các bản sao của cùng lời thoại. Khi Hook chưa tìm được luồng chữ phù hợp, tắt **Text Hook** để trở lại OCR.
+Live Trans dùng LunaHook đi kèm để lấy chữ từ game Windows x86 và x64 mà phiên bản Hook này hỗ trợ. Text Hook dùng chung bước chuẩn hóa chữ và bộ dịch với OCR. **PP-OCRv6 Tiny Det** định vị phụ đề và được cài cùng **Cài nhanh Flash**. Khi cập nhật từ bản cũ, nếu thiếu Tiny Det, app sẽ mở **Quản lý mô hình** để bạn cài bổ sung trước khi tiếp tục. Với cấu hình dịch có ngữ cảnh, phiên Hook sử dụng số lượt thoại đã chọn trong **Cài đặt**. ATRI có bộ lọc riêng để loại các bản sao của cùng lời thoại. Khi Hook chưa tìm được luồng chữ phù hợp, tắt **Text Hook** để trở lại OCR.
 
 Text Hook cần **Microsoft Visual C++ v14 Redistributable (x64)** trên Windows cho cả game x86 và x64. Nếu thiếu, mở **Quản lý mô hình → Thư viện → Windows**, chọn mục Visual C++ và bấm **Mở trang tải**. Sau khi cài, bấm **Kiểm tra** để cập nhật trạng thái. [Bộ cài chính thức của Microsoft](https://aka.ms/vc14/vc_redist.x64.exe)
 
@@ -115,6 +115,28 @@ Chọn từ một đến ba vùng trong **Cài đặt**. Trên màn chính, ch�
 Với **High** trở lên, các vùng dùng chung một phiên Qwen. Để Crop 1 đọc tên nhân vật, tạo slot quy tắc có dòng đầu là `Vai trò: Tên người nói` rồi gán slot đó cho Crop 1. Crop 2 mặc định xử lý lời thoại và dùng tên đã đọc khi dịch. Có thể viết `Vai trò: Lời thoại` để chỉ định rõ vai trò này trong một slot. Khi có chỉ dẫn khác nhau, quy tắc riêng được ưu tiên cho vùng đang dịch.
 
 Ngữ cảnh mặc định giữ hai lượt thoại gần nhất, gồm tên người nói, câu gốc và bản dịch. Trong **Cài đặt**, bạn có thể tăng lên tối đa 50 lượt hoặc tắt lịch sử. Dùng **Xóa ngữ cảnh** trên màn chính khi bắt đầu đoạn hội thoại mới.
+
+### Dùng từ điển game để giữ đúng tên nhân vật
+
+Live Trans tự tra từ điển sau OCR. Nếu cả dòng khớp một tên đã lưu, app hiện thẳng cách viết đó. Nếu tên nằm trong câu, Qwen nhận câu gốc và cách viết đã lưu để dịch cả câu.
+
+1. Chọn **Dịch vùng màn hình** hoặc chọn cửa sổ game trước. Tắt **Text Hook**. Trong **Cài đặt**, dùng OCR văn bản với Qwen, ví dụ mức **High**, và tắt **Vision**. Mở **Nâng cao**, bật **Bật từ điển game** rồi bấm **Từ điển game**.
+2. Nếu dịch vùng màn hình, bấm **Tạo từ điển** hoặc chọn từ điển đã có, rồi bấm **Dùng từ điển này** nếu trạng thái chưa hiện **Đang dùng cho vùng màn hình**. Nếu dịch theo cửa sổ, chọn mục ghi tên cửa sổ game.
+3. Dán danh sách vào **Tên và biệt danh**, mỗi dòng theo mẫu `tên gốc = tên muốn hiển thị`.
+
+   ```text
+   カレンブーケドール = Curren Bouquetd'or
+   ブーケ = Bouquet
+   ```
+
+   Bấm **Lưu từ điển**. Nếu app báo lỗi, sửa dòng được chỉ ra rồi lưu lại. Đóng cửa sổ từ điển và bấm **Lưu** trong **Cài đặt** để bật tính năng khi dịch.
+4. Trên màn hình chính, bấm **Chọn vùng**, khoanh hộp thoại rồi bấm **Bắt đầu**.
+
+Qwen dùng các lượt thoại trước khi **Lượt thoại trong ngữ cảnh** lớn hơn 0. Đặt về **0** để dịch từng câu mà vẫn dùng từ điển.
+
+Nếu muốn chỉ rõ ai đang nói, chọn vùng dịch trước rồi mở **Cài đặt → Nâng cao → Ô tên người nói**. Bấm **Đánh dấu ô tên** cạnh crop cần chỉnh rồi khoanh riêng ô tên. Nếu tên có vùng riêng, có thể gán cho vùng đó một quy tắc có dòng đầu là `Vai trò: Tên người nói`.
+
+Để sửa cách viết, đổi phần bên phải dấu `=` rồi bấm **Lưu từ điển**. Để bỏ một tên, xóa dòng đó rồi lưu lại. **Xóa từ điển** sẽ xóa toàn bộ từ điển đang chọn sau khi bạn xác nhận.
 
 ### Chọn mức dịch
 
@@ -143,7 +165,9 @@ Chế độ **Nâng cao** dùng **pywebview** và **Microsoft Edge WebView2 Runt
 
 ### OCR bằng ONNX Runtime CPU
 
-Live Trans mặc định chạy PP-OCRv6 bằng ONNX Runtime trên CPU. Setup chọn checkpoint ONNX Small hoặc Medium theo preset. Nếu đang cập nhật từ bản cũ, mở **Quản lý mô hình** để tải các mục OCR còn thiếu. Các tệp OCR đã tải trước đó vẫn nằm trong bộ nhớ đệm.
+Live Trans mặc định chạy PP-OCRv6 bằng ONNX Runtime trên CPU. Trong **Cài đặt Live Trans → Nâng cao**, chọn **Tiny**, **Small** hoặc **Medium** riêng cho **Dò vùng chữ (det)** và **Đọc nội dung (rec)**. **Tiny Rec** thiếu hiragana và katakana. Với chữ Nhật, chọn **Small Rec** hoặc **Medium Rec**. Bạn có thể kết hợp **Tiny Det + Small Rec**. Nếu muốn dùng **Tiny Rec**, cài model này trong **Quản lý mô hình → Mô hình → OCR bổ sung**.
+
+Ở các mức **High, Ultra, Extreme và Ultimate**, khi tắt Vision, app nạp cặp Det/Rec đã chọn trong lúc Qwen khởi động. Khi bật Vision, app dùng **Medium Det** để tìm vùng chữ và Qwen đọc ảnh.
 
 App và Setup không cần PyTorch. PP-OCRv6 luôn dùng ONNX Runtime, kể cả khi `.env` còn cấu hình OCR cũ. Có thể cài thêm cuBLAS trong **Thư viện** để tăng tốc dịch CTranslate2 trên CUDA.
 

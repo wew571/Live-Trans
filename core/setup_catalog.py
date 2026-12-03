@@ -19,7 +19,7 @@ from core import setup_models as models
 from core.live_ct2_assets import (
     CT2_ASSETS, ct2_bundle_url, ct2_checkpoint_files, ct2_checkpoint_path, ct2_download_size, ct2_downloaded_bytes,
 )
-from core.ocr_settings import FLOW_DIRECT, OCRSettings, OCR_SIZES, PRESETS, ocr_model_key
+from core.ocr_settings import FLOW_DIRECT, OCRSettings, OCR_SIZES, PRESETS, TEXT_HOOK_DET_SIZE, ocr_model_key
 from core.qwen_assets import QwenAsset, qwen_asset, qwen_projector, qwen_projector_variants
 from core.setup_environment import read_setup_environment
 from core.setup_types import InstallationItem
@@ -38,6 +38,7 @@ _OCR_LABELS = {
     for role, label in (("det", "Phát hiện"), ("rec", "Nhận dạng"))
 }
 _FLASH_KEYS = {"translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec"}
+_TEXT_HOOK_DET_KEY = ocr_model_key("det", TEXT_HOOK_DET_SIZE)
 _FLASH_GROUP = "Flash · Model cơ bản"
 _OCR_GROUP = "OCR · Model bổ sung"
 _NLLB_GROUP = "Dịch thuật · NLLB"
@@ -291,7 +292,10 @@ def _hf_resource(root: Path, item: InstallationItem, spec: models._Model) -> Set
     else:
         label = _TRANSLATION_LABELS[item.key]
         purpose = "Dịch văn bản cho quy trình Live Trans."
-    if item.key in _FLASH_KEYS:
+    if item.key == _TEXT_HOOK_DET_KEY:
+        group = _FLASH_GROUP
+        purpose = "Tìm vị trí đặt phụ đề khi dùng Text Hook."
+    elif item.key in _FLASH_KEYS:
         group = _FLASH_GROUP
     elif item.key in _OCR_LABELS:
         group = _OCR_GROUP
@@ -525,13 +529,20 @@ def build_setup_catalog(root: Path) -> SetupCatalog:
     quick_libraries = tuple(item for item in library_items if item.key != f"live:{libraries._CT2_CUDA}")
     active_models = tuple(models.model_items(root, settings))
     flash_models = active_models if settings == PRESETS["Flash"] else tuple(models.model_items(root, PRESETS["Flash"]))
+    model_inventory = models.model_items(root, settings, include_optional=True)
     active = {item.key: item for item in active_models}
+    hook_detector = next(item for item in model_inventory if item.key == _TEXT_HOOK_DET_KEY)
+    hook_detector = replace(hook_detector, optional=False)
+    active[hook_detector.key] = hook_detector
+    quick_models = {item.key: item for item in flash_models}
+    quick_models[hook_detector.key] = hook_detector
     all_models = tuple(
         active[item.key] if item.key in active else (item if item.optional else replace(item, optional=True))
-        for item in models.model_items(root, settings, include_optional=True)
+        for item in model_inventory
     )
+    # The original preset lists still identify installs made before Tiny Det was required.
     return SetupCatalog(
         (*_model_resources(root, all_models), *_library_resources(root, library_items), *_system_resources(root)),
-        (*required_libraries, *active_models), (*quick_libraries, *flash_models),
+        (*required_libraries, *active.values()), (*quick_libraries, *quick_models.values()),
         root / "models" / ".setup-initialized", required_libraries, active_models, flash_models,
     )

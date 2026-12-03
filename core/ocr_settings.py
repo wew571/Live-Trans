@@ -7,9 +7,10 @@ import re
 from tempfile import NamedTemporaryFile
 
 from core.qwen_assets import DEFAULT_QWEN_QUANT, qwen_projector_variants, qwen_quant_options
-from core.qwen_rules import QwenRule
+from core.qwen_rules import QwenRule, delete_rule_slot
 
-OCR_SIZES = ("small", "medium")
+OCR_SIZES = ("tiny", "small", "medium")
+TEXT_HOOK_DET_SIZE = "tiny"
 DEFAULT_JA_MODEL = "mitsua"
 FLOW_PIVOT = "pivot"
 FLOW_DIRECT = "direct"
@@ -73,7 +74,7 @@ class OCRSettings:
 
     def __post_init__(self):
         if self.det not in OCR_SIZES or self.rec not in OCR_SIZES:
-            raise ValueError("PP-OCRv6 model size must be small or medium.")
+            raise ValueError(f"PP-OCRv6 model size must be one of: {', '.join(OCR_SIZES)}")
         if not isinstance(self.ja_model, str) or self.ja_model not in JA_MODEL_KEYS:
             raise ValueError("Unknown Japanese translation model.")
         if self.flow not in _FLOWS:
@@ -106,6 +107,13 @@ class OCRSettings:
             raise ValueError("Post-translation delay must be an integer from 0 to 5000 ms.")
         if self.translation_color is not None and not _valid_translation_color(self.translation_color):
             raise ValueError("Translation color must use #RRGGBB.")
+
+    def without_qwen_rule(self, slot_id: str) -> "OCRSettings":
+        rule = self.qwen_rule
+        if rule is not None and rule.id == slot_id:
+            rule = None
+        return replace(self, qwen_rule=rule,
+                       crop_rule_slots=tuple("" if slot == slot_id else slot for slot in self.crop_rule_slots))
 
     def same_pipeline_as(self, other: "OCRSettings") -> bool:
         return replace(
@@ -192,6 +200,19 @@ class OCRSettings:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+
+def delete_saved_qwen_rule(root: Path, slot_id: str) -> None:
+    previous = OCRSettings.load(root)
+    updated = previous.without_qwen_rule(slot_id)
+    if updated != previous:
+        updated.save(root)
+    try:
+        delete_rule_slot(root, slot_id)
+    except (OSError, ValueError):
+        if updated != previous:
+            previous.save(root)
+        raise
 
 
 def _valid_context(context) -> bool:

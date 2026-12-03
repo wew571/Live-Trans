@@ -68,6 +68,12 @@ def load_rule_slots(root: Path) -> list[QwenRule]:
     return slots
 
 
+def delete_rule_slot(root: Path, slot_id: str) -> None:
+    if not isinstance(slot_id, str) or not _SLOT_ID.fullmatch(slot_id):
+        raise ValueError("Invalid rule slot ID.")
+    (_slot_directory(root) / f"{slot_id}.json").unlink(missing_ok=True)
+
+
 def save_rule_slot(root: Path, *, name: str, text: str, slot_id: str | None = None) -> QwenRule:
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Enter a name for the rule slot.")

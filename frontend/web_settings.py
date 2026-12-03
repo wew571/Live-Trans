@@ -18,6 +18,7 @@ from core.ocr_settings import (
     valid_history_turns,
 )
 from core.setup_models import qwen_quant_options
+from frontend.game_dictionary_window import SPEAKER_BOX_LABELS
 from frontend.ocr_settings_window import (
     _LABELS, _PRESET_APPEARANCES, _QWEN_MODEL_NAMES, selection_status,
 )
@@ -33,7 +34,8 @@ def _preset_fields(settings):
 
 
 class WebSettingsSession:
-    def __init__(self, parent, root, settings, language, on_save, *, on_update=None, on_dictionary=None):
+    def __init__(self, parent, root, settings, language, on_save, *,
+                 on_update=None, on_dictionary=None, on_speaker_boxes=None):
         self._parent = parent
         self._root = root
         self._original = settings
@@ -42,9 +44,10 @@ class WebSettingsSession:
         self._on_save = on_save
         self._on_update = on_update
         self._on_dictionary = on_dictionary
+        self._on_speaker_boxes = on_speaker_boxes
         self._selected_rule = settings.qwen_rule
         self._rules_window = None
-        self._dictionary_window = None
+        self._game_editor = None
 
     def request(self, method, draft, reply):
         if method == "bootstrap":
@@ -52,7 +55,9 @@ class WebSettingsSession:
         elif method == "manage_rules":
             self._manage_rules(draft, reply)
         elif method == "manage_dictionary":
-            self._manage_dictionary(draft, reply)
+            self._manage_game_editor(self._on_dictionary, draft, reply)
+        elif method == "manage_speaker_boxes":
+            self._manage_game_editor(self._on_speaker_boxes, draft, reply)
         elif method == "updates" and self._on_update is not None:
             reply(self._on_update(draft))
         elif method in {"validate", "save"}:
@@ -61,8 +66,8 @@ class WebSettingsSession:
     def close(self):
         if self._rules_window is not None:
             self._rules_window.destroy()
-        if self._dictionary_window is not None:
-            self._dictionary_window.destroy()
+        if self._game_editor is not None:
+            self._game_editor.destroy()
 
     def _rule_name(self):
         return self._selected_rule.name if self._selected_rule else None
@@ -72,6 +77,8 @@ class WebSettingsSession:
             "language": self._language,
             "updates": self._on_update("status") if self._on_update is not None else None,
             "game_dictionary": self._on_dictionary is not None,
+            "speaker_boxes": self._on_speaker_boxes is not None,
+            "speaker_boxes_label": SPEAKER_BOX_LABELS[self._language]["title"],
             "settings": {
                 **_preset_fields(self._original),
                 "qwen_context": self._original.qwen_context,
@@ -181,7 +188,7 @@ class WebSettingsSession:
             settings_hwnd = None
         window = QwenRulesWindow(
             self._parent, self._root, self._language, self._selected_rule, self._select_rule,
-            restore_parent_grab=False, appearance=appearance,
+            on_delete=self._rule_deleted, restore_parent_grab=False, appearance=appearance,
         )
         self._rules_window = window
 
@@ -206,22 +213,28 @@ class WebSettingsSession:
                 # Settings can close while Tk is creating the rules dialog.
                 pass
 
+    def _rule_deleted(self, slot_id):
+        updated = self._original.without_qwen_rule(slot_id)
+        if updated != self._original:
+            self._original = updated
+            self._on_save(updated)
+
     def _select_rule(self, rule):
         self._selected_rule = rule
 
-    def _manage_dictionary(self, draft, reply):
-        if self._on_dictionary is None or self._dictionary_window is not None:
+    def _manage_game_editor(self, open_editor, draft, reply):
+        if open_editor is None or self._game_editor is not None:
             reply({})
             return
-        window = self._on_dictionary()
-        self._dictionary_window = window
+        window = open_editor()
+        self._game_editor = window
         settings_hwnd = draft.get("settings_hwnd") if isinstance(draft, dict) else None
         if type(settings_hwnd) is not int or settings_hwnd <= 0:
             settings_hwnd = None
 
         def closed(event):
             if event.widget is window:
-                self._dictionary_window = None
+                self._game_editor = None
                 if settings_hwnd:
                     try:
                         raise_settings_window(settings_hwnd)

@@ -13,7 +13,7 @@ from time import monotonic
 from tkinter import ttk
 
 from core.config import APP_ICON_PATH, APP_NAME
-from core.ocr_settings import FLOW_DIRECT, PRESETS, ocr_model_key
+from core.ocr_settings import FLOW_DIRECT, OCR_SIZES, PRESETS, ocr_model_key
 from core.qwen_assets import DEFAULT_QWEN_QUANT
 from core.setup_models import (
     NLLB_CUSTOM_MODEL_KEY, QWEN_RUNTIME_KEY, QwenModelItem, qwen_mmproj_key,
@@ -32,7 +32,7 @@ _LOG_MAX_LINES = 1000
 _ADDON_GROUPS = (
     ("Nhận dạng chữ (OCR)", {
         ocr_model_key(role, size): f"PP-OCRv6 {size.title()} · {label}"
-        for size in ("small", "medium")
+        for size in OCR_SIZES
         for role, label in (("det", "Phát hiện"), ("rec", "Nhận dạng"))
     }),
     ("Mô hình dịch NLLB", {

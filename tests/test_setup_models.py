@@ -64,7 +64,7 @@ def test_startup_lists_addons_separately_from_required_models(tmp_path, monkeypa
     items = model_items(tmp_path, include_optional=True)
     assert {item.key for item in items if item.optional and not isinstance(item, QwenModelItem)} == {
         "translate-ja-en-nllb", "translate-ja-vi-nllb-custom", "live-ocr-medium-det", "live-ocr-medium-rec",
-        "live-qwen-runtime", "live-qwen-mmproj-2b",
+        "live-ocr-tiny-det", "live-ocr-tiny-rec", "live-qwen-runtime", "live-qwen-mmproj-2b",
         "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
     }
     assert all(item.optional for item in items if isinstance(item, QwenModelItem))

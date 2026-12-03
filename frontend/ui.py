@@ -16,12 +16,16 @@ from core.live_game_dictionary import (
     GameDictionary, desktop_game_id, game_dictionary_path, list_game_dictionaries, window_game_id,
 )
 from core.live_translation import LiveUpdate, TranslatedLine, WindowCrop
-from core.ocr_settings import DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL
+from core.ocr_settings import (
+    DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL, TEXT_HOOK_DET_SIZE,
+)
 from core.qwen_rules import load_rule_slots, parse_crop_rule
-from core.setup_models import available_model_settings, model_items
+from core.setup_models import available_model_settings, model_items, ocr_model_ready
 from core.window_capture import list_windows, open_window_capture
 from frontend.app_update import AppUpdates, LABELS as UPDATE_LABELS
-from frontend.game_dictionary_window import GameDictionaryWindow, SpeakerLabelWindow, LABELS as DICTIONARY_LABELS
+from frontend.game_dictionary_window import (
+    GameDictionaryWindow, SpeakerBoxesWindow, SpeakerLabelWindow, LABELS as DICTIONARY_LABELS,
+)
 from frontend.guide_window import GuideWindow
 from frontend.live_game_layout import load_desktop_selection, load_layout, save_desktop_selection, save_layout
 from frontend.live_overlay import LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion
@@ -301,6 +305,7 @@ class ControlPanel(ctk.CTk):
         self._token_count = 0
         self._settings_window = None
         self._dictionary_window = None
+        self._speaker_boxes_window = None
         self._speaker_editor = None
         self._layout_root = game_dictionary_path("region-layouts").parent / "region-layouts"
         self._desktop_dictionary_id = load_desktop_selection(self._layout_root)
@@ -438,6 +443,7 @@ class ControlPanel(ctk.CTk):
             self, _ROOT, self._ocr_settings, self.current_lang, self._apply_ocr_settings,
             on_update=self._update_action,
             on_dictionary=self._open_game_dictionary,
+            on_speaker_boxes=self._open_speaker_boxes,
         )
         was_topmost = self.attributes("-topmost")
         was_disabled = self.attributes("-disabled")
@@ -472,7 +478,44 @@ class ControlPanel(ctk.CTk):
             self, _ROOT, self._ocr_settings, self.current_lang, self._apply_ocr_settings,
             on_update=self._update_action,
             on_dictionary=self._open_game_dictionary,
+            on_speaker_boxes=self._open_speaker_boxes,
         )
+
+    def _open_speaker_boxes(self, settings_parent=None):
+        window = self._speaker_boxes_window
+        if window is not None and window.winfo_exists():
+            window.focus_force()
+            return window
+        window = SpeakerBoxesWindow(
+            settings_parent or self, self.current_lang, self._speaker_box_rows,
+            self.start_area_selection, self._clear_speaker_box, settings_parent=settings_parent,
+        )
+        self._speaker_boxes_window = window
+        window.show()
+        if self._live_region is not None and self._live_capture_mode == "desktop":
+            self._exclude_control(window)
+        return window
+
+    def _speaker_box_rows(self):
+        settings = self._ocr_settings
+        if not settings.uses_game_dictionary:
+            return ()
+        regions = dict(self._crop_regions())
+        roles = {rule.id: parse_crop_rule(rule.text)[0] for rule in load_rule_slots(_ROOT)}
+        source_ready = not self.hook_switch.get() and (
+            self._live_capture_mode != "window" or self._live_window is not None
+        )
+        rows = []
+        for index in range(settings.crop_count):
+            crop = regions.get(index)
+            if roles.get(settings.crop_rule_slots[index]) == "speaker":
+                unavailable = "separate"
+            elif not source_ready or (crop is None and settings.crop_count > 1):
+                unavailable = "empty"
+            else:
+                unavailable = None
+            rows.append((index, crop, unavailable is None, unavailable))
+        return rows
 
     def _current_dictionary_id(self):
         return self._window_dictionary_id if self._live_capture_mode == "window" else self._desktop_dictionary_id
@@ -501,13 +544,34 @@ class ControlPanel(ctk.CTk):
         window = GameDictionaryWindow(
             parent or self, self.current_lang, catalog, active_id, self._desktop_dictionary_id,
             self._load_game_dictionary, self._create_game_dictionary, self._select_desktop_dictionary,
-            self._refresh_game_dictionary,
+            self._refresh_game_dictionary, delete_profile=self._delete_game_dictionary,
+            window_capture=self._live_capture_mode == "window",
         )
         self._dictionary_window = window
         window.show()
         if self._live_region is not None and self._live_capture_mode == "desktop":
             self._exclude_control(window)
         return window
+
+    def _delete_game_dictionary(self, game_id, dictionary):
+        desktop_selected = game_id == self._desktop_dictionary_id
+        if desktop_selected:
+            save_desktop_selection(self._layout_root, None)
+        try:
+            dictionary.delete()
+        except OSError:
+            if desktop_selected:
+                save_desktop_selection(self._layout_root, game_id)
+            raise
+
+        if desktop_selected:
+            self._desktop_dictionary_id = None
+        if dictionary is self._active_dictionary:
+            if self._speaker_editor is not None and self._speaker_editor.winfo_exists():
+                self._speaker_editor.destroy()
+            if desktop_selected:
+                self._active_dictionary_id = None
+            self._refresh_game_dictionary(dictionary)
 
     def _select_desktop_dictionary(self, game_id):
         if game_id == self._desktop_dictionary_id:
@@ -570,7 +634,7 @@ class ControlPanel(ctk.CTk):
             return
         if self._active_dictionary_id is None:
             self._open_game_dictionary()
-            self._dictionary_window.status.configure(text=DICTIONARY_LABELS[self.current_lang]["select_dictionary"])
+            self._dictionary_window.show_message(DICTIONARY_LABELS[self.current_lang]["select_dictionary"])
             return
         if self._speaker_editor is not None and self._speaker_editor.winfo_exists():
             self._speaker_editor.focus_force()
@@ -1067,7 +1131,7 @@ class ControlPanel(ctk.CTk):
         left, top, right, bottom = crop.box(*source[2:])
         return source[0] + left, source[1] + top, right - left, bottom - top
 
-    def start_area_selection(self, crop_index=None, *, preview=False, speaker=False):
+    def start_area_selection(self, crop_index=None, *, preview=False, speaker=False, on_picker_state=None):
         if self._picker is not None or self.hook_switch.get():
             return
         if speaker and not self._ocr_settings.uses_game_dictionary:
@@ -1110,6 +1174,8 @@ class ControlPanel(ctk.CTk):
         dashboard_visible = self.state() == "normal"
         if (was_live or self._once_region is not None) and not preview:
             self._stop_live(reset_context=False)
+        if on_picker_state is not None:
+            on_picker_state(True)
         if dashboard_visible:
             self.withdraw()
         if self.floating_widget:
@@ -1148,6 +1214,8 @@ class ControlPanel(ctk.CTk):
                 self.floating_widget.deiconify()
             if was_live and not preview:
                 self._start_live(reset_context=region is not None)
+            if on_picker_state is not None:
+                on_picker_state(False)
 
         texts = LANG_TEXTS[self.current_lang]
         def pick_next():
@@ -1397,11 +1465,9 @@ class ControlPanel(ctk.CTk):
                 anchor="w", justify="left", wraplength=410,
             ).pack(fill="x", padx=8, pady=(0, 3))
         slots = {inherit: ""}
-        slot_roles = {}
         for rule in load_rule_slots(_ROOT) if direct else ():
             label = rule.name if rule.name not in slots else f"{rule.name} ({rule.id[-6:]})"
             slots[label] = rule.id
-            slot_roles[rule.id] = parse_crop_rule(rule.text)[0]
         slot_labels = {value: label for label, value in slots.items()}
         for index in range(settings.crop_count):
             row = ctk.CTkFrame(self.crop_panel, fg_color="transparent")
@@ -1418,21 +1484,6 @@ class ControlPanel(ctk.CTk):
                 )
                 rule.set(slot_labels.get(settings.crop_rule_slots[index], inherit))
                 rule.pack(side="left", fill="x", expand=True, padx=(6, 0))
-                crop = regions.get(index)
-                can_mark = (settings.uses_game_dictionary and (crop is not None or settings.crop_count == 1)
-                            and slot_roles.get(settings.crop_rule_slots[index]) != "speaker")
-                if can_mark:
-                    marked = crop is not None and crop.speaker_box is not None
-                    ctk.CTkButton(
-                        row, text=("Vùng này có tên người nói" if vi else "Region contains speaker name")
-                        + (" ✓" if marked else ""), height=25, fg_color="#313244",
-                        command=lambda i=index: self.start_area_selection(i, speaker=True),
-                    ).pack(side="left", padx=(6, 0))
-                    if marked:
-                        ctk.CTkButton(
-                            row, text="✕", width=25, height=25, fg_color="#313244",
-                            command=lambda i=index, c=crop: self._clear_speaker_box(i, c),
-                        ).pack(side="left", padx=(3, 0))
 
     def _store_speaker_box(self, index, crop, speaker_box):
         if index == 0 and self._live_capture_mode == "desktop":
@@ -1669,7 +1720,8 @@ class ControlPanel(ctk.CTk):
     def trigger_scan(self):
         if self._picker is not None or self.attributes("-disabled"):
             return
-        if any(window is not None and window.winfo_exists() for window in (self._dictionary_window, self._speaker_editor)):
+        if any(window is not None and window.winfo_exists()
+               for window in (self._dictionary_window, self._speaker_boxes_window, self._speaker_editor)):
             return
         if self._live_region is not None or self._once_request_id is not None or self._hook_session is not None:
             self._cancel_live()
@@ -1731,6 +1783,9 @@ class ControlPanel(ctk.CTk):
             if region is None:
                 self._set_status("status_restore_window", "#f9e2af")
                 return
+            if not ocr_model_ready(_ROOT, "det", TEXT_HOOK_DET_SIZE):
+                self._set_status("status_missing_models", "#f9e2af", f"PP-OCRv6 {TEXT_HOOK_DET_SIZE.title()} Det")
+                return
             if self._live_overlay is None:
                 self._live_overlay = self._live_overlay_factory(self)
                 self._live_overlay.set_translation_color(self._ocr_settings.translation_color)
@@ -1740,7 +1795,7 @@ class ControlPanel(ctk.CTk):
             models = partial(LiveModelClient, ocr_settings=settings)
             detector = partial(LiveModelClient, ocr_settings=settings, request_timeout=4)
             self._hook_session = LiveTextHookSession(
-                _ROOT, target, models, detector_factory=detector, detector_size=settings.det,
+                _ROOT, target, models, detector_factory=detector, detector_size=TEXT_HOOK_DET_SIZE,
                 game_path=self._hook_game_path, contextual=settings.flow == FLOW_DIRECT,
                 history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings),
             )
@@ -1826,7 +1881,7 @@ class ControlPanel(ctk.CTk):
         once = self._once_mode
         settings = self._ocr_settings
         if (settings.flow in (FLOW_DIRECT, FLOW_NLLB_VINAI) or settings.ja_model != DEFAULT_JA_MODEL
-                or "medium" in (settings.det, settings.rec)):
+                or (settings.det, settings.rec) != ("small", "small")):
             missing = [item.label for item in model_items(_ROOT, settings) if not item.is_ready()]
             if missing:
                 self._set_status("status_missing_models", "#f9e2af", ", ".join(missing))

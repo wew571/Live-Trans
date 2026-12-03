@@ -13,6 +13,61 @@ from core.live_game_dictionary import (
 )
 
 
+def test_saving_speaker_list_preserves_ocr_variants_and_existing_dialogue(tmp_path):
+    path = tmp_path / "game.json"
+    dictionary = GameDictionary(path)
+    dictionary.replace((
+        GameTerm("カレンブーケドール", "Old", "both", ("カレンブーケド一ル",)),
+        GameTerm("削除", "Removed name", "both"),
+        GameTerm("台詞", "Existing dialogue", "dialogue"),
+    ))
+
+    assert dictionary.speaker_list_text() == "カレンブーケドール = Old\n削除 = Removed name"
+    assert dictionary.replace_speaker_list("カレンブーケドール = Curren Bouquetd'or\n\nブーケ = Bouquet") == 2
+
+    loaded = GameDictionary(path)
+    assert loaded.speaker("カレンブーケド一ル") == "Curren Bouquetd'or"
+    assert loaded.speaker("ブーケ") == "Bouquet"
+    assert loaded.speaker("削除") is None
+    assert loaded.dialogue("カレンブーケド一ル・削除・台詞") == (
+        ("カレンブーケド一ル", "Old"), ("削除", "Removed name"), ("台詞", "Existing dialogue"),
+    )
+
+
+@pytest.mark.parametrize(("text", "line", "reason"), [
+    ("New = New name\n\nmissing", 3, "separator"),
+    (" = Empty source", 1, "empty"),
+    ("New = ", 1, "empty"),
+    ("Ａｎｎ = Ann\nann = Anna", 2, "duplicate"),
+    ("Old = Update\nVariant = Conflicting alias", 2, "duplicate"),
+])
+def test_invalid_speaker_list_reports_row_without_saving(tmp_path, text, line, reason):
+    from core.live_game_dictionary import SpeakerListError
+
+    path = tmp_path / "game.json"
+    dictionary = GameDictionary(path)
+    dictionary.replace((GameTerm("Old", "Old name", variants=("Variant",)),))
+    revision = dictionary.revision
+    previous = path.read_bytes()
+
+    with pytest.raises(SpeakerListError) as error:
+        dictionary.replace_speaker_list(text)
+
+    assert (error.value.line, error.value.reason) == (line, reason)
+    assert dictionary.revision == revision
+    assert path.read_bytes() == previous
+
+
+def test_speaker_list_round_trips_names_with_equals():
+    dictionary = GameDictionary()
+    original = GameTerm("A=B", "Name = Title")
+    dictionary.replace((original,))
+    text = dictionary.speaker_list_text()
+
+    assert dictionary.replace_speaker_list(text) == 1
+    assert dictionary.entries == (original,)
+
+
 def test_speaker_lookup_requires_full_name_or_confirmed_alias():
     dictionary = GameDictionary()
     dictionary.replace([

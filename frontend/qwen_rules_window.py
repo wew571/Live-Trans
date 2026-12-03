@@ -1,9 +1,10 @@
 """Manage reusable Qwen rules without applying Settings immediately."""
 
-from tkinter import StringVar
+from tkinter import StringVar, messagebox
 
 import customtkinter as ctk
 
+from core.ocr_settings import delete_saved_qwen_rule
 from core.qwen_rules import load_rule_slots, save_rule_slot
 from frontend.windows_shell import set_dark_title_bar
 
@@ -13,17 +14,22 @@ _LABELS = {
            "slot": "Slot", "name": "Tên slot", "content": "Nội dung quy tắc",
            "save": "Lưu quy tắc", "hint": "Với crop tên nhân vật, đặt “Vai trò: Tên người nói” ở dòng đầu. "
            "Lưu slot rồi chọn slot đó trên màn chính.",
-           "saved": "Đã lưu slot “{name}”.", "error": "Không lưu được quy tắc."},
+           "saved": "Đã lưu slot “{name}”.", "error": "Không lưu được quy tắc.",
+           "delete": "Xóa quy tắc", "delete_prompt": "Xóa quy tắc “{name}”? Quy tắc sẽ được gỡ khỏi các vùng đang dùng.",
+           "deleted": "Đã xóa quy tắc “{name}”.", "delete_error": "Không xóa được quy tắc."},
     "EN": {"title": "Manage rules", "new": "＋ New rule", "none": "No rule",
            "slot": "Slot", "name": "Rule name", "content": "Rule content",
            "save": "Save rule", "hint": "For a character name crop, put “Role: Speaker” on the first line. "
            "Save the slot and select it on the dashboard.",
-           "saved": "Saved slot “{name}”.", "error": "Could not save the rule."},
+           "saved": "Saved slot “{name}”.", "error": "Could not save the rule.",
+           "delete": "Delete rule", "delete_prompt": "Delete “{name}”? This also clears its assignments to capture regions.",
+           "deleted": "Deleted “{name}”.", "delete_error": "Could not delete the rule."},
 }
 
 
 class QwenRulesWindow(ctk.CTkToplevel):
-    def __init__(self, parent, root, language, selected, on_select, *, restore_parent_grab=True, appearance=None):
+    def __init__(self, parent, root, language, selected, on_select, *, on_delete,
+                 restore_parent_grab=True, appearance=None):
         # The WebView will restore its own focus. Avoid CustomTkinter's deferred
         # Windows title-bar redraw, which can reenter Tk while this editor closes.
         self._deactivate_windows_window_header_manipulation = not restore_parent_grab
@@ -33,6 +39,7 @@ class QwenRulesWindow(ctk.CTkToplevel):
         self._root_path = root
         self._texts = _LABELS[language]
         self._on_select = on_select
+        self._on_delete = on_delete
         self._current_id = None
         self._slots = []
         self.no_rule_label = self._texts["none"]
@@ -61,8 +68,14 @@ class QwenRulesWindow(ctk.CTkToplevel):
         ctk.CTkLabel(content, text=self._texts["hint"], text_color="#bac2de", wraplength=380, justify="left").pack(anchor="w", pady=(8, 2))
         self.status = ctk.CTkLabel(content, text="", text_color="#f38ba8", wraplength=380)
         self.status.pack(fill="x")
-        self.save_button = ctk.CTkButton(content, text=self._texts["save"], command=self._save)
-        self.save_button.pack(fill="x")
+        actions = ctk.CTkFrame(content, fg_color="transparent")
+        actions.pack(fill="x")
+        self.delete_button = ctk.CTkButton(
+            actions, text=self._texts["delete"], command=self._delete, fg_color="#613344", hover_color="#783e54",
+        )
+        self.delete_button.pack(side="left", padx=(0, 6))
+        self.save_button = ctk.CTkButton(actions, text=self._texts["save"], command=self._save)
+        self.save_button.pack(side="right", fill="x", expand=True)
         if appearance is not None:
             for label in (self.heading, name_label, content_label):
                 label.configure(text_color=appearance.ink)
@@ -109,6 +122,7 @@ class QwenRulesWindow(ctk.CTkToplevel):
         self._current_id = None
         self.slot_menu.set(self._texts["new"])
         self.heading.configure(text=self._texts["new"])
+        self.delete_button.configure(state="disabled")
         self._set_content("", "")
 
     def _display_snapshot(self, rule, index=None):
@@ -116,6 +130,7 @@ class QwenRulesWindow(ctk.CTkToplevel):
         label = self.slot_labels[index] if index is not None else rule.name
         self.slot_menu.set(label)
         self.heading.configure(text=label)
+        self.delete_button.configure(state="normal")
         self._set_content(rule.name, rule.text)
 
     def _select_slot(self, label):
@@ -124,6 +139,7 @@ class QwenRulesWindow(ctk.CTkToplevel):
             self._current_id = None
             self.slot_menu.set(label)
             self.heading.configure(text=label)
+            self.delete_button.configure(state="disabled")
             self._set_content("", "")
             self._on_select(None)
         elif label == self._texts["new"]:
@@ -146,6 +162,22 @@ class QwenRulesWindow(ctk.CTkToplevel):
         self._display_snapshot(rule, index)
         self._on_select(rule)
         self.status.configure(text=self._texts["saved"].format(name=rule.name), text_color="#a6e3a1")
+
+    def _delete(self):
+        rule = next((slot for slot in self._slots if slot.id == self._current_id), None)
+        if rule is None or not messagebox.askyesno(
+            self._texts["delete"], self._texts["delete_prompt"].format(name=rule.name), parent=self,
+        ):
+            return
+        try:
+            delete_saved_qwen_rule(self._root_path, rule.id)
+        except (OSError, ValueError) as error:
+            self.status.configure(text=f"{self._texts['delete_error']}\n{error}", text_color="#f38ba8")
+            return
+        self._on_delete(rule.id)
+        self._reload()
+        self._select_slot(self.no_rule_label)
+        self.status.configure(text=self._texts["deleted"].format(name=rule.name), text_color="#a6e3a1")
 
     def destroy(self):
         # CustomTkinter schedules title-bar and focus updates after showing a Toplevel.

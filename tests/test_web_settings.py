@@ -18,6 +18,21 @@ def _request(session, method, draft=None):
     return reply.call_args.args[0]
 
 
+def test_advanced_web_settings_open_speaker_boxes_editor(tmp_path):
+    from frontend.web_settings import WebSettingsSession
+
+    window = Mock()
+    open_boxes = Mock(return_value=window)
+    session = WebSettingsSession(Mock(), tmp_path, OCRSettings(), "VI", Mock(), on_speaker_boxes=open_boxes)
+    assert _request(session, "bootstrap")["speaker_boxes"] is True
+    reply = Mock()
+    session.request("manage_speaker_boxes", {}, reply)
+    open_boxes.assert_called_once_with()
+    reply.assert_not_called()
+    window.bind.call_args.args[1](SimpleNamespace(widget=window))
+    reply.assert_called_once_with({})
+
+
 def test_animation_defaults_off_for_existing_settings_and_persists(tmp_path, monkeypatch):
     from frontend import ocr_settings_window
     from frontend.web_settings import WebSettingsSession

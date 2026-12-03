@@ -143,13 +143,19 @@ def _join_line_fragments(detected: list[tuple[Box, str]]) -> list[tuple[Box, str
     return rows
 
 
-def _group_dialogue_lines(detected: list[tuple[Box, str]]) -> list[tuple[Box, str]]:
+def _group_dialogue_lines(detected: list[tuple[Box, str]], *, lookup_name=None) -> list[tuple[Box, str]]:
     """Keep neighboring subtitle lines together without combining separate columns."""
     groups = []
+    first_group = 0
     for box, text in sorted(_join_line_fragments(detected), key=lambda item: (item[0][1], item[0][0])):
+        if lookup_name is not None and lookup_name(text) is not None:
+            groups.append([(box, text)])
+            first_group = len(groups)
+            continue
         left, top, right, bottom = box
         height = bottom - top
-        for group in reversed(groups):
+        for index in range(len(groups) - 1, first_group - 1, -1):
+            group = groups[index]
             previous, _ = group[-1]
             other_left, other_top, other_right, other_bottom = previous
             other_height = other_bottom - other_top
@@ -968,7 +974,10 @@ class LiveTranslationSession:
             previous_speaker = " ".join(line.translation for line in previous_names)
             previous = tuple(line for line in previous if line.role == "dialogue") if speaker == previous_speaker else ()
         if self._group_dialogue and role == "dialogue" and (speaker_box is None or name_lines):
-            detected = _group_dialogue_lines(detected)
+            dictionary = self._game_dictionary
+            detected = _group_dialogue_lines(
+                detected, lookup_name=dictionary.speaker if dictionary is not None else None,
+            )
         else:
             detected.sort(key=lambda item: (item[0][1], item[0][0]))
         lines, dialogue_tokens = self._translate_ocr_lines(
@@ -992,7 +1001,8 @@ class LiveTranslationSession:
              normalize_live_text(line.source, True, minimum_alnum=minimum_alnum)): line
             for line in previous
             if not line._confirmed_name
-            and (dictionary is None or role != "dialogue" or dictionary.dialogue(line.source) == line._glossary)
+            and (dictionary is None or role != "dialogue"
+                 or dictionary.dialogue(line.source, include_speaker_names=True) == line._glossary)
         }
         recent = {text: line.translation for text, line in previous_by_text.items()} if history else {}
         lines = []
@@ -1000,8 +1010,11 @@ class LiveTranslationSession:
         for box, source in detected:
             text = normalize_live_text(source, True, minimum_alnum=minimum_alnum)
             name_key = normalize_name(source) if is_name else None
-            confirmed = dictionary.speaker(source) if name_key else None
-            glossary = dictionary.dialogue(source) if dictionary is not None and role == "dialogue" else ()
+            confirmed = dictionary.speaker(source) if dictionary is not None else None
+            glossary = (
+                dictionary.dialogue(source, include_speaker_names=True)
+                if dictionary is not None and role == "dialogue" and confirmed is None else ()
+            )
             if not text and confirmed is None:
                 continue
             speaker_cache_key = (name_key, rules) if name_key and history.maxlen == 0 else None
@@ -1044,7 +1057,7 @@ class LiveTranslationSession:
                         token_count = count
                 else:
                     translation = text
-                if translation.strip() and role == "dialogue":
+                if history.maxlen and translation.strip() and role == "dialogue":
                     turn = _DialogueTurn(crop_index, box, perf_counter(), (speaker, text, translation))
                     if draft_index is None:
                         history.append(turn)

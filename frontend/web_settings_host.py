@@ -10,7 +10,7 @@ import time
 
 _ROOT = Path(__file__).resolve().parent.parent
 _STARTUP_TIMEOUT = 20.0
-_METHODS = {'bootstrap', 'validate', 'save', 'manage_rules', 'manage_dictionary', 'updates'}
+_METHODS = {'bootstrap', 'validate', 'save', 'manage_rules', 'manage_dictionary', 'manage_speaker_boxes', 'updates'}
 
 
 class WebSettingsWindow:
@@ -210,19 +210,22 @@ class _ChildBridge:
     def manage_dictionary(self):
         return self._open_editor('manage_dictionary', {})
 
-    def _open_editor(self, method, draft):
+    def manage_speaker_boxes(self):
+        return self._open_editor('manage_speaker_boxes', {}, hide_settings=True)
+
+    def _open_editor(self, method, draft, *, hide_settings=False):
         self._rules_open.set()
         try:
             native = self._window.native
             if native is not None:
                 draft["settings_hwnd"] = native.Handle.ToInt64()
-            result = self._request(method, draft)
-            # The editor belongs to a different process. Activate the existing
-            # WebView explicitly after that editor releases focus.
-            self._window.show()
-            return result
+            if hide_settings:
+                self._window.hide()
+            return self._request(method, draft)
         finally:
             self._rules_open.clear()
+            # Activate the existing WebView after the editor releases focus.
+            self._window.show()
 
     def _closing(self):
         try:

@@ -161,7 +161,8 @@ def selection_status(root, settings, texts, *, original):
 
 
 class OCRSettingsWindow(ctk.CTkToplevel):
-    def __init__(self, parent, root, settings, language, on_save, *, on_update=None, on_dictionary=None):
+    def __init__(self, parent, root, settings, language, on_save, *,
+                 on_update=None, on_dictionary=None, on_speaker_boxes=None):
         super().__init__(parent)
         self._root_path = root
         self._original = settings
@@ -321,8 +322,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._update_rule_label()
 
         self.game_dictionary_switch = None
+        self.speaker_boxes_button = None
         if on_dictionary is not None:
-            from frontend.game_dictionary_window import LABELS as DICTIONARY_LABELS
+            from frontend.game_dictionary_window import LABELS as DICTIONARY_LABELS, SPEAKER_BOX_LABELS
 
             dictionary_texts = DICTIONARY_LABELS[language]
             self.game_dictionary_switch = ctk.CTkSwitch(
@@ -334,6 +336,11 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.game_dictionary_button = ctk.CTkButton(
                 self.advanced_scroll, text=dictionary_texts["title"], command=lambda: on_dictionary(self),
             )
+            if on_speaker_boxes is not None:
+                self.speaker_boxes_button = ctk.CTkButton(
+                    self.advanced_scroll, text=SPEAKER_BOX_LABELS[language]["title"],
+                    command=lambda: on_speaker_boxes(self),
+                )
             self._sync_game_dictionary_button()
         if on_update is not None and (update_state := on_update("status")) is not None:
             from frontend.app_update import UpdateSettings
@@ -360,8 +367,12 @@ class OCRSettingsWindow(ctk.CTkToplevel):
     def _sync_game_dictionary_button(self):
         if self.game_dictionary_switch.get():
             self.game_dictionary_button.pack(fill="x", pady=(4, 0), after=self.game_dictionary_switch)
+            if self.speaker_boxes_button is not None:
+                self.speaker_boxes_button.pack(fill="x", pady=(4, 0), after=self.game_dictionary_button)
         else:
             self.game_dictionary_button.pack_forget()
+            if self.speaker_boxes_button is not None:
+                self.speaker_boxes_button.pack_forget()
 
     def _model_menu(self, parent, role, value, options):
         label = ctk.CTkLabel(parent, text=self._texts[role])
@@ -609,12 +620,18 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._update_rule_label()
         self._update_selection()
 
+    def _rule_deleted(self, slot_id):
+        updated = self._original.without_qwen_rule(slot_id)
+        if updated != self._original:
+            self._original = updated
+            self._on_save(updated)
+
     def _manage_rules(self):
         if self._rules_window is not None and self._rules_window.winfo_exists():
             self._rules_window.focus_set()
             return
         self._rules_window = QwenRulesWindow(
-            self, self._root_path, self._language, self._selected_rule, self._select_rule,
+            self, self._root_path, self._language, self._selected_rule, self._select_rule, on_delete=self._rule_deleted,
         )
 
     def _show_status(self, message="", color="#f9e2af"):

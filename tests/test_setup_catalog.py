@@ -47,12 +47,48 @@ def test_quick_inventory_includes_optional_project_libraries_before_only_flash_m
     catalog = _catalog(project)
     assert [item.key for item in catalog.quick_items] == [
         "main:pywebview", "live:ctranslate2", "translate-ja-en", "live-translate-en-vi",
-        "live-ocr-det", "live-ocr-rec",
+        "live-ocr-det", "live-ocr-rec", "live-ocr-tiny-det",
     ]
     assert {item.key for item in catalog.required} == {
         "live:ctranslate2", "live-ocr-medium-det", "live-ocr-medium-rec",
-        "live-translate-qwen", "live-qwen-runtime",
+        "live-translate-qwen", "live-qwen-runtime", "live-ocr-tiny-det",
     }
+
+
+def test_tiny_detection_is_required_but_tiny_recognition_is_optional(project):
+    catalog = _catalog(project)
+    resources = _resources(catalog)
+    detector = resources["live-ocr-tiny-det"]
+    recognizer = resources["live-ocr-tiny-rec"]
+
+    assert detector.group == "Flash · Model cơ bản"
+    assert not detector.item.optional
+    assert detector.item in catalog.required and detector.item in catalog.quick_items
+    assert recognizer.group == "OCR · Model bổ sung"
+    assert recognizer.item.optional
+    assert recognizer.item not in (*catalog.required, *catalog.quick_items)
+
+
+def test_existing_flash_setup_requests_only_missing_tiny_detector(project, monkeypatch):
+    from core import setup_models
+
+    ready = {"translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec"}
+    monkeypatch.setattr(setup_models, "_ready_path", lambda root, env, model: root if model.key in ready else None)
+    monkeypatch.setattr(setup_models, "ct2_checkpoint_ready", lambda root, key: key in ready)
+    _catalog(project).mark_initialized()
+
+    catalog = _catalog(project)
+    assert not catalog.first_run
+    assert [item.key for item in catalog.required if not item.is_ready()] == ["live-ocr-tiny-det"]
+    ready.add("live-ocr-tiny-det")
+    assert all(item.is_ready() for item in catalog.required)
+
+
+def test_preset_using_tiny_detection_lists_it_once_in_setup(project):
+    replace(PRESETS["High"], det="tiny").save(project)
+    catalog = _catalog(project)
+    for items in (catalog.required, catalog.quick_items):
+        assert sum(item.key == "live-ocr-tiny-det" for item in items) == 1
 
 
 def test_catalog_lists_all_models_and_separates_optional_system_inventory(project):
@@ -133,7 +169,7 @@ def test_first_run_stays_active_until_marked_after_install(project, monkeypatch)
     catalog = _catalog(project)
     assert catalog.first_run
 
-    ready_keys.update(("translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec"))
+    ready_keys.update(("translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec", "live-ocr-tiny-det"))
     assert all(item.is_ready() for item in catalog.quick_items)
     assert catalog.first_run
 

@@ -87,6 +87,67 @@ def wait_result(session, source=None, request=None, *, error=None):
     pytest.fail(f"Expected subtitle for {source!r} and request {request}")
 
 
+@pytest.mark.parametrize("history", [0, 2])
+def test_automatic_names_and_glossary_without_speaker_crop(history):
+    scene = Scene()
+    scene.detections = {
+        20: [((2, 2, 25, 11), "アリス"), ((2, 13, 60, 22), "アリス、待って！")],
+        40: [((2, 13, 60, 22), "アリス、行こう！")],
+    }
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("アリス", "Alice"),))
+    session = new_session(scene, dictionary, crops=(), history=history)
+    try:
+        update = wait_result(session, request=session.request_once(REGION))
+        assert [(line.source, line.translation, line.role) for line in update.lines] == [
+            ("アリス", "Alice", "dialogue"), ("アリス、待って！", "? · アリス、待って！", "dialogue"),
+        ]
+        assert scene.calls == [
+            ("dialogue", "アリス、待って！", "", (), (("アリス", "Alice"),)),
+        ]
+        scene.values = (40, 0)
+        wait_result(session, "アリス、行こう！", session.request_once(REGION))
+        role, source, speaker, turns, glossary = scene.calls[-1]
+        assert (role, source, speaker, glossary) == ("dialogue", "アリス、行こう！", "", (("アリス", "Alice"),))
+        expected_history = (("", "アリス、待って！", "? · アリス、待って！"),) if history else ()
+        assert turns == expected_history
+    finally:
+        session.close()
+
+
+def test_automatic_names_keep_same_row_fragments_together():
+    scene = Scene()
+    scene.detections[20] = [((2, 2, 25, 11), "アリス"), ((27, 2, 65, 11), "待って！")]
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("アリス", "Alice"),))
+    session = new_session(scene, dictionary, crops=())
+    try:
+        update = wait_result(session, request=session.request_once(REGION))
+        assert [line.source for line in update.lines] == ["アリス\u3000待って！"]
+        assert scene.calls == [
+            ("dialogue", "アリス\u3000待って！", "", (), (("アリス", "Alice"),)),
+        ]
+    finally:
+        session.close()
+
+
+def test_automatic_names_refresh_the_current_frame_after_a_dictionary_edit():
+    scene = Scene()
+    scene.detections[20] = [((2, 2, 25, 11), "アリヌ"), ((2, 24, 65, 32), "アリヌ、待って！")]
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("アリス", "Alice", variants=("アリヌ",)),))
+    session = new_session(scene, dictionary, crops=())
+    try:
+        request = session.request_once(REGION)
+        assert wait_result(session, request=request).lines[0].translation == "Alice"
+        dictionary.replace_speaker_list("アリス = Arisu")
+        assert session.refresh_game_dictionary() == request
+        assert wait_result(session, request=request).lines[0].translation == "Arisu"
+        assert [call[-1] for call in scene.calls] == [(("アリヌ", "Alice"),), (("アリヌ", "Arisu"),)]
+    finally:
+        session.close()
+
+
 @pytest.mark.parametrize("once", [False, True])
 def test_returning_speaker_reuses_name_for_new_dialogue(once):
     scene = Scene()
