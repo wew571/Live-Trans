@@ -16,7 +16,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from core.live_game_dictionary import GameDictionary, normalize_name
-from core.live_models import LiveWorkerDisconnected
+from core.live_models import LiveWorkerDisconnected, RecoverableLiveModelError
 from core.live_ocr_gate import CropOcrGate
 from core.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
 
@@ -26,7 +26,16 @@ Box = tuple[int, int, int, int]  # left, top, right, bottom, relative to region
 Frame = NDArray[np.uint8]
 _DIALOGUE_EXTENSION_SECONDS = 3
 _SPEAKER_CACHE_SIZE = 128
+_AMBIGUOUS_SPEAKERS = frozenset({
+    "???", "？？？", "?", "？", "不明", "誰か", "少女", "少年", "男", "女", "声",
+})
 _LOG = logging.getLogger(__name__)
+
+
+def _cacheable_speaker(name_key: str) -> bool:
+    """Return True when a normalized speaker key is concrete enough to cache across turns."""
+    normalized = normalize_name(name_key) if name_key else ""
+    return bool(normalized) and normalized not in _AMBIGUOUS_SPEAKERS and not set(normalized) <= {"?"}
 
 
 @dataclass(frozen=True)
@@ -706,7 +715,7 @@ class LiveTranslationSession:
         self._close_models(models)
 
     def _retry_worker_disconnect(self, error, analysis, retried_generation) -> int | None:
-        if self._game_dictionary is None or not isinstance(error, LiveWorkerDisconnected):
+        if not isinstance(error, LiveWorkerDisconnected):
             return None
         with self._state:
             if analysis[0] == retried_generation or not self._analysis_is_current(analysis):
@@ -980,6 +989,15 @@ class LiveTranslationSession:
                     lines, token_count = self._translate(
                         models, detected, cache, preserve_line_breaks=self._group_dialogue,
                     )
+            except RecoverableLiveModelError as error:
+                _LOG.warning('Skipping frame after recoverable live inference error: %s', error)
+                if request_id is not None:
+                    self._fail(generation, 'Live inference failed', error, revision=analysis[1])
+                else:
+                    with self._state:
+                        if self._analysis_is_current(analysis):
+                            self._waiting_for_ocr_sample = False
+                continue
             except Exception as error:
                 retry = self._retry_worker_disconnect(error, analysis, retried_generation)
                 if retry is None:
@@ -1054,10 +1072,11 @@ class LiveTranslationSession:
             return self._translate(models, detected, cache)
 
         dictionary = self._game_dictionary
-        is_name = dictionary is not None and role == "speaker"
-        minimum_alnum = 1 if dictionary is not None else 2
+        is_speaker = role == "speaker"
+        is_name = dictionary is not None and is_speaker
+        minimum_alnum = 1 if dictionary is not None or is_speaker else 2
         previous_by_text = {
-            (normalize_name(line.source) if is_name else
+            (normalize_name(line.source) if is_speaker else
              normalize_live_text(line.source, True, minimum_alnum=minimum_alnum)): line
             for line in previous
             if not line._confirmed_name
@@ -1069,18 +1088,25 @@ class LiveTranslationSession:
         token_count = None
         for box, source in detected:
             text = normalize_live_text(source, True, minimum_alnum=minimum_alnum)
-            name_key = normalize_name(source) if is_name else None
+            name_key = normalize_name(source) if is_speaker else None
             confirmed = dictionary.speaker(source) if dictionary is not None else None
             glossary = (
                 dictionary.dialogue(source, include_speaker_names=True)
                 if dictionary is not None and role == "dialogue" and confirmed is None else ()
             )
-            if not text and confirmed is None:
+            if not text and confirmed is None and not (
+                is_speaker and name_key and (name_key in _AMBIGUOUS_SPEAKERS or set(name_key) <= {"?"})
+            ):
                 continue
-            speaker_cache_key = (name_key, rules) if name_key and history.maxlen == 0 else None
-            prior_line = previous_by_text.get(name_key if is_name else text)
+            can_cache_speaker = (
+                is_speaker and bool(name_key)
+                and (history.maxlen == 0 or _cacheable_speaker(name_key))
+            )
+            speaker_cache_key = (name_key, rules) if can_cache_speaker else None
+            prior_line = previous_by_text.get(name_key if is_speaker else text)
             translation = confirmed
-            if translation is None and prior_line is not None and prior_line._glossary == glossary:
+            if (translation is None and prior_line is not None
+                    and (not is_speaker or can_cache_speaker) and prior_line._glossary == glossary):
                 translation = prior_line.translation
             if confirmed is None and speaker_cache_key is not None:
                 with self._state:
@@ -1100,7 +1126,7 @@ class LiveTranslationSession:
                         draft_index = self._continuing_turn(history, crop_index, box, speaker, text, recent)
                     options = {"glossary": glossary} if glossary else {}
                     translation = models.translate_contextual(
-                        source if dictionary is not None and role == "dialogue" else text,
+                        source if dictionary is not None and role == "dialogue" else (text or source.strip()),
                         role=role, rules=rules, speaker=speaker,
                         history=tuple(turn.context for index, turn in enumerate(history) if index != draft_index),
                         **options,

@@ -881,3 +881,85 @@ def test_close_interrupts_started_inference(monkeypatch, client_type, worker_tra
     assert client.inference_phase is None
     with pytest.raises(RuntimeError, match="closed"):
         client.translate([])
+
+
+@pytest.mark.parametrize("vision", [False, True])
+def test_recoverable_worker_error_keeps_worker_alive_for_next_request(
+    monkeypatch, tmp_path, client_type, child_modules, vision,
+):
+    from core import live_models
+    from core.ocr_settings import OCRSettings
+
+    child_modules("recoverable_worker", """
+        import os
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+        from core.live_qwen import QwenOutputError
+
+        class FakeQwen:
+            def __init__(self, model, server, context_size, *, rules, thinking, mmproj_path=None):
+                self.calls = 0
+
+            def translate_contextual(self, text, *, role, rules, speaker, history, glossary=()):
+                self.calls += 1
+                if self.calls == 1:
+                    raise QwenOutputError("Malformed JSON output")
+                return f"ok:{os.getpid()}:{text}"
+
+            def translate_image(self, frame, *, role, rules, speaker, history):
+                self.calls += 1
+                if self.calls == 1:
+                    raise QwenOutputError("Malformed Vision output")
+                return "原文", f"ok:{os.getpid()}"
+
+            def close(self):
+                pass
+
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test.gguf")
+        setup_models.qwen_mmproj_path = lambda root, variant: Path("mmproj.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeQwen, QwenOutputError=QwenOutputError)
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "recoverable_worker.py")
+
+    processes = []
+    real_popen = subprocess.Popen
+
+    def record_popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", record_popen)
+    client = client_type(ocr_settings=OCRSettings(flow="direct", qwen_vision=vision))
+    try:
+        if vision:
+            frame = np.zeros((2, 2, 3), dtype=np.uint8)
+            with pytest.raises(live_models.RecoverableLiveModelError, match="Malformed Vision output"):
+                client.translate_image(frame, role="dialogue", rules="", speaker="", history=())
+            assert len(processes) == 1
+            assert processes[0].poll() is None
+
+            assert client.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == (
+                "原文", f"ok:{processes[0].pid}",
+            )
+            assert len(processes) == 1
+            assert processes[0].poll() is None
+        else:
+            with pytest.raises(live_models.RecoverableLiveModelError, match="Malformed JSON output"):
+                client.translate_contextual("一行目", role="dialogue", rules="", speaker="", history=())
+            assert len(processes) == 1
+            assert processes[0].poll() is None
+
+            second = client.translate_contextual("二行目", role="dialogue", rules="", speaker="", history=())
+            assert second == f"ok:{processes[0].pid}:二行目"
+            assert len(processes) == 1
+            assert processes[0].poll() is None
+    finally:
+        client.close()

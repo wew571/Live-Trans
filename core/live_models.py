@@ -36,6 +36,10 @@ class LiveWorkerDisconnected(LiveModelError):
     """The worker's pipe closed before it could finish the request."""
 
 
+class RecoverableLiveModelError(LiveModelError):
+    """A single-frame inference output error that leaves the worker healthy."""
+
+
 def read_packet(stream):
     header = stream.read(_HEADER.size)
     if not header:
@@ -309,6 +313,8 @@ class LiveModelClient:
             )
         message, data = response
         if message.get("ok") is False and isinstance(message.get("error"), str) and not data:
+            if message.get("recoverable") is True:
+                raise RecoverableLiveModelError(f"Live {operation} failed: {message['error']}")
             self.close()
             raise LiveModelError(f"Live {operation} failed: {message['error']}")
         if message.get("ok") is not True or "result" not in message or data:

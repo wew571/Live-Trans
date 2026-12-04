@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from base64 import b64encode
 from contextlib import suppress
+import http.client
 from io import BytesIO
 import json
 import os
@@ -15,7 +16,7 @@ import subprocess
 from tempfile import TemporaryFile
 from time import monotonic, sleep
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import urlsplit
 
 from core.qwen_rules import parse_crop_rule
 
@@ -51,6 +52,27 @@ Earlier turns provide context only. Apply any supplied translation rules for the
 
 class QwenContextLimitError(RuntimeError):
     """The prompt and reserved output exceed the configured context."""
+
+
+class QwenOutputError(RuntimeError):
+    """The model returned malformed or incomplete output for one request."""
+
+
+def _encode_png_base64(frame) -> str:
+    """Encode a BGR uint8 frame as lossless PNG (compression level 1) in base64."""
+    try:
+        import cv2
+    except ImportError:
+        cv2 = None
+    if cv2 is not None:
+        ok, encoded = cv2.imencode(".png", frame, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+        if ok:
+            return b64encode(encoded).decode("ascii")
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.fromarray(frame[:, :, ::-1]).save(buffer, format="PNG", compress_level=1)
+    return b64encode(buffer.getbuffer()).decode("ascii")
 
 
 def _kill_with_worker(process):
@@ -98,7 +120,7 @@ class QwenTranslator:
                 "\n\nÁp dụng các quy tắc dịch tùy chỉnh sau khi phù hợp với chỉ dẫn dịch ở trên.\n"
                 + rules
             )
-        self._opener = build_opener(ProxyHandler({}))
+        self._conn: http.client.HTTPConnection | None = None
         self._api_key = token_urlsafe(32)
         self._base_url = ""
         self._process = None
@@ -158,15 +180,11 @@ class QwenTranslator:
         return self._with_recent_history(prefix, current, lambda messages: self._translate(text, messages))
 
     def translate_image(self, frame, *, role: str, rules: str, speaker: str, history) -> tuple[str, str]:
-        from PIL import Image
-
         self.last_token_count = None
         if self._mmproj_path is None:
             raise RuntimeError("Qwen Vision requires a multimodal projector.")
         self._prepare_translation()
-        buffer = BytesIO()
-        Image.fromarray(frame[:, :, ::-1]).save(buffer, format="PNG")
-        data_url = "data:image/png;base64," + b64encode(buffer.getbuffer()).decode("ascii")
+        data_url = "data:image/png;base64," + _encode_png_base64(frame)
         system = self._system_prompt
         if rules.strip() and rules.strip() != self._global_rules:
             system += "\n\nApply these translation rules to the current region:\n" + rules.strip()
@@ -233,8 +251,12 @@ class QwenTranslator:
                 source = translation = ""
             elif result["status"] != "readable" or not source or not translation:
                 raise ValueError("Incomplete Vision result")
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        except QwenOutputError:
+            raise
+        except (OSError, http.client.HTTPException) as error:
             raise RuntimeError("Qwen did not return a valid image translation.") from error
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            raise QwenOutputError("Qwen did not return a valid image translation.") from error
         self._record_token_count(response)
         return source, translation
 
@@ -248,8 +270,12 @@ class QwenTranslator:
                 min(512, max(132, len(text) * 2)),
             )
             content, finish = self._final_answer(response)
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        except QwenOutputError:
+            raise
+        except (OSError, http.client.HTTPException) as error:
             raise RuntimeError("Qwen did not return a valid translation.") from error
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            raise QwenOutputError("Qwen did not return a valid translation.") from error
         self._record_token_count(response)
         if content and finish == "length":
             return content.rstrip(".…") + "…"
@@ -262,9 +288,9 @@ class QwenTranslator:
         if not isinstance(content, str):
             raise ValueError("Invalid content")
         if not self._thinking and (message.get("reasoning_content") or _REASONING_MARKER.search(content)):
-            raise RuntimeError("Qwen returned thinking content with thinking disabled.")
+            raise QwenOutputError("Qwen returned thinking content with thinking disabled.")
         if self._thinking and (not content.strip() or _REASONING_MARKER.search(content)):
-            raise RuntimeError("Qwen did not return a final translation after thinking.")
+            raise QwenOutputError("Qwen did not return a final translation after thinking.")
         return content.strip(), choice.get("finish_reason")
 
     def _record_token_count(self, response):
@@ -284,16 +310,55 @@ class QwenTranslator:
             payload["response_format"] = response_format
         return self._request("/v1/chat/completions", payload)
 
+    def _close_connection(self):
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            with suppress(OSError, http.client.HTTPException):
+                conn.close()
+
+    def _open_connection(self, timeout):
+        conn = self._conn
+        if conn is None:
+            parsed = urlsplit(self._base_url)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=timeout)
+            self._conn = conn
+        else:
+            conn.timeout = timeout
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                with suppress(OSError):
+                    sock.settimeout(timeout)
+        return conn
+
     def _request(self, endpoint, payload=None, *, timeout=90):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        request = Request(
-            f"{self._base_url}{endpoint}", data=body, headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key}",
-            },
-        )
-        with self._opener.open(request, timeout=timeout) as response:
-            return json.load(response)
+        method = "POST" if body is not None else "GET"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._api_key}",
+            "Connection": "keep-alive",
+        }
+        for attempt in range(2):
+            conn = self._open_connection(timeout)
+            try:
+                conn.request(method, endpoint, body=body, headers=headers)
+                response = conn.getresponse()
+                raw = response.read()
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+                self._close_connection()
+                if attempt == 1:
+                    raise
+                continue
+            except (OSError, http.client.HTTPException):
+                self._close_connection()
+                raise
+            if response.status >= 400:
+                raise HTTPError(
+                    f"{self._base_url}{endpoint}", response.status, response.reason,
+                    response.headers, BytesIO(raw),
+                )
+            return json.loads(raw)
 
     def _start(self):
         if self._ready and self._process.poll() is None:
@@ -340,7 +405,7 @@ class QwenTranslator:
                     "--host", "127.0.0.1", "--port", str(port), "--api-key", self._api_key,
                     "--ctx-size", str(self._context_size), "--parallel", "1",
                     *reasoning, *projector, "--fit", "on", "--fit-target", "384",
-                    "-lv", "2",
+                    "--no-webui", "-lv", "2",
                 ],
                 stdin=subprocess.DEVNULL, stdout=self._log, stderr=subprocess.STDOUT,
                 cwd=self._server_path.parent, env=environment,
@@ -356,17 +421,18 @@ class QwenTranslator:
         deadline = monotonic() + 70
         while self._process.poll() is None and monotonic() < deadline:
             try:
-                if self._request("/health", timeout=2).get("status") == "ok":
+                if self._request("/health", timeout=0.15).get("status") == "ok":
                     return
-            except (OSError, ValueError):
+            except (OSError, http.client.HTTPException, ValueError):
                 pass
-            sleep(0.2)
+            sleep(0.05)
         self._log.seek(max(0, self._log.seek(0, os.SEEK_END) - 600))
         detail = self._log.read().decode("utf-8", errors="replace").strip().replace(self._api_key, "[key]")
         raise RuntimeError(f"Could not start Qwen. Check the runtime and available GPU memory. {detail}")
 
     def close(self):
         self._ready = False
+        self._close_connection()
         job, self._job = self._job, None
         process, self._process = self._process, None
         log, self._log = self._log, None

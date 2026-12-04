@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -17,6 +18,7 @@ from time import monotonic
 
 from pywintypes import error as Win32Error
 
+from core.live_models import RecoverableLiveModelError
 from core.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
 from core.live_translation import Box, _vision_text_regions
 from core.ocr_settings import valid_history_turns
@@ -33,6 +35,7 @@ _KANA = re.compile(r"[\u3041-\u309f\u30a1-\u30fa]")
 _SIMPLIFIED_CHINESE = re.compile(r"[这们说还无时复觉书语发见对岁进过边为从]")
 _MAX_STREAMS = 128
 _MAX_PREVIEW_LENGTH = 240
+_LOG = logging.getLogger(__name__)
 _SHUTDOWNS_LOCK = Lock()
 _HELPER_SHUTDOWNS: dict[int, set[Event]] = {}
 
@@ -383,12 +386,16 @@ class LiveTextHookSession:
                         continue
                 token_count = 0
                 if translated is None:
-                    if self._contextual:
-                        translated = models.translate_contextual(
-                            text, role="dialogue", rules=rules, speaker="", history=history,
-                        )
-                    else:
-                        translated = models.translate([text])[0]
+                    try:
+                        if self._contextual:
+                            translated = models.translate_contextual(
+                                text, role="dialogue", rules=rules, speaker="", history=history,
+                            )
+                        else:
+                            translated = models.translate([text])[0]
+                    except RecoverableLiveModelError as error:
+                        _LOG.warning("Skipping text hook line after recoverable translation error: %s", error)
+                        continue
                     token_count = getattr(models, "last_token_count", 0)
                 with self._condition:
                     if not self._closed and revision == self._revision:

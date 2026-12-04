@@ -277,25 +277,75 @@ def test_single_character_dialogue_is_reused_on_visual_change():
 
 def test_context_history_bypasses_automatic_speaker_cache():
     scene = Scene()
+    scene.detections.update({
+        60: [((2, 2, 25, 11), "???")],
+        80: [((2, 2, 25, 11), "？？？")],
+        100: [((2, 2, 25, 11), "不明")],
+        120: [((2, 2, 25, 11), "少女")],
+    })
     names = GameDictionary()
     session = new_session(scene, names, history=2)
     try:
+        # Concrete recurring names hit speaker cache even with history=2.
         for values in ((20, 21), (40, 41), (20, 61)):
             scene.values = values
             wait_result(session, request=session.request_once(REGION))
         assert [text for role, text, *_ in scene.calls if role == "speaker"] == [
-            "アリス", "ボブ", "アリス",
+            "アリス", "ボブ",
         ]
 
+        # Ambiguous placeholders bypass cache when history > 0 so Qwen resolves from context.
+        for speaker_scene in (60, 80, 100, 120):
+            scene.values = (speaker_scene, 21)
+            wait_result(session, request=session.request_once(REGION))
+            scene.values = (20, 41)
+            wait_result(session, request=session.request_once(REGION))
+            scene.values = (speaker_scene, 61)
+            wait_result(session, request=session.request_once(REGION))
+        speaker_calls = [text for role, text, *_ in scene.calls if role == "speaker"]
+        assert speaker_calls.count("アリス") == 1
+        assert speaker_calls.count("???") == 2
+        assert speaker_calls.count("？？？") == 2
+        assert speaker_calls.count("不明") == 2
+        assert speaker_calls.count("少女") == 2
+
+        # Confirmed dictionary edits still override and clear cached entries immediately.
         names.confirm_speaker("ボブ", "Robert")
         session.refresh_game_dictionary()
         wait_result(session, "Final line")
         scene.values = (40, 41)
         update = wait_result(session, request=session.request_once(REGION))
         assert update.lines[0].translation == "Robert"
+        assert update.lines[0].role == "speaker"
         assert scene.calls[-1][1:3] == ("Next line", "Robert")
     finally:
         session.close()
+
+    # Concrete names also cache when game_dictionary=None, without exposing role="speaker" edit buttons.
+    no_dict_scene = Scene()
+    no_dict_session = new_session(no_dict_scene, None, history=2)
+    try:
+        for values in ((20, 21), (40, 41), (20, 61)):
+            no_dict_scene.values = values
+            update = wait_result(no_dict_session, request=no_dict_session.request_once(REGION))
+            assert all(line.role == "dialogue" for line in update.lines)
+        assert [text for role, text, *_ in no_dict_scene.calls if role == "speaker"] == [
+            "アリス", "ボブ",
+        ]
+        assert no_dict_scene.calls[-1][2] == "Alice"
+    finally:
+        no_dict_session.close()
+
+
+def test_ambiguous_speakers_predicate_excludes_all_placeholders():
+    from core.live_translation import _AMBIGUOUS_SPEAKERS, _cacheable_speaker
+
+    placeholders = ("???", "？？？", "?", "？", "不明", "誰か", "少女", "少年", "男", "女", "声")
+    assert set(placeholders) <= set(_AMBIGUOUS_SPEAKERS)
+    for token in (*placeholders, "", "????"):
+        assert not _cacheable_speaker(token)
+    for concrete in ("アリス", "ボブ", "凛", "curren"):
+        assert _cacheable_speaker(concrete)
 
 
 def test_speaker_cache_survives_pause_but_reset_clears_it_without_deleting_confirmed_names():

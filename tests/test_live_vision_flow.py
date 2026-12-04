@@ -206,3 +206,199 @@ def test_vision_uses_full_image_and_bottom_anchor_when_detector_finds_no_text():
         assert lines[0].compact_background
     finally:
         session.close()
+
+
+def test_live_continuous_skips_recoverable_vision_error_without_discarding_models():
+    from core.live_models import RecoverableLiveModelError
+
+    class Capture:
+        def __init__(self):
+            self.frame = np.full((20, 40, 3), 10, dtype=np.uint8)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def grab(self, region):
+            return self.frame.copy()
+
+    class Model:
+        def __init__(self):
+            self.closed = 0
+            self.calls = []
+
+        def detect_text(self, image):
+            return [((0, 0, image.shape[1], image.shape[0]), .95)]
+
+        def translate_image(self, image, **context):
+            value = int(image[0, 0, 0])
+            self.calls.append(value)
+            if value == 10:
+                raise RecoverableLiveModelError("Malformed Vision JSON")
+            return f"原文 {value}", f"Bản dịch {value}"
+
+        def close(self):
+            self.closed += 1
+
+    capture = Capture()
+    model = Model()
+    created = []
+
+    def factory():
+        created.append(model)
+        return model
+
+    session = LiveTranslationSession(
+        factory, capture_factory=lambda: capture, use_vision=True,
+    )
+    try:
+        session.start((0, 0, 40, 20))
+        deadline = time.monotonic() + 3
+        while not model.calls and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert model.calls == [10]
+        time.sleep(0.05)
+        assert session.poll() is None
+        assert model.closed == 0
+
+        capture.frame = np.full((20, 40, 3), 20, dtype=np.uint8)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None:
+                assert update.error is None
+                assert [(line.source, line.translation) for line in update.lines] == [("原文 20", "Bản dịch 20")]
+                break
+            time.sleep(0.005)
+        else:
+            pytest.fail("Frame 2 translation did not arrive after recoverable error")
+        assert len(created) == 1
+        assert model.closed == 0
+    finally:
+        session.close()
+
+
+def test_live_one_shot_delivers_recoverable_error_without_discarding_models():
+    from core.live_models import RecoverableLiveModelError
+
+    class Capture:
+        def __init__(self):
+            self.value = 10
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def grab(self, region):
+            return np.full((20, 40, 3), self.value, dtype=np.uint8)
+
+    class Model:
+        def __init__(self):
+            self.closed = 0
+
+        def detect_text(self, image):
+            return [((0, 0, image.shape[1], image.shape[0]), .95)]
+
+        def translate_image(self, image, **context):
+            value = int(image[0, 0, 0])
+            if value == 10:
+                raise RecoverableLiveModelError("Bad JSON")
+            return "原文", "Bản dịch"
+
+        def close(self):
+            self.closed += 1
+
+    capture = Capture()
+    model = Model()
+    created = []
+    session = LiveTranslationSession(
+        lambda: created.append(model) or model, capture_factory=lambda: capture, use_vision=True,
+    )
+    try:
+        req1 = session.request_once((0, 0, 40, 20))
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update1 = session.poll()
+            if update1 is not None:
+                break
+            time.sleep(0.005)
+        else:
+            pytest.fail("Expected one-shot error update")
+        assert update1.request_id == req1
+        assert update1.error and "Bad JSON" in update1.error
+        assert model.closed == 0
+
+        capture.value = 20
+        req2 = session.request_once((0, 0, 40, 20))
+        assert req2 is not None
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update2 = session.poll()
+            if update2 is not None:
+                break
+            time.sleep(0.005)
+        else:
+            pytest.fail("Expected second one-shot update")
+        assert update2.request_id == req2
+        assert update2.error is None
+        assert update2.lines[0].translation == "Bản dịch"
+        assert len(created) == 1
+        assert model.closed == 0
+    finally:
+        session.close()
+
+
+def test_worker_disconnect_retries_once_without_game_dictionary():
+    from core.live_models import LiveWorkerDisconnected
+
+    class Capture:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def grab(self, region):
+            return np.full((20, 40, 3), 15, dtype=np.uint8)
+
+    class FailingWorker:
+        def detect_text(self, image):
+            raise LiveWorkerDisconnected("worker exited")
+
+        def close(self):
+            pass
+
+    class HealthyWorker:
+        def detect_text(self, image):
+            return [((0, 0, 20, 20), .95)]
+
+        def translate_image(self, image, **context):
+            return "原文", "Dịch lại"
+
+        def close(self):
+            pass
+
+    workers = iter((FailingWorker(), HealthyWorker()))
+    created = []
+    session = LiveTranslationSession(
+        lambda: created.append(True) or next(workers), capture_factory=Capture, use_vision=True,
+    )
+    try:
+        req = session.request_once((0, 0, 40, 20))
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None:
+                assert update.request_id == req
+                assert update.error is None
+                assert update.lines[0].translation == "Dịch lại"
+                assert len(created) == 2
+                return
+            time.sleep(0.005)
+        pytest.fail("Expected disconnect retry update")
+    finally:
+        session.close()

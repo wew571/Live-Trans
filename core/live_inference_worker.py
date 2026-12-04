@@ -12,6 +12,7 @@ from threading import Lock
 
 from live_models import _is_image_translation, _is_translation_batch, read_packet, write_packet
 from live_translator import load_translator
+from core.live_qwen import QwenOutputError
 from core.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, HISTORY_TURNS_MAX, OCR_SIZES, QWEN_4B,
     QWEN_CONTEXT_DEFAULT, OCRSettings, ocr_model_key,
@@ -282,9 +283,19 @@ def _serve(input_stream, output_stream, resources):
             send_packet(reply)
         except BrokenPipeError:
             return
+        except QwenOutputError as error:
+            detail = f"{type(error).__name__}: {error}"[:2000]
+            try:
+                send_packet({"ok": False, "error": detail, "recoverable": True})
+            except BrokenPipeError:
+                return
+            continue
         except Exception as error:
             detail = f"{type(error).__name__}: {error}"[:2000]
-            send_packet({"ok": False, "error": detail})
+            try:
+                send_packet({"ok": False, "error": detail})
+            except BrokenPipeError:
+                return
             return
 
 

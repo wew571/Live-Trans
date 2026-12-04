@@ -433,3 +433,33 @@ def test_text_hook_cleanup_keeps_python_alive_until_runtime_children_exit(tmp_pa
 
     assert len(shutdowns) == 3
     assert all(not daemon for _, daemon in shutdowns)
+
+
+def test_text_hook_skips_recoverable_model_error_without_closing_session(monkeypatch, tmp_path):
+    from core.live_models import RecoverableLiveModelError
+
+    models = Mock(last_token_count=5)
+
+    def translate(text, **kwargs):
+        if text == "壊れた行":
+            raise RecoverableLiveModelError("Bad JSON")
+        return f"Vi: {text}"
+
+    models.translate_contextual.side_effect = translate
+    session, send = _game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        send("dialogue", "壊れた行")
+        _wait_for(session.streams)
+        session.select_stream("dialogue")
+        deadline = monotonic() + 0.3
+        while models.translate_contextual.call_count < 1 and monotonic() < deadline:
+            sleep(0.01)
+        assert models.translate_contextual.call_count == 1
+        assert session.poll() is None
+
+        send("dialogue", "次の行")
+        result = _wait_for(session.poll)
+        assert result == live_text_hook.HookSubtitle("次の行", "Vi: 次の行")
+        models.close.assert_not_called()
+    finally:
+        session.close()

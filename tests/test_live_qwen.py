@@ -289,3 +289,232 @@ def test_qwen_vision_validates_the_result_pair(monkeypatch, content, expected):
         assert translator.translate_image(
             np.zeros((4, 8, 3), dtype=np.uint8), role="speaker", rules="", speaker="", history=[],
         ) == expected
+
+
+def test_qwen_request_reuses_http_keep_alive_and_reconnects_on_remote_disconnect(monkeypatch):
+    import http.client
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from core import live_qwen
+
+    created = []
+
+    class FakeResponse:
+        def __init__(self, status, body, reason="OK", headers=None):
+            self.status = status
+            self._body = body
+            self.reason = reason
+            self.headers = headers or {}
+            self.will_close = False
+
+        def read(self):
+            return self._body
+
+    class FakeConnection:
+        def __init__(self, host, port, timeout=None):
+            self.host = host
+            self.port = port
+            self.timeout = timeout
+            self.sock = Mock()
+            self.requests = []
+            self.closed = False
+            self.index = len(created)
+            created.append(self)
+
+        def request(self, method, endpoint, body=None, headers=None):
+            self.requests.append((method, endpoint, body, dict(headers or {}), self.timeout))
+
+        def getresponse(self):
+            method, endpoint, *_ = self.requests[-1]
+            if self.index == 0 and len(self.requests) == 3:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            if endpoint == "/health":
+                return FakeResponse(200, b'{"status":"ok"}')
+            if endpoint == "/overflow":
+                return FakeResponse(400, b"exceeds context size", reason="Bad Request")
+            return FakeResponse(200, b'{"choices":[{"message":{"content":"Xin chao"}}]}')
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(live_qwen.http.client, "HTTPConnection", FakeConnection)
+    translator = live_qwen.QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    translator._base_url = "http://127.0.0.1:4321"
+    try:
+        assert translator._request("/health", timeout=0.15) == {"status": "ok"}
+        assert translator._request("/v1/chat/completions", {"messages": []}) == {
+            "choices": [{"message": {"content": "Xin chao"}}],
+        }
+        assert len(created) == 1
+        assert created[0].requests[0][0] == "GET"
+        assert created[0].requests[0][3]["Connection"] == "keep-alive"
+        assert created[0].requests[1][0] == "POST"
+        assert created[0].requests[1][3]["Connection"] == "keep-alive"
+        created[0].sock.settimeout.assert_called_with(90)
+
+        # Third call on conn[0] raises RemoteDisconnected -> closes conn[0], reconnects once, succeeds.
+        assert translator._request("/v1/chat/completions", {"messages": []}) == {
+            "choices": [{"message": {"content": "Xin chao"}}],
+        }
+        assert len(created) == 2
+        assert created[0].closed is True
+        assert created[1].closed is False
+
+        # HTTP >= 400 raises urllib.error.HTTPError preserving response body and connection.
+        with pytest.raises(HTTPError) as exc_info:
+            translator._request("/overflow", {"messages": []})
+        assert exc_info.value.code == 400
+        with exc_info.value as err:
+            assert err.read(8192) == b"exceeds context size"
+
+        # If both initial and reconnected attempts raise RemoteDisconnected, propagate after 1 retry.
+        def always_disconnect(self):
+            raise http.client.RemoteDisconnected("closed again")
+
+        monkeypatch.setattr(FakeConnection, "getresponse", always_disconnect)
+        with pytest.raises(http.client.RemoteDisconnected):
+            translator._request("/v1/chat/completions", {"messages": []})
+        assert len(created) == 3
+    finally:
+        translator.close()
+    assert created[-1].closed is True
+
+
+def test_qwen_wait_until_ready_uses_short_connect_timeout(monkeypatch):
+    from io import BytesIO
+
+    from core import live_qwen
+
+    timeouts = []
+    sleeps = []
+    attempts = 0
+
+    def fake_request(endpoint, payload=None, *, timeout=90):
+        nonlocal attempts
+        assert endpoint == "/health"
+        timeouts.append(timeout)
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionRefusedError("still starting")
+        return {"status": "ok"}
+
+    translator = live_qwen.QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    translator._process = Mock(poll=Mock(return_value=None))
+    translator._log = BytesIO()
+    monkeypatch.setattr(translator, "_request", fake_request)
+    monkeypatch.setattr(live_qwen, "sleep", sleeps.append)
+
+    translator._wait_until_ready()
+    assert len(timeouts) == 3
+    assert all(t <= 0.25 for t in timeouts)
+    assert len(sleeps) == 2
+    assert all(s <= 0.06 for s in sleeps)
+
+
+def test_qwen_vision_encodes_lossless_png_matching_exact_pixels(monkeypatch):
+    import base64
+    from io import BytesIO
+    import sys
+
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(
+        Path("test.gguf"), Path("llama-server.exe"), 3000, mmproj_path=Path("mmproj.gguf"),
+    )
+    request = Mock(return_value={
+        "choices": [{"message": {"content": '{"status":"readable","source":"水","translation":"Nước"}'}}],
+    })
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", request)
+
+    encode_calls = []
+    real_imencode = cv2.imencode
+
+    def spy_imencode(ext, img, params=None):
+        encode_calls.append((ext, img.copy(), list(params or [])))
+        return real_imencode(ext, img, params)
+
+    monkeypatch.setattr(cv2, "imencode", spy_imencode)
+    frame = np.array([[[10, 20, 30], [255, 0, 128]]], dtype=np.uint8)
+    assert translator.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == ("水", "Nước")
+    assert len(encode_calls) == 1
+    assert encode_calls[0][0] == ".png"
+    assert encode_calls[0][2] == [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
+    _, encoded = request.call_args.args[1]["messages"][1]["content"][0]["image_url"]["url"].split(",", 1)
+    with Image.open(BytesIO(base64.b64decode(encoded))) as decoded:
+        assert decoded.getpixel((0, 0)) == (30, 20, 10)
+        assert decoded.getpixel((1, 0)) == (128, 0, 255)
+
+    # Fallback to PIL PNG compress_level=1 when cv2 is unavailable.
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    assert translator.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == ("水", "Nước")
+    _, fallback_encoded = request.call_args.args[1]["messages"][1]["content"][0]["image_url"]["url"].split(",", 1)
+    with Image.open(BytesIO(base64.b64decode(fallback_encoded))) as decoded:
+        assert decoded.getpixel((0, 0)) == (30, 20, 10)
+        assert decoded.getpixel((1, 0)) == (128, 0, 255)
+
+
+def test_qwen_output_validation_raises_recoverable_output_error_only_for_bad_model_output(monkeypatch, tmp_path):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    import numpy as np
+
+    from core import live_qwen
+
+    model, server = tmp_path / "model.gguf", tmp_path / "llama-server.exe"
+    model.touch()
+    server.touch()
+    popen_calls = []
+    process = Mock(poll=Mock(return_value=None))
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append(cmd)
+        return process
+
+    monkeypatch.setattr(live_qwen.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(live_qwen, "_kill_with_worker", lambda _: None)
+    monkeypatch.setattr(live_qwen.QwenTranslator, "_wait_until_ready", lambda self: None)
+
+    translator = live_qwen.QwenTranslator(
+        model, server, 3000, mmproj_path=model, thinking=False,
+    )
+    try:
+        translator.launch()
+        assert "--no-webui" in popen_calls[0]
+        translator._ready = True
+
+        # Bad JSON / thinking leakage -> QwenOutputError (subclass of RuntimeError)
+        monkeypatch.setattr(translator, "_request", Mock(return_value={
+            "choices": [{"message": {"content": "bad json"}}],
+        }))
+        with pytest.raises(live_qwen.QwenOutputError):
+            translator.translate_image(
+                np.zeros((2, 2, 3), dtype=np.uint8), role="dialogue", rules="", speaker="", history=(),
+            )
+
+        monkeypatch.setattr(translator, "_request", Mock(return_value={
+            "choices": [{"message": {"content": "<think>leak"}}],
+        }))
+        with pytest.raises(live_qwen.QwenOutputError):
+            translator(["テスト"])
+
+        # HTTPError and OSError -> RuntimeError, NOT QwenOutputError
+        monkeypatch.setattr(translator, "_request", Mock(
+            side_effect=HTTPError("http://127.0.0.1", 500, "Server Error", {}, BytesIO(b"boom")),
+        ))
+        with pytest.raises(RuntimeError) as exc_info:
+            translator(["テスト"])
+        assert not isinstance(exc_info.value, live_qwen.QwenOutputError)
+
+        monkeypatch.setattr(translator, "_request", Mock(side_effect=OSError("socket failed")))
+        with pytest.raises(RuntimeError) as exc_info:
+            translator(["テスト"])
+        assert not isinstance(exc_info.value, live_qwen.QwenOutputError)
+    finally:
+        translator.close()
