@@ -153,15 +153,20 @@ def _serve(input_stream, output_stream, resources):
     ocr = None
     detectors = {}
     translator = None
-    phase_lock = Lock()
+    output_lock = Lock()
 
-    def report_phase(phase):
-        if request.get("report_progress") is True:
-            with phase_lock:
-                write_packet(output_stream, {"phase": phase})
+    def send_packet(metadata):
+        with output_lock:
+            write_packet(output_stream, metadata)
 
     while (packet := read_packet(input_stream)) is not None:
         request, binary = packet
+        report_progress = request.get("report_progress") is True
+
+        def report_phase(phase, *, enabled=report_progress):
+            if enabled:
+                send_packet({"phase": phase})
+
         try:
             operation = request.get("op")
             token_count = None
@@ -176,6 +181,8 @@ def _serve(input_stream, output_stream, resources):
                         report_phase("loading_qwen")
                         # llama-server loads its weights while this worker initializes OCR.
                         translator.launch()
+                    else:
+                        translator.report_phase = report_phase
                     if request.get("qwen_vision"):
                         if "medium" not in detectors:
                             report_phase("loading_ocr")
@@ -235,7 +242,7 @@ def _serve(input_stream, output_stream, resources):
                 context = _translation_context(request.get("context"))
                 if translator is None:
                     translator = _load_translation(request, resources)
-                    translator.report_phase = report_phase
+                translator.report_phase = report_phase
                 result = translator.translate_image(frame, **context)
                 if not _is_image_translation(result):
                     raise ValueError("The image translator must return the source and translation")
@@ -251,8 +258,8 @@ def _serve(input_stream, output_stream, resources):
                     if not direct:
                         report_phase("loading_translator")
                     translator = _load_translation(request, resources)
-                    if direct:
-                        translator.report_phase = report_phase
+                if direct:
+                    translator.report_phase = report_phase
                 if not direct:
                     report_phase("translating")
                 context = request.get("context")
@@ -272,12 +279,12 @@ def _serve(input_stream, output_stream, resources):
             reply = {"ok": True, "result": result}
             if token_count is not None:
                 reply["token_count"] = token_count
-            write_packet(output_stream, reply)
+            send_packet(reply)
         except BrokenPipeError:
             return
         except Exception as error:
             detail = f"{type(error).__name__}: {error}"[:2000]
-            write_packet(output_stream, {"ok": False, "error": detail})
+            send_packet({"ok": False, "error": detail})
             return
 
 

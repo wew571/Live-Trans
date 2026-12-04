@@ -310,6 +310,7 @@ class LiveTranslationSession:
         self._waiting_for_ocr_sample = False
         self._update: LiveUpdate | None = None
         self._models: _Models | None = None
+        self._preparing_models = False
         self._model_close_thread: Thread | None = None
 
         Thread(target=self._capture, name='live-capture', daemon=True).start()
@@ -476,7 +477,7 @@ class LiveTranslationSession:
     def model_startup_pending(self) -> bool:
         with self._state:
             return self._prepare_models and (
-                self._models is None or self._models.qwen_startup_pending
+                self._preparing_models or self._models is None or self._models.qwen_startup_pending
             )
 
     def close(self) -> None:
@@ -751,7 +752,9 @@ class LiveTranslationSession:
                     self._state.wait()
                 if self._closed:
                     return
-                if not preparing:
+                if preparing:
+                    self._preparing_models = True
+                else:
                     frame, self._pending_frame = self._pending_frame, None
                 region = self._region
                 generation = self._generation
@@ -779,6 +782,10 @@ class LiveTranslationSession:
                     else:
                         retried_generation = retry
                     self._discard_models(models)
+                finally:
+                    with self._state:
+                        self._preparing_models = False
+                        self._state.notify_all()
                 continue
 
             if request_id is None and suppress_unchanged:

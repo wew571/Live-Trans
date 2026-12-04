@@ -80,6 +80,38 @@ def test_stop_before_model_factory_returns_skips_preparation():
         session.close()
 
 
+def test_non_qwen_model_startup_pending_tracks_active_prepare():
+    entered, release, closed = (threading.Event() for _ in range(3))
+
+    class NonQwenModels(Models):
+        qwen_startup_pending = False
+
+        def prepare(self):
+            entered.set()
+            assert release.wait(5)
+
+        def close(self):
+            closed.set()
+
+    session = LiveTranslationSession(
+        NonQwenModels, capture_factory=Screen().open, prepare_models=True,
+    )
+    try:
+        assert session.model_startup_pending
+        session.start(REGION)
+        assert entered.wait(3)
+        assert session.model_startup_pending
+        release.set()
+        deadline = time.monotonic() + 3
+        while session.model_startup_pending and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not session.model_startup_pending
+    finally:
+        release.set()
+        session.close()
+    assert closed.wait(3)
+
+
 @pytest.mark.parametrize("once", [False, True])
 def test_ordered_crops_keep_speaker_and_recent_dialogue(once):
     from contextlib import nullcontext
