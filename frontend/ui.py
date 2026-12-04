@@ -28,7 +28,9 @@ from frontend.game_dictionary_window import (
 )
 from frontend.guide_window import GuideWindow
 from frontend.live_game_layout import load_desktop_selection, load_layout, save_desktop_selection, save_layout
-from frontend.live_overlay import LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion
+from frontend.live_overlay import (
+    LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion, virtual_screen_region,
+)
 from frontend.ocr_settings_window import OCRSettingsWindow
 from frontend.web_settings import WebSettingsSession
 from frontend.web_settings_host import WebSettingsWindow
@@ -107,7 +109,7 @@ LANG_TEXTS = {
         "status_live_running": "Đang dịch trực tiếp",
         "status_live_error": "Lỗi dịch trực tiếp",
         "status_missing_models": "Mở Quản lý mô hình để tải các mục còn thiếu",
-        "pick_area": "Kéo để chọn vùng dịch",
+        "pick_area": "Kéo để chọn vùng · Nhấn Esc để hủy",
         "btn_cancel": "Hủy",
     },
     "EN": {
@@ -168,7 +170,7 @@ LANG_TEXTS = {
         "status_live_running": "Translating live",
         "status_live_error": "Live translation error",
         "status_missing_models": "Open Model Manager to install the missing items",
-        "pick_area": "Drag to select a translation area",
+        "pick_area": "Drag to select an area · Press Esc to cancel",
         "btn_cancel": "Cancel",
     }
 }
@@ -419,6 +421,12 @@ class ControlPanel(ctk.CTk):
         if settings.crop_count == 1 and self._live_capture_mode == "desktop":
             speaker_box = self._desktop_speaker_box if combined else None
             regions = ((0, WindowCrop(0, 0, 1, 1, speaker_box=speaker_box)),)
+        elif self._live_capture_mode == "desktop" and settings.crop_count > 1 and regions:
+            capture_region = self._desktop_capture_region()
+            regions = tuple(
+                (index, replace(WindowCrop.from_selection(rect, capture_region), speaker_box=crop.speaker_box))
+                for index, crop, rect in self._desktop_crop_rects(regions)
+            )
         else:
             if settings.crop_count == 1 and not regions:
                 regions = ((0, WindowCrop(0, 0, 1, 1)),)
@@ -610,7 +618,7 @@ class ControlPanel(ctk.CTk):
         if mode == "window":
             self._live_window_crop = primary
         else:
-            self._desktop_area = self._crop_screen_region(primary, self.fullscreen_region()) if primary else None
+            self._desktop_area = self._crop_screen_region(primary, self.desktop_region()) if primary else None
             self._desktop_speaker_box = primary.speaker_box if primary else None
         return True
 
@@ -712,11 +720,27 @@ class ControlPanel(ctk.CTk):
             self._sync_token_card()
         if settings.translation_color != previous.translation_color:
             self.history_box.tag_config("translation", foreground=settings.translation_color or "")
-            if self._live_overlay is not None:
-                self._live_overlay.set_translation_color(settings.translation_color)
+        if self._live_overlay is not None and (
+            settings.translation_color != previous.translation_color
+            or settings.overlay_font_scale != previous.overlay_font_scale
+            or settings.overlay_bg_opacity != previous.overlay_bg_opacity
+            or settings.overlay_text_outline != previous.overlay_text_outline
+        ):
+            self._apply_overlay_appearance(settings)
         self._update_area_label()
         if resume_live:
             self._start_live()
+
+    def _apply_overlay_appearance(self, settings=None):
+        if self._live_overlay is None:
+            return
+        settings = settings or self._ocr_settings
+        self._live_overlay.set_appearance(
+            color=settings.translation_color,
+            font_scale=settings.overlay_font_scale,
+            bg_opacity=settings.overlay_bg_opacity,
+            text_outline=settings.overlay_text_outline,
+        )
 
     def _apply_live_configuration(self, regions_changed):
         if self._live_session is None:
@@ -1160,16 +1184,19 @@ class ControlPanel(ctk.CTk):
                 else:
                     self._set_status("status_focus_window", "#f9e2af")
                 return
-        source = bounds or self.fullscreen_region()
+        source = bounds or self.desktop_region()
         parent_crop = dict(self._crop_regions()).get(crop_index)
         if speaker:
             if parent_crop is None:
                 if count != 1 or crop_index != 0:
                     return
-                parent_crop = WindowCrop(0, 0, 1, 1)
+                parent_crop = (
+                    WindowCrop(0, 0, 1, 1) if bounds is not None
+                    else WindowCrop.from_selection(self.fullscreen_region(), source)
+                )
             picker_bounds = self._crop_screen_region(parent_crop, source)
         else:
-            picker_bounds = bounds
+            picker_bounds = bounds if bounds is not None else source
         was_live = self._live_region is not None
         dashboard_visible = self.state() == "normal"
         if (was_live or self._once_region is not None) and not preview:
@@ -1234,7 +1261,7 @@ class ControlPanel(ctk.CTk):
             try:
                 self._picker = RegionPicker(
                     self, finish, "Vùng đang chọn" if self.current_lang == "VI" else "Selected regions",
-                    "Đóng" if self.current_lang == "VI" else "Close", region=bounds,
+                    "Đóng" if self.current_lang == "VI" else "Close", region=bounds or source,
                     preview=tuple((index + 1, crop) for index, crop in crop_preview),
                     exclude_from_capture=(was_live or self._once_request_id is not None) and target is None,
                 )
@@ -1400,6 +1427,10 @@ class ControlPanel(ctk.CTk):
     def fullscreen_region():
         return primary_screen_region()
 
+    @staticmethod
+    def desktop_region():
+        return virtual_screen_region()
+
     def _update_area_label(self):
         regions = dict(self._crop_regions())
         self._refresh_crop_panel(regions)
@@ -1438,8 +1469,8 @@ class ControlPanel(ctk.CTk):
         if mode == "window" and self._live_window_crop is not None:
             regions[0] = self._live_window_crop
         elif mode == "desktop" and (self._desktop_area is not None or self._desktop_speaker_box is not None):
-            source = self.fullscreen_region()
-            crop = WindowCrop.from_selection(self._desktop_area or source, source)
+            source = self.desktop_region()
+            crop = WindowCrop.from_selection(self._desktop_area or self.fullscreen_region(), source)
             regions[0] = replace(crop, speaker_box=self._desktop_speaker_box)
         return tuple(sorted((index, crop) for index, crop in regions.items()
                             if index < self._ocr_settings.crop_count))
@@ -1749,8 +1780,30 @@ class ControlPanel(ctk.CTk):
             self._completed_once_id = None
             self._last_live_pairs.clear()
 
+    def _desktop_crop_rects(self, regions):
+        source = self.desktop_region()
+        return tuple(
+            (
+                index,
+                crop,
+                self._desktop_area if (index == 0 and self._desktop_area is not None)
+                else self._crop_screen_region(crop, source),
+            )
+            for index, crop in regions
+        )
+
     def _desktop_capture_region(self):
-        return (self._desktop_area if self._ocr_settings.crop_count == 1 else None) or self.fullscreen_region()
+        if self._ocr_settings.crop_count == 1:
+            return self._desktop_area or self.fullscreen_region()
+        regions = self._crop_regions()
+        if not regions:
+            return self.fullscreen_region()
+        rects = [rect for _index, _crop, rect in self._desktop_crop_rects(regions)]
+        left = min(rx for rx, _ry, _rw, _rh in rects)
+        top = min(ry for _rx, ry, _rw, _rh in rects)
+        right = max(rx + rw for rx, _ry, rw, _rh in rects)
+        bottom = max(ry + rh for _rx, ry, _rw, rh in rects)
+        return left, top, max(1, right - left), max(1, bottom - top)
 
     @staticmethod
     def _hook_dialogue_rules(settings):
@@ -1788,7 +1841,7 @@ class ControlPanel(ctk.CTk):
                 return
             if self._live_overlay is None:
                 self._live_overlay = self._live_overlay_factory(self)
-                self._live_overlay.set_translation_color(self._ocr_settings.translation_color)
+            self._apply_overlay_appearance()
             self._live_overlay.prepare(region, exclude_from_capture=False)
             self._live_overlay.set_visible(target.is_foreground())
             settings = replace(self._ocr_settings, qwen_context=self._active_qwen_context, qwen_vision=False)
@@ -1904,7 +1957,7 @@ class ControlPanel(ctk.CTk):
             self._live_session_crops = crops
             if self._live_overlay is None:
                 self._live_overlay = self._live_overlay_factory(self)
-                self._live_overlay.set_translation_color(self._ocr_settings.translation_color)
+            self._apply_overlay_appearance()
             self._live_overlay.set_speaker_editor(
                 self._open_speaker_editor if settings.uses_game_dictionary else None,
                 DICTIONARY_LABELS[self.current_lang]["edit_speaker"],

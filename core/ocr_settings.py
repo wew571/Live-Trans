@@ -36,6 +36,13 @@ CROP_COUNTS = (1, 2, 3)
 HISTORY_TURNS_MAX = 50
 POST_TRANSLATION_DELAY_MAX = 5000
 DEFAULT_TRANSLATION_COLOR = "#f8fafc"
+DEFAULT_OVERLAY_FONT_SCALE = 100
+OVERLAY_FONT_SCALE_MIN = 80
+OVERLAY_FONT_SCALE_MAX = 160
+DEFAULT_OVERLAY_BG_OPACITY = 75
+OVERLAY_BG_OPACITY_MIN = 0
+OVERLAY_BG_OPACITY_MAX = 100
+DEFAULT_OVERLAY_TEXT_OUTLINE = True
 _DEFAULT_CROP_RULE_SLOTS = ("",) * len(CROP_COUNTS)
 JA_MODEL_KEYS = {
     DEFAULT_JA_MODEL: "translate-ja-en",
@@ -71,6 +78,9 @@ class OCRSettings:
     qwen_thinking: bool = False
     qwen_vision: bool = False
     game_dictionary_enabled: bool = False
+    overlay_font_scale: int = DEFAULT_OVERLAY_FONT_SCALE
+    overlay_bg_opacity: int = DEFAULT_OVERLAY_BG_OPACITY
+    overlay_text_outline: bool = DEFAULT_OVERLAY_TEXT_OUTLINE
 
     def __post_init__(self):
         if self.det not in OCR_SIZES or self.rec not in OCR_SIZES:
@@ -107,6 +117,16 @@ class OCRSettings:
             raise ValueError("Post-translation delay must be an integer from 0 to 5000 ms.")
         if self.translation_color is not None and not _valid_translation_color(self.translation_color):
             raise ValueError("Translation color must use #RRGGBB.")
+        if not valid_overlay_font_scale(self.overlay_font_scale):
+            raise ValueError(
+                f"Overlay font scale must be an integer from {OVERLAY_FONT_SCALE_MIN} to {OVERLAY_FONT_SCALE_MAX}."
+            )
+        if not valid_overlay_bg_opacity(self.overlay_bg_opacity):
+            raise ValueError(
+                f"Overlay background opacity must be an integer from {OVERLAY_BG_OPACITY_MIN} to {OVERLAY_BG_OPACITY_MAX}."
+            )
+        if type(self.overlay_text_outline) is not bool:
+            raise ValueError("Overlay text outline must be enabled or disabled.")
 
     def without_qwen_rule(self, slot_id: str) -> "OCRSettings":
         rule = self.qwen_rule
@@ -121,6 +141,8 @@ class OCRSettings:
             translation_color=other.translation_color, post_translation_delay_ms=other.post_translation_delay_ms,
             crop_count=other.crop_count, history_turns=other.history_turns, qwen_context=other.qwen_context,
             game_dictionary_enabled=other.game_dictionary_enabled,
+            overlay_font_scale=other.overlay_font_scale, overlay_bg_opacity=other.overlay_bg_opacity,
+            overlay_text_outline=other.overlay_text_outline,
         ) == other
 
     @property
@@ -147,11 +169,17 @@ class OCRSettings:
         try:
             values = json.loads(cls._path(root).read_text(encoding="utf-8"))
             if isinstance(values, dict):
+                det = values.get("det")
+                if not isinstance(det, str) or det not in OCR_SIZES:
+                    det = "small"
+                rec = values.get("rec")
+                if not isinstance(rec, str) or rec not in OCR_SIZES:
+                    rec = "small"
                 ja_model = values.get("ja_model")
                 if not isinstance(ja_model, str) or ja_model not in JA_MODEL_KEYS:
                     ja_model = DEFAULT_JA_MODEL
                 flow = values.get("flow")
-                if flow not in _FLOWS:
+                if not isinstance(flow, str) or flow not in _FLOWS:
                     flow = FLOW_PIVOT
                 context = values.get("qwen_context")
                 if not _valid_context(context):
@@ -166,13 +194,19 @@ class OCRSettings:
                 color = values.get("translation_color")
                 delay = values.get("post_translation_delay_ms")
                 quant = values.get("qwen_quant")
-                if quant not in qwen_quant_options(qwen_model):
+                if not isinstance(quant, str) or quant not in qwen_quant_options(qwen_model):
                     quant = DEFAULT_QWEN_QUANT
+                font_scale = values.get("overlay_font_scale")
+                bg_opacity = values.get("overlay_bg_opacity")
+                text_outline = values.get("overlay_text_outline")
                 return cls(
-                    values.get("det", "small"), values.get("rec", "small"),
+                    det, rec,
                     ja_model, flow, context, rule, qwen_model,
                     animation_enabled=values.get("animation_enabled") is True,
-                    settings_interface=interface if interface in _SETTINGS_INTERFACES else INTERFACE_MINIMAL,
+                    settings_interface=(
+                        interface if isinstance(interface, str) and interface in _SETTINGS_INTERFACES
+                        else INTERFACE_MINIMAL
+                    ),
                     crop_count=crop_count if type(crop_count) is int and crop_count in CROP_COUNTS else 1,
                     history_turns=history_turns if valid_history_turns(history_turns) else 2,
                     crop_rule_slots=_crop_values(values.get("crop_rule_slots"), _DEFAULT_CROP_RULE_SLOTS),
@@ -183,6 +217,15 @@ class OCRSettings:
                     qwen_vision=(values.get("qwen_vision") is True and flow == FLOW_DIRECT
                                  and supports_qwen_vision(qwen_model)),
                     game_dictionary_enabled=values.get("game_dictionary_enabled") is True,
+                    overlay_font_scale=(
+                        font_scale if valid_overlay_font_scale(font_scale) else DEFAULT_OVERLAY_FONT_SCALE
+                    ),
+                    overlay_bg_opacity=(
+                        bg_opacity if valid_overlay_bg_opacity(bg_opacity) else DEFAULT_OVERLAY_BG_OPACITY
+                    ),
+                    overlay_text_outline=(
+                        text_outline if type(text_outline) is bool else DEFAULT_OVERLAY_TEXT_OUTLINE
+                    ),
                 )
         except (OSError, ValueError, TypeError):
             pass
@@ -225,6 +268,14 @@ def valid_post_translation_delay(value) -> bool:
 
 def valid_history_turns(value) -> bool:
     return type(value) is int and 0 <= value <= HISTORY_TURNS_MAX
+
+
+def valid_overlay_font_scale(value) -> bool:
+    return type(value) is int and OVERLAY_FONT_SCALE_MIN <= value <= OVERLAY_FONT_SCALE_MAX
+
+
+def valid_overlay_bg_opacity(value) -> bool:
+    return type(value) is int and OVERLAY_BG_OPACITY_MIN <= value <= OVERLAY_BG_OPACITY_MAX
 
 
 def _valid_translation_color(value) -> bool:

@@ -594,6 +594,8 @@ def test_native_advanced_settings_expose_tiny_det_and_rec(panel, monkeypatch):
 
 
 def test_native_translation_color_updates_overlay_and_history(panel, tmp_path, monkeypatch):
+    import numpy as np
+
     from core.ocr_settings import OCRSettings
     from frontend import ocr_settings_window, ui
     from frontend.live_overlay import LiveOverlay
@@ -610,8 +612,11 @@ def test_native_translation_color_updates_overlay_and_history(panel, tmp_path, m
     overlay.region = region = (0, 0, 320, 150)
     lines = (SimpleNamespace(box=(10, 15, 170, 37), translation="Bản dịch"),)
     overlay.render(region, lines)
-    item = overlay.canvas.find_all()[0]
     dashboard.add_history_log("Source", "Bản dịch đã có")
+
+    def rgb_present(frame, rgb):
+        pixels = np.asarray(frame)
+        return bool(np.any((pixels[:, :, 3] == 255) & np.all(pixels[:, :, :3] == rgb, axis=-1)))
 
     def assert_history_color(color):
         history = dashboard.history_box
@@ -619,14 +624,18 @@ def test_native_translation_color_updates_overlay_and_history(panel, tmp_path, m
         assert history.get(*history.tag_ranges("translation")[-2:]) == "Bản dịch đã có"
 
     try:
+        assert overlay.last_frame is not None
+        assert rgb_present(overlay.last_frame, (248, 250, 252))
+
         dashboard.btn_settings.invoke()
         dialog = dashboard._settings_window
         dialog.translation_color_button.invoke()
         pick_color.assert_called_once()
         dialog.save_button.invoke()
         assert OCRSettings.load(tmp_path).translation_color == "#ff00ff"
-        assert overlay.canvas.itemcget(item, "fill") == "#ff00ff"
-        assert str(overlay.window.attributes("-transparentcolor")).lower() == "#00ff00"
+        assert overlay.last_frame is not None
+        assert rgb_present(overlay.last_frame, (255, 0, 255))
+        assert not rgb_present(overlay.last_frame, (0, 255, 0))
         assert_history_color("#ff00ff")
         session.close.assert_not_called()
 
@@ -635,7 +644,9 @@ def test_native_translation_color_updates_overlay_and_history(panel, tmp_path, m
         dialog.translation_color_reset.invoke()
         dialog.save_button.invoke()
         assert OCRSettings.load(tmp_path).translation_color is None
-        assert overlay.canvas.itemcget(item, "fill") == "#f8fafc"
+        assert overlay.last_frame is not None
+        assert rgb_present(overlay.last_frame, (248, 250, 252))
+        assert not rgb_present(overlay.last_frame, (255, 0, 255))
         assert_history_color("")
     finally:
         if dashboard._settings_window is not None and dashboard._settings_window.winfo_exists():
@@ -1454,14 +1465,11 @@ def test_desktop_translate_once_makes_subtitles_capturable_after_capture(panel, 
     get_affinity = ctypes.WinDLL("user32", use_last_error=True).GetWindowDisplayAffinity
     get_affinity.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
 
-    def layer_affinities():
-        affinities = []
-        for window in (overlay.window, overlay.background_window):
-            hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
-            affinity = ctypes.c_uint()
-            assert get_affinity(hwnd, ctypes.byref(affinity))
-            affinities.append(affinity.value)
-        return affinities
+    def overlay_affinity():
+        hwnd = win32gui.GetAncestor(overlay.window.winfo_id(), win32con.GA_ROOT)
+        affinity = ctypes.c_uint()
+        assert get_affinity(hwnd, ctypes.byref(affinity))
+        return affinity.value
 
     try:
         region = (20, 20, 320, 150)
@@ -1469,19 +1477,20 @@ def test_desktop_translate_once_makes_subtitles_capturable_after_capture(panel, 
         dashboard._set_live_capture_mode("once")
         session.request_once.return_value = 41
         dashboard.btn_scan.invoke()
-        assert layer_affinities() == [0x11, 0x11]
+        assert overlay_affinity() == 0x11
+        assert overlay.last_frame is None
 
         line = TranslatedLine((10, 20, 140, 40), "Test text", "Chữ đã dịch")
         session.poll.return_value = LiveUpdate(region, (line,), request_id=41)
         dashboard._poll_live()
-        assert layer_affinities() == [0, 0]
-        assert overlay.canvas.find_all() and overlay.background_canvas.find_all()
+        assert overlay_affinity() == 0
+        assert overlay.last_frame is not None and overlay.last_frame.size == (320, 150)
 
         session.poll.return_value = None
         session.request_once.return_value = 42
         dashboard.btn_scan.invoke()
-        assert layer_affinities() == [0x11, 0x11]
-        assert not overlay.canvas.find_all() and not overlay.background_canvas.find_all()
+        assert overlay_affinity() == 0x11
+        assert overlay.last_frame is None
     finally:
         dashboard._stop_live()
         overlay.close()
@@ -1574,7 +1583,7 @@ def test_translate_once_waits_for_regions_and_drops_result_after_settings_change
         assert len(dashboard._crop_regions()) == 2
         session.request_once.assert_not_called()
         dashboard.btn_scan.invoke()
-        region = dashboard.fullscreen_region()
+        region = (10, 20, 210, 100)
         session.request_once.assert_called_once_with(region)
         assert len(dashboard._live_session_crops) == 2
         dashboard._apply_ocr_settings(OCRSettings())
@@ -1811,44 +1820,53 @@ def test_three_crops_are_selected_in_order_and_previewed_without_editing(panel, 
     from core.qwen_rules import save_rule_slot
 
     dashboard, _, _ = panel
-    monkeypatch.setattr(dashboard, "_ocr_settings", dashboard._ocr_settings)
+    previous = dashboard._ocr_settings
+    monkeypatch.setattr(dashboard, "_ocr_settings", previous)
     monkeypatch.setattr(dashboard, "_extra_crops", {"desktop": {}, "window": {}})
     monkeypatch.setattr(dashboard, "_desktop_area", None)
     monkeypatch.setattr("frontend.ui._ROOT", tmp_path)
-    monkeypatch.setattr(dashboard, "fullscreen_region", lambda: (0, 0, 1000, 800))
-    rule = save_rule_slot(tmp_path, name="Character names", text="Vai trò: Tên người nói\nKeep official names.")
-    dashboard._apply_ocr_settings(replace(
-        dashboard._ocr_settings, crop_count=3, flow="direct", game_dictionary_enabled=True,
-        crop_rule_slots=(rule.id, "", ""),
-    ))
-    heading, note, *rows = dashboard.crop_panel.winfo_children()
-    assert heading.cget("text") == "Quy tắc riêng từng vùng"
-    assert "ưu tiên" in note.cget("text")
-    assert len(rows) == 3
-    for row in rows:
-        assert len(row.winfo_children()) == 2
-    rule_menu = rows[1].winfo_children()[1]
-    assert rule_menu.get() == "Chỉ dùng quy tắc chung"
-    picker = Mock()
-    monkeypatch.setattr("frontend.ui.RegionPicker", picker)
-    regions = ((10, 20, 140, 35), (30, 100, 300, 60), (40, 200, 320, 50))
+    monkeypatch.setattr("frontend.ui.virtual_screen_region", lambda: (0, 0, 1000, 800))
+    monkeypatch.setattr("frontend.live_overlay.virtual_screen_region", lambda: (0, 0, 1000, 800))
+    try:
+        rule = save_rule_slot(tmp_path, name="Character names", text="Vai trò: Tên người nói\nKeep official names.")
+        dashboard._apply_ocr_settings(replace(
+            dashboard._ocr_settings, crop_count=3, flow="direct", game_dictionary_enabled=True,
+            crop_rule_slots=(rule.id, "", ""),
+        ))
+        heading, note, *rows = dashboard.crop_panel.winfo_children()
+        assert heading.cget("text") == "Quy tắc riêng từng vùng"
+        assert "ưu tiên" in note.cget("text")
+        assert len(rows) == 3
+        for row in rows:
+            assert len(row.winfo_children()) == 2
+        rule_menu = rows[1].winfo_children()[1]
+        assert rule_menu.get() == "Chỉ dùng quy tắc chung"
+        picker = Mock()
+        monkeypatch.setattr("frontend.ui.RegionPicker", picker)
+        regions = ((10, 20, 140, 35), (30, 100, 300, 60), (40, 200, 320, 50))
 
-    dashboard.start_area_selection()
-    for index, region in enumerate(regions, 1):
-        assert picker.call_args.args[2].startswith(f"Crop {index}")
-        picker.call_args.args[1](region)
-    crops = dashboard._session_crops()
-    assert [crop.box(1000, 800) for crop, _, _ in crops] == [
-        (x, y, x + width, y + height) for x, y, width, height in regions
-    ]
-    assert crops[0][1:] == ("speaker", "Keep official names.")
-    assert crops[1][1:] == ("dialogue", "")
-    dashboard.start_area_selection(preview=True)
-    assert picker.call_args.kwargs["preview"] == tuple(
-        (index, crop) for index, (crop, _, _) in enumerate(crops, 1)
-    )
-    picker.call_args.args[1](None)
-    assert dashboard._session_crops() == crops
+        dashboard.start_area_selection()
+        for index, region in enumerate(regions, 1):
+            assert picker.call_args.args[2].startswith(f"Crop {index}")
+            picker.call_args.args[1](region)
+        capture_region = dashboard._desktop_capture_region()
+        assert capture_region == (10, 20, 350, 230)
+        crops = dashboard._session_crops()
+        assert [crop.box(350, 230) for crop, _, _ in crops] == [
+            (x - 10, y - 20, x + width - 10, y + height - 20) for x, y, width, height in regions
+        ]
+        assert crops[0][1:] == ("speaker", "Keep official names.")
+        assert crops[1][1:] == ("dialogue", "")
+        dashboard.start_area_selection(preview=True)
+        assert picker.call_args.kwargs["preview"] == tuple(
+            (index + 1, crop) for index, crop in dashboard._crop_regions()
+        )
+        assert picker.call_args.kwargs["preview"][0][1].box(1000, 800) == (10, 20, 150, 55)
+        picker.call_args.args[1](None)
+        assert dashboard._session_crops() == crops
+    finally:
+        dashboard._picker = None
+        dashboard._apply_ocr_settings(previous)
 
 
 @pytest.mark.parametrize("focus_allowed", [True, False])
@@ -1917,8 +1935,8 @@ def test_overlay_coordinates_are_crop_local_and_scaled_to_canvas():
     )
 
 
-@pytest.mark.parametrize("layout_pending", [False, True])
-def test_dense_subtitles_keep_opaque_text_above_translucent_backgrounds(panel, monkeypatch, layout_pending):
+def test_dense_subtitles_keep_opaque_text_above_translucent_backgrounds(panel):
+    import numpy as np
     import win32con
     import win32gui
 
@@ -1933,31 +1951,37 @@ def test_dense_subtitles_keep_opaque_text_above_translucent_backgrounds(panel, m
     )
     try:
         overlay.prepare(region)
-        if layout_pending:
-            monkeypatch.setattr(overlay.canvas, "winfo_width", lambda: 1)
-            monkeypatch.setattr(overlay.canvas, "winfo_height", lambda: 1)
-        else:
-            dashboard.update()
         overlay.render(region, lines)
 
-        assert [overlay.canvas.type(item) for item in overlay.canvas.find_all()] == ["text", "text"]
-        backgrounds = overlay.background_canvas.find_all()
-        assert [overlay.background_canvas.type(item) for item in backgrounds] == ["rectangle", "rectangle"]
-        _, first_top, _, first_bottom = overlay.background_canvas.coords(backgrounds[0])
-        _, second_top, _, second_bottom = overlay.background_canvas.coords(backgrounds[1])
-        assert first_top > 0 and second_top > first_top
-        assert first_top < second_bottom and second_top < first_bottom
-        assert 0 < overlay.background_window.attributes("-alpha") < 1
-        assert overlay.window.attributes("-alpha") == 1
+        frame = overlay.last_frame
+        assert frame is not None and frame.mode == "RGBA" and frame.size == (320, 150)
+        assert len(overlay.rendered_boxes) == 2
+        first_box, second_box = overlay.rendered_boxes
+        assert first_box[1] > 0 and second_box[1] >= first_box[3]
 
-        text_hwnd = win32gui.GetAncestor(overlay.window.winfo_id(), win32con.GA_ROOT)
-        background_hwnd = win32gui.GetAncestor(overlay.background_window.winfo_id(), win32con.GA_ROOT)
-        assert win32gui.GetWindowRect(text_hwnd) == win32gui.GetWindowRect(background_hwnd)
-        assert win32gui.GetWindow(background_hwnd, win32con.GW_HWNDPREV) == text_hwnd
+        pixels = np.asarray(frame)
+        # Translucent rounded-rect background pixels (~191 alpha at default 75%) and opaque text pixels (255).
+        assert np.any((pixels[:, :, 3] > 0) & (pixels[:, :, 3] < 255))
+        assert np.any(pixels[:, :, 3] == 255)
+        assert not np.any(np.all(pixels[:, :, :3] == (255, 0, 255), axis=-1))
+        assert not np.any(np.all(pixels[:, :, :3] == (0, 255, 0), axis=-1))
+
+        overlay.set_translation_color("#ff00ff")
+        magenta_pixels = np.asarray(overlay.last_frame)
+        assert np.any((magenta_pixels[:, :, 3] == 255) & np.all(magenta_pixels[:, :, :3] == (255, 0, 255), axis=-1))
+        assert not np.any(np.all(magenta_pixels[:, :, :3] == (0, 255, 0), axis=-1))
+
+        hwnd = win32gui.GetAncestor(overlay.window.winfo_id(), win32con.GA_ROOT)
+        exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        assert exstyle & win32con.WS_EX_LAYERED
+        assert exstyle & win32con.WS_EX_TRANSPARENT
+        assert exstyle & win32con.WS_EX_NOACTIVATE
+        assert win32gui.GetWindowRect(hwnd) == (25, 60, 345, 210)
 
         overlay.hide()
-        assert overlay.window.state() == overlay.background_window.state() == "withdrawn"
-        assert not overlay.canvas.find_all() and not overlay.background_canvas.find_all()
+        assert overlay.window.state() == "withdrawn"
+        assert overlay.last_frame is None
+        assert overlay.rendered_boxes == ()
     finally:
         overlay.close()
 
@@ -2467,3 +2491,243 @@ def test_translate_once_can_be_stopped_during_startup(panel):
     session.close.assert_called_once()
     assert dashboard._once_request_id is None
     assert dashboard._status[0] == 'status_ready'
+
+
+def test_overlay_zero_opacity_draws_outlined_text_without_background_and_cover_source_stays_opaque(panel):
+    import numpy as np
+
+    from frontend.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 360, 180)
+    lines = (
+        SimpleNamespace(box=(10, 15, 220, 40), translation="Phụ đề không nền", cover_source=False),
+        SimpleNamespace(box=(10, 80, 220, 110), translation="Che chữ gốc", cover_source=True),
+    )
+    try:
+        overlay.prepare(region)
+        overlay.set_appearance(bg_opacity=0, text_outline=True)
+        overlay.render(region, lines)
+
+        pixels = np.asarray(overlay.last_frame)
+        box0, box1 = overlay.rendered_boxes
+        top_region = pixels[box0[1]:box0[3], box0[0]:box0[2]]
+        # No translucent #161925 fill when bg_opacity=0 and cover_source=False; transparent pixels remain alpha=0.
+        assert np.any(top_region[:, :, 3] == 0)
+        assert not np.any(np.all(top_region[:, :, :3] == (22, 25, 37), axis=-1))
+        # Dark outline (#0b0d14) + opaque text present.
+        assert np.any((top_region[:, :, 3] == 255) & np.all(top_region[:, :, :3] == (11, 13, 20), axis=-1))
+        assert np.any((top_region[:, :, 3] == 255) & np.all(top_region[:, :, :3] == (248, 250, 252), axis=-1))
+
+        # cover_source=True keeps an opaque #161925 background even when bg_opacity=0.
+        bottom_region = pixels[box1[1] + 4:box1[3] - 4, box1[0] + 4:box1[2] - 4]
+        assert np.all(bottom_region[:, :, 3] == 255)
+        assert np.any(np.all(bottom_region[:, :, :3] == (22, 25, 37), axis=-1))
+
+        # Toggling outline OFF removes dark outline pixels.
+        overlay.set_appearance(text_outline=False)
+        no_outline_top = np.asarray(overlay.last_frame)[box0[1]:box0[3], box0[0]:box0[2]]
+        assert not np.any(np.all(no_outline_top[:, :, :3] == (11, 13, 20), axis=-1))
+    finally:
+        overlay.close()
+
+
+def test_overlay_font_scale_increases_rendered_text_height(panel):
+    import numpy as np
+
+    from frontend.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 420, 200)
+    lines = (SimpleNamespace(box=(10, 20, 320, 44), translation="Dòng phụ đề kiểm tra cỡ chữ"),)
+    try:
+        overlay.prepare(region)
+        heights = []
+        pixel_heights = []
+        for scale in (80, 100, 160):
+            overlay.set_appearance(font_scale=scale)
+            overlay.render(region, lines)
+            box = overlay.rendered_boxes[0]
+            heights.append(box[3] - box[1])
+            opaque_rows = np.where(np.any(np.asarray(overlay.last_frame)[:, :, 3] == 255, axis=1))[0]
+            pixel_heights.append(int(opaque_rows[-1] - opaque_rows[0] + 1))
+        assert heights[0] < heights[1] < heights[2]
+        assert pixel_heights[0] < pixel_heights[1] < pixel_heights[2]
+    finally:
+        overlay.close()
+
+
+def test_multimonitor_negative_coordinates_selection_and_bounding_capture_region(panel, monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    import win32con
+    import win32gui
+
+    from core.ocr_settings import OCRSettings
+    from frontend import live_overlay
+    from frontend.live_overlay import RegionPicker
+
+    dashboard, _, _ = panel
+    virtual = (-1920, 0, 3840, 1080)
+    primary = (0, 0, 1920, 1080)
+    monkeypatch.setattr(live_overlay, "virtual_screen_region", lambda: virtual)
+    monkeypatch.setattr("frontend.ui.virtual_screen_region", lambda: virtual)
+    monkeypatch.setattr(live_overlay, "primary_screen_region", lambda: primary)
+    monkeypatch.setattr("frontend.ui.primary_screen_region", lambda: primary)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"desktop": {}, "window": {}})
+    monkeypatch.setattr(dashboard, "_desktop_area", None)
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    previous = dashboard._ocr_settings
+
+    results = []
+    picker = RegionPicker(dashboard, results.append, "Pick", "Cancel")
+    try:
+        assert picker.region == virtual
+        hwnd = win32gui.GetAncestor(picker.window.winfo_id(), win32con.GA_ROOT)
+        assert win32gui.GetWindowRect(hwnd) == (-1920, 0, 1920, 1080)
+        picker.window.update()
+        # Minimum drag filter rejects 3x3 accidental click/drag.
+        picker._press(SimpleNamespace(x=120, y=50))
+        picker._release(SimpleNamespace(x=123, y=53))
+        assert results == [None]
+    finally:
+        if picker.window.winfo_exists():
+            picker.close()
+
+    try:
+        # Default full screen stays on primary monitor.
+        assert dashboard._desktop_capture_region() == primary
+
+        # Multi-crop selection on left negative-X monitor computes tight bounding box.
+        dashboard._apply_ocr_settings(replace(previous, crop_count=2))
+        mock_picker = Mock()
+        monkeypatch.setattr("frontend.ui.RegionPicker", mock_picker)
+        dashboard.start_area_selection()
+        assert mock_picker.call_args.kwargs["region"] == virtual
+        mock_picker.call_args.args[1]((-1800, 100, 300, 80))
+        mock_picker.call_args.args[1]((-1600, 220, 400, 120))
+
+        assert dashboard._desktop_capture_region() == (-1800, 100, 600, 240)
+        crops = dashboard._session_crops()
+        assert crops[0][0].box(600, 240) == (0, 0, 300, 80)
+        assert crops[1][0].box(600, 240) == (200, 120, 600, 240)
+
+        # Saved negative-coordinate desktop layout round-trips cleanly.
+        dashboard._desktop_dictionary_id = "left-monitor-game"
+        dashboard._persist_game_layout()
+        dashboard._desktop_area = None
+        dashboard._extra_crops["desktop"] = {}
+        assert dashboard._restore_game_layout("desktop", "left-monitor-game")
+        assert dashboard._desktop_area == (-1800, 100, 300, 80)
+        assert dashboard._desktop_capture_region() == (-1800, 100, 600, 240)
+    finally:
+        dashboard._picker = None
+        dashboard._desktop_dictionary_id = None
+        dashboard._extra_crops["desktop"] = {}
+        dashboard._set_area(None)
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_ocr_settings_load_recovers_from_invalid_det_or_rec_without_wiping_other_fields(tmp_path):
+    import json
+
+    from core.ocr_settings import OCRSettings
+
+    path = OCRSettings._path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "det": "invalid",
+        "rec": 999,
+        "flow": "direct",
+        "qwen_model": "2b",
+        "qwen_context": 8000,
+        "translation_color": "#66ccff",
+        "overlay_font_scale": 130,
+        "overlay_bg_opacity": 40,
+        "overlay_text_outline": False,
+    }), encoding="utf-8")
+
+    loaded = OCRSettings.load(tmp_path)
+    assert loaded.det == "small"
+    assert loaded.rec == "small"
+    assert loaded.flow == "direct"
+    assert loaded.qwen_model == "2b"
+    assert loaded.qwen_context == 8000
+    assert loaded.translation_color == "#66ccff"
+    assert loaded.overlay_font_scale == 130
+    assert loaded.overlay_bg_opacity == 40
+    assert loaded.overlay_text_outline is False
+    assert loaded.same_pipeline_as(OCRSettings(
+        flow="direct", qwen_model="2b", qwen_context=8000, translation_color="#66ccff",
+    ))
+
+    path.write_text(json.dumps({
+        "det": "medium",
+        "overlay_font_scale": True,
+        "overlay_bg_opacity": 101,
+        "overlay_text_outline": "false",
+    }), encoding="utf-8")
+    recovered = OCRSettings.load(tmp_path)
+    assert recovered.det == "medium"
+    assert recovered.overlay_font_scale == 100
+    assert recovered.overlay_bg_opacity == 75
+    assert recovered.overlay_text_outline is True
+
+    for kwargs in (
+        {"overlay_font_scale": 79},
+        {"overlay_font_scale": 161},
+        {"overlay_font_scale": True},
+        {"overlay_bg_opacity": -1},
+        {"overlay_bg_opacity": 101},
+        {"overlay_bg_opacity": False},
+        {"overlay_text_outline": "true"},
+    ):
+        with pytest.raises(ValueError):
+            OCRSettings(**kwargs)
+
+
+def test_overlay_move_cache_wrapping_and_dynamic_edit_button(panel):
+    import win32con
+    import win32gui
+
+    from frontend.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (-400, 50, 260, 140)
+    token_line = SimpleNamespace(
+        box=(10, 10, 140, 32),
+        translation="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        role="speaker",
+    )
+    try:
+        overlay.set_speaker_editor(Mock(), "Sửa tên")
+        overlay.prepare(region)
+        overlay.render(region, (token_line,))
+        first_frame = overlay.last_frame
+        assert first_frame is not None
+        assert overlay.rendered_boxes[0][2] <= 260
+        short_width = overlay._edit_buttons[0][0].winfo_width()
+
+        # Identical render skips redraw via cache.
+        overlay.render(region, (token_line,))
+        assert overlay.last_frame is first_frame
+
+        # In-place move to another negative X coordinate updates HWND without withdrawing.
+        moved = (-300, 80, 260, 140)
+        overlay.move(moved)
+        hwnd = win32gui.GetAncestor(overlay.window.winfo_id(), win32con.GA_ROOT)
+        assert overlay.window.state() != "withdrawn"
+        assert win32gui.GetWindowRect(hwnd) == (-300, 80, -40, 220)
+        overlay.render(moved, (token_line,))
+        assert overlay.last_frame is first_frame
+
+        # Longer edit label expands edit button width dynamically.
+        overlay.set_speaker_editor(Mock(), "Edit character speaker name")
+        overlay.render(moved, (token_line,))
+        long_width = overlay._edit_buttons[0][0].winfo_width()
+        assert long_width > short_width
+    finally:
+        overlay.close()
