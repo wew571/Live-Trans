@@ -1,6 +1,7 @@
 """PP-OCRv6 inference with ONNX Runtime and OpenCV."""
 
 from math import ceil
+import os
 from pathlib import Path
 
 import cv2
@@ -12,11 +13,21 @@ import yaml
 
 _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+_DET_LUT = ((np.arange(256, dtype=np.float32)[:, None] / np.float32(255)) - _MEAN) / _STD
+_REC_LUT = np.arange(256, dtype=np.float32) / np.float32(127.5) - np.float32(1.0)
+# PP-OCRv6_{small,medium}_rec use RecResizeImg [3, 48, 320]; widths below 320 drop/corrupt
+# single Kanji and full-width Japanese punctuation on the real small and medium checkpoints.
+_REC_MIN_WIDTH = 320
+
+
+def _cpu_threads() -> int:
+    """Choose intra-op CPU threads scaled to host logical CPU count."""
+    return max(2, min(6, (os.cpu_count() or 4) // 2))
 
 
 def _session(directory):
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 4
+    options.intra_op_num_threads = _cpu_threads()
     return ort.InferenceSession(str(directory / "inference.onnx"), sess_options=options,
                                 providers=["CPUExecutionProvider"])
 
@@ -43,7 +54,7 @@ def _confidence(scores, points):
 
 
 def _text_polygons(scores, width, height, *, threshold, box_threshold, expansion, max_candidates):
-    contours, _ = cv2.findContours((scores > threshold).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours((scores > threshold).view(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     scale = np.array([width / scores.shape[1], height / scores.shape[0]])
     results = []
     for contour in contours[:max_candidates]:
@@ -69,7 +80,7 @@ def _text_polygons(scores, width, height, *, threshold, box_threshold, expansion
 
 class OnnxTextDetector:
     def __init__(self, directory: Path):
-        cv2.setNumThreads(4)
+        cv2.setNumThreads(_cpu_threads())
         params = _model_config(directory)["PostProcess"]
         self.options = dict(threshold=params["thresh"], box_threshold=params["box_thresh"],
                             expansion=params["unclip_ratio"], max_candidates=params["max_candidates"])
@@ -83,13 +94,45 @@ class OnnxTextDetector:
         scale = min(1.0, limit_side_len / max(width, height))
         shape = tuple(max(32, round(int(side * scale) / 32) * 32) for side in (width, height))
         resized = cv2.resize(image, shape)
-        tensor = ((resized.astype(np.float32) / 255 - _MEAN) / _STD).transpose(2, 0, 1)
-        scores = self.session.run(None, {self.input: tensor[None]})[0][0, 0]
+        normalized = cv2.LUT(resized, _DET_LUT[:, None, :])
+        tensor = np.ascontiguousarray(normalized.transpose(2, 0, 1))[None]
+        scores = self.session.run(None, {self.input: tensor})[0][0, 0]
         results = _text_polygons(scores, width, height, **self.options)
         yield {"dt_polys": [box for box, _ in results], "dt_scores": [score for _, score in results]}
 
 
+def _axis_aligned_slice(image, box):
+    """Return a direct BGR slice when a horizontal quad deviates by <= 1.5 px."""
+    img_h, img_w = image.shape[:2]
+    if (
+        abs(float(box[1, 1] - box[0, 1])) > 1.5
+        or abs(float(box[2, 1] - box[3, 1])) > 1.5
+        or abs(float(box[3, 0] - box[0, 0])) > 1.5
+        or abs(float(box[2, 0] - box[1, 0])) > 1.5
+        or box[1, 0] <= box[0, 0]
+        or box[2, 0] <= box[3, 0]
+        or box[3, 1] <= box[0, 1]
+        or box[2, 1] <= box[1, 1]
+        or box[:, 0].min() < -0.5
+        or box[:, 1].min() < -0.5
+        or box[:, 0].max() > img_w + 0.5
+        or box[:, 1].max() > img_h + 0.5
+    ):
+        return None
+    x1 = max(0, int(round(float(min(box[0, 0], box[3, 0])))))
+    x2 = min(img_w, int(round(float(max(box[1, 0], box[2, 0])))))
+    y1 = max(0, int(round(float(min(box[0, 1], box[1, 1])))))
+    y2 = min(img_h, int(round(float(max(box[2, 1], box[3, 1])))))
+    if x2 <= x1 or y2 <= y1 or (y2 - y1) >= 1.5 * (x2 - x1):
+        return None
+    return image[y1:y2, x1:x2]
+
+
 def _crop(image, box):
+    box = np.asarray(box, dtype=np.float32)
+    direct = _axis_aligned_slice(image, box)
+    if direct is not None:
+        return direct
     width = max(np.linalg.norm(box[1] - box[0]), np.linalg.norm(box[2] - box[3]))
     height = max(np.linalg.norm(box[3] - box[0]), np.linalg.norm(box[2] - box[1]))
     width, height = max(int(width), 1), max(int(height), 1)
@@ -106,6 +149,28 @@ def _decode_ctc(scores, symbols):
     return "".join(symbols[index] for index in indices[distinct])
 
 
+def _bucket_crop_indices(widths: list[int], max_batch: int = 8, max_ratio: float = 1.6) -> list[list[int]]:
+    """Group crop indices by ascending width so wide outliers do not pad short crops."""
+    if not widths:
+        return []
+    buckets: list[list[int]] = []
+    current: list[int] = []
+    min_width = 0
+    for index in sorted(range(len(widths)), key=widths.__getitem__):
+        width = widths[index]
+        if not current or (len(current) < max_batch and width <= min_width * max_ratio):
+            if not current:
+                min_width = width
+            current.append(index)
+        else:
+            buckets.append(current)
+            current = [index]
+            min_width = width
+    if current:
+        buckets.append(current)
+    return buckets
+
+
 class OnnxOCR:
     def __init__(self, detection: Path, recognition: Path):
         self.detector = OnnxTextDetector(detection)
@@ -114,12 +179,14 @@ class OnnxOCR:
         self.recognizer = _session(recognition)
         self.input = self.recognizer.get_inputs()[0].name
 
-    def _recognize_batch(self, images):
-        widths = [min(3200, ceil(48 * image.shape[1] / image.shape[0])) for image in images]
-        batch = np.zeros((len(images), 3, 48, max(320, *widths)), dtype=np.float32)
+    def _recognize_batch(self, images, widths=None):
+        if widths is None:
+            widths = [min(3200, ceil(48 * image.shape[1] / image.shape[0])) for image in images]
+        pad_width = max(_REC_MIN_WIDTH, ceil(max(widths) / 16) * 16)
+        batch = np.zeros((len(images), 3, 48, pad_width), dtype=np.float32)
         for index, (image, width) in enumerate(zip(images, widths, strict=True)):
             resized = cv2.resize(image, (width, 48))
-            batch[index, :, :, :width] = resized.transpose(2, 0, 1).astype(np.float32) / 127.5 - 1
+            batch[index, :, :, :width] = cv2.LUT(resized, _REC_LUT).transpose(2, 0, 1)
         output = self.recognizer.run(None, {self.input: batch})[0]
         return [_decode_ctc(scores, self.symbols) for scores in output]
 
@@ -128,7 +195,11 @@ class OnnxOCR:
                                             limit_type=text_det_limit_type))
         boxes = sorted(result["dt_polys"], key=lambda box: (box[0, 1], box[0, 0]))
         crops = [_crop(image, box) for box in boxes]
-        texts = []
-        for offset in range(0, len(crops), 8):
-            texts.extend(self._recognize_batch(crops[offset:offset + 8]))
+        widths = [min(3200, ceil(48 * crop.shape[1] / crop.shape[0])) for crop in crops]
+        texts = [""] * len(crops)
+        for bucket in _bucket_crop_indices(widths):
+            bucket_crops = [crops[index] for index in bucket]
+            bucket_widths = [widths[index] for index in bucket]
+            for index, text in zip(bucket, self._recognize_batch(bucket_crops, bucket_widths), strict=True):
+                texts[index] = text
         yield {"rec_polys": boxes, "rec_texts": texts}
