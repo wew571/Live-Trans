@@ -1,11 +1,14 @@
 import json
+from contextlib import contextmanager
 from pathlib import Path
 from queue import Queue
 import sys
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from core import live_text_hook
@@ -461,5 +464,405 @@ def test_text_hook_skips_recoverable_model_error_without_closing_session(monkeyp
         result = _wait_for(session.poll)
         assert result == live_text_hook.HookSubtitle("次の行", "Vi: 次の行")
         models.close.assert_not_called()
+    finally:
+        session.close()
+
+
+def _start_atri_hook_session(
+    monkeypatch, tmp_path, models_factory, *, detector_factory=None, bounds=(0, 0, 1000, 900),
+):
+    game = tmp_path / "ATRI-MyDearMoments-.exe"
+    game.touch()
+    (tmp_path / "data.xp3").touch()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game)
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+    target = Mock(pid=7, hwnd=101)
+    target.bounds.return_value = bounds
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path, target, models_factory, detector_factory=detector_factory, detector_size="tiny",
+    )
+    session.start()
+
+    def send(text):
+        messages.put({"pid": 7, "hook": "EmbedKrkrZ", "stream": "dialogue", "label": "EmbedKrkrZ", "text": text})
+
+    return session, send, target
+
+
+def test_text_hook_locates_dialogue_in_parallel_with_translation_and_crops_lower_band(monkeypatch, tmp_path):
+    barrier = Barrier(2, timeout=2)
+    cropped_shapes = []
+    capture_opened = 0
+    capture_closed = Event()
+    frames = iter([
+        np.full((900, 1000, 3), 10, dtype=np.uint8),
+        np.full((900, 1000, 3), 20, dtype=np.uint8),
+    ])
+
+    class FakeCapture:
+        def grab(self, region):
+            assert region == (0, 0, 1000, 900)
+            return next(frames)
+
+    @contextmanager
+    def fake_open_capture(hwnd):
+        nonlocal capture_opened
+        assert hwnd == 101
+        capture_opened += 1
+        try:
+            yield FakeCapture()
+        finally:
+            capture_closed.set()
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    class FakeDetector:
+        def detect_text(self, frame, *, size="medium"):
+            assert size == "tiny"
+            cropped_shapes.append(frame.shape)
+            barrier.wait()
+            # Lower band starts at y0 = int(900 * 0.55) = 495, so local Y=195..270 restores to 690..765.
+            return [((160, 195, 790, 230), 0.95), ((160, 235, 650, 270), 0.94)]
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+
+    def translate(texts):
+        barrier.wait()
+        return [f"Vi: {texts[0]}"]
+
+    models.translate.side_effect = translate
+
+    session, send, _ = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=FakeDetector,
+    )
+    try:
+        send("一行目。")
+        first = _wait_for(session.poll)
+        assert first == live_text_hook.HookSubtitle("一行目。", "Vi: 一行目。", (1000, 900), (160, 690, 790, 765))
+
+        send("二行目。")
+        second = _wait_for(session.poll)
+        assert second == live_text_hook.HookSubtitle("二行目。", "Vi: 二行目。", (1000, 900), (160, 690, 790, 765))
+
+        assert capture_opened == 1
+        assert cropped_shapes == [(360, 1000, 3), (360, 1000, 3)]
+    finally:
+        session.close()
+    assert capture_closed.wait(2)
+
+
+def test_text_hook_detector_recovers_after_transient_error(monkeypatch, tmp_path):
+    now = [100.0]
+    monkeypatch.setattr(live_text_hook, "monotonic", lambda: now[0])
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: np.zeros((900, 1000, 3), dtype=np.uint8))
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    detectors = []
+    detect_calls = 0
+
+    def make_detector():
+        closed = Event()
+
+        def detect_text(frame, *, size="medium"):
+            nonlocal detect_calls
+            detect_calls += 1
+            if detect_calls in (1, 3, 4):
+                raise RuntimeError("transient detector failure")
+            return [((160, 195, 790, 230), 0.95)]
+
+        detector = SimpleNamespace(detect_text=detect_text, close=closed.set, closed=closed)
+        detectors.append(detector)
+        return detector
+
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+
+    session, send, _ = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=make_detector,
+    )
+    try:
+        send("一行目。")
+        first = _wait_for(session.poll)
+        assert first == live_text_hook.HookSubtitle("一行目。", "Vi: 一行目。", None, None)
+        assert len(detectors) == 1
+        assert detectors[0].closed.is_set()
+
+        # During the 2.0s cooldown, detector must not be recreated.
+        now[0] += 1.0
+        send("二行目。")
+        second = _wait_for(session.poll)
+        assert second == live_text_hook.HookSubtitle("二行目。", "Vi: 二行目。", None, None)
+        assert len(detectors) == 1
+
+        # After cooldown elapses, a new detector recovers and resets the error counter.
+        now[0] += 1.5
+        send("三行目。")
+        third = _wait_for(session.poll)
+        assert third == live_text_hook.HookSubtitle("三行目。", "Vi: 三行目。", (1000, 900), (160, 690, 790, 725))
+        assert len(detectors) == 2
+
+        # Two more errors after recovery do not disable detection because the success reset the counter.
+        send("四行目。")
+        assert _wait_for(session.poll).box is None
+        assert detectors[1].closed.is_set()
+        now[0] += 2.5
+        send("五行目。")
+        assert _wait_for(session.poll).box is None
+        assert detectors[2].closed.is_set()
+        now[0] += 2.5
+        send("六行目。")
+        sixth = _wait_for(session.poll)
+        assert sixth == live_text_hook.HookSubtitle("六行目。", "Vi: 六行目。", (1000, 900), (160, 690, 790, 725))
+        assert len(detectors) == 4
+    finally:
+        session.close()
+
+
+def test_text_hook_detector_disables_after_three_consecutive_errors(monkeypatch, tmp_path):
+    now = [100.0]
+    monkeypatch.setattr(live_text_hook, "monotonic", lambda: now[0])
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: np.zeros((900, 1000, 3), dtype=np.uint8))
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    calls = 0
+
+    def make_detector():
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(
+            detect_text=lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("persistent failure")),
+            close=lambda: None,
+        )
+
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+
+    session, send, _ = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=make_detector,
+    )
+    try:
+        for i in range(3):
+            send(f"行{i}。")
+            assert _wait_for(session.poll).box is None
+            now[0] += 2.5
+        assert calls == 3
+
+        send("行4。")
+        assert _wait_for(session.poll).box is None
+        assert calls == 3
+    finally:
+        session.close()
+
+
+def test_text_hook_preloads_models_when_saved_stream_exists(monkeypatch, tmp_path):
+    game = tmp_path / "Novel.exe"
+    game.touch()
+    stream_path = live_text_hook._stream_setting(tmp_path, game.resolve())
+    live_text_hook._write_setting(stream_path, json.dumps("dialogue"))
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    factory_called = Event()
+    prepared = Event()
+
+    class PreloadModels:
+        last_token_count = 0
+
+        def prepare(self):
+            prepared.set()
+
+        def translate(self, texts):
+            return [f"Vi: {texts[0]}"]
+
+        def close(self):
+            pass
+
+    def make_models():
+        factory_called.set()
+        return PreloadModels()
+
+    session = live_text_hook.LiveTextHookSession(tmp_path, Mock(pid=7), make_models, game_path=game)
+    session.start()
+    try:
+        assert factory_called.wait(2)
+        assert prepared.wait(2)
+    finally:
+        session.close()
+
+
+def test_text_hook_preload_skips_prepare_when_model_lacks_it(monkeypatch, tmp_path):
+    game = tmp_path / "Novel.exe"
+    game.touch()
+    stream_path = live_text_hook._stream_setting(tmp_path, game.resolve())
+    live_text_hook._write_setting(stream_path, json.dumps("dialogue"))
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    factory_called = Event()
+    models = SimpleNamespace(
+        last_token_count=0,
+        translate=lambda texts: [f"Vi: {texts[0]}"],
+        close=lambda: None,
+    )
+
+    def make_models():
+        factory_called.set()
+        return models
+
+    session = live_text_hook.LiveTextHookSession(tmp_path, Mock(pid=7), make_models, game_path=game)
+    session.start()
+    try:
+        assert factory_called.wait(2)
+        messages.put({"pid": 7, "hook": "Generic", "stream": "dialogue", "label": "Dialogue", "text": "おはよう。"})
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("おはよう。", "Vi: おはよう。")
+    finally:
+        session.close()
+
+
+def test_text_hook_reuses_box_on_cache_hit_and_reopens_capture_on_error(monkeypatch, tmp_path):
+    capture_opens = 0
+    detect_calls = 0
+
+    class FlakyCapture:
+        def __init__(self, open_index):
+            self.open_index = open_index
+            self.grabs = 0
+
+        def grab(self, region):
+            self.grabs += 1
+            if self.open_index == 1 and self.grabs == 2:
+                raise RuntimeError("Windows stopped capturing the selected window.")
+            return np.full((region[3], region[2], 3), self.open_index * 10 + self.grabs, dtype=np.uint8)
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        nonlocal capture_opens
+        capture_opens += 1
+        yield FlakyCapture(capture_opens)
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    class FakeDetector:
+        def detect_text(self, frame, *, size="medium"):
+            nonlocal detect_calls
+            detect_calls += 1
+            return [((160, 195, 790, 230), 0.95)]
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+
+    session, send, target = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=FakeDetector,
+    )
+    try:
+        send("同じ。")
+        first = _wait_for(session.poll)
+        assert first.box == (160, 690, 790, 725)
+        assert capture_opens == 1
+        assert detect_calls == 1
+
+        # Second distinct line hits capture error on existing handle -> reopens capture automatically.
+        send("次。")
+        second = _wait_for(session.poll)
+        assert second.box == (160, 690, 790, 725)
+        assert capture_opens == 2
+        assert detect_calls == 2
+
+        # Cache hit at matching dimensions reuses last valid box without calling detector again.
+        send("同じ。")
+        cached = _wait_for(session.poll)
+        assert cached == live_text_hook.HookSubtitle("同じ。", "Vi: 同じ。", (1000, 900), (160, 690, 790, 725))
+        assert detect_calls == 2
+        assert capture_opens == 2
+
+        # Window resize invalidates cached box on cache hit and re-runs detection.
+        target.bounds.return_value = (0, 0, 1200, 900)
+        send("次。")
+        resized = _wait_for(session.poll)
+        assert resized == live_text_hook.HookSubtitle("次。", "Vi: 次。", (1200, 900), (160, 690, 790, 725))
+        assert detect_calls == 3
+    finally:
+        session.close()
+
+
+def test_text_hook_capture_polls_briefly_when_frame_unchanged(monkeypatch, tmp_path):
+    frame_a = np.full((900, 1000, 3), 10, dtype=np.uint8)
+    frame_b = np.full((900, 1000, 3), 25, dtype=np.uint8)
+    grab_sequence = iter([frame_a, frame_a, None, frame_b])
+    seen_values = []
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: next(grab_sequence))
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    class FakeDetector:
+        def detect_text(self, frame, *, size="medium"):
+            seen_values.append(int(frame[0, 0, 0]))
+            return [((160, 195, 790, 230), 0.95)]
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+
+    session, send, _ = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=FakeDetector,
+    )
+    try:
+        send("一行目。")
+        assert _wait_for(session.poll).box == (160, 690, 790, 725)
+
+        started = monotonic()
+        send("二行目。")
+        assert _wait_for(session.poll).box == (160, 690, 790, 725)
+        elapsed = monotonic() - started
+
+        assert seen_values == [10, 25]
+        assert elapsed < 0.12
     finally:
         session.close()

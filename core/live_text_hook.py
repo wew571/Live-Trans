@@ -8,7 +8,8 @@ import re
 import subprocess
 import sys
 from collections import OrderedDict, deque
-from contextlib import closing, suppress
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -16,6 +17,7 @@ from tempfile import NamedTemporaryFile
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
+import numpy as np
 from pywintypes import error as Win32Error
 
 from core.live_models import RecoverableLiveModelError
@@ -35,6 +37,11 @@ _KANA = re.compile(r"[\u3041-\u309f\u30a1-\u30fa]")
 _SIMPLIFIED_CHINESE = re.compile(r"[这们说还无时复觉书语发见对岁进过边为从]")
 _MAX_STREAMS = 128
 _MAX_PREVIEW_LENGTH = 240
+_CAPTURE_POLL_TIMEOUT_SECONDS = 0.08
+_CAPTURE_POLL_STEP_SECONDS = 0.015
+_MAX_CAPTURE_POLLS = 6
+_DETECTOR_COOLDOWN_SECONDS = 2.0
+_MAX_DETECTOR_ERRORS = 3
 _LOG = logging.getLogger(__name__)
 _SHUTDOWNS_LOCK = Lock()
 _HELPER_SHUTDOWNS: dict[int, set[Event]] = {}
@@ -214,6 +221,14 @@ class LiveTextHookSession:
         self._helper = None
         self._models = None
         self._detector = None
+        self._detector_errors = 0
+        self._detector_retry_at = 0.0
+        self._capture_stack = None
+        self._capture = None
+        self._last_capture_frame = None
+        self._last_box = None
+        self._locate_executor = None
+        self._preload_models = False
         self._pending = self._result = self._error = None
         self._closed = False
         self._stop = Event()
@@ -244,6 +259,9 @@ class LiveTextHookSession:
                 self._saved_stream = saved_stream
                 if _is_atri(game):
                     self._dialogue = AtriDialogue(self._target.pid)
+                if self._saved_stream is not None or self._dialogue is not None:
+                    self._preload_models = True
+                    self._condition.notify_all()
                 worker = self._root / "third_party/lunahook/worker.py"
                 self._helper = helper = subprocess.Popen(
                     [sys.executable, "-I", str(worker), str(self._root),
@@ -364,28 +382,123 @@ class LiveTextHookSession:
             if latest is not None:
                 self._queue_text(latest)
 
+    def _should_locate(self):
+        return self._dialogue is not None and self._detector_factory is not None
+
+    def _ensure_client(self, attr, factory):
+        with self._condition:
+            if self._closed:
+                return None
+            existing = getattr(self, attr)
+            if existing is not None:
+                return existing
+        created = factory()
+        with self._condition:
+            if self._closed:
+                discard = created
+                client = None
+            elif getattr(self, attr) is None:
+                setattr(self, attr, created)
+                client = created
+                discard = None
+            else:
+                client = getattr(self, attr)
+                discard = created
+        if discard is not None:
+            with suppress(Exception):
+                discard.close()
+        return client
+
+    def _ensure_models(self):
+        models = self._ensure_client("_models", self._models_factory)
+        if models is not None:
+            with self._condition:
+                self._preload_models = False
+        return models
+
+    def _ensure_detector(self):
+        with self._condition:
+            if (self._closed or not self._should_locate()
+                    or monotonic() < self._detector_retry_at):
+                return None
+            detector = self._detector
+            factory = self._detector_factory
+        if detector is not None:
+            return detector
+        return self._ensure_client("_detector", factory)
+
+    def _submit_locate(self):
+        if self._closed or not self._should_locate():
+            return None
+        if self._locate_executor is None:
+            self._locate_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="text-hook-locate",
+            )
+        return self._locate_executor.submit(self._locate_dialogue)
+
+    def _cached_dialogue_box(self):
+        with self._condition:
+            if not self._should_locate():
+                return None, None
+            last = self._last_box
+        if last is None:
+            return None, None
+        last_size, last_box = last
+        if last_box is None:
+            return None, None
+        try:
+            region = self._target.bounds()
+        except (OSError, RuntimeError, ValueError, Win32Error):
+            return None, None
+        if region is not None and region[2:] == last_size:
+            return last_size, last_box
+        return None, None
+
     def _translate(self):
         try:
             while True:
                 with self._condition:
-                    self._condition.wait_for(lambda: self._closed or self._pending is not None)
+                    self._condition.wait_for(
+                        lambda: self._closed or self._pending is not None or (
+                            self._preload_models and self._models is None
+                        )
+                    )
                     if self._closed:
                         return
-                    text, self._pending = self._pending, None
-                    revision = self._revision
-                    history = tuple(self._history)
-                    rules = self._rules
-                    cache_key = (text, history) if self._contextual else text
-                    translated = read_cached_translation(self._cache, cache_key)
-                    if translated is None and self._models is None:
-                        self._models = self._models_factory()
-                    models = self._models
-                size, box = self._locate_dialogue()
-                with self._condition:
-                    if self._closed or revision != self._revision:
-                        continue
+                    if self._pending is None and self._preload_models and self._models is None:
+                        self._preload_models = False
+                        preload = True
+                    else:
+                        preload = False
+                        text, self._pending = self._pending, None
+                        revision = self._revision
+                        history = tuple(self._history)
+                        rules = self._rules
+                        cache_key = (text, history) if self._contextual else text
+                        translated = read_cached_translation(self._cache, cache_key)
+                        models = self._models
+                        locate_future = self._submit_locate() if translated is None else None
+                if preload:
+                    models = self._ensure_models()
+                    if models is None:
+                        return
+                    with self._condition:
+                        if self._closed:
+                            return
+                    prepare = getattr(models, "prepare", None)
+                    if callable(prepare):
+                        prepare()
+                    continue
+
+                size, box = None, None
                 token_count = 0
                 if translated is None:
+                    if models is None:
+                        models = self._ensure_models()
+                        if models is None:
+                            if locate_future is not None:
+                                locate_future.cancel()
+                            return
                     try:
                         if self._contextual:
                             translated = models.translate_contextual(
@@ -395,10 +508,36 @@ class LiveTextHookSession:
                             translated = models.translate([text])[0]
                     except RecoverableLiveModelError as error:
                         _LOG.warning("Skipping text hook line after recoverable translation error: %s", error)
+                        if locate_future is not None:
+                            locate_future.cancel()
                         continue
                     token_count = getattr(models, "last_token_count", 0)
+                else:
+                    size, box = self._cached_dialogue_box()
+                    if size is None:
+                        with self._condition:
+                            locate_future = self._submit_locate()
+
+                with self._condition:
+                    if self._closed:
+                        if locate_future is not None:
+                            locate_future.cancel()
+                        return
+                    if revision != self._revision:
+                        if locate_future is not None:
+                            locate_future.cancel()
+                        continue
+
+                if locate_future is not None:
+                    try:
+                        size, box = locate_future.result()
+                    except CancelledError:
+                        size, box = None, None
+
                 with self._condition:
                     if not self._closed and revision == self._revision:
+                        if size is not None and box is not None:
+                            self._last_box = (size, box)
                         remember_translation(self._cache, cache_key, translated)
                         if translated.strip():
                             self._result = HookSubtitle(text, translated, size, box)
@@ -409,38 +548,129 @@ class LiveTextHookSession:
         except (OSError, RuntimeError, ValueError) as error:
             self._fail(error)
 
-    def _locate_dialogue(self):
-        if self._dialogue is None or self._detector_factory is None:
-            return None, None
+    def _reset_capture(self):
+        with self._condition:
+            capture_stack, self._capture_stack = self._capture_stack, None
+            self._capture = None
+            self._last_capture_frame = None
+        if capture_stack is not None:
+            with suppress(Exception):
+                capture_stack.close()
+
+    def _ensure_capture(self):
+        with self._condition:
+            if self._closed or self._stop.is_set():
+                return None, False
+            if self._capture is not None:
+                return self._capture, True
+        stack = ExitStack()
         try:
-            region = self._target.bounds()
-            if region is None:
-                return None, None
-            frame = None
-            with open_window_capture(self._target.hwnd) as capture:
-                deadline = monotonic() + 0.28
-                while monotonic() < deadline and not self._stop.wait(0.025):
+            capture = stack.enter_context(open_window_capture(self._target.hwnd))
+        except Exception:
+            with suppress(Exception):
+                stack.close()
+            raise
+        with self._condition:
+            if self._closed or self._stop.is_set():
+                discard = stack
+                capture = None
+            elif self._capture is None:
+                self._capture_stack = stack
+                self._capture = capture
+                discard = None
+            else:
+                capture = self._capture
+                discard = stack
+        if discard is not None:
+            with suppress(Exception):
+                discard.close()
+        return capture, False
+
+    def _grab_dialogue_frame(self):
+        for attempt in range(2):
+            was_existing = False
+            try:
+                region = self._target.bounds()
+                if region is None or self._stop.is_set():
+                    return None, None
+                capture, was_existing = self._ensure_capture()
+                if capture is None or self._stop.is_set():
+                    return None, None
+                with self._condition:
+                    previous_frame = self._last_capture_frame
+                current = capture.grab(region)
+                frame = current
+                deadline = monotonic() + _CAPTURE_POLL_TIMEOUT_SECONDS
+                polls = 0
+                while not self._stop.is_set() and polls < _MAX_CAPTURE_POLLS and (
+                    frame is None or (previous_frame is not None and np.array_equal(frame, previous_frame))
+                ):
+                    remaining = deadline - monotonic()
+                    if remaining <= 0 or self._stop.wait(min(_CAPTURE_POLL_STEP_SECONDS, remaining)):
+                        break
+                    polls += 1
                     current = capture.grab(region)
                     if current is not None:
                         frame = current
-                        if monotonic() + 0.14 >= deadline:
+                        if previous_frame is None or not np.array_equal(frame, previous_frame):
                             break
-            if frame is None or self._stop.is_set():
+                if frame is None or self._stop.is_set():
+                    return None, None
+                with self._condition:
+                    self._last_capture_frame = frame.copy() if hasattr(frame, "copy") else frame
+                return frame, region
+            except (OSError, RuntimeError, ValueError, Win32Error) as error:
+                _LOG.warning("Text hook window capture failed: %s", error)
+                self._reset_capture()
+                if not was_existing or self._stop.is_set() or attempt > 0:
+                    return None, None
+        return None, None
+
+    def _locate_dialogue(self):
+        with self._condition:
+            if (self._closed or not self._should_locate()
+                    or monotonic() < self._detector_retry_at):
                 return None, None
+        frame, region = self._grab_dialogue_frame()
+        if frame is None or region is None or self._stop.is_set() or frame.size == 0:
+            return None, None
+        h = frame.shape[0]
+        y0 = int(h * 0.55)
+        y1 = min(h, int(h * 0.95))
+        if y1 > y0:
+            cropped = np.ascontiguousarray(frame[y0:y1, :])
+        else:
+            y0 = 0
+            cropped = frame
+        try:
+            detector = self._ensure_detector()
+            if detector is None:
+                return None, None
+            boxes = detector.detect_text(cropped, size=self._detector_size)
+            with self._condition:
+                self._detector_errors = 0
+                self._detector_retry_at = 0.0
+        except (OSError, RuntimeError, ValueError, Win32Error) as error:
             with self._condition:
                 if self._closed:
                     return None, None
-                if self._detector is None:
-                    self._detector = self._detector_factory()
-                detector = self._detector
-            boxes = detector.detect_text(frame, size=self._detector_size)
-            size = region[2:]
-            return size, dialogue_box(boxes, *size)
-        except (OSError, RuntimeError, ValueError, Win32Error):
-            if self._detector is not None:
-                self._detector.close()
-                self._detector_factory = None
+                failed_detector, self._detector = self._detector, None
+                self._detector_errors += 1
+                if self._detector_errors >= _MAX_DETECTOR_ERRORS:
+                    self._detector_factory = None
+                else:
+                    self._detector_retry_at = monotonic() + _DETECTOR_COOLDOWN_SECONDS
+            _LOG.warning("Text hook dialogue detection failed: %s", error)
+            if failed_detector is not None:
+                with suppress(Exception):
+                    failed_detector.close()
             return None, None
+        restored = [
+            ((left, top + y0, right, bottom + y0), score)
+            for (left, top, right, bottom), score in boxes
+        ]
+        size = region[2:]
+        return size, dialogue_box(restored, *size)
 
     def _fail(self, error):
         with self._condition:
@@ -487,6 +717,10 @@ class LiveTextHookSession:
             self._closed = True
             self._stop.set()
             helper, models, detector = self._helper, self._models, self._detector
+            self._models = self._detector = None
+            capture_stack, self._capture_stack = self._capture_stack, None
+            self._capture = None
+            executor, self._locate_executor = self._locate_executor, None
             if helper is not None:
                 pid = self._target.pid
                 detached = Event()
@@ -500,6 +734,11 @@ class LiveTextHookSession:
                 Thread(target=models.close, daemon=False).start()
             if detector is not None:
                 Thread(target=detector.close, daemon=False).start()
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        if capture_stack is not None:
+            with suppress(Exception):
+                capture_stack.close()
 
     def _wait_for_previous_helper(self):
         while not self._stop.is_set():
