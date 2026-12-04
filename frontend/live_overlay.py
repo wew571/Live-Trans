@@ -34,7 +34,7 @@ _BOX_RADIUS = 6
 _BG_RGB = (22, 25, 37)
 _OUTLINE_RGBA = (11, 13, 20, 255)
 _STROKE_WIDTH = 2
-_MIN_FONT_SIZE = 10
+_MIN_FONT_SIZE = 8
 _MIN_SELECTION_WIDTH = 16
 _MIN_SELECTION_HEIGHT = 12
 _UNSET = object()
@@ -174,65 +174,110 @@ def _premultiply_bgra(image: Image.Image) -> np.ndarray:
     return bgra
 
 
-def _blit_bgra_buffer(hwnd: int, x: int, y: int, width: int, height: int, bgra: np.ndarray | None) -> None:
-    if _USER32 is None or _GDI32 is None or width <= 0 or height <= 0:
-        return
+def _premultiply_crop_bgra(image: Image.Image, dirty: tuple[int, int, int, int]) -> np.ndarray:
+    left, top, right, bottom = dirty
+    crop = image.crop(dirty)
+    return np.frombuffer(
+        crop.convert("RGBa").tobytes("raw", "BGRa"), dtype=np.uint8,
+    ).reshape((bottom - top, right - left, 4))
 
-    bmi = _BITMAPINFO()
-    bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-    bmi.bmiHeader.biWidth = width
-    bmi.bmiHeader.biHeight = -height  # Top-down DIB matches row-major NumPy order.
-    bmi.bmiHeader.biPlanes = 1
-    bmi.bmiHeader.biBitCount = 32
 
-    screen_dc = _USER32.GetDC(0)
-    if not screen_dc:
-        raise ctypes.WinError(ctypes.get_last_error())
-    mem_dc = None
-    hbmp = None
-    old_bmp = None
-    try:
-        mem_dc = _GDI32.CreateCompatibleDC(screen_dc)
-        if not mem_dc:
+class _LayeredSurface:
+    """Reusable GDI DIB surface backing a layered window across renders."""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.size = (max(1, int(width)), max(1, int(height)))
+        self.dirty_bbox: tuple[int, int, int, int] | None = None
+        self.mem_dc = None
+        self.hbmp = None
+        self.old_bmp = None
+        self.bits_ptr = None
+        self.dib_view: np.ndarray | None = None
+        if _USER32 is None or _GDI32 is None:
+            return
+
+        w, h = self.size
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # Top-down DIB matches row-major NumPy order.
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+
+        screen_dc = _USER32.GetDC(0)
+        if not screen_dc:
             raise ctypes.WinError(ctypes.get_last_error())
-        bits = ctypes.c_void_p()
-        hbmp = _GDI32.CreateDIBSection(
-            screen_dc, ctypes.byref(bmi), _DIB_RGB_COLORS, ctypes.byref(bits), None, 0,
-        )
-        if not hbmp or not bits.value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        if bgra is None:
-            ctypes.memset(bits.value, 0, width * height * 4)
-        else:
-            ctypes.memmove(bits.value, bgra.ctypes.data, bgra.nbytes)
-        old_bmp = _GDI32.SelectObject(mem_dc, hbmp)
+        try:
+            mem_dc = _GDI32.CreateCompatibleDC(screen_dc)
+            if not mem_dc:
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.mem_dc = mem_dc
+            bits = ctypes.c_void_p()
+            hbmp = _GDI32.CreateDIBSection(
+                screen_dc, ctypes.byref(bmi), _DIB_RGB_COLORS, ctypes.byref(bits), None, 0,
+            )
+            if not hbmp or not bits.value:
+                if hbmp:
+                    _GDI32.DeleteObject(hbmp)
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.hbmp = hbmp
+            self.bits_ptr = bits.value
+            ctypes.memset(self.bits_ptr, 0, w * h * 4)
+            self.old_bmp = _GDI32.SelectObject(self.mem_dc, self.hbmp)
+            raw_buf = (ctypes.c_uint8 * (w * h * 4)).from_address(self.bits_ptr)
+            self.dib_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h, w, 4))
+        except Exception:
+            self.close()
+            raise
+        finally:
+            _USER32.ReleaseDC(0, screen_dc)
+
+    def clear_dirty(self) -> None:
+        if self.dirty_bbox is not None and self.dib_view is not None:
+            left, top, right, bottom = self.dirty_bbox
+            self.dib_view[top:bottom, left:right] = 0
+            self.dirty_bbox = None
+
+    def update(self, hwnd: int, x: int, y: int, image: Image.Image | None) -> None:
+        if _USER32 is None or self.mem_dc is None or self.dib_view is None:
+            return
+        self.clear_dirty()
+        if image is not None:
+            rgba_image = image if image.mode == "RGBA" else image.convert("RGBA")
+            dirty = rgba_image.getbbox()
+            if dirty is not None:
+                left, top, right, bottom = dirty
+                self.dib_view[top:bottom, left:right] = _premultiply_crop_bgra(rgba_image, dirty)
+                self.dirty_bbox = dirty
+        width, height = self.size
         pt_dst = wintypes.POINT(int(x), int(y))
         pt_src = wintypes.POINT(0, 0)
         size = wintypes.SIZE(width, height)
         blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, 255, _AC_SRC_ALPHA)
         if not _USER32.UpdateLayeredWindow(
-            hwnd, 0, ctypes.byref(pt_dst), ctypes.byref(size), mem_dc, ctypes.byref(pt_src),
+            hwnd, 0, ctypes.byref(pt_dst), ctypes.byref(size), self.mem_dc, ctypes.byref(pt_src),
             0, ctypes.byref(blend), _ULW_ALPHA,
         ):
             raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        if old_bmp and mem_dc:
-            _GDI32.SelectObject(mem_dc, old_bmp)
-        if hbmp:
-            _GDI32.DeleteObject(hbmp)
-        if mem_dc:
-            _GDI32.DeleteDC(mem_dc)
-        if screen_dc:
-            _USER32.ReleaseDC(0, screen_dc)
 
-
-def _blit_layered(hwnd: int, x: int, y: int, image: Image.Image) -> None:
-    width, height = image.size
-    _blit_bgra_buffer(hwnd, x, y, width, height, _premultiply_bgra(image))
-
-
-def _blit_empty(hwnd: int, x: int, y: int, width: int, height: int) -> None:
-    _blit_bgra_buffer(hwnd, x, y, width, height, None)
+    def close(self) -> None:
+        self.dib_view = None
+        self.bits_ptr = None
+        self.dirty_bbox = None
+        if _GDI32 is None:
+            self.old_bmp = None
+            self.hbmp = None
+            self.mem_dc = None
+            return
+        if self.old_bmp and self.mem_dc:
+            _GDI32.SelectObject(self.mem_dc, self.old_bmp)
+        self.old_bmp = None
+        if self.hbmp:
+            _GDI32.DeleteObject(self.hbmp)
+            self.hbmp = None
+        if self.mem_dc:
+            _GDI32.DeleteDC(self.mem_dc)
+            self.mem_dc = None
 
 
 def _move_layered(hwnd: int, x: int, y: int) -> None:
@@ -271,6 +316,9 @@ def _parse_hex_rgb(color: str) -> tuple[int, int, int]:
 def _text_width(draw: ImageDraw.ImageDraw, text: str, font, stroke_width: int) -> int:
     if not text:
         return 0
+    if hasattr(font, "getbbox"):
+        bbox = font.getbbox(text, stroke_width=stroke_width)
+        return bbox[2] - bbox[0]
     bbox = draw.textbbox((0, 0), text, font=font, stroke_width=stroke_width)
     return bbox[2] - bbox[0]
 
@@ -281,6 +329,10 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, strok
         words = paragraph.split()
         if not words:
             wrapped_lines.append("")
+            continue
+        joined = " ".join(words)
+        if _text_width(draw, joined, font, stroke_width) <= max_width:
+            wrapped_lines.append(joined)
             continue
         current = ""
         for word in words:
@@ -327,10 +379,35 @@ class LiveOverlay:
         self._render_key = None
         self._rendered_pos = None
         self._prepared = False
+        self._surface: _LayeredSurface | None = None
         self._edit_speaker = None
         self._edit_buttons = []
         self._edit_label = ""
         self._exclude_edit_buttons = False
+
+    def _close_surface(self) -> None:
+        if self._surface is not None:
+            self._surface.close()
+            self._surface = None
+
+    def _ensure_surface(self, width: int, height: int) -> _LayeredSurface | None:
+        size = (max(1, int(width)), max(1, int(height)))
+        if self._surface is not None and self._surface.size == size:
+            return self._surface
+        self._close_surface()
+        self._surface = _LayeredSurface(*size)
+        return self._surface
+
+    def _blit_layered(self, hwnd: int, x: int, y: int, image: Image.Image) -> None:
+        width, height = image.size
+        surface = self._ensure_surface(width, height)
+        if surface is not None:
+            surface.update(hwnd, x, y, image)
+
+    def _blit_empty(self, hwnd: int, x: int, y: int, width: int, height: int) -> None:
+        surface = self._ensure_surface(width, height)
+        if surface is not None:
+            surface.update(hwnd, x, y, None)
 
     def _hwnd(self) -> int:
         return win32gui.GetAncestor(self.window.winfo_id(), win32con.GA_ROOT)
@@ -399,7 +476,7 @@ class LiveOverlay:
         try:
             hwnd = self._ensure_layered_style()
             self.set_capture_exclusion(exclude_from_capture)
-            _blit_empty(hwnd, x, y, width, height)
+            self._blit_empty(hwnd, x, y, width, height)
             if was_withdrawn or not self._prepared:
                 self.window.deiconify()
                 win32gui.SetWindowPos(
@@ -425,17 +502,21 @@ class LiveOverlay:
         x, y, width, height = region
         width = max(1, int(width))
         height = max(1, int(height))
+        size_changed = previous is None or previous[2:] != region[2:]
+        if size_changed:
+            self._render_key = None
+            if self.last_frame is not None and self.last_frame.size != (width, height):
+                self.last_frame = None
         if self.window.state() != "withdrawn":
             hwnd = self._ensure_layered_style()
-            if previous is not None and previous[2:] == region[2:]:
+            if not size_changed:
                 _move_layered(hwnd, x, y)
                 self._rendered_pos = (x, y)
             elif self._rendered_lines:
-                self._render_key = None
                 self.render(region, self._rendered_lines)
                 return
             else:
-                _blit_empty(hwnd, x, y, width, height)
+                self._blit_empty(hwnd, x, y, width, height)
                 self._rendered_pos = (x, y)
         for window, _button, position in self._edit_buttons:
             if position is not None:
@@ -447,10 +528,14 @@ class LiveOverlay:
             if self.region is not None:
                 hwnd = self._ensure_layered_style()
                 x, y, width, height = self.region
-                if self.last_frame is not None:
-                    _blit_layered(hwnd, x, y, self.last_frame)
+                if self._render_key is None and self._rendered_lines:
+                    self.render(self.region, self._rendered_lines)
+                elif self.last_frame is not None and self.last_frame.size == (max(1, int(width)), max(1, int(height))):
+                    self._blit_layered(hwnd, x, y, self.last_frame)
+                    self._rendered_pos = (x, y)
                 else:
-                    _blit_empty(hwnd, x, y, max(1, width), max(1, height))
+                    self._blit_empty(hwnd, x, y, max(1, width), max(1, height))
+                    self._rendered_pos = (x, y)
                 win32gui.SetWindowPos(
                     hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
                     win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
@@ -504,7 +589,8 @@ class LiveOverlay:
             self._hide_edit_buttons()
             if self.window.state() != "withdrawn":
                 hwnd = self._ensure_layered_style()
-                _blit_empty(hwnd, region[0], region[1], max(1, region[2]), max(1, region[3]))
+                self._blit_empty(hwnd, region[0], region[1], max(1, region[2]), max(1, region[3]))
+                self._rendered_pos = region[:2]
             return
 
         canvas_width = max(1, int(region[2]))
@@ -551,7 +637,7 @@ class LiveOverlay:
         self._rendered_pos = region[:2]
         if self.window.state() != "withdrawn":
             hwnd = self._ensure_layered_style()
-            _blit_layered(hwnd, region[0], region[1], image)
+            self._blit_layered(hwnd, region[0], region[1], image)
 
     def _draw_label(
         self, draw: ImageDraw.ImageDraw, translation: str, box, size, *,
@@ -560,7 +646,7 @@ class LiveOverlay:
     ) -> tuple[int, int, int, int]:
         left, top, right, bottom = box
         canvas_width, canvas_height = size
-        base_size = max(12, min(28, round((bottom - top) * 0.72)))
+        base_size = max(11, min(22, round((bottom - top) * 0.72)))
         font_size = max(_MIN_FONT_SIZE, min(48, round(base_size * self._font_scale / 100)))
         target_width = max(1, min(canvas_width - 2 * _PAD_X, max(60, round(right - left))))
         spacing = 2
@@ -576,7 +662,7 @@ class LiveOverlay:
             text_w = text_bbox[2] - text_bbox[0]
             text_h = text_bbox[3] - text_bbox[1]
             chosen = (font, wrapped, text_bbox, text_w, text_h)
-            if text_h + 2 * _PAD_Y <= max_region_h:
+            if text_h <= max_region_h:
                 break
 
         font, wrapped, text_bbox, text_w, text_h = chosen
@@ -690,15 +776,17 @@ class LiveOverlay:
         self._hide_edit_buttons()
         if self.region is not None and self.window.state() != "withdrawn":
             hwnd = self._ensure_layered_style()
-            _blit_empty(hwnd, self.region[0], self.region[1], max(1, self.region[2]), max(1, self.region[3]))
+            self._blit_empty(hwnd, self.region[0], self.region[1], max(1, self.region[2]), max(1, self.region[3]))
 
     def hide(self):
         self.clear()
         self.window.withdraw()
         self.region = None
         self._prepared = False
+        self._close_surface()
 
     def close(self):
+        self._close_surface()
         for window, _button, _position in self._edit_buttons:
             window.destroy()
         self.window.destroy()

@@ -52,8 +52,11 @@ class _Pin:
         return f"{self.name}{self.extras}=={self.version}"
 
 
+_NORMALIZE_NAME = re.compile(r"[-_.]+")
+
+
 def _normalize_name(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
+    return _NORMALIZE_NAME.sub("-", name).lower()
 
 
 def _read_pins(path: Path) -> list[_Pin]:
@@ -88,22 +91,46 @@ def distributions_snapshot():
         _distributions_snapshot.reset(token)
 
 
+def _distribution_name(dist: metadata.Distribution) -> str | None:
+    dist_path = getattr(dist, "_path", None)
+    if isinstance(dist_path, Path):
+        path_name = os.path.basename(os.fspath(dist_path))
+    else:
+        path_name = getattr(dist_path, "name", None)
+    if isinstance(path_name, str) and path_name.lower().endswith((".dist-info", ".egg-info")):
+        stem = path_name.rpartition(".")[0].partition("-")[0]
+        if stem:
+            return _normalize_name(stem)
+    meta = dist.metadata
+    raw_name = meta.get("Name") if meta is not None else None
+    if not raw_name:
+        raw_name = getattr(dist, "name", None)
+    return _normalize_name(raw_name) if raw_name else None
+
+
 def _distribution(name: str, paths=None):
     search_paths = sys.path if paths is None else paths
     snapshot = _distributions_snapshot.get()
     if snapshot is None:
         return next(metadata.Distribution.discover(name=name, path=search_paths), None)
     by_paths, _ = snapshot
-    key = tuple(search_paths)
+    seen: set = set()
+    deduped = []
+    norm_key = []
+    for entry in search_paths:
+        normalized = os.path.normcase(entry) if isinstance(entry, (str, os.PathLike)) else entry
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(entry)
+            norm_key.append(normalized)
+    key = tuple(norm_key)
     by_name = by_paths.get(key)
     if by_name is None:
         by_name = {}
-        for dist in metadata.Distribution.discover(path=list(key)):
-            raw_name = dist.metadata.get("Name") if dist.metadata is not None else None
-            if not raw_name:
-                raw_name = getattr(dist, "name", None)
-            if raw_name:
-                by_name.setdefault(_normalize_name(raw_name), dist)
+        for dist in metadata.Distribution.discover(path=deduped):
+            dist_name = _distribution_name(dist)
+            if dist_name:
+                by_name.setdefault(dist_name, dist)
         by_paths[key] = by_name
     return by_name.get(_normalize_name(name))
 
@@ -114,10 +141,37 @@ def _has_payload(distribution: metadata.Distribution) -> bool:
     if record:
         # importlib.metadata.files stats every path, including headers and data
         # that play no part in checking the executable payload.
-        records = [PurePosixPath(row[0]) for row in csv.reader(record.splitlines())
-                   if row and row[0].endswith((".py", ".pyd", ".so", ".dll"))]
-    else:
-        records = distribution.files or ()
+        init_sources: list[str] = []
+        py_sources: list[str] = []
+        native_exts: list[str] = []
+        dll_exts: list[str] = []
+        for line in record.splitlines():
+            if not line or (".py" not in line and ".pyd" not in line and ".so" not in line and ".dll" not in line):
+                continue
+            rel = line.split(",", 1)[0] if '"' not in line else next(csv.reader((line,)), ("",))[0]
+            if not rel:
+                continue
+            base_name = rel.rsplit("/", 1)[-1]
+            if base_name == "__init__.py":
+                init_sources.append(rel)
+            elif base_name.endswith((".pyd", ".so")) and base_name not in (".pyd", ".so"):
+                native_exts.append(rel)
+            elif base_name.endswith(".py") and base_name != ".py":
+                py_sources.append(rel)
+            elif base_name.endswith(".dll") and base_name != ".dll":
+                dll_exts.append(rel)
+        source = init_sources or ([] if native_exts else py_sources)
+        extensions = native_exts or ([] if source else dll_exts)
+        if not source and not extensions:
+            return False
+        targets = ([min(source, key=lambda rel: len(PurePosixPath(rel).parts))] if source else []) + extensions
+        dist_path = getattr(distribution, "_path", None)
+        if isinstance(dist_path, Path):
+            base_dir = os.fspath(dist_path.parent)
+            return all(os.path.isfile(os.path.join(base_dir, rel)) for rel in targets)
+        return all(distribution.locate_file(PurePosixPath(rel)).is_file() for rel in targets)
+
+    records = distribution.files or ()
     source = [record for record in records if record.name == "__init__.py"]
     extensions = [record for record in records if record.suffix in (".pyd", ".so")]
     if not source and not extensions:

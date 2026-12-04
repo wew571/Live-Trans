@@ -485,16 +485,27 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 pass
         return 16, 40
 
+    @staticmethod
+    def _widget_within(widget, ancestor) -> bool:
+        while widget is not None:
+            if widget is ancestor:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
     def _on_mousewheel(self, event):
         if not self._body_scrollbar.winfo_manager():
             return
-        widget = self.winfo_containing(event.x_root, event.y_root)
-        while widget is not None:
-            if widget is self.advanced_scroll:
+        if self.advanced_frame.winfo_manager():
+            pointer_widget = None
+            if hasattr(event, "x_root") and hasattr(event, "y_root"):
+                pointer_widget = self.winfo_containing(event.x_root, event.y_root)
+            target = pointer_widget if pointer_widget is not None else getattr(event, "widget", None)
+            if self._widget_within(target, self.advanced_scroll):
                 return
-            widget = widget.master
         if event.delta:
-            self._body_canvas.yview_scroll(int(-event.delta / 120), "units")
+            units = round(-event.delta / 120) or (-1 if event.delta > 0 else 1)
+            self._body_canvas.yview_scroll(units, "units")
 
     def _fit_to_work_area(self, *, initial=False):
         self.update_idletasks()

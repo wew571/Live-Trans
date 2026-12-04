@@ -115,7 +115,7 @@ def _wait_for(read):
     pytest.fail("No matching Hook result arrived")
 
 
-def _game_session(monkeypatch, root, game, models, *, contextual=False):
+def _game_session(monkeypatch, root, game, models, *, contextual=False, models_factory=None):
     game.touch()
     monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game)
     messages = Queue()
@@ -127,7 +127,7 @@ def _game_session(monkeypatch, root, game, models, *, contextual=False):
     helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
     monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
     session = live_text_hook.LiveTextHookSession(
-        root, Mock(pid=7), lambda: models, game_path=game, contextual=contextual,
+        root, Mock(pid=7), models_factory or (lambda: models), game_path=game, contextual=contextual,
     )
     session.start()
 
@@ -140,8 +140,10 @@ def _game_session(monkeypatch, root, game, models, *, contextual=False):
 def test_generic_hook_lazily_translates_the_selected_stream_and_restores_it(monkeypatch, tmp_path):
     game = tmp_path / "Novel.exe"
     models = Mock(last_token_count=8)
+    models.prepare = Mock()
     models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
-    session, send = _game_session(monkeypatch, tmp_path, game, models)
+    models_factory = Mock(side_effect=lambda: models)
+    session, send = _game_session(monkeypatch, tmp_path, game, models, models_factory=models_factory)
     try:
         send("foreign", "Wrong process", pid=9)
         send("menu", "Start")
@@ -151,9 +153,12 @@ def test_generic_hook_lazily_translates_the_selected_stream_and_restores_it(monk
             "menu": ("Menu", "Start"), "dialogue": ("Dialogue", "え？\nこんにちは。"),
         }
         assert session.selected_stream is None
+        models_factory.assert_not_called()
+        models.prepare.assert_not_called()
         models.translate.assert_not_called()
         session.select_stream("dialogue")
         assert _wait_for(session.poll).source == "え？\nこんにちは。"
+        models_factory.assert_called_once_with()
         send("dialogue", "え？")
         assert _wait_for(session.poll).source == "え？"
         send("menu", "Exit")
@@ -603,7 +608,7 @@ def test_text_hook_detector_recovers_after_transient_error(monkeypatch, tmp_path
         first = _wait_for(session.poll)
         assert first == live_text_hook.HookSubtitle("一行目。", "Vi: 一行目。", None, None)
         assert len(detectors) == 1
-        assert detectors[0].closed.is_set()
+        assert detectors[0].closed.wait(2)
 
         # During the 2.0s cooldown, detector must not be recreated.
         now[0] += 1.0
@@ -622,11 +627,11 @@ def test_text_hook_detector_recovers_after_transient_error(monkeypatch, tmp_path
         # Two more errors after recovery do not disable detection because the success reset the counter.
         send("四行目。")
         assert _wait_for(session.poll).box is None
-        assert detectors[1].closed.is_set()
+        assert detectors[1].closed.wait(2)
         now[0] += 2.5
         send("五行目。")
         assert _wait_for(session.poll).box is None
-        assert detectors[2].closed.is_set()
+        assert detectors[2].closed.wait(2)
         now[0] += 2.5
         send("六行目。")
         sixth = _wait_for(session.poll)
@@ -922,5 +927,148 @@ def test_text_hook_preserves_dialogue_box_on_static_wgc_retranslation(monkeypatc
         session.configure_context(history_turns=1, rules="resized")
         resized = _wait_for(session.poll)
         assert resized == live_text_hook.HookSubtitle("一行目。", "resized: 一行目。", None, None)
+    finally:
+        session.close()
+
+
+def test_text_hook_close_suppresses_capture_warning(monkeypatch, tmp_path, caplog):
+    import logging
+
+    grab_entered = Event()
+    grab_finished = Event()
+    capture_closed = Event()
+
+    class BlockingCapture:
+        def grab(self, _region):
+            grab_entered.set()
+            capture_closed.wait(2)
+            raise RuntimeError("capture closed during shutdown")
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        try:
+            yield BlockingCapture()
+        finally:
+            capture_closed.set()
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+    detector = SimpleNamespace(detect_text=lambda *_args, **_kwargs: [], close=lambda: None)
+
+    caplog.set_level(logging.WARNING, logger=live_text_hook.__name__)
+    session, send, _ = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=lambda: detector,
+    )
+    original_grab_dialogue = session._grab_dialogue_frame
+
+    def tracked_grab_dialogue():
+        try:
+            return original_grab_dialogue()
+        finally:
+            grab_finished.set()
+
+    monkeypatch.setattr(session, "_grab_dialogue_frame", tracked_grab_dialogue)
+    try:
+        send("一行目。")
+        assert grab_entered.wait(2)
+    finally:
+        session.close()
+
+    assert grab_finished.wait(2)
+    assert not any("Text hook window capture failed" in rec.message for rec in caplog.records)
+
+
+def test_text_hook_failed_detector_closes_on_non_daemon_thread(monkeypatch, tmp_path):
+    import threading
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: np.zeros((900, 1000, 3), dtype=np.uint8))
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    locate_threads = []
+    close_threads = []
+    closed_event = Event()
+
+    def make_detector():
+        def detect_text(*_args, **_kwargs):
+            locate_threads.append(threading.current_thread())
+            raise RuntimeError("detector crashed")
+
+        def close():
+            close_threads.append((threading.current_thread(), threading.current_thread().daemon))
+            closed_event.set()
+
+        return SimpleNamespace(detect_text=detect_text, close=close)
+
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+
+    session, send, _ = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=make_detector,
+    )
+    try:
+        send("一行目。")
+        assert _wait_for(session.poll).box is None
+        assert closed_event.wait(2)
+        assert len(locate_threads) == 1 and len(close_threads) == 1
+        assert close_threads[0][0] is not locate_threads[0]
+        assert close_threads[0][1] is False
+    finally:
+        session.close()
+
+
+def test_text_hook_cache_hit_stale_revision_skips_submit_locate(monkeypatch, tmp_path):
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: np.zeros((900, 1000, 3), dtype=np.uint8))
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+    detector = SimpleNamespace(
+        detect_text=lambda *_args, **_kwargs: [((160, 195, 790, 230), 0.95)],
+        close=lambda: None,
+    )
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+
+    session, send, target = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=lambda: detector,
+    )
+    try:
+        send("同じ。")
+        assert _wait_for(session.poll).box == (160, 690, 790, 725)
+        send("別。")
+        assert _wait_for(session.poll).source == "別。"
+
+        submit_calls = []
+        original_submit = session._submit_locate
+        stale_checked = Event()
+
+        def tracking_submit():
+            submit_calls.append(True)
+            return original_submit()
+
+        monkeypatch.setattr(session, "_submit_locate", tracking_submit)
+
+        def bounds_invalidating_revision():
+            session.clear()
+            stale_checked.set()
+            return (0, 0, 1200, 900)
+
+        target.bounds.side_effect = bounds_invalidating_revision
+        send("同じ。")
+        assert stale_checked.wait(2)
+        # Ensure the worker finishes handling the stale revision before checking submit_calls.
+        target.bounds.side_effect = None
+        target.bounds.return_value = (0, 0, 1200, 900)
+        send("次。")
+        assert _wait_for(session.poll).source == "次。"
+        # Only the uncached "次。" line should have submitted locate; stale-revision cache hit "同じ。" must not.
+        assert len(submit_calls) == 1
     finally:
         session.close()

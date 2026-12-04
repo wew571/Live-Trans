@@ -113,3 +113,20 @@ def test_one_changed_frame_in_three_keeps_original_deadline():
     assert not gate.observe(frame(), 0.12)
     assert not gate.observe(frame(), 0.15)
     assert gate.observe(frame(30), 0.18)
+
+
+def test_cancel_candidate_discards_pending_change_and_keeps_recognized():
+    gate = CropOcrGate()
+    gate.mark_recognized(frame(10))
+    assert not gate.observe(frame(30), 0.0)
+    assert gate.observe(frame(30), 0.01)
+    assert gate.waiting_for_sample
+    assert gate._ready
+
+    gate.cancel_candidate()
+    assert not gate.waiting_for_sample
+    assert not gate._ready
+    assert not gate.observe(frame(10), 0.02)
+    assert not gate.observe(frame(30), 0.03)
+    assert gate.waiting_for_sample
+    assert gate.observe(frame(30), 0.04)

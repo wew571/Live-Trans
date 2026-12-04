@@ -68,6 +68,10 @@ class CropOcrGate:
         self._recognized = tile.copy()
         self._reset_candidate()
 
+    def cancel_candidate(self) -> None:
+        """Discard any pending change candidate without committing a recognized frame."""
+        self._reset_candidate()
+
     def _reset_candidate(self) -> None:
         self._previous = None
         self._changed_at = None

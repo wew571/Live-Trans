@@ -492,7 +492,8 @@ class LiveTextHookSession:
 
                 size, box = None, None
                 token_count = 0
-                if translated is None:
+                cache_hit = translated is not None
+                if not cache_hit:
                     if models is None:
                         models = self._ensure_models()
                         if models is None:
@@ -514,9 +515,6 @@ class LiveTextHookSession:
                     token_count = getattr(models, "last_token_count", 0)
                 else:
                     size, box = self._cached_dialogue_box()
-                    if size is None:
-                        with self._condition:
-                            locate_future = self._submit_locate()
 
                 with self._condition:
                     if self._closed:
@@ -527,6 +525,8 @@ class LiveTextHookSession:
                         if locate_future is not None:
                             locate_future.cancel()
                         continue
+                    if cache_hit and size is None:
+                        locate_future = self._submit_locate()
 
                 if locate_future is not None:
                     try:
@@ -624,7 +624,8 @@ class LiveTextHookSession:
                     self._last_capture_frame = frame.copy() if hasattr(frame, "copy") else frame
                 return frame, region
             except (OSError, RuntimeError, ValueError, Win32Error) as error:
-                _LOG.warning("Text hook window capture failed: %s", error)
+                if not self._stop.is_set():
+                    _LOG.warning("Text hook window capture failed: %s", error)
                 self._reset_capture()
                 if not was_existing or self._stop.is_set() or attempt > 0:
                     return None, None
@@ -666,8 +667,7 @@ class LiveTextHookSession:
                     self._detector_retry_at = monotonic() + _DETECTOR_COOLDOWN_SECONDS
             _LOG.warning("Text hook dialogue detection failed: %s", error)
             if failed_detector is not None:
-                with suppress(Exception):
-                    failed_detector.close()
+                Thread(target=failed_detector.close, daemon=False).start()
             return None, None
         restored = [
             ((left, top + y0, right, bottom + y0), score)

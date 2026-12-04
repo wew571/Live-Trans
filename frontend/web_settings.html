@@ -701,7 +701,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       }
       overlayFontScale.value = String(s.overlay_font_scale);
       overlayBgOpacity.value = s.overlay_bg_opacity;
-      overlayBgOpacityValue.textContent = `${s.overlay_bg_opacity}%`;
+      overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;
       overlayTextOutline.checked = s.overlay_text_outline !== false;
       $('#delay-label').textContent = data.delay_label;
       $('#delay-hint').textContent = data.delay_hint;

@@ -2852,3 +2852,151 @@ def test_overlay_move_cache_wrapping_and_dynamic_edit_button(panel):
         assert long_width > short_width
     finally:
         overlay.close()
+
+
+def test_overlay_reuses_layered_surface_reallocates_on_resize_and_cleans_on_close(panel, monkeypatch):
+    import numpy as np
+
+    from frontend import live_overlay
+    from frontend.live_overlay import LiveOverlay, _premultiply_bgra
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    allocations = []
+    original_create_dib = live_overlay._GDI32.CreateDIBSection
+
+    def counting_create_dib(*args, **kwargs):
+        allocations.append(True)
+        return original_create_dib(*args, **kwargs)
+
+    monkeypatch.setattr(live_overlay._GDI32, "CreateDIBSection", counting_create_dib)
+    region = (0, 0, 320, 180)
+    try:
+        overlay.prepare(region)
+        surface1 = overlay._surface
+        assert surface1 is not None
+        assert len(allocations) == 1
+
+        # Top subtitle then bottom subtitle reuse the same DIB surface and zero stale pixels.
+        overlay.render(region, (SimpleNamespace(box=(10, 10, 180, 34), translation="Dòng trên"),))
+        assert overlay._surface is surface1
+        assert len(allocations) == 1
+        assert np.array_equal(surface1.dib_view, _premultiply_bgra(overlay.last_frame))
+
+        overlay.render(region, (SimpleNamespace(box=(10, 130, 180, 154), translation="Dòng dưới"),))
+        assert overlay._surface is surface1
+        assert len(allocations) == 1
+        assert np.all(surface1.dib_view[:100, :, :] == 0)
+        assert np.array_equal(surface1.dib_view, _premultiply_bgra(overlay.last_frame))
+
+        overlay.clear()
+        assert overlay._surface is surface1
+        assert surface1.dirty_bbox is None
+        assert np.all(surface1.dib_view == 0)
+
+        # Resize reallocates a new surface and releases the old one.
+        resized = (0, 0, 400, 220)
+        overlay.move(resized)
+        overlay.render(resized, (SimpleNamespace(box=(10, 20, 220, 44), translation="Sau đổi cỡ"),))
+        surface2 = overlay._surface
+        assert surface2 is not None and surface2 is not surface1
+        assert surface2.size == (400, 220)
+        assert surface1.mem_dc is None and surface1.hbmp is None
+        assert len(allocations) == 2
+    finally:
+        overlay.close()
+    assert overlay._surface is None
+    assert surface2.mem_dc is None and surface2.hbmp is None
+
+
+def test_overlay_withdrawn_move_invalidates_size_and_empty_render_updates_rendered_pos(panel, monkeypatch):
+    from frontend import live_overlay
+    from frontend.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    move_calls = []
+    original_move = live_overlay._move_layered
+    monkeypatch.setattr(live_overlay, "_move_layered", lambda *args: move_calls.append(args) or original_move(*args))
+
+    try:
+        overlay.prepare((0, 0, 300, 140))
+        overlay.render((0, 0, 300, 140), (SimpleNamespace(box=(10, 10, 200, 40), translation="Xin chào"),))
+        assert overlay.last_frame is not None
+
+        overlay.set_visible(False)
+        overlay.move((20, 30, 420, 200))
+        assert overlay._render_key is None
+        assert overlay.last_frame is None
+
+        overlay.set_visible(True)
+        assert overlay.last_frame is not None and overlay.last_frame.size == (420, 200)
+        assert overlay._surface is not None and overlay._surface.size == (420, 200)
+
+        move_calls.clear()
+        empty_region = (20, 30, 420, 200)
+        overlay.render(empty_region, (SimpleNamespace(box=(10, 10, 100, 30), translation="   "),))
+        assert overlay._rendered_pos == (20, 30)
+        overlay.render(empty_region, (SimpleNamespace(box=(10, 10, 100, 30), translation=""),))
+        assert move_calls == []
+    finally:
+        overlay.close()
+
+
+def test_overlay_default_vn_two_line_subtitle_fits_without_wrapping_or_double_padding(panel):
+    from frontend.live_overlay import LiveOverlay, _PAD_X, _PAD_Y
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    subtitle = (
+        "Mong muốn được nhìn kỹ hơn từ gần đấy một chút......!\n"
+        "Thì có vẻ như nó sẽ rơi xuống từ trên cao, mềm mại như bông vậy phải không?"
+    )
+    try:
+        region = (0, 0, 1198, 672)
+        overlay.prepare(region)
+        overlay.render(region, (SimpleNamespace(box=(220, 425, 1020, 490), translation=subtitle),))
+        box = overlay.rendered_boxes[0]
+        assert box[2] - box[0] <= 800 + 2 * _PAD_X
+        assert box[3] - box[1] <= 75
+
+        # Tight single-line height must not shrink due to double-subtracted _PAD_Y.
+        tight_region = (0, 0, 300, 30)
+        overlay.prepare(tight_region)
+        overlay.render(tight_region, (SimpleNamespace(box=(10, 0, 290, 30), translation="Hello world"),))
+        tight_box = overlay.rendered_boxes[0]
+        assert tight_box[3] - tight_box[1] == 21 + 2 * _PAD_Y
+    finally:
+        overlay.close()
+
+
+def test_native_settings_mousewheel_handles_precision_touchpad_deltas(panel, monkeypatch):
+    from frontend import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    scrolls = []
+    try:
+        monkeypatch.setattr(dialog._body_scrollbar, "winfo_manager", lambda: "pack")
+        monkeypatch.setattr(dialog._body_canvas, "yview_scroll", lambda units, what: scrolls.append((units, what)))
+        monkeypatch.setattr(dialog, "winfo_containing", lambda _x, _y: None)
+
+        # Precision touchpad deltas (< 120) must scroll by +1 / -1 rather than truncating to 0.
+        for delta in (-30, 30, -120, 120):
+            dialog._on_mousewheel(SimpleNamespace(delta=delta, x_root=0, y_root=0, widget=dialog.advanced_scroll))
+        assert scrolls == [(1, "units"), (-1, "units"), (1, "units"), (-1, "units")]
+
+        # Once advanced_frame is expanded, wheel events targeting advanced_scroll delegate to it instead.
+        scrolls.clear()
+        dialog._toggle_advanced()
+        dialog._on_mousewheel(SimpleNamespace(delta=-30, x_root=0, y_root=0, widget=dialog.det_menu))
+        assert scrolls == []
+
+        monkeypatch.setattr(dialog, "winfo_containing", lambda _x, _y: dialog._body)
+        dialog._on_mousewheel(SimpleNamespace(delta=-30, x_root=0, y_root=0, widget=dialog.det_menu))
+        assert scrolls == [(1, "units")]
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()

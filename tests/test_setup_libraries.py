@@ -389,3 +389,80 @@ def test_distributions_snapshot_caches_live_paths_across_checks(tmp_path, monkey
     with setup.distributions_snapshot():
         assert all(items[f"live:{name}"].is_ready() for name in ("pkg-one", "pkg-two", "pkg-three"))
         assert len(env_reads) == 1
+
+
+def test_distributions_snapshot_indexes_stems_without_reading_metadata(tmp_path, monkeypatch):
+    from importlib import metadata
+    from core import setup_libraries as setup
+
+    _wheel(tmp_path, "opencv-contrib-python", "4.10.0.84", "cv2")
+    for directory_name in (
+        "nvidia_cublas_cu12-12.8.4.1.dist-info",
+        "legacy_pkg-1.2-py3.12.egg-info",
+        "unrelated_pkg-9.9.dist-info",
+    ):
+        (tmp_path / directory_name).mkdir()
+    (tmp_path / "plain_egg.egg-info").touch()
+
+    metadata_reads = []
+    original_metadata = metadata.PathDistribution.metadata.fget
+
+    def tracking_metadata(self):
+        metadata_reads.append(self._path.name)
+        return original_metadata(self)
+
+    monkeypatch.setattr(metadata.PathDistribution, "metadata", property(tracking_metadata))
+
+    with setup.distributions_snapshot():
+        assert setup._distribution("opencv-contrib-python", [str(tmp_path)]) is not None
+        assert setup._distribution("nvidia-cublas-cu12", [str(tmp_path)]) is not None
+        assert setup._distribution("legacy-pkg", [str(tmp_path)]) is not None
+        assert setup._distribution("plain-egg", [str(tmp_path)]) is not None
+        assert setup._distribution("missing-pkg", [str(tmp_path)]) is None
+
+    assert metadata_reads == []
+
+    # Fallback reads metadata when _path is absent or not .dist-info/.egg-info (e.g. .egg or mock objects).
+    egg_dist = SimpleNamespace(_path=tmp_path / "demo.egg" / "EGG-INFO", metadata={"Name": "Egg-Pkg"})
+    mock_dist = SimpleNamespace(metadata={"Name": "Mock-Pkg"})
+    monkeypatch.setattr(setup.metadata.Distribution, "discover", lambda **_kwargs: iter((egg_dist, mock_dist)))
+    with setup.distributions_snapshot():
+        assert setup._distribution("egg-pkg", [str(tmp_path)]) is egg_dist
+        assert setup._distribution("mock-pkg", [str(tmp_path)]) is mock_dist
+
+
+def test_distributions_snapshot_nested_preserves_outer_cache_and_multi_path_keys(tmp_path, monkeypatch):
+    from core import setup_libraries as setup
+
+    main_dir = tmp_path / "main"
+    live_dir = tmp_path / "live"
+    main_dir.mkdir()
+    live_dir.mkdir()
+    _wheel(main_dir, "pkg-main", "1.0", "pkg_main")
+    _wheel(live_dir, "pkg-live", "2.0", "pkg_live")
+
+    discover_calls = []
+    original_discover = setup.metadata.Distribution.discover
+
+    def counting_discover(*args, **kwargs):
+        discover_calls.append(tuple(kwargs.get("path", ())))
+        return original_discover(*args, **kwargs)
+
+    monkeypatch.setattr(setup.metadata.Distribution, "discover", counting_discover)
+    main_paths = [str(main_dir)]
+    live_paths = [str(live_dir), str(main_dir)]
+
+    with setup.distributions_snapshot():
+        assert setup._distribution("pkg-main", main_paths) is not None
+        assert setup._distribution("pkg-live", live_paths) is not None
+        assert len(discover_calls) == 2
+
+        with setup.distributions_snapshot():
+            assert setup._distribution("pkg-main", main_paths) is not None
+            assert setup._distribution("pkg-live", live_paths) is not None
+            assert len(discover_calls) == 2
+
+        # Exiting the inner snapshot must preserve the outer cache.
+        assert setup._distribution("pkg-main", main_paths) is not None
+        assert setup._distribution("pkg-live", live_paths) is not None
+        assert len(discover_calls) == 2

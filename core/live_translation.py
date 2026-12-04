@@ -839,6 +839,7 @@ class LiveTranslationSession:
                 ocr_gates = [CropOcrGate() for _ in range(len(frame_crops) or 1)]
                 gate_analysis = analysis
             observed_at = perf_counter()
+            active_gate = None
             try:
                 if models is None:
                     models = self._open_models()
@@ -909,6 +910,7 @@ class LiveTranslationSession:
                         if (speaker_changed or needs_ocr) and (
                             role != "dialogue" or speaker_box is not None or not waiting_for_speaker
                         ):
+                            active_gate = gate if request_id is None else None
                             lines, tokens = self._translate_crop(
                                 models, tile, index, role, rules, incoming_speaker, round_history,
                                 region_lines[index] if same_speaker else (), (left, top), cache, analysis,
@@ -916,6 +918,7 @@ class LiveTranslationSession:
                             )
                             if request_id is None:
                                 gate.mark_recognized(tile)
+                            active_gate = None
                             changed_batch = True
                             previous_tiles[index] = tile
                             speakers[index] = incoming_speaker
@@ -972,9 +975,11 @@ class LiveTranslationSession:
                             self._waiting_for_ocr_sample = gate.waiting_for_sample
                         if not needs_ocr:
                             continue
+                        active_gate = gate
                     detected = models.ocr(ocr_frame)
                     if request_id is None:
                         gate.mark_recognized(ocr_frame)
+                        active_gate = None
                     if crop_box:
                         left, top, _, _ = crop_box
                         detected = [
@@ -994,9 +999,11 @@ class LiveTranslationSession:
                 if request_id is not None:
                     self._fail(generation, 'Live inference failed', error, revision=analysis[1])
                 else:
+                    if active_gate is not None:
+                        active_gate.cancel_candidate()
                     with self._state:
                         if self._analysis_is_current(analysis):
-                            self._waiting_for_ocr_sample = False
+                            self._waiting_for_ocr_sample = any(g.waiting_for_sample for g in ocr_gates)
                 continue
             except Exception as error:
                 retry = self._retry_worker_disconnect(error, analysis, retried_generation)

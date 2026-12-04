@@ -372,3 +372,28 @@ def test_refresh_shares_snapshots_across_all_resources(root, tmp_path, monkeypat
     finally:
         manager.stop()
         window.destroy()
+
+
+def test_model_readiness_snapshot_is_reentrant_and_preserves_outer_cache(tmp_path, monkeypatch):
+    from core import setup_models
+
+    probes = []
+    original_find = setup_models._find_ready_path
+
+    def counting_find(caches, model):
+        probes.append(model.key)
+        return original_find(caches, model)
+
+    monkeypatch.setattr(setup_models, "_find_ready_path", counting_find)
+
+    with setup_models.model_readiness_snapshot():
+        setup_models.resolve_model(tmp_path, "translate-ja-en")
+        assert len(probes) == 1
+
+        with setup_models.model_readiness_snapshot():
+            setup_models.resolve_model(tmp_path, "translate-ja-en")
+            assert len(probes) == 1
+
+        # Exiting the inner snapshot must not clear the outer cache.
+        setup_models.resolve_model(tmp_path, "translate-ja-en")
+        assert len(probes) == 1

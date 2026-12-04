@@ -362,3 +362,91 @@ def test_non_contextual_single_crop_uses_crop_box_grab_when_supported():
         assert seen_crop_boxes and all(box == (64, 32, 128, 64) for box in seen_crop_boxes)
     finally:
         session.close()
+
+
+def test_multi_crop_recoverable_error_resets_only_failing_gate_and_keeps_waiting_for_other_crop():
+    from core.live_models import RecoverableLiveModelError
+
+    class StaticWgcCapture:
+        def __init__(self):
+            self.condition = threading.Condition()
+            frame_a = np.full((64, 128, 3), 10, dtype=np.uint8)
+            frame_a[:, 64:] = 20
+            self.queue = [frame_a]
+            self.grabs = 0
+
+        @contextmanager
+        def open(self):
+            yield self
+
+        def grab(self, region):
+            with self.condition:
+                self.grabs += 1
+                self.condition.notify_all()
+                return self.queue.pop(0) if self.queue else None
+
+        def push(self, left_val, right_val):
+            frame = np.full((64, 128, 3), left_val, dtype=np.uint8)
+            frame[:, 64:] = right_val
+            with self.condition:
+                self.queue.append(frame)
+
+    class ErroringModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.errored = threading.Event()
+
+        def ocr(self, frame):
+            value = int(frame[0, 0, 0])
+            with self.condition:
+                self.calls.append(value)
+                self.condition.notify_all()
+            if value == 30:
+                self.errored.set()
+                raise RecoverableLiveModelError("Transient bad JSON on crop 1")
+            return [((0, 0, 20, 20), f'Line {value}')]
+
+        def translate_contextual(self, text, **context):
+            return f'VI {text}'
+
+    capture, models = StaticWgcCapture(), ErroringModels()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=capture.open, history_turns=2,
+        frame_crops=((WindowCrop(0, 0, .5, 1), 'dialogue', ''),
+                     (WindowCrop(.5, 0, 1, 1), 'dialogue', '')),
+    )
+    try:
+        session.start(REGION)
+        initial = wait_update(session, lambda u: len(u.lines) == 2)
+        assert [line.source for line in initial.lines] == ['Line 10', 'Line 20']
+
+        # Frame B changes crop 1 (right=30) so gate 1 enters waiting_for_sample.
+        capture.push(10, 30)
+        with capture.condition:
+            assert capture.condition.wait_for(lambda: not capture.queue, timeout=3)
+        # Wait until gate 1 has observed Frame B before sending Frame C.
+        deadline = time.monotonic() + 3
+        while not session._waiting_for_ocr_sample and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert session._waiting_for_ocr_sample
+
+        # Frame C changes crop 0 (left=40 -> waiting_for_sample) while crop 1 confirms 30 and fails!
+        # Static WGC then emits None: crop 0 must STILL finish stability and publish Line 40.
+        capture.push(40, 30)
+        assert models.errored.wait(3)
+        updated = wait_update(session, lambda u: any(line.source == 'Line 40' for line in u.lines))
+        assert [line.source for line in updated.lines] == ['Line 40', 'Line 20']
+
+        # Failing crop 1 must also have had its candidate reset (_ready=False), so a single
+        # transient frame (right=50) followed immediately by right=20 must NOT trigger OCR for 50.
+        capture.push(40, 50)
+        with capture.condition:
+            assert capture.condition.wait_for(lambda: not capture.queue, timeout=3)
+        time.sleep(0.03)
+        capture.push(40, 20)
+        with capture.condition:
+            assert capture.condition.wait_for(lambda: not capture.queue, timeout=3)
+        time.sleep(0.05)
+        assert 50 not in models.calls
+    finally:
+        session.close()

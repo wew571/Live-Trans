@@ -250,6 +250,9 @@ _readiness_snapshot: ContextVar[dict | None] = ContextVar("setup_model_readiness
 @contextmanager
 def model_readiness_snapshot():
     """Reuse resolved models while collecting one UI status, then forget them."""
+    if _readiness_snapshot.get() is not None:
+        yield
+        return
     token = _readiness_snapshot.set({})
     try:
         yield

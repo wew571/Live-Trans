@@ -313,3 +313,12 @@ def test_update_controls_delegate_without_saving_ocr_settings(tmp_path):
     session.request("updates", "check", replies.append)
     assert calls == ["check"]
     assert replies == [{"enabled": True}]
+
+
+def test_web_settings_html_syncs_opacity_label_from_snapped_slider_value():
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parents[1] / "frontend" / "web_settings.html").read_text(encoding="utf-8")
+    assert "overlayBgOpacity.value = s.overlay_bg_opacity;" in html
+    assert "overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;" in html
+    assert "overlayBgOpacityValue.textContent = `${s.overlay_bg_opacity}%`;" not in html
