@@ -614,6 +614,10 @@ class LiveTextHookSession:
                         frame = current
                         if previous_frame is None or not np.array_equal(frame, previous_frame):
                             break
+                if (frame is None and not self._stop.is_set() and previous_frame is not None
+                        and getattr(previous_frame, "shape", None) is not None
+                        and previous_frame.shape[:2] == (region[3], region[2])):
+                    return previous_frame, region
                 if frame is None or self._stop.is_set():
                     return None, None
                 with self._condition:

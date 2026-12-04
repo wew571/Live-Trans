@@ -470,6 +470,7 @@ def test_text_hook_skips_recoverable_model_error_without_closing_session(monkeyp
 
 def _start_atri_hook_session(
     monkeypatch, tmp_path, models_factory, *, detector_factory=None, bounds=(0, 0, 1000, 900),
+    contextual=False,
 ):
     game = tmp_path / "ATRI-MyDearMoments-.exe"
     game.touch()
@@ -487,6 +488,7 @@ def _start_atri_hook_session(
     target.bounds.return_value = bounds
     session = live_text_hook.LiveTextHookSession(
         tmp_path, target, models_factory, detector_factory=detector_factory, detector_size="tiny",
+        contextual=contextual,
     )
     session.start()
 
@@ -864,5 +866,61 @@ def test_text_hook_capture_polls_briefly_when_frame_unchanged(monkeypatch, tmp_p
 
         assert seen_values == [10, 25]
         assert elapsed < 0.12
+    finally:
+        session.close()
+
+
+def test_text_hook_preserves_dialogue_box_on_static_wgc_retranslation(monkeypatch, tmp_path):
+    latest_frame = [np.full((900, 1000, 3), 42, dtype=np.uint8)]
+
+    class StaticWgcCapture:
+        def grab(self, region):
+            frame, latest_frame[0] = latest_frame[0], None
+            if frame is not None and frame.shape[:2] == (region[3], region[2]):
+                return frame
+            return None
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield StaticWgcCapture()
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    class FakeDetector:
+        def detect_text(self, frame, *, size="medium"):
+            return [((160, 195, 790, 230), 0.95)]
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+    models.translate_contextual.side_effect = (
+        lambda text, *, rules, **_: f"{rules or 'old'}: {text}"
+    )
+
+    session, send, target = _start_atri_hook_session(
+        monkeypatch, tmp_path, lambda: models, detector_factory=FakeDetector, contextual=True,
+    )
+    try:
+        send("一行目。")
+        first = _wait_for(session.poll)
+        assert first == live_text_hook.HookSubtitle(
+            "一行目。", "old: 一行目。", (1000, 900), (160, 690, 790, 725),
+        )
+        assert latest_frame[0] is None
+
+        # Static WGC window emits no new frames while configure_context clears cache and retranslates.
+        session.configure_context(history_turns=1, rules="new")
+        retranslated = _wait_for(session.poll)
+        assert retranslated == live_text_hook.HookSubtitle(
+            "一行目。", "new: 一行目。", (1000, 900), (160, 690, 790, 725),
+        )
+
+        # Window resize invalidates stale previous_frame so mismatched dimensions are not reused.
+        target.bounds.return_value = (0, 0, 1280, 720)
+        session.configure_context(history_turns=1, rules="resized")
+        resized = _wait_for(session.poll)
+        assert resized == live_text_hook.HookSubtitle("一行目。", "resized: 一行目。", None, None)
     finally:
         session.close()
