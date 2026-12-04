@@ -153,6 +153,10 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .color-controls { display:flex; align-items:center; gap:6px; }
 #app-updates[hidden], #update-install[hidden] { display:none; }
 .color-controls input[type="color"] { flex:0 0 auto; width:48px; height:28px; padding:2px 4px; cursor:pointer; }
+.opacity-controls { display:flex; align-items:center; gap:8px; flex:0 0 156px; justify-content:flex-end; }
+.opacity-controls input[type="range"] { flex:1 1 auto; min-width:0; padding:0; border:0; background:transparent; accent-color:var(--control); cursor:pointer; }
+.opacity-value { min-width:36px; text-align:right; color:#e9ecfa; font-variant-numeric:tabular-nums; }
+.overlay-outline-row { margin-bottom:6px; }
 .animation-row input { appearance:none; display:grid; align-items:center; width:32px; height:18px; margin:0; padding:2px; border:1px solid #626477; border-radius:10px; background:#3a3a4b; cursor:pointer; }
 .animation-row input::before { content:""; width:12px; height:12px; border-radius:50%; background:white; }
 .animation-row input:checked { background:#216699; border-color:#6496bd; justify-items:end; }
@@ -370,6 +374,29 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
             <button id="reset-translation-color" class="settings-action" type="button">Mặc định</button>
           </div>
         </div>
+        <label class="interface-row"><span id="overlay-font-scale-label">Cỡ chữ phụ đề</span>
+          <select id="overlay-font-scale">
+            <option value="80">80%</option>
+            <option value="90">90%</option>
+            <option value="100">100%</option>
+            <option value="110">110%</option>
+            <option value="120">120%</option>
+            <option value="130">130%</option>
+            <option value="140">140%</option>
+            <option value="150">150%</option>
+            <option value="160">160%</option>
+          </select>
+        </label>
+        <div class="interface-row">
+          <label for="overlay-bg-opacity" id="overlay-bg-opacity-label">Độ mờ nền phụ đề</label>
+          <div class="opacity-controls">
+            <input id="overlay-bg-opacity" type="range" min="0" max="100" step="5">
+            <span id="overlay-bg-opacity-value" class="opacity-value">75%</span>
+          </div>
+        </div>
+        <label class="animation-row overlay-outline-row"><span id="overlay-text-outline-label">Viền chữ phụ đề</span>
+          <input id="overlay-text-outline" type="checkbox" role="switch">
+        </label>
         <label class="interface-row"><span id="crop-count-label">Số vùng dịch</span>
           <select id="crop-count"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
         </label>
@@ -380,7 +407,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
         <label class="interface-row" id="history-row" hidden><span id="history-turns-label">Lượt thoại trong ngữ cảnh (0 = Tắt)</span>
           <input id="history-turns" type="number" min="0" step="1" required>
         </label>
-        <label class="animation-row"><span>Animation</span><input id="animation-enabled" type="checkbox" role="switch"></label>
+        <label class="animation-row" id="animation-row"><span>Animation</span><input id="animation-enabled" type="checkbox" role="switch"></label>
         <details class="advanced">
           <summary><span class="tier-text">Nâng cao</span></summary>
           <div class="settings-form">
@@ -467,6 +494,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     const settingsInterface = $('#settings-interface');
     const cropCount = $('#crop-count'), historyTurns = $('#history-turns'), delay = $('#post-translation-delay');
     const colorInput = $('#translation-color'), colorReset = $('#reset-translation-color');
+    const overlayFontScale = $('#overlay-font-scale'), overlayBgOpacity = $('#overlay-bg-opacity'), overlayBgOpacityValue = $('#overlay-bg-opacity-value'), overlayTextOutline = $('#overlay-text-outline');
     let translationColor = null;
     let boot = null, ruleName = null, qwenModel = '4b', locked = false, busy = false, serial = 0;
     let updateTimer, updatePending = false;
@@ -512,6 +540,9 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       animation_enabled:animation.checked, settings_interface:settingsInterface.value,
       crop_count:Number(cropCount.value), history_turns:historyTurns.value === '' ? null : historyTurns.valueAsNumber,
       post_translation_delay_ms:delay.value, translation_color:translationColor,
+      overlay_font_scale:Number(overlayFontScale.value),
+      overlay_bg_opacity:Number(overlayBgOpacity.value),
+      overlay_text_outline:overlayTextOutline.checked,
       game_dictionary_enabled:dictionaryEnabled.checked
     });
     function sameRoute(p, d) { return p.flow === d.flow && (d.flow === 'nllb-vinai' || (d.flow === 'direct' ? p.qwen_model === d.qwen_model : p.ja_model === d.ja_model)); }
@@ -532,8 +563,9 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     function renderFields() {
       $('#pivot-fields').hidden = flow.value !== 'pivot'; $('#qwen-fields').hidden = !hasQwen();
       $('#history-row').hidden = !hasQwen();
-      $('.animation-row').hidden = settingsInterface.value === 'minimal';
+      $('#animation-row').hidden = settingsInterface.value === 'minimal';
       settingsInterface.disabled = animation.disabled = cropCount.disabled = historyTurns.disabled = delay.disabled = busy;
+      overlayFontScale.disabled = overlayBgOpacity.disabled = overlayTextOutline.disabled = busy;
       det.disabled = rec.disabled = quant.disabled = thinking.disabled = busy;
       syncQwenOptions();
       colorInput.disabled = busy;
@@ -558,7 +590,11 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     [det, rec, flow, jaModel].forEach(field => field.addEventListener('change', changed)); context.addEventListener('input', changed);
     historyTurns.addEventListener('input', validate);
     delay.addEventListener('input', validate);
-    [cropCount, thinking, vision].forEach(field => field.addEventListener('change', validate));
+    [cropCount, thinking, vision, overlayFontScale, overlayTextOutline].forEach(field => field.addEventListener('change', validate));
+    overlayBgOpacity.addEventListener('input', () => {
+      overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;
+      validate();
+    });
     quant.addEventListener('change', changed);
     colorInput.addEventListener('input', () => {
       translationColor = colorInput.value;
@@ -655,6 +691,18 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       colorReset.textContent = data.translation_color_labels.default;
       translationColor = s.translation_color;
       colorInput.value = translationColor || data.default_translation_color;
+      $('#overlay-font-scale-label').textContent = data.overlay_appearance_labels.font_scale;
+      $('#overlay-bg-opacity-label').textContent = data.overlay_appearance_labels.bg_opacity;
+      $('#overlay-text-outline-label').textContent = data.overlay_appearance_labels.text_outline;
+      overlayBgOpacity.min = data.overlay_bg_opacity_min;
+      overlayBgOpacity.max = data.overlay_bg_opacity_max;
+      if (![...overlayFontScale.options].some(option => Number(option.value) === s.overlay_font_scale)) {
+        overlayFontScale.add(new Option(`${s.overlay_font_scale}%`, String(s.overlay_font_scale)));
+      }
+      overlayFontScale.value = String(s.overlay_font_scale);
+      overlayBgOpacity.value = s.overlay_bg_opacity;
+      overlayBgOpacityValue.textContent = `${s.overlay_bg_opacity}%`;
+      overlayTextOutline.checked = s.overlay_text_outline !== false;
       $('#delay-label').textContent = data.delay_label;
       $('#delay-hint').textContent = data.delay_hint;
       delay.max = data.delay_max; delay.value = s.post_translation_delay_ms;

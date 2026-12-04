@@ -2,12 +2,16 @@
 
 from dataclasses import dataclass, replace
 from math import cos, tau
+import sys
 from time import monotonic
-from tkinter import StringVar
+from tkinter import Canvas, StringVar
 from tkinter.colorchooser import askcolor
 
 import customtkinter as ctk
 from PIL import Image
+import win32api
+import win32con
+import win32gui
 
 from core.config import ASSETS_DIR
 from core.ocr_settings import (
@@ -18,6 +22,10 @@ from core.ocr_settings import (
     FLOW_NLLB_VINAI,
     FLOW_PIVOT,
     HISTORY_TURNS_MAX,
+    OVERLAY_BG_OPACITY_MAX,
+    OVERLAY_BG_OPACITY_MIN,
+    OVERLAY_FONT_SCALE_MAX,
+    OVERLAY_FONT_SCALE_MIN,
     valid_post_translation_delay,
     INTERFACE_ADVANCED,
     INTERFACE_MINIMAL,
@@ -74,6 +82,9 @@ _LABELS = {
         "title": "Cài đặt Live Trans", "custom": "Tùy chỉnh", "advanced": "Nâng cao",
         "interface": "Giao diện", "minimal_interface": "Tối giản", "advanced_interface": "Nâng cao",
         "translation_color": "Màu chữ bản dịch", "choose_color": "Chọn màu", "default_color": "Mặc định",
+        "overlay_font_scale": "Cỡ chữ phụ đề",
+        "overlay_bg_opacity": "Độ mờ nền phụ đề",
+        "overlay_text_outline": "Viền chữ phụ đề",
         "crop_count": "Số vùng dịch", "history_turns": "Lượt thoại trong ngữ cảnh (0 = Tắt)",
         "post_translation_delay": "Thời gian chờ sau khi hiện bản dịch (ms)",
         "delay_hint": "0–5.000 ms; 0 = không chờ.",
@@ -99,6 +110,9 @@ _LABELS = {
         "title": "Live Trans settings", "custom": "Custom", "advanced": "Advanced",
         "interface": "Interface", "minimal_interface": "Minimal", "advanced_interface": "Advanced",
         "translation_color": "Translation text color", "choose_color": "Choose color", "default_color": "Default",
+        "overlay_font_scale": "Subtitle font size",
+        "overlay_bg_opacity": "Background opacity",
+        "overlay_text_outline": "Text outline",
         "crop_count": "Translation regions", "history_turns": "Dialogue turns in context (0 = Off)",
         "post_translation_delay": "Wait after showing translation (ms)",
         "delay_hint": "0–5,000 ms; 0 = no wait.",
@@ -164,6 +178,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
     def __init__(self, parent, root, settings, language, on_save, *,
                  on_update=None, on_dictionary=None, on_speaker_boxes=None):
         super().__init__(parent)
+        self._parent = parent
         self._root_path = root
         self._original = settings
         self._on_save = on_save
@@ -178,6 +193,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._appearance_started = 0.0
         self._ultimate_sky = None
         self._field_labels = {}
+        self._ready = False
         self._flow_options = {self._texts[flow]: flow for flow in (FLOW_PIVOT, FLOW_NLLB_VINAI, FLOW_DIRECT)}
 
         self.title(self._texts["title"])
@@ -186,90 +202,147 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.configure(fg_color="#181825")
         self.bind("<Escape>", lambda _event: self.destroy())
 
-        content = ctk.CTkFrame(self, fg_color="transparent", width=394)
-        content.pack(padx=20, pady=16, fill="both", expand=True)
+        self._content = content = ctk.CTkFrame(self, fg_color="transparent", width=394)
+        content.pack(padx=18, pady=10, fill="both", expand=True)
         self.title_label = ctk.CTkLabel(content, text=self._texts["title"], font=ctk.CTkFont(size=18, weight="bold"))
-        self.title_label.pack(anchor="w")
+        self.title_label.pack(anchor="w", pady=(0, 6))
 
-        self.levels = ctk.CTkFrame(content, fg_color=_STANDARD.surface, border_width=1, corner_radius=8)
-        self.levels.pack(fill="x", pady=(12, 8))
+        self._footer = ctk.CTkFrame(content, fg_color="transparent")
+        self._footer.pack(side="bottom", fill="x", pady=(6, 0))
+        self.guide = ctk.CTkLabel(self._footer, text=self._texts["guide"], text_color="#bac2de")
+        self.guide.pack(anchor="w", pady=(0, 2))
+        self.status = ctk.CTkLabel(self._footer, text="", anchor="w", justify="left", wraplength=385)
+        self.save_button = ctk.CTkButton(self._footer, text=self._texts["save"], command=self._save)
+        self.save_button.pack(fill="x")
+
+        self._body_host = ctk.CTkFrame(content, fg_color="transparent")
+        self._body_host.pack(fill="both", expand=True)
+        self._body_canvas = Canvas(self._body_host, bg="#181825", highlightthickness=0, bd=0)
+        self._body_canvas.pack(side="left", fill="both", expand=True)
+        self._body = body = ctk.CTkFrame(self._body_canvas, fg_color="transparent", width=394)
+        self._body_window_id = self._body_canvas.create_window((0, 0), window=body, anchor="nw")
+        self._body_scrollbar = ctk.CTkScrollbar(self._body_host, command=self._body_canvas.yview)
+        self._body_canvas.configure(yscrollcommand=self._body_scrollbar.set)
+
+        self.levels = ctk.CTkFrame(body, fg_color=_STANDARD.surface, border_width=1, corner_radius=8)
+        self.levels.pack(fill="x", pady=(2, 6))
         self.slider = PresetSlider(
             self.levels, stop_count=len(PRESETS), initial_index=_initial_preset_index(settings),
             command=self._choose_preset,
             animation_enabled=settings.settings_interface == INTERFACE_ADVANCED and settings.animation_enabled,
         )
-        self.slider.pack(fill="x", padx=10, pady=(8, 0))
+        self.slider.pack(fill="x", padx=10, pady=(6, 0))
         labels = ctk.CTkFrame(self.levels, fg_color="transparent")
         labels.pack(fill="x", padx=8)
         self.preset_buttons = []
         for index, name in enumerate(_PRESET_NAMES):
             labels.grid_columnconfigure(index, weight=1, uniform="presets")
             button = ctk.CTkButton(
-                labels, text=name, width=54, height=28, fg_color="transparent", hover_color="#313244",
+                labels, text=name, width=54, height=26, fg_color="transparent", hover_color="#313244",
                 text_color="#cdd6f4", command=lambda index=index: self._choose_preset(index),
             )
             button.grid(row=0, column=index, sticky="ew", padx=1)
             self.preset_buttons.append(button)
 
         self.level_divider = ctk.CTkFrame(self.levels, height=1, fg_color=_STANDARD.border)
-        self.level_divider.pack(fill="x", padx=14, pady=(8, 3))
+        self.level_divider.pack(fill="x", padx=14, pady=(6, 3))
         self.preset_name = ctk.CTkLabel(self.levels, height=20, font=ctk.CTkFont(size=15, weight="bold"), text="")
         self.preset_name.pack(anchor="w", padx=14)
         self.summary = ctk.CTkLabel(self.levels, text="", text_color="#bac2de", justify="left", wraplength=365)
-        self.summary.pack(anchor="w", padx=14, pady=(0, 8))
+        self.summary.pack(anchor="w", padx=14, pady=(0, 6))
 
-        interface_row = ctk.CTkFrame(content, fg_color="transparent")
-        interface_row.pack(fill="x", pady=(0, 8))
+        interface_row = ctk.CTkFrame(body, fg_color="transparent")
+        interface_row.pack(fill="x", pady=(0, 5))
         ctk.CTkLabel(interface_row, text=self._texts["interface"]).pack(side="left")
         self._interface_options = {
             self._texts["minimal_interface"]: INTERFACE_MINIMAL,
             self._texts["advanced_interface"]: INTERFACE_ADVANCED,
         }
         self.interface_menu = ctk.CTkOptionMenu(
-            interface_row, values=list(self._interface_options), width=136, command=self._update_selection,
+            interface_row, values=list(self._interface_options), width=136, height=26, command=self._update_selection,
         )
         self.interface_menu.set(_label_for(self._interface_options, settings.settings_interface))
         self.interface_menu.pack(side="right")
 
-        color_row = ctk.CTkFrame(content, fg_color="transparent")
-        color_row.pack(fill="x", pady=(0, 8))
+        color_row = ctk.CTkFrame(body, fg_color="transparent")
+        color_row.pack(fill="x", pady=(0, 5))
         ctk.CTkLabel(color_row, text=self._texts["translation_color"]).pack(side="left")
         self.translation_color_reset = ctk.CTkButton(
-            color_row, width=68, text=self._texts["default_color"], command=self._reset_translation_color,
+            color_row, width=68, height=26, text=self._texts["default_color"], command=self._reset_translation_color,
         )
         self.translation_color_reset.pack(side="right")
         self.translation_color_button = ctk.CTkButton(
-            color_row, width=76, text=self._texts["choose_color"], command=self._choose_translation_color,
+            color_row, width=76, height=26, text=self._texts["choose_color"], command=self._choose_translation_color,
         )
         self.translation_color_button.pack(side="right", padx=6)
         self._translation_color_swatch = ctk.CTkLabel(color_row, width=20, height=20, text="", corner_radius=4)
         self._translation_color_swatch.pack(side="right")
         self._set_translation_color(settings.translation_color)
 
-        crop_row, self.crop_count_menu = self._numeric_row(content, "crop_count", settings.crop_count, (1, 2, 3))
-        crop_row.pack(fill="x", pady=(0, 8))
-        delay_row = ctk.CTkFrame(content, fg_color="transparent")
-        delay_row.pack(fill="x", pady=(0, 8))
+        font_scale_row = ctk.CTkFrame(body, fg_color="transparent")
+        font_scale_row.pack(fill="x", pady=(0, 5))
+        ctk.CTkLabel(font_scale_row, text=self._texts["overlay_font_scale"]).pack(side="left")
+        scale_choices = [
+            f"{value}%" for value in range(OVERLAY_FONT_SCALE_MIN, OVERLAY_FONT_SCALE_MAX + 1, 10)
+        ]
+        current_scale = f"{settings.overlay_font_scale}%"
+        if current_scale not in scale_choices:
+            scale_choices = sorted({*scale_choices, current_scale}, key=lambda item: int(item.rstrip("%")))
+        self.font_scale_menu = ctk.CTkOptionMenu(
+            font_scale_row, values=scale_choices, width=136, height=26, command=self._update_selection,
+        )
+        self.font_scale_menu.set(current_scale)
+        self.font_scale_menu.pack(side="right")
+
+        bg_opacity_row = ctk.CTkFrame(body, fg_color="transparent")
+        bg_opacity_row.pack(fill="x", pady=(0, 5))
+        ctk.CTkLabel(bg_opacity_row, text=self._texts["overlay_bg_opacity"]).pack(side="left")
+        self.bg_opacity_value = ctk.CTkLabel(
+            bg_opacity_row, text=f"{settings.overlay_bg_opacity}%", width=36, anchor="e",
+        )
+        self.bg_opacity_value.pack(side="right")
+        self.bg_opacity_slider = ctk.CTkSlider(
+            bg_opacity_row, from_=OVERLAY_BG_OPACITY_MIN, to=OVERLAY_BG_OPACITY_MAX,
+            number_of_steps=20, width=100, height=16, command=self._on_bg_opacity_change,
+        )
+        self.bg_opacity_slider.set(settings.overlay_bg_opacity)
+        self.bg_opacity_slider.pack(side="right", padx=(0, 6))
+
+        outline_row = ctk.CTkFrame(body, fg_color="transparent")
+        outline_row.pack(fill="x", pady=(0, 5))
+        ctk.CTkLabel(outline_row, text=self._texts["overlay_text_outline"]).pack(side="left")
+        self.text_outline_switch = ctk.CTkSwitch(
+            outline_row, text="", width=42, switch_width=36, switch_height=18,
+            command=self._update_selection,
+        )
+        if settings.overlay_text_outline:
+            self.text_outline_switch.select()
+        self.text_outline_switch.pack(side="right")
+
+        crop_row, self.crop_count_menu = self._numeric_row(body, "crop_count", settings.crop_count, (1, 2, 3))
+        crop_row.pack(fill="x", pady=(0, 5))
+        delay_row = ctk.CTkFrame(body, fg_color="transparent")
+        delay_row.pack(fill="x", pady=(0, 2))
         ctk.CTkLabel(delay_row, text=self._texts["post_translation_delay"], wraplength=250).pack(side="left")
-        self.delay_entry = ctk.CTkEntry(delay_row, width=100)
+        self.delay_entry = ctk.CTkEntry(delay_row, width=100, height=26)
         self.delay_entry.insert(0, str(settings.post_translation_delay_ms))
         self.delay_entry.pack(side="right")
-        ctk.CTkLabel(content, text=self._texts["delay_hint"], text_color="#bac2de").pack(anchor="w")
-        self.history_row = ctk.CTkFrame(content, fg_color="transparent")
+        ctk.CTkLabel(body, text=self._texts["delay_hint"], text_color="#bac2de").pack(anchor="w", pady=(0, 3))
+        self.history_row = ctk.CTkFrame(body, fg_color="transparent")
         ctk.CTkLabel(self.history_row, text=self._texts["history_turns"]).pack(side="left")
-        self.history_entry = ctk.CTkEntry(self.history_row, width=136)
+        self.history_entry = ctk.CTkEntry(self.history_row, width=136, height=26)
         self.history_entry.insert(0, str(settings.history_turns))
         self.history_entry.pack(side="right")
 
-        self.animation_switch = ctk.CTkSwitch(content, text="Animation", command=self._update_selection)
+        self.animation_switch = ctk.CTkSwitch(body, text="Animation", command=self._update_selection)
         if settings.animation_enabled:
             self.animation_switch.select()
         self.advanced_button = ctk.CTkButton(
-            content, text=f"▸ {self._texts['advanced']}", anchor="w", fg_color="#313244",
-            hover_color="#45475a", command=self._toggle_advanced,
+            body, text=f"▸ {self._texts['advanced']}", anchor="w", fg_color="#313244",
+            hover_color="#45475a", height=26, command=self._toggle_advanced,
         )
         self.advanced_button.pack(fill="x")
-        self.advanced_frame = ctk.CTkFrame(content, fg_color="transparent")
+        self.advanced_frame = ctk.CTkFrame(body, fg_color="transparent")
         self.advanced_scroll = ctk.CTkScrollableFrame(self.advanced_frame, fg_color="transparent")
         self.advanced_scroll.pack(fill="x")
         self.det_menu = self._model_menu(self.advanced_scroll, "det", settings.det, _OCR_OPTIONS)
@@ -345,22 +418,18 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         if on_update is not None and (update_state := on_update("status")) is not None:
             from frontend.app_update import UpdateSettings
 
-            UpdateSettings(content, on_update, update_state).pack(fill="x", pady=(8, 0))
+            UpdateSettings(body, on_update, update_state).pack(fill="x", pady=(6, 0))
 
-        self.guide = ctk.CTkLabel(content, text=self._texts["guide"], text_color="#bac2de")
-        self.guide.pack(anchor="w", pady=(8, 2))
-        self.status = ctk.CTkLabel(content, text="", anchor="w", justify="left", wraplength=385)
-        self.save_button = ctk.CTkButton(content, text=self._texts["save"], command=self._save)
-        self.save_button.pack(fill="x")
         self.context_entry.bind("<KeyRelease>", self._update_selection)
         self.history_entry.bind("<KeyRelease>", self._update_selection)
         self.delay_entry.bind("<KeyRelease>", self._update_selection)
+        self.bind("<MouseWheel>", self._on_mousewheel, add="+")
         self.bind("<Map>", self._map_appearance, add="+")
         self.bind("<Unmap>", self._unmap_appearance, add="+")
         self._update_selection()
 
-        self.update_idletasks()
-        self.geometry(f"+{parent.winfo_x() + 35}+{parent.winfo_y() + 60}")
+        self._fit_to_work_area(initial=True)
+        self._ready = True
         self.grab_set()
         self.focus_set()
 
@@ -387,18 +456,94 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         row = ctk.CTkFrame(parent, fg_color="transparent")
         ctk.CTkLabel(row, text=self._texts[role]).pack(side="left")
         labels = [str(choice) for choice in choices]
-        menu = ctk.CTkOptionMenu(row, values=labels, width=136, command=self._update_selection)
+        menu = ctk.CTkOptionMenu(row, values=labels, width=136, height=26, command=self._update_selection)
         menu.set(labels[choices.index(value)])
         menu.pack(side="right")
         return row, menu
+
+    def _work_area(self, anchor=None):
+        target = anchor or self
+        if sys.platform == "win32":
+            try:
+                target.update_idletasks()
+                hwnd = win32gui.GetAncestor(target.winfo_id(), win32con.GA_ROOT)
+                monitor = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+                return win32api.GetMonitorInfo(monitor)["Work"]
+            except (OSError, RuntimeError, win32gui.error):
+                pass
+        return 0, 0, self.winfo_screenwidth(), max(480, self.winfo_screenheight() - 48)
+
+    def _chrome_size(self):
+        if sys.platform == "win32" and self.winfo_ismapped():
+            try:
+                hwnd = win32gui.GetAncestor(self.winfo_id(), win32con.GA_ROOT)
+                left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                _, _, cw, ch = win32gui.GetClientRect(hwnd)
+                if right > left and bottom > top and cw > 0 and ch > 0:
+                    return (right - left) - cw, (bottom - top) - ch
+            except (OSError, RuntimeError, win32gui.error):
+                pass
+        return 16, 40
+
+    def _on_mousewheel(self, event):
+        if not self._body_scrollbar.winfo_manager():
+            return
+        widget = self.winfo_containing(event.x_root, event.y_root)
+        while widget is not None:
+            if widget is self.advanced_scroll:
+                return
+            widget = widget.master
+        if event.delta:
+            self._body_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def _fit_to_work_area(self, *, initial=False):
+        self.update_idletasks()
+        work_left, work_top, work_right, work_bottom = self._work_area(self._parent if initial else self)
+        chrome_w, chrome_h = self._chrome_size()
+        body_w = max(self._body.winfo_reqwidth(), round(self._body._apply_widget_scaling(394)))
+        body_req_h = self._body.winfo_reqheight()
+        self._body_canvas.itemconfigure(self._body_window_id, width=body_w)
+        self._body_canvas.configure(scrollregion=(0, 0, body_w, body_req_h))
+
+        fixed_client_h = (
+            self.title_label.winfo_reqheight()
+            + self._footer.winfo_reqheight()
+            + round(self._content._apply_widget_scaling(32))
+        )
+        max_client_h = max(240, (work_bottom - work_top) - chrome_h - 8)
+        max_body_h = max(120, max_client_h - fixed_client_h)
+        overflow = body_req_h > max_body_h
+        target_body_h = max_body_h if overflow else body_req_h
+        if overflow and not self._body_scrollbar.winfo_manager():
+            self._body_scrollbar.pack(side="right", fill="y", padx=(4, 0))
+        elif not overflow and self._body_scrollbar.winfo_manager():
+            self._body_scrollbar.pack_forget()
+            self._body_canvas.yview_moveto(0.0)
+        self._body_canvas.configure(width=body_w, height=target_body_h)
+
+        self.update_idletasks()
+        win_w = self.winfo_reqwidth() + chrome_w
+        win_h = self.winfo_reqheight() + chrome_h
+        if initial:
+            x = self._parent.winfo_x() + 35
+            y = self._parent.winfo_y() + 60
+        else:
+            x = self.winfo_x()
+            y = self.winfo_y()
+        x = max(work_left, min(x, work_right - win_w))
+        y = max(work_top, min(y, work_bottom - win_h))
+        self.geometry(f"+{x}+{y}")
 
     def destroy(self):
         self._cancel_appearance()
         super().destroy()
 
     def _map_appearance(self, event):
-        if event.widget is self and self._appearance not in (None, _STANDARD):
-            self._schedule_appearance()
+        if event.widget is self:
+            if self._ready:
+                self._fit_to_work_area()
+            if self._appearance not in (None, _STANDARD):
+                self._schedule_appearance()
 
     def _unmap_appearance(self, event):
         if event.widget is self:
@@ -461,7 +606,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         advanced = self._interface() == INTERFACE_ADVANCED
         if advanced:
             if not self.animation_switch.winfo_manager():
-                self.animation_switch.pack(anchor="w", pady=(0, 8), before=self.advanced_button)
+                self.animation_switch.pack(anchor="w", pady=(0, 5), before=self.advanced_button)
         else:
             self.animation_switch.pack_forget()
         animated = advanced and bool(self.animation_switch.get())
@@ -519,12 +664,27 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.advanced_frame.pack_forget()
             arrow = "▸"
         else:
-            available_height = self.winfo_screenheight() - self.winfo_reqheight() - max(self.winfo_y(), 0) - 64
+            work_left, work_top, work_right, work_bottom = self._work_area()
+            _, chrome_h = self._chrome_size()
+            self.update_idletasks()
+            collapsed_h = (
+                self.title_label.winfo_reqheight()
+                + self._body.winfo_reqheight()
+                + self._footer.winfo_reqheight()
+                + round(self._content._apply_widget_scaling(32))
+            )
+            available_height = (work_bottom - work_top) - chrome_h - collapsed_h - 16
             viewport_height = int(self.advanced_scroll._reverse_widget_scaling(available_height))
-            self.advanced_scroll.configure(height=max(125, min(300, viewport_height)))
-            self.advanced_frame.pack(fill="x", before=self.guide)
+            self.advanced_scroll.configure(height=max(96, min(280, viewport_height)))
+            self.advanced_frame.pack(fill="x", after=self.advanced_button)
             arrow = "▾"
         self.advanced_button.configure(text=f"{arrow} {self._texts['advanced']}")
+        if self._ready:
+            self._fit_to_work_area()
+
+    def _on_bg_opacity_change(self, value):
+        self.bg_opacity_value.configure(text=f"{round(value)}%")
+        self._update_selection()
 
     def _history_value(self):
         try:
@@ -606,6 +766,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             history_turns=history,
             post_translation_delay_ms=delay,
             translation_color=self._translation_color,
+            overlay_font_scale=int(self.font_scale_menu.get().rstrip("%")),
+            overlay_bg_opacity=round(self.bg_opacity_slider.get()),
+            overlay_text_outline=bool(self.text_outline_switch.get()),
         )
 
     def _interface(self):
@@ -637,15 +800,17 @@ class OCRSettingsWindow(ctk.CTkToplevel):
     def _show_status(self, message="", color="#f9e2af"):
         self.status.configure(text=message, text_color=color)
         if message:
-            self.status.pack(fill="x", before=self.save_button, pady=(0, 8))
+            self.status.pack(fill="x", before=self.save_button, pady=(0, 6))
         else:
             self.status.pack_forget()
+        if self._ready:
+            self._fit_to_work_area()
 
     def _update_selection(self, _event=None):
         flow = self._flow_options[self.flow_menu.get()]
         direct = flow == FLOW_DIRECT
         if direct and not self.history_row.winfo_manager():
-            self.history_row.pack(fill="x", pady=(0, 8), before=self.advanced_button)
+            self.history_row.pack(fill="x", pady=(0, 5), before=self.advanced_button)
         elif not direct:
             self.history_row.pack_forget()
         for frame, visible in ((self.context_frame, direct), (self.pivot_frame, flow == FLOW_PIVOT)):
@@ -654,6 +819,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             else:
                 frame.pack_forget()
         settings = self._selection()
+        self.bg_opacity_value.configure(text=f"{round(self.bg_opacity_slider.get())}%")
         qwen_label = f"{_QWEN_MODEL_NAMES[self._qwen_model]} {self.quant_menu.get()}"
         self.context_label.configure(text=self._texts["context"].format(model=qwen_label))
         preset = settings.preset if settings else None
@@ -697,6 +863,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
     def _save(self):
         settings = self._selection()
+        self.bg_opacity_value.configure(text=f"{round(self.bg_opacity_slider.get())}%")
         if not self._check_selection(settings):
             return
         if settings == self._original:

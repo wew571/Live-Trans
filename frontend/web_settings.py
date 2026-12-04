@@ -9,6 +9,10 @@ from core.ocr_settings import (
     DEFAULT_TRANSLATION_COLOR,
     FLOW_DIRECT,
     HISTORY_TURNS_MAX,
+    OVERLAY_BG_OPACITY_MAX,
+    OVERLAY_BG_OPACITY_MIN,
+    OVERLAY_FONT_SCALE_MAX,
+    OVERLAY_FONT_SCALE_MIN,
     POST_TRANSLATION_DELAY_MAX,
     valid_post_translation_delay,
     PRESETS,
@@ -92,6 +96,9 @@ class WebSettingsSession:
                 "game_dictionary_enabled": self._original.game_dictionary_enabled,
                 "post_translation_delay_ms": self._original.post_translation_delay_ms,
                 "translation_color": self._original.translation_color,
+                "overlay_font_scale": self._original.overlay_font_scale,
+                "overlay_bg_opacity": self._original.overlay_bg_opacity,
+                "overlay_text_outline": self._original.overlay_text_outline,
                 "rule_name": self._rule_name(),
             },
             "presets": [{"name": name, **_preset_fields(preset)} for name, preset in PRESETS.items()],
@@ -112,6 +119,15 @@ class WebSettingsSession:
             "translation_color_labels": {
                 "label": self._texts["translation_color"], "default": self._texts["default_color"],
             },
+            "overlay_appearance_labels": {
+                "font_scale": self._texts["overlay_font_scale"],
+                "bg_opacity": self._texts["overlay_bg_opacity"],
+                "text_outline": self._texts["overlay_text_outline"],
+            },
+            "overlay_font_scale_min": OVERLAY_FONT_SCALE_MIN,
+            "overlay_font_scale_max": OVERLAY_FONT_SCALE_MAX,
+            "overlay_bg_opacity_min": OVERLAY_BG_OPACITY_MIN,
+            "overlay_bg_opacity_max": OVERLAY_BG_OPACITY_MAX,
             "default_translation_color": DEFAULT_TRANSLATION_COLOR,
             "context_min": QWEN_CONTEXT_MIN,
             "context_max": QWEN_CONTEXT_MAX,
@@ -159,6 +175,9 @@ class WebSettingsSession:
                 history_turns=history,
                 post_translation_delay_ms=delay,
                 translation_color=draft.get("translation_color", self._original.translation_color),
+                overlay_font_scale=draft.get("overlay_font_scale", self._original.overlay_font_scale),
+                overlay_bg_opacity=draft.get("overlay_bg_opacity", self._original.overlay_bg_opacity),
+                overlay_text_outline=draft.get("overlay_text_outline", self._original.overlay_text_outline),
             )
         except (KeyError, TypeError, ValueError):
             return {"ok": False, "message": self._texts["error"], "preset": None}

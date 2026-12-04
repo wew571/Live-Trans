@@ -9,7 +9,8 @@ def _draft(settings):
     return {key: getattr(settings, key) for key in
             ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "animation_enabled",
              "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms",
-             "qwen_quant", "qwen_thinking", "qwen_vision", "game_dictionary_enabled")}
+             "qwen_quant", "qwen_thinking", "qwen_vision", "game_dictionary_enabled",
+             "overlay_font_scale", "overlay_bg_opacity", "overlay_text_outline")}
 
 
 def _request(session, method, draft=None):
@@ -149,6 +150,69 @@ def test_web_translation_color_round_trips_without_a_pipeline_change(tmp_path, m
     inventory.assert_not_called()
     assert _request(session, "save", draft | {"translation_color": None})["ok"]
     assert OCRSettings.load(tmp_path).translation_color is None
+
+
+def test_web_overlay_appearance_settings_round_trip_without_pipeline_change(tmp_path, monkeypatch):
+    from frontend import ocr_settings_window
+    from frontend.web_settings import WebSettingsSession
+
+    original = OCRSettings()
+    inventory = Mock(return_value=[])
+    monkeypatch.setattr(ocr_settings_window, "model_items", inventory)
+    applied = Mock()
+    session = WebSettingsSession(Mock(), tmp_path, original, "VI", applied)
+
+    boot = _request(session, "bootstrap")
+    assert boot["settings"]["overlay_font_scale"] == 100
+    assert boot["settings"]["overlay_bg_opacity"] == 75
+    assert boot["settings"]["overlay_text_outline"] is True
+    assert boot["overlay_font_scale_min"] == 80
+    assert boot["overlay_font_scale_max"] == 160
+    assert boot["overlay_bg_opacity_min"] == 0
+    assert boot["overlay_bg_opacity_max"] == 100
+    assert set(boot["overlay_appearance_labels"]) == {"font_scale", "bg_opacity", "text_outline"}
+
+    draft = _draft(original)
+    for bad in (
+        {"overlay_font_scale": 79},
+        {"overlay_font_scale": 161},
+        {"overlay_font_scale": True},
+        {"overlay_font_scale": "130"},
+        {"overlay_bg_opacity": -1},
+        {"overlay_bg_opacity": 101},
+        {"overlay_bg_opacity": False},
+        {"overlay_bg_opacity": "40"},
+        {"overlay_text_outline": "false"},
+        {"overlay_text_outline": 0},
+    ):
+        assert not _request(session, "validate", draft | bad)["ok"]
+        assert not _request(session, "save", draft | bad)["ok"]
+
+    updated_draft = draft | {
+        "overlay_font_scale": 130,
+        "overlay_bg_opacity": 40,
+        "overlay_text_outline": False,
+    }
+    assert _request(session, "save", updated_draft)["ok"]
+    inventory.assert_not_called()
+    saved = OCRSettings.load(tmp_path)
+    assert saved.overlay_font_scale == 130
+    assert saved.overlay_bg_opacity == 40
+    assert saved.overlay_text_outline is False
+    assert saved.same_pipeline_as(original)
+    applied.assert_called_once_with(saved)
+
+    reopened = WebSettingsSession(Mock(), tmp_path, saved, "EN", applied)
+    reopened_boot = _request(reopened, "bootstrap")
+    assert reopened_boot["settings"]["overlay_font_scale"] == 130
+    assert reopened_boot["settings"]["overlay_bg_opacity"] == 40
+    assert reopened_boot["settings"]["overlay_text_outline"] is False
+    assert reopened_boot["overlay_appearance_labels"]["font_scale"] != boot["overlay_appearance_labels"]["font_scale"]
+    assert _request(reopened, "save", _draft(saved) | {
+        "overlay_font_scale": 160, "overlay_bg_opacity": 0, "overlay_text_outline": True,
+    })["ok"]
+    boundary_saved = OCRSettings.load(tmp_path)
+    assert (boundary_saved.overlay_font_scale, boundary_saved.overlay_bg_opacity, boundary_saved.overlay_text_outline) == (160, 0, True)
 
 
 def test_post_translation_delay_round_trip_and_validation(tmp_path, monkeypatch):

@@ -654,6 +654,127 @@ def test_native_translation_color_updates_overlay_and_history(panel, tmp_path, m
         overlay.close()
 
 
+def test_native_overlay_appearance_controls_hot_apply_without_restarting_session(panel, tmp_path, monkeypatch):
+    import numpy as np
+
+    from core.ocr_settings import OCRSettings
+    from frontend import ocr_settings_window, ui
+    from frontend.live_overlay import LiveOverlay
+
+    dashboard, session, _ = panel
+    saved_settings = OCRSettings()
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", saved_settings)
+    overlay = LiveOverlay(dashboard)
+    monkeypatch.setattr(dashboard, "_live_overlay", overlay)
+    dashboard._live_session = session
+    region = (0, 0, 420, 180)
+    lines = (SimpleNamespace(box=(10, 20, 320, 46), translation="Phụ đề kiểm tra giao diện"),)
+
+    try:
+        overlay.prepare(region)
+        overlay.render(region, lines)
+        before_box = overlay.rendered_boxes[0]
+        before_pixels = np.asarray(overlay.last_frame)
+        assert np.any((before_pixels[:, :, 3] == 255) & np.all(before_pixels[:, :, :3] == (11, 13, 20), axis=-1))
+
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        assert dialog.font_scale_menu.get() == "100%"
+        assert round(dialog.bg_opacity_slider.get()) == 75
+        assert dialog.bg_opacity_value.cget("text") == "75%"
+        assert bool(dialog.text_outline_switch.get()) is True
+
+        dialog.font_scale_menu.set("130%")
+        dialog.bg_opacity_slider.set(40)
+        dialog._on_bg_opacity_change(40)
+        assert dialog.bg_opacity_value.cget("text") == "40%"
+        dialog.text_outline_switch.toggle()
+        assert bool(dialog.text_outline_switch.get()) is False
+
+        dialog.save_button.invoke()
+        assert not dialog.winfo_exists()
+
+        saved = OCRSettings.load(tmp_path)
+        assert saved.overlay_font_scale == 130
+        assert saved.overlay_bg_opacity == 40
+        assert saved.overlay_text_outline is False
+        assert dashboard._ocr_settings == saved
+        session.close.assert_not_called()
+
+        after_box = overlay.rendered_boxes[0]
+        after_pixels = np.asarray(overlay.last_frame)
+        assert (after_box[3] - after_box[1]) > (before_box[3] - before_box[1])
+        assert not np.any(np.all(after_pixels[:, :, :3] == (11, 13, 20), axis=-1))
+        assert np.any((after_pixels[:, :, 3] == round(255 * 0.40)) & np.all(after_pixels[:, :, :3] == (22, 25, 37), axis=-1))
+
+        dashboard.btn_settings.invoke()
+        reopened = dashboard._settings_window
+        assert reopened.font_scale_menu.get() == "130%"
+        assert round(reopened.bg_opacity_slider.get()) == 40
+        assert reopened.bg_opacity_value.cget("text") == "40%"
+        assert bool(reopened.text_outline_switch.get()) is False
+    finally:
+        if dashboard._settings_window is not None and dashboard._settings_window.winfo_exists():
+            dashboard._settings_window.destroy()
+        overlay.close()
+
+
+def test_native_settings_clamps_height_and_keeps_save_visible_on_1366x768(panel, tmp_path, monkeypatch):
+    import win32con
+    import win32gui
+
+    from core.ocr_settings import PRESETS
+    from frontend import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [
+        SimpleNamespace(label="Qwen3.5-4B GGUF", is_ready=lambda: False),
+        SimpleNamespace(label="PP-OCRv6 Medium Det", is_ready=lambda: False),
+    ])
+    monkeypatch.setattr(
+        ocr_settings_window.OCRSettingsWindow,
+        "_work_area",
+        lambda self, anchor=None: (0, 0, 1366, 720),
+    )
+    dashboard.geometry("+400+260")
+    dashboard.update_idletasks()
+    dialog = ocr_settings_window.OCRSettingsWindow(
+        dashboard,
+        tmp_path,
+        PRESETS["High"],
+        "VI",
+        Mock(),
+        on_update=lambda _action: {
+            "enabled": True,
+            "busy": False,
+            "ready": True,
+            "status": "Update ready",
+            "labels": {"automatic": "Auto update", "check": "Check", "install": "Install"},
+        },
+    )
+    try:
+        deadline = monotonic() + 2
+        while not dialog.save_button.winfo_ismapped() and monotonic() < deadline:
+            dialog.update()
+            sleep(0.01)
+        hwnd = win32gui.GetAncestor(dialog.winfo_id(), win32con.GA_ROOT)
+        assert dialog.save_button.winfo_ismapped()
+        assert dialog.winfo_rooty() >= 0
+        assert dialog.save_button.winfo_rooty() + dialog.save_button.winfo_height() <= 720
+        assert win32gui.GetWindowRect(hwnd)[3] <= 720
+
+        dialog._toggle_advanced()
+        dialog.update()
+        assert dialog.save_button.winfo_ismapped()
+        assert dialog.save_button.winfo_rooty() + dialog.save_button.winfo_height() <= 720
+        assert win32gui.GetWindowRect(hwnd)[3] <= 720
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
 def test_native_settings_accept_typed_history_turns(panel, tmp_path, monkeypatch):
     from core.ocr_settings import OCRSettings
     from frontend import ocr_settings_window, ui
