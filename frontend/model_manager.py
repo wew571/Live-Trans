@@ -10,6 +10,7 @@ from tkinter import messagebox, ttk
 
 from core.config import APP_ICON_PATH, APP_NAME
 from core.setup_catalog import VC_REDIST_X64_KEY
+from core.setup_libraries import distributions_snapshot
 from core.setup_models import model_readiness_snapshot
 from frontend.setup_window import _configure_styles, _scan, run_setup
 from frontend.windows_shell import set_process_app_id
@@ -34,7 +35,7 @@ class _ResourceStatus:
 
 
 def _read_status(resource):
-    with model_readiness_snapshot():
+    with model_readiness_snapshot(), distributions_snapshot():
         return _probe_status(resource)
 
 
@@ -289,12 +290,14 @@ class _ModelManager:
         previous = self.statuses.copy() if key is not None else {}
 
         def scan():
-            refreshed = resources if key is None else {key: resources[key]}
-            statuses = previous | {name: _read_status(resource) for name, resource in refreshed.items()}
-            missing = {name for name, status in statuses.items() if name in required_keys and not status.ready}
-            uncataloged = tuple(item for item in catalog.required if item.key not in statuses)
-            missing.update(item.key for item in _scan(uncataloged).missing)
-            return statuses, missing, catalog.first_run
+            with model_readiness_snapshot(), distributions_snapshot():
+                refreshed = resources if key is None else {key: resources[key]}
+                statuses = previous | {name: _probe_status(resource) for name, resource in refreshed.items()}
+                missing = {name for name, status in statuses.items() if name in required_keys and not status.ready}
+                uncataloged = tuple(item for item in catalog.required if item.key not in statuses)
+                if uncataloged:
+                    missing.update(item.key for item in _scan(uncataloged).missing)
+                return statuses, missing, catalog.first_run
 
         def complete(result):
             previously_ready = self.quick_complete and not self.missing_required

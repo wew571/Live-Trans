@@ -337,3 +337,55 @@ def test_setup_manifests_exclude_legacy_dependencies_for_old_settings(tmp_path, 
     assert {"onnxruntime", "ctranslate2", "nvidia-cublas-cu12"} <= packages
     for items in (catalog.required, catalog.quick_items):
         assert "live:nvidia-cublas-cu12" not in {item.key for item in items}
+
+
+def test_distributions_snapshot_caches_discovery_across_checks(tmp_path, monkeypatch):
+    from core import setup_libraries as setup
+
+    names = ("pkg-alpha", "pkg_beta", "Pkg.Gamma", "pkg-delta", "pkg-epsilon")
+    for index, name in enumerate(names, start=1):
+        _wheel(tmp_path, name, f"1.{index}", name.replace("-", "_").replace(".", "_").lower())
+
+    discover_calls = []
+    original_discover = setup.metadata.Distribution.discover
+
+    def counting_discover(*args, **kwargs):
+        discover_calls.append((args, kwargs))
+        return original_discover(*args, **kwargs)
+
+    monkeypatch.setattr(setup.metadata.Distribution, "discover", counting_discover)
+    search_path = [str(tmp_path)]
+
+    with setup.distributions_snapshot():
+        found = [setup._distribution(name, search_path) for name in ("pkg-alpha", "pkg-beta", "pkg-gamma", "pkg-delta", "pkg-epsilon")]
+        assert all(dist is not None for dist in found)
+        assert len(discover_calls) == 1
+
+    # Snapshot must not leak past context exit.
+    assert setup._distribution("pkg-alpha", search_path) is not None
+    assert len(discover_calls) == 2
+
+
+def test_distributions_snapshot_caches_live_paths_across_checks(tmp_path, monkeypatch):
+    from core import setup_libraries as setup
+
+    monkeypatch.delenv("LIVE_PYTHONPATH", raising=False)
+    monkeypatch.delenv("MANGALENS_LIVE_PYTHON", raising=False)
+    root = _root(tmp_path, "", "pkg-one==1.0\npkg-two==2.0\npkg-three==3.0")
+    runtime = root / "models" / "live-runtime"
+    for name in ("pkg-one", "pkg-two", "pkg-three"):
+        _wheel(runtime, name, "1.0" if name == "pkg-one" else ("2.0" if name == "pkg-two" else "3.0"), name.replace("-", "_"))
+
+    env_reads = []
+    original_read_env = setup.read_setup_environment
+
+    def counting_read_env(path):
+        env_reads.append(path)
+        return original_read_env(path)
+
+    monkeypatch.setattr(setup, "read_setup_environment", counting_read_env)
+    items = _items(setup, root)
+
+    with setup.distributions_snapshot():
+        assert all(items[f"live:{name}"].is_ready() for name in ("pkg-one", "pkg-two", "pkg-three"))
+        assert len(env_reads) == 1

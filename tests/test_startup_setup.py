@@ -136,3 +136,48 @@ def test_dashboard_is_visible_when_its_first_mainloop_starts():
         text=True, timeout=20,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_launch_application_preserves_python_isolation_flags(tmp_path, monkeypatch):
+    import main
+
+    monkeypatch.setattr(main.sys, "flags", SimpleNamespace(ignore_environment=1, no_user_site=1))
+    commands = []
+    monkeypatch.setattr(main.subprocess, "call", lambda command, cwd, **kwargs: commands.append((command, cwd)) or 0)
+
+    assert main._launch_application(tmp_path) == 0
+    assert len(commands) == 1
+    command, cwd = commands[0]
+    assert cwd == tmp_path
+    assert command[0] == sys.executable
+    c_index = command.index("-c")
+    assert "-E" in command[:c_index]
+    assert "-s" in command[:c_index]
+
+
+def test_opencv_relaunch_preserves_python_isolation_flags(tmp_path, monkeypatch):
+    import main
+    from core import setup_libraries
+    from frontend import model_manager
+
+    shared = tmp_path / "shared-python"
+    shared.mkdir()
+    metadata = shared / "opencv_python_headless-4.13.0.92.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: opencv-python-headless\nVersion: 4.13.0.92\n", encoding="utf-8")
+    project = tmp_path / "project"
+    environment = project / ".venv"
+    python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (environment / "pyvenv.cfg").touch()
+
+    monkeypatch.setattr(main, "__file__", str(project / "main.py"))
+    monkeypatch.setattr(main.sys, "flags", SimpleNamespace(ignore_environment=1, no_user_site=1))
+    monkeypatch.setattr(setup_libraries.sysconfig, "get_path", lambda name: str(shared))
+    monkeypatch.setattr(model_manager, "run_model_manager", lambda *_args, **_kwargs: pytest.fail("Setup ran in shared Python"))
+    calls = []
+    monkeypatch.setattr(main.subprocess, "call", lambda command, cwd, **kwargs: calls.append((command, cwd)) or 17)
+
+    assert main.main() == 17
+    assert calls == [([str(python), "-E", "-s", str(project / "main.py")], project)]

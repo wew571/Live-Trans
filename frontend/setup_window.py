@@ -15,8 +15,9 @@ from tkinter import ttk
 from core.config import APP_ICON_PATH, APP_NAME
 from core.ocr_settings import FLOW_DIRECT, OCR_SIZES, PRESETS, ocr_model_key
 from core.qwen_assets import DEFAULT_QWEN_QUANT
+from core.setup_libraries import distributions_snapshot
 from core.setup_models import (
-    NLLB_CUSTOM_MODEL_KEY, QWEN_RUNTIME_KEY, QwenModelItem, qwen_mmproj_key,
+    NLLB_CUSTOM_MODEL_KEY, QWEN_RUNTIME_KEY, QwenModelItem, model_readiness_snapshot, qwen_mmproj_key,
 )
 from core.setup_types import DownloadCertificateError, DownloadInterrupted, InstallationItem
 from frontend.windows_shell import set_process_app_id
@@ -60,15 +61,16 @@ class _PauseDownload(Exception):
 def _scan(items: Sequence[InstallationItem], report=None) -> _ScanResult:
     missing = []
     errors = {}
-    for index, item in enumerate(items):
-        if report is not None:
-            report(f"Đang kiểm tra {item.label}…", index * 100 // len(items))
-        try:
-            if not item.is_ready():
+    with model_readiness_snapshot(), distributions_snapshot():
+        for index, item in enumerate(items):
+            if report is not None:
+                report(f"Đang kiểm tra {item.label}…", index * 100 // len(items))
+            try:
+                if not item.is_ready():
+                    missing.append(item)
+            except Exception as exc:
                 missing.append(item)
-        except Exception as exc:
-            missing.append(item)
-            errors[item.key] = exc
+                errors[item.key] = exc
     if report is not None:
         report("Đã kiểm tra xong.", 100)
     return _ScanResult(tuple(missing), errors)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import csv
 
 from dataclasses import dataclass
@@ -50,6 +52,10 @@ class _Pin:
         return f"{self.name}{self.extras}=={self.version}"
 
 
+def _normalize_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def _read_pins(path: Path) -> list[_Pin]:
     pins = []
     for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -60,13 +66,46 @@ def _read_pins(path: Path) -> list[_Pin]:
         if not match:
             raise ValueError(f"Expected a pinned package in {path.name}: {requirement}")
         package, extras, version = match.groups()
-        name = re.sub(r"[-_.]+", "-", package.lower())
-        pins.append(_Pin(name, version, extras or ""))
+        pins.append(_Pin(_normalize_name(package), version, extras or ""))
     return pins
 
 
+_distributions_snapshot: ContextVar[
+    tuple[dict[tuple[str, ...], dict[str, metadata.Distribution]], dict[tuple[Path, Path], list[str]]] | None
+] = ContextVar("setup_library_distributions", default=None)
+
+
+@contextmanager
+def distributions_snapshot():
+    """Reuse discovered distributions and live paths while collecting one UI status."""
+    if _distributions_snapshot.get() is not None:
+        yield
+        return
+    token = _distributions_snapshot.set(({}, {}))
+    try:
+        yield
+    finally:
+        _distributions_snapshot.reset(token)
+
+
 def _distribution(name: str, paths=None):
-    return next(metadata.Distribution.discover(name=name, path=sys.path if paths is None else paths), None)
+    search_paths = sys.path if paths is None else paths
+    snapshot = _distributions_snapshot.get()
+    if snapshot is None:
+        return next(metadata.Distribution.discover(name=name, path=search_paths), None)
+    by_paths, _ = snapshot
+    key = tuple(search_paths)
+    by_name = by_paths.get(key)
+    if by_name is None:
+        by_name = {}
+        for dist in metadata.Distribution.discover(path=list(key)):
+            raw_name = dist.metadata.get("Name") if dist.metadata is not None else None
+            if not raw_name:
+                raw_name = getattr(dist, "name", None)
+            if raw_name:
+                by_name.setdefault(_normalize_name(raw_name), dist)
+        by_paths[key] = by_name
+    return by_name.get(_normalize_name(name))
 
 
 def _has_payload(distribution: metadata.Distribution) -> bool:
@@ -200,7 +239,7 @@ def _live_executable(root, settings):
     return executable
 
 
-def _live_paths(root, runtime):
+def _compute_live_paths(root, runtime):
     settings = read_setup_environment(root)
     executable = _live_executable(root, settings)
     configured_path = settings.get("LIVE_PYTHONPATH")
@@ -209,6 +248,17 @@ def _live_paths(root, runtime):
         return [*(str(root / entry) for entry in overlay.split(os.pathsep) if entry), *sys.path]
     pythonpath = os.pathsep.join(path for path in (overlay, str(root), settings.get("PYTHONPATH")) if path)
     return _interpreter_paths(executable, root, pythonpath)
+
+
+def _live_paths(root, runtime):
+    snapshot = _distributions_snapshot.get()
+    if snapshot is None:
+        return _compute_live_paths(root, runtime)
+    _, live_paths = snapshot
+    key = (root, runtime)
+    if key not in live_paths:
+        live_paths[key] = _compute_live_paths(root, runtime)
+    return live_paths[key]
 
 
 def _interpreter_paths(executable, root, pythonpath):

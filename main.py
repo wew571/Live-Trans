@@ -34,10 +34,24 @@ def _run_child(command: list[str], root: Path) -> int:
     return subprocess.call(command, cwd=root, env=os.environ | {LAUNCHER_PIDS: launcher_pids})
 
 
+def _python_isolation_flags() -> list[str]:
+    flags = []
+    if sys.flags.ignore_environment:
+        flags.append("-E")
+    if sys.flags.no_user_site:
+        flags.append("-s")
+    return flags
+
+
 def _launch_application(root: Path) -> int:
     # A fresh interpreter processes .pth files added during setup (for example pywin32).
     return _run_child(
-        [sys.executable, "-c", "from frontend.ui import ControlPanel; ControlPanel().mainloop()"],
+        [
+            sys.executable,
+            *_python_isolation_flags(),
+            "-c",
+            "from frontend.ui import ControlPanel; ControlPanel().mainloop()",
+        ],
         root,
     )
 
@@ -47,7 +61,7 @@ def main() -> int:
 
     root = Path(__file__).resolve().parent
     if opencv_install_conflicts() and (python := _project_setup_python(root)) is not None:
-        return _run_child([str(python), str(root / "main.py")], root)
+        return _run_child([str(python), *_python_isolation_flags(), str(root / "main.py")], root)
 
     from core.setup_catalog import build_setup_catalog
     from frontend.model_manager import run_model_manager

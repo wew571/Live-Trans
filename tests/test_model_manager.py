@@ -318,3 +318,57 @@ def test_refresh_selected_resource_only(root, tmp_path):
     finally:
         manager.stop()
         window.destroy()
+
+
+def test_refresh_shares_snapshots_across_all_resources(root, tmp_path, monkeypatch):
+    from core import setup_libraries
+    from frontend import model_manager
+
+    pkg_dir = tmp_path / "pkgs"
+    pkg_dir.mkdir()
+    for pkg in ("pkg-one", "pkg-two"):
+        dist = pkg_dir / f"{pkg.replace('-', '_')}-1.0.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(f"Name: {pkg}\nVersion: 1.0\n", encoding="utf-8")
+
+    discover_calls = []
+    original_discover = setup_libraries.metadata.Distribution.discover
+
+    def counting_discover(*args, **kwargs):
+        discover_calls.append((args, kwargs))
+        return original_discover(*args, **kwargs)
+
+    snapshot_entries = 0
+    original_model_snapshot = model_manager.model_readiness_snapshot
+
+    def counting_model_snapshot():
+        nonlocal snapshot_entries
+        snapshot_entries += 1
+        return original_model_snapshot()
+
+    monkeypatch.setattr(setup_libraries.metadata.Distribution, "discover", counting_discover)
+    monkeypatch.setattr(model_manager, "model_readiness_snapshot", counting_model_snapshot)
+
+    search_path = [str(pkg_dir)]
+    catalog = _Catalog(tmp_path, first_run=False)
+    for resource, pkg in zip(catalog.resources[:2], ("pkg-one", "pkg-two")):
+        resource.item = InstallationItem(
+            resource.item.key, resource.item.label, resource.item.category,
+            lambda pkg=pkg: setup_libraries._distribution(pkg, search_path) is not None,
+            resource.item.install,
+            optional=resource.item.optional,
+        )
+    catalog.required = (catalog.resources[0].item,)
+
+    window = tk.Toplevel(root)
+    manager = model_manager._ModelManager(window, catalog, startup=False, lang="VI",
+                                          allow_remove=True, prepare_change=None, finish=lambda: None)
+    try:
+        window.after(90, window.quit)
+        window.mainloop()
+        assert manager.job is None
+        assert len(discover_calls) == 1
+        assert snapshot_entries == 1
+    finally:
+        manager.stop()
+        window.destroy()
