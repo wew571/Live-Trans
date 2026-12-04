@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import OrderedDict, deque
 from contextlib import AbstractContextManager, contextmanager
@@ -565,6 +566,16 @@ class LiveTranslationSession:
             return self._frame_crop.box(*size)
         return None
 
+    def _diff_boxes(self, size) -> tuple[Box, ...]:
+        """Return active crop boxes for pixel-diff checks, or empty for full-region."""
+        if self._frame_crops:
+            if any(crop is None for crop, _, _ in self._frame_crops):
+                return ()
+            return tuple(crop.box(*size) for crop, _, _ in self._frame_crops)
+        if self._frame_crop:
+            return (self._frame_crop.box(*size),)
+        return ()
+
     def _is_contextual(self):
         return bool(self._frame_crops or self._history_turns or self._use_vision or self._game_dictionary is not None)
 
@@ -572,6 +583,36 @@ class LiveTranslationSession:
     def _crop_frame(frame, box):
         left, top, right, bottom = box
         return np.ascontiguousarray(frame[top:bottom, left:right])
+
+    @staticmethod
+    def _crops_equal(first: Frame, second: Frame, boxes: tuple[Box, ...]) -> bool:
+        """Compare whole frames or only the active crop slices between two frames."""
+        if first.shape != second.shape:
+            return False
+        if not boxes:
+            return np.array_equal(first, second)
+        return all(
+            np.array_equal(first[top:bottom, left:right], second[top:bottom, left:right])
+            for left, top, right, bottom in boxes
+        )
+
+    @staticmethod
+    def _supports_crop_box(capture: object) -> bool:
+        grab = getattr(capture, "grab", None)
+        if grab is None:
+            return False
+        try:
+            parameters = inspect.signature(grab).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            (
+                parameter.name == "crop_box"
+                and parameter.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            or parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
 
     def _capture_once(self, capture: _Capture, region: Region, request_id: int) -> Frame | None:
         timeout = perf_counter() + self._once_timeout
@@ -590,6 +631,7 @@ class LiveTranslationSession:
 
     def _capture_frames(self, capture: _Capture, region: Region) -> None:
         size = region[2:]
+        supports_crop_box = self._supports_crop_box(capture)
         while True:
             with self._state:
                 region = self._region
@@ -598,23 +640,34 @@ class LiveTranslationSession:
                 generation = self._generation
                 previous = self._last_captured
                 box = self._capture_crop_box(size)
+                diff_boxes = () if box is not None else self._diff_boxes(size)
 
             deadline = perf_counter() + self._interval
             try:
-                frame = capture.grab(region)
-                if frame is not None and box is not None:
-                    frame = self._crop_frame(frame, box)
-                changed = frame is not None and (previous is None or not np.array_equal(previous, frame))
+                if box is not None and supports_crop_box:
+                    frame = capture.grab(region, crop_box=box)
+                else:
+                    frame = capture.grab(region)
+                    if frame is not None and box is not None:
+                        frame = self._crop_frame(frame, box)
+                changed = frame is not None and (
+                    previous is None or not self._crops_equal(previous, frame, diff_boxes)
+                )
             except Exception as error:
                 self._fail(generation, 'Screen capture failed', error)
                 return
 
             with self._state:
-                if frame is not None and generation == self._generation:
-                    if changed:
-                        self._last_captured = frame
-                    if changed or self._waiting_for_ocr_sample:
-                        # Another capture can confirm stability even with identical pixels.
+                if generation == self._generation:
+                    if frame is not None:
+                        if changed:
+                            self._last_captured = frame
+                        if changed or self._waiting_for_ocr_sample:
+                            # Another capture can confirm stability even with identical pixels.
+                            self._pending_frame = self._last_captured
+                            self._state.notify_all()
+                    elif self._waiting_for_ocr_sample and self._last_captured is not None:
+                        # Static WGC windows stop delivering frames once pixels settle.
                         self._pending_frame = self._last_captured
                         self._state.notify_all()
 

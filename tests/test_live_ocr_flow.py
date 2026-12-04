@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import numpy as np
 import pytest
 
+from core import live_translation
 from core.live_translation import LiveTranslationSession, WindowCrop
 
 
@@ -225,5 +226,139 @@ def test_clear_does_not_reveal_single_crop_again_for_light_noise():
         screen.wait_captures(count + 12)
         assert len(models.calls) == before
         assert session.poll() is None
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize('contextual', [False, True])
+def test_wgc_static_frame_confirms_stability_when_subsequent_grabs_return_none(contextual):
+    class DirtyRectCapture:
+        def __init__(self):
+            self.condition = threading.Condition()
+            self.queue = [np.full((64, 128, 3), 30, dtype=np.uint8)]
+            self.grabs = 0
+
+        @contextmanager
+        def open(self):
+            yield self
+
+        def grab(self, region):
+            with self.condition:
+                self.grabs += 1
+                self.condition.notify_all()
+                return self.queue.pop(0) if self.queue else None
+
+        def push(self, value):
+            with self.condition:
+                self.queue.append(np.full((64, 128, 3), value, dtype=np.uint8))
+
+    capture, models = DirtyRectCapture(), Models()
+    crops = ((WindowCrop(0, .5, 1, 1), 'dialogue', ''),) if contextual else ()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=capture.open, frame_crops=crops,
+    )
+    try:
+        session.start(REGION)
+        first = wait_update(session, lambda u: bool(u.lines) and u.lines[0].source == 'Line 30')
+        assert first.lines[0].translation == 'VI Line 30'
+
+        started = time.monotonic()
+        capture.push(90)
+        deadline = started + 0.6
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update and update.lines and update.lines[0].source == 'Line 90':
+                assert update.lines[0].translation == 'VI Line 90'
+                assert time.monotonic() - started < 0.6
+                return
+            time.sleep(0.005)
+        raise AssertionError('Static WGC frame2 did not confirm and translate within 0.6s')
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize('use_multi', [True, False])
+def test_contextual_background_animation_outside_crop_does_not_wake_analysis(monkeypatch, use_multi):
+    class SplitAnimatedScreen(Screen):
+        def __init__(self):
+            super().__init__()
+            self.frame[:32, :] = 0
+            self.frame[32:, :] = 30
+
+        def grab(self, region):
+            with self.condition:
+                self.captures += 1
+                frame = self.frame.copy()
+                if self.animate:
+                    frame[:32, :] = 10 if self.captures % 2 else 200
+                self.condition.notify_all()
+                return frame
+
+    observe_calls = []
+    original_observe = live_translation.CropOcrGate.observe
+
+    def spy_observe(self, tile, now):
+        observe_calls.append(tile.shape)
+        return original_observe(self, tile, now)
+
+    monkeypatch.setattr(live_translation.CropOcrGate, 'observe', spy_observe)
+
+    screen, models = SplitAnimatedScreen(), Models()
+    if use_multi:
+        session = LiveTranslationSession(
+            lambda: models, capture_factory=screen.open,
+            frame_crops=((WindowCrop(0, .5, 1, 1), 'dialogue', ''),),
+        )
+    else:
+        session = LiveTranslationSession(
+            lambda: models, capture_factory=screen.open,
+            frame_crop=WindowCrop(0, .5, 1, 1), history_turns=2,
+        )
+    try:
+        session.start(REGION)
+        update = wait_update(session, lambda u: bool(u.lines) and u.lines[0].source == 'Line 30')
+        assert update.lines[0].box == (0, 32, 20, 52)
+        assert len(models.calls) == 1
+        assert len(observe_calls) == 1
+
+        with screen.condition:
+            screen.animate = True
+            start_captures = screen.captures
+        screen.wait_captures(start_captures + 10)
+        time.sleep(0.05)
+
+        assert len(models.calls) == 1
+        assert len(observe_calls) == 1
+        assert session.poll() is None
+    finally:
+        session.close()
+
+
+def test_non_contextual_single_crop_uses_crop_box_grab_when_supported():
+    seen_crop_boxes = []
+
+    class CropAwareCapture:
+        @contextmanager
+        def open(self):
+            yield self
+
+        def grab(self, region, *, crop_box=None):
+            seen_crop_boxes.append(crop_box)
+            frame = np.full((64, 128, 3), 10, dtype=np.uint8)
+            frame[32:64, 64:128] = 30
+            if crop_box is not None:
+                left, top, right, bottom = crop_box
+                return np.ascontiguousarray(frame[top:bottom, left:right])
+            return frame
+
+    capture, models = CropAwareCapture(), Models()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=capture.open, frame_crop=WindowCrop(.5, .5, 1, 1),
+    )
+    try:
+        session.start(REGION)
+        update = wait_update(session, lambda u: bool(u.lines) and u.lines[0].source == 'Line 30')
+        assert update.lines[0].box == (64, 32, 84, 52)
+        assert seen_crop_boxes and all(box == (64, 32, 128, 64) for box in seen_crop_boxes)
     finally:
         session.close()

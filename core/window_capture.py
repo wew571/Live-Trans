@@ -1,6 +1,7 @@
 """Capture one Windows window independently of the desktop subtitle layers."""
 
 import ctypes
+import sys
 from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -18,32 +19,46 @@ _EXTENDED_FRAME_BOUNDS = 9
 _CLOAKED = 14
 _FRAME_TIMEOUT_SECONDS = 5
 
-
-def window_executable(pid: int) -> Path | None:
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.QueryFullProcessImageNameW.argtypes = (
+if sys.platform == "win32":
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _KERNEL32.OpenProcess.restype = wintypes.HANDLE
+    _KERNEL32.QueryFullProcessImageNameW.argtypes = (
         wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
     )
-    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    kernel.CloseHandle.restype = wintypes.BOOL
-    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    _KERNEL32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _KERNEL32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _KERNEL32.CloseHandle.restype = wintypes.BOOL
+
+    _DWMAPI = ctypes.WinDLL("dwmapi")
+    _DWMAPI.DwmGetWindowAttribute.argtypes = (
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    )
+    _DWMAPI.DwmGetWindowAttribute.restype = ctypes.c_long
+else:
+    _KERNEL32 = None
+    _DWMAPI = None
+
+
+def window_executable(pid: int) -> Path | None:
+    """Return the executable path for ``pid``, or ``None`` if inaccessible."""
+    if _KERNEL32 is None:
+        return None
+    handle = _KERNEL32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
         return None
     try:
         path = ctypes.create_unicode_buffer(32768)
         size = wintypes.DWORD(len(path))
-        return Path(path.value) if kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)) else None
+        return Path(path.value) if _KERNEL32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)) else None
     finally:
-        kernel.CloseHandle(handle)
+        _KERNEL32.CloseHandle(handle)
 
 
 def _dwm_attribute(hwnd, attribute, value):
-    get_attribute = ctypes.windll.dwmapi.DwmGetWindowAttribute
-    get_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
-    result = get_attribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
+    if _DWMAPI is None:
+        raise OSError("Could not read window bounds or visibility.")
+    result = _DWMAPI.DwmGetWindowAttribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
     if result < 0:
         raise OSError(f"Could not read window bounds or visibility (0x{result & 0xffffffff:08x}).")
     return value
@@ -114,7 +129,7 @@ class _WindowFrames:
     def on_closed(self):
         self._closed.set()
 
-    def grab(self, region):
+    def grab(self, region, *, crop_box=None):
         if self._closed.is_set():
             raise RuntimeError("Windows stopped capturing the selected window.")
         with self._lock:
@@ -122,6 +137,9 @@ class _WindowFrames:
         if frame is not None and frame.shape[:2] == (region[3], region[2]):
             self._received_frame = True
             # The native frame owns a mapped texture. Return independent BGR pixels.
+            if crop_box is not None:
+                left, top, right, bottom = crop_box
+                return np.ascontiguousarray(frame[top:bottom, left:right, :3])
             return np.ascontiguousarray(frame[:, :, :3])
         # Frames from the previous size can arrive during a resize.
         if not self._received_frame and monotonic() - self._started_at > _FRAME_TIMEOUT_SECONDS:
