@@ -70,3 +70,12 @@ def load_desktop_selection(root):
 
 def save_desktop_selection(root, game_id):
     _write(root / "desktop-selection.json", game_id)
+
+
+def load_desktop_script_selection(root):
+    value = _read(root / "desktop-script-selection.json")
+    return value if isinstance(value, str) else None
+
+
+def save_desktop_script_selection(root, game_id):
+    _write(root / "desktop-script-selection.json", game_id)

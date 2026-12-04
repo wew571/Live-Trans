@@ -78,6 +78,7 @@ class OCRSettings:
     qwen_thinking: bool = False
     qwen_vision: bool = False
     game_dictionary_enabled: bool = False
+    game_script_enabled: bool = False
     overlay_font_scale: int = DEFAULT_OVERLAY_FONT_SCALE
     overlay_bg_opacity: int = DEFAULT_OVERLAY_BG_OPACITY
     overlay_text_outline: bool = DEFAULT_OVERLAY_TEXT_OUTLINE
@@ -99,6 +100,10 @@ class OCRSettings:
             raise ValueError("Animation must be enabled or disabled.")
         if type(self.game_dictionary_enabled) is not bool:
             raise ValueError("Game dictionary must be enabled or disabled.")
+        if type(self.game_script_enabled) is not bool:
+            raise ValueError("Game script must be enabled or disabled.")
+        if self.game_dictionary_enabled and self.game_script_enabled:
+            raise ValueError("Game dictionary and script cannot both be enabled.")
         if self.settings_interface not in _SETTINGS_INTERFACES:
             raise ValueError("Unknown settings interface.")
         if type(self.crop_count) is not int or self.crop_count not in CROP_COUNTS:
@@ -141,6 +146,7 @@ class OCRSettings:
             translation_color=other.translation_color, post_translation_delay_ms=other.post_translation_delay_ms,
             crop_count=other.crop_count, history_turns=other.history_turns, qwen_context=other.qwen_context,
             game_dictionary_enabled=other.game_dictionary_enabled,
+            game_script_enabled=other.game_script_enabled,
             overlay_font_scale=other.overlay_font_scale, overlay_bg_opacity=other.overlay_bg_opacity,
             overlay_text_outline=other.overlay_text_outline,
         ) == other
@@ -148,6 +154,10 @@ class OCRSettings:
     @property
     def uses_game_dictionary(self) -> bool:
         return self.game_dictionary_enabled and self.flow == FLOW_DIRECT and not self.qwen_vision
+
+    @property
+    def uses_game_script(self) -> bool:
+        return self.game_script_enabled
 
     @property
     def preset(self) -> str | None:
@@ -199,6 +209,8 @@ class OCRSettings:
                 font_scale = values.get("overlay_font_scale")
                 bg_opacity = values.get("overlay_bg_opacity")
                 text_outline = values.get("overlay_text_outline")
+                game_script_enabled = values.get("game_script_enabled") is True
+                game_dictionary_enabled = values.get("game_dictionary_enabled") is True and not game_script_enabled
                 return cls(
                     det, rec,
                     ja_model, flow, context, rule, qwen_model,
@@ -216,7 +228,8 @@ class OCRSettings:
                     qwen_thinking=values.get("qwen_thinking") is True,
                     qwen_vision=(values.get("qwen_vision") is True and flow == FLOW_DIRECT
                                  and supports_qwen_vision(qwen_model)),
-                    game_dictionary_enabled=values.get("game_dictionary_enabled") is True,
+                    game_dictionary_enabled=game_dictionary_enabled,
+                    game_script_enabled=game_script_enabled,
                     overlay_font_scale=(
                         font_scale if valid_overlay_font_scale(font_scale) else DEFAULT_OVERLAY_FONT_SCALE
                     ),
