@@ -16,9 +16,10 @@ def test_flash_uses_cpu_when_cuda_fails_at_first_inference(monkeypatch):
     calls = []
 
     class Translator:
-        def __init__(self, path, *, device, intra_threads):
+        def __init__(self, path, *, device, intra_threads, compute_type="default"):
             assert path == "portable"
-            assert intra_threads == 4
+            assert 2 <= intra_threads <= 6
+            assert compute_type == "default"
             self.device = device
             loaded.append(device)
 
@@ -193,3 +194,173 @@ def test_nllb_ct2_tokenizer_marks_japanese_and_drops_target_language_without_tor
     assert tokenizer.encode("one") == ["jpn_Jpan", "one", "</s>"]
     assert tokenizer.encode("one one one one") == ["jpn_Jpan", "one", "one", "</s>"]
     assert tokenizer.decode(["eng_Latn", "one", "missing", "</s>"]) == "one"
+
+
+@pytest.mark.parametrize(("supported_types", "expected_compute_type"), [
+    ({"int8", "float32"}, "int8"),
+    ({"float32"}, "default"),
+])
+def test_flash_uses_int8_on_cpu_when_supported(monkeypatch, supported_types, expected_compute_type):
+    import os
+
+    from core import live_translator
+
+    init_calls = []
+
+    class Translator:
+        def __init__(self, path, **kwargs):
+            init_calls.append((path, kwargs))
+
+        def translate_batch(self, batch, **kwargs):
+            return [SimpleNamespace(hypotheses=[["vi_VN", "Xin chào"]])]
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 12)
+    monkeypatch.setattr(live_translator, "require_ct2_checkpoint", lambda *_: Path("portable"), raising=False)
+    monkeypatch.setattr(live_translator, "_load_portable_tokenizer", lambda *_: SimpleNamespace(
+        encode=lambda text: [text, "</s>", "en_XX"],
+        decode=lambda tokens: tokens[1],
+    ), raising=False)
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(
+        Translator=Translator,
+        get_cuda_device_count=lambda: 0,
+        get_supported_compute_types=lambda device: supported_types if device == "cpu" else set(),
+    ))
+
+    translate = live_translator._load_mbart_translator()
+    assert translate(["Hello"]) == ["Xin chào"]
+    assert init_calls == [("portable", {
+        "device": "cpu",
+        "compute_type": expected_compute_type,
+        "intra_threads": 6,
+    })]
+
+
+def test_vinai_tokenizer_caches_outside_bundle_and_falls_back_on_corrupt_cache(tmp_path, monkeypatch):
+    import io
+
+    sentencepiece = pytest.importorskip("sentencepiece", exc_type=ImportError)
+    pytest.importorskip("tokenizers", exc_type=ImportError)
+
+    from core.live_ct2_tokenizers import _VinAITokenizer
+
+    checkpoint = tmp_path / "vinai-en-vi"
+    checkpoint.mkdir()
+    buffer = io.BytesIO()
+    sentencepiece.SentencePieceTrainer.train(
+        sentence_iterator=iter(["hello world test one two three", "another sample sentence here"]),
+        model_writer=buffer, vocab_size=24, model_type="unigram",
+        pad_id=-1, bos_id=0, eos_id=2, unk_id=1, minloglevel=2,
+    )
+    (checkpoint / "sentencepiece.bpe.model").write_bytes(buffer.getvalue())
+    pieces_model = sentencepiece.SentencePieceProcessor(model_file=str(checkpoint / "sentencepiece.bpe.model"))
+    pieces = [pieces_model.id_to_piece(index) for index in range(3, pieces_model.vocab_size())]
+    vocab = ["<s>", "<pad>", "</s>", "<unk>", *pieces, "en_XX", "vi_VN", "<mask>"]
+    (checkpoint / "shared_vocabulary.json").write_text(json.dumps(vocab), encoding="utf-8")
+    bundle_files_before = sorted(path.name for path in checkpoint.iterdir())
+
+    tok1 = _VinAITokenizer(checkpoint, max_positions=64)
+    assert sorted(path.name for path in checkpoint.iterdir()) == bundle_files_before
+
+    cache_dir = tmp_path / ".tokenizer-cache"
+    cache_files = list(cache_dir.glob("vinai-en-vi-*.json"))
+    assert len(cache_files) == 1
+    encoded = tok1.encode("hello world")
+    decoded = tok1.decode(encoded)
+    assert encoded[-2:] == ["</s>", "en_XX"]
+    assert decoded == "hello world"
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "sentencepiece", None)
+        tok2 = _VinAITokenizer(checkpoint, max_positions=64)
+        assert tok2.encode("hello world") == encoded
+        assert tok2.decode(encoded) == decoded
+
+    cache_files[0].write_text("{corrupt json", encoding="utf-8")
+    tok3 = _VinAITokenizer(checkpoint, max_positions=64)
+    assert tok3.encode("hello world") == encoded
+    assert tok3.decode(encoded) == decoded
+    assert json.loads(cache_files[0].read_text(encoding="utf-8"))
+
+    # Read-only / unwritable cache dir still succeeds silently.
+    readonly_parent = tmp_path / "readonly"
+    readonly_checkpoint = readonly_parent / "vinai-en-vi"
+    readonly_checkpoint.mkdir(parents=True)
+    (readonly_checkpoint / "sentencepiece.bpe.model").write_bytes((checkpoint / "sentencepiece.bpe.model").read_bytes())
+    (readonly_checkpoint / "shared_vocabulary.json").write_bytes((checkpoint / "shared_vocabulary.json").read_bytes())
+    (readonly_parent / ".tokenizer-cache").write_text("unwritable file blocker", encoding="utf-8")
+    tok4 = _VinAITokenizer(readonly_checkpoint, max_positions=64)
+    assert tok4.encode("hello world") == encoded
+
+
+def test_load_translator_preload_loads_pivot_models_concurrently(monkeypatch):
+    from threading import Barrier
+
+    from core import live_translator
+
+    barrier = Barrier(2, timeout=3)
+    calls = []
+
+    def load_ja():
+        calls.append("ja")
+        barrier.wait()
+        return lambda texts: ["hello" for _ in texts]
+
+    def load_en():
+        calls.append("en")
+        barrier.wait()
+        return lambda texts: [f"vi:{text}" for text in texts]
+
+    monkeypatch.setattr(live_translator, "_load_mitsua_translator", load_ja)
+    monkeypatch.setattr(live_translator, "_load_mbart_translator", load_en)
+
+    translate = live_translator.load_translator()
+    assert calls == []
+    translate.preload()
+    assert sorted(calls) == ["en", "ja"]
+
+    # Subsequent preload and translate reuse already-loaded translators.
+    translate.preload()
+    assert translate(["設定", "world"]) == ["vi:hello", "vi:world"]
+    assert len(calls) == 2
+
+
+def test_ct2_cpu_threads_clamp_and_cuda_fallback_keeps_int8(monkeypatch):
+    import os
+
+    from core import live_translator
+
+    for reported, expected in [(None, 2), (2, 2), (4, 2), (8, 4), (12, 6), (32, 6)]:
+        monkeypatch.setattr(os, "cpu_count", lambda val=reported: val)
+        assert live_translator._cpu_threads() == expected
+
+    init_calls = []
+
+    class Translator:
+        def __init__(self, path, **kwargs):
+            init_calls.append(kwargs)
+            self.device = kwargs["device"]
+
+        def translate_batch(self, batch, **kwargs):
+            if self.device == "cuda":
+                raise RuntimeError("CUDA OOM")
+            return [SimpleNamespace(hypotheses=[["vi_VN", "Xin chào"]])]
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 12)
+    monkeypatch.setattr(live_translator, "require_ct2_checkpoint", lambda *_: Path("portable"), raising=False)
+    monkeypatch.setattr(live_translator, "_load_cuda_blas", lambda: True)
+    monkeypatch.setattr(live_translator, "_load_portable_tokenizer", lambda *_: SimpleNamespace(
+        encode=lambda text: [text, "</s>", "en_XX"],
+        decode=lambda tokens: tokens[1],
+    ), raising=False)
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(
+        Translator=Translator,
+        get_cuda_device_count=lambda: 1,
+        get_supported_compute_types=lambda device: {"int8", "float32"} if device == "cpu" else set(),
+    ))
+
+    translate = live_translator._load_mbart_translator()
+    assert translate(["Hello"]) == ["Xin chào"]
+    assert init_calls == [
+        {"device": "cuda", "intra_threads": 6},
+        {"device": "cpu", "compute_type": "int8", "intra_threads": 6},
+    ]

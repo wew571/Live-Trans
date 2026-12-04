@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from math import ceil, floor
 import os
 from pathlib import Path
 import sys
+from threading import Lock
 
 from live_models import _is_image_translation, _is_translation_batch, read_packet, write_packet
 from live_translator import load_translator
@@ -151,10 +153,12 @@ def _serve(input_stream, output_stream, resources):
     ocr = None
     detectors = {}
     translator = None
+    phase_lock = Lock()
 
     def report_phase(phase):
         if request.get("report_progress") is True:
-            write_packet(output_stream, {"phase": phase})
+            with phase_lock:
+                write_packet(output_stream, {"phase": phase})
 
     while (packet := read_packet(input_stream)) is not None:
         request, binary = packet
@@ -162,17 +166,50 @@ def _serve(input_stream, output_stream, resources):
             operation = request.get("op")
             token_count = None
             if operation == "prepare":
-                if binary or request.get("flow") != FLOW_DIRECT:
-                    raise ValueError("Live model preparation requires Qwen settings")
-                if translator is None:
-                    translator = _load_translation(request, resources)
-                    translator.report_phase = report_phase
-                    report_phase("loading_qwen")
-                    # llama-server loads its weights while this worker initializes OCR.
-                    translator.launch()
-                if ocr is None and not request.get("qwen_vision"):
-                    report_phase("loading_ocr")
-                    ocr = _load_ocr(OCRSettings(request.get("det", "small"), request.get("rec", "small")))
+                flow = request.get("flow", FLOW_PIVOT)
+                if binary or flow not in (FLOW_PIVOT, FLOW_DIRECT, FLOW_NLLB_VINAI):
+                    raise ValueError("Invalid live model preparation request")
+                if flow == FLOW_DIRECT:
+                    if translator is None:
+                        translator = _load_translation(request, resources)
+                        translator.report_phase = report_phase
+                        report_phase("loading_qwen")
+                        # llama-server loads its weights while this worker initializes OCR.
+                        translator.launch()
+                    if request.get("qwen_vision"):
+                        if "medium" not in detectors:
+                            report_phase("loading_ocr")
+                            detectors["medium"] = _load_text_detector("medium")
+                    elif ocr is None:
+                        report_phase("loading_ocr")
+                        ocr = _load_ocr(OCRSettings(request.get("det", "small"), request.get("rec", "small")))
+                else:
+                    ocr_settings = OCRSettings(request.get("det", "small"), request.get("rec", "small"))
+                    need_ocr = ocr is None
+                    need_translator = translator is None or getattr(translator, "preload", None) is not None
+
+                    def prepare_translator():
+                        loaded = _load_translation(request, resources) if translator is None else translator
+                        preload = getattr(loaded, "preload", None)
+                        if preload is not None:
+                            preload()
+                        return loaded
+
+                    if need_ocr and need_translator:
+                        report_phase("loading_ocr")
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            ocr_future = pool.submit(_load_ocr, ocr_settings)
+                            translator_future = pool.submit(prepare_translator)
+                            ocr = ocr_future.result()
+                            if not translator_future.done():
+                                report_phase("loading_translator")
+                            translator = translator_future.result()
+                    elif need_ocr:
+                        report_phase("loading_ocr")
+                        ocr = _load_ocr(ocr_settings)
+                    elif need_translator:
+                        report_phase("loading_translator")
+                        translator = prepare_translator()
                 result = None
             elif operation == "ocr":
                 frame = _decode_frame(request, binary)

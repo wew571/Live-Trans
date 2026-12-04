@@ -179,11 +179,18 @@ def test_worker_prepares_qwen_before_waiting_for_a_frame(
             events.append("ocr ran")
             return [[[0, 0, 2, 2], "設定"]]
 
+        def load_text_detector(size):
+            assert events == ["qwen launched"]
+            assert size == "medium"
+            return detector_sentinel
+
         translator = Translator()
         sentinel = object()
+        detector_sentinel = object()
 
         worker._load_translation = lambda request, resources: translator
         worker._load_ocr = load_ocr
+        worker._load_text_detector = load_text_detector
         worker._recognize = recognize
         worker.main()
     """)
@@ -203,6 +210,111 @@ def test_worker_prepares_qwen_before_waiting_for_a_frame(
         assert not client.qwen_startup_pending
     finally:
         client.close()
+
+
+def test_prepare_supports_pivot_and_qwen_vision_detector_preload(monkeypatch, tmp_path, client_type, child_modules):
+    from core import live_models
+    from core.ocr_settings import FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, OCRSettings
+
+    child_modules("prepare_all_flows_worker", """
+        import sys
+        from pathlib import Path
+        from threading import Barrier
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker as worker
+
+        events = []
+        parallel_barrier = Barrier(2, timeout=3)
+        ocr_sentinel = object()
+        detector_sentinel = object()
+
+        class PivotTranslator:
+            def __init__(self, flow):
+                self.flow = flow
+                self.preloaded = 0
+
+            def preload(self):
+                events.append(("preload_start", self.flow))
+                parallel_barrier.wait()
+                self.preloaded += 1
+                events.append(("preload_done", self.flow))
+
+            def __call__(self, texts):
+                return [f"{self.flow}:{self.preloaded}:{text}" for text in texts]
+
+        class VisionTranslator:
+            def launch(self):
+                events.append("qwen_launched")
+
+            def translate_image(self, frame, **context):
+                assert "qwen_launched" in events
+                assert ("detector_loaded", "medium") in events
+                assert not any(event[0] == "ocr_start" for event in events)
+                self.report_phase("translating")
+                return "設定", "Cài đặt"
+
+        def load_translation(request, resources):
+            flow = request.get("flow", "pivot")
+            if flow == "direct":
+                return VisionTranslator()
+            return PivotTranslator(flow)
+
+        def load_ocr(settings):
+            assert not any(event[0] == "ocr_start" for event in events)
+            events.append(("ocr_start", settings.det, settings.rec))
+            parallel_barrier.wait()
+            events.append(("ocr_done", settings.det, settings.rec))
+            return ocr_sentinel
+
+        def recognize(ocr, frame):
+            assert ocr is ocr_sentinel
+            return [[[0, 0, 2, 2], "設定"]]
+
+        def load_text_detector(size):
+            assert "qwen_launched" in events
+            assert ("detector_loaded", "medium") not in events
+            assert size == "medium"
+            events.append(("detector_loaded", size))
+            return detector_sentinel
+
+        def locate_text(detector, frame):
+            assert detector is detector_sentinel
+            return [[[0, 0, 2, 2], 0.95]]
+
+        worker._load_translation = load_translation
+        worker._load_ocr = load_ocr
+        worker._recognize = recognize
+        worker._load_text_detector = load_text_detector
+        worker._locate_text = locate_text
+        worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "prepare_all_flows_worker.py")
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    for flow in (FLOW_PIVOT, FLOW_NLLB_VINAI):
+        client = client_type(ocr_settings=OCRSettings(det="small", rec="small", flow=flow))
+        try:
+            client.prepare()
+            assert not client.qwen_startup_pending
+            assert client.ocr(frame) == [((0, 0, 2, 2), "設定")]
+            assert client.translate(["設定"]) == [f"{flow}:1:設定"]
+        finally:
+            client.close()
+
+    vision_client = client_type(ocr_settings=OCRSettings(
+        det="small", rec="small", flow=FLOW_DIRECT, qwen_vision=True,
+    ))
+    try:
+        vision_client.prepare()
+        assert vision_client.qwen_startup_pending
+        assert vision_client.detect_text(frame) == [((0, 0, 2, 2), 0.95)]
+        assert vision_client.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == (
+            "設定", "Cài đặt",
+        )
+        assert not vision_client.qwen_startup_pending
+    finally:
+        vision_client.close()
 
 
 @pytest.mark.parametrize("variant", ["2b", "4b", "9b", "27b"])
@@ -563,8 +675,12 @@ def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, c
             return 0
 
         class Translator:
-            def __init__(self, path, *, device, intra_threads):
-                assert device == 'cpu' and intra_threads == 4
+            def __init__(self, path, *, device, intra_threads, compute_type="default"):
+                import os
+
+                assert device == 'cpu'
+                assert intra_threads == max(2, min(6, (os.cpu_count() or 4) // 2))
+                assert compute_type == 'default'
                 self.model = Path(path).name
 
             def translate_batch(self, batch, *, target_prefix, **kwargs):

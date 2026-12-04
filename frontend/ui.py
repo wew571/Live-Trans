@@ -388,7 +388,7 @@ class ControlPanel(ctk.CTk):
             group_dialogue=direct, frame_crops=crops, history_turns=settings.history_turns if direct else 0,
             post_translation_delay_ms=settings.post_translation_delay_ms,
             use_vision=direct and settings.qwen_vision,
-            prepare_models=direct,
+            prepare_models=True,
             game_dictionary=dictionary,
         )
 

@@ -1,8 +1,11 @@
 """Tokenizers for the pinned CTranslate2 checkpoints, without Transformers."""
 
+from contextlib import suppress
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 
 
 _MARIAN_SPECIAL = ("</s>", "<unk>", "<pad>")
@@ -42,10 +45,35 @@ class _MitsuaTokenizer:
         return text
 
 
+def _tokenizer_cache_path(checkpoint: Path, max_positions: int) -> Path:
+    spm_stat = (checkpoint / "sentencepiece.bpe.model").stat()
+    vocab_stat = (checkpoint / "shared_vocabulary.json").stat()
+    fingerprint = sha256(
+        json.dumps([
+            spm_stat.st_size, spm_stat.st_mtime_ns,
+            vocab_stat.st_size, vocab_stat.st_mtime_ns,
+            max_positions,
+        ]).encode("ascii")
+    ).hexdigest()
+    return checkpoint.parent / ".tokenizer-cache" / f"{checkpoint.name}-{fingerprint}.json"
+
+
 class _VinAITokenizer:
     def __init__(self, checkpoint: Path, max_positions: int):
+        from tokenizers import Tokenizer
+
+        cache_path = _tokenizer_cache_path(checkpoint, max_positions)
+        try:
+            if cache_path.is_file():
+                cached = Tokenizer.from_file(str(cache_path))
+                if cached.token_to_id("en_XX") is not None and cached.token_to_id("vi_VN") is not None:
+                    self._tokenizer = cached
+                    return
+        except Exception:
+            pass
+
         from sentencepiece import SentencePieceProcessor
-        from tokenizers import AddedToken, Tokenizer, decoders, pre_tokenizers, processors
+        from tokenizers import AddedToken, decoders, pre_tokenizers, processors
         from tokenizers.models import Unigram
 
         pieces = SentencePieceProcessor(model_file=str(checkpoint / "sentencepiece.bpe.model"))
@@ -75,9 +103,22 @@ class _VinAITokenizer:
         )
         tokenizer.enable_truncation(max_length=max_positions)
         self._tokenizer = tokenizer
+        temporary = None
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=cache_path.parent, encoding="utf-8", mode="w", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(tokenizer.to_str())
+            temporary.replace(cache_path)
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
 
     def encode(self, text: str) -> list[str]:
-        return [self._tokenizer.id_to_token(token) for token in self._tokenizer.encode(text).ids]
+        return self._tokenizer.encode(text).tokens
 
     def decode(self, tokens: list[str]) -> str:
         ids = [self._tokenizer.token_to_id(token) for token in tokens]
@@ -104,14 +145,14 @@ class _NLLBTokenizer:
         self._tokenizer = _japanese_nllb_tokenizer(checkpoint / "tokenizer.json", max_positions)
         if self._tokenizer.token_to_id("eng_Latn") is None:
             raise ValueError("The NLLB tokenizer must define the eng_Latn target token")
+        self._unk_id = self._tokenizer.token_to_id("<unk>")
 
     def encode(self, text: str) -> list[str]:
         return self._tokenizer.encode(text).tokens
 
     def decode(self, tokens: list[str]) -> str:
-        unknown = self._tokenizer.token_to_id("<unk>")
         ids = [self._tokenizer.token_to_id(token) for token in tokens]
-        return self._tokenizer.decode([unknown if token is None else token for token in ids], skip_special_tokens=True)
+        return self._tokenizer.decode([self._unk_id if token is None else token for token in ids], skip_special_tokens=True)
 
 
 _PORTABLE_TOKENIZERS = {

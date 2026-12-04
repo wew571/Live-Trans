@@ -142,13 +142,17 @@ class LiveModelClient:
         return result
 
     def prepare(self) -> None:
-        """Launch Qwen and, in text mode, initialize the OCR models."""
-        if self._ocr_settings.flow != FLOW_DIRECT:
-            return
-        result = self._request({
-            "op": "prepare", "det": self._ocr_settings.det, "rec": self._ocr_settings.rec,
-            **self._qwen_metadata(),
-        })
+        """Initialize the OCR and translation models for the active flow."""
+        metadata = {
+            "op": "prepare",
+            "flow": self._ocr_settings.flow,
+            "det": self._ocr_settings.det,
+            "rec": self._ocr_settings.rec,
+            "ja_model": self._ocr_settings.ja_model,
+        }
+        if self._ocr_settings.flow == FLOW_DIRECT:
+            metadata.update(self._qwen_metadata())
+        result = self._request(metadata)
         if result is not None:
             self._invalid_response("invalid model preparation result")
 

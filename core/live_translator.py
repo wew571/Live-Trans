@@ -1,11 +1,14 @@
 """Translate English or Japanese OCR lines into Vietnamese."""
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sys
+from threading import Lock
 from unicodedata import normalize
 
 from core.live_ct2_assets import CT2_ASSETS, require_ct2_checkpoint
@@ -17,6 +20,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 _BATCH_SIZE = 32
 _MAX_NEW_TOKENS = 96
 _CUDA_BLAS_HANDLES = ()
+_CUDA_LOCK = Lock()
 _LOG = logging.getLogger(__name__)
 _LATIN_SCRIPT = re.compile(r"[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f]")
 _JAPANESE_SCRIPT = re.compile(
@@ -32,24 +36,42 @@ def _load_cuda_blas() -> bool:
 
     if sys.platform != "win32":
         return True  # CTranslate2 resolves Linux libraries through the dynamic loader.
-    if _CUDA_BLAS_HANDLES:
-        return True
-    try:
-        from nvidia import cublas
-
-        directories = [Path(path) / "bin" for path in cublas.__path__]
-    except ImportError:
-        directories = []
-    for directory in (*directories, None):
+    with _CUDA_LOCK:
+        if _CUDA_BLAS_HANDLES:
+            return True
         try:
-            _CUDA_BLAS_HANDLES = tuple(
-                ctypes.WinDLL(str(directory / name) if directory else name)
-                for name in ("cublasLt64_12.dll", "cublas64_12.dll")
-            )
-        except OSError:
-            continue
-        return True
-    return False
+            from nvidia import cublas
+
+            directories = [Path(path) / "bin" for path in cublas.__path__]
+        except ImportError:
+            directories = []
+        for directory in (*directories, None):
+            try:
+                _CUDA_BLAS_HANDLES = tuple(
+                    ctypes.WinDLL(str(directory / name) if directory else name)
+                    for name in ("cublasLt64_12.dll", "cublas64_12.dll")
+                )
+            except OSError:
+                continue
+            return True
+        return False
+
+
+def _cpu_threads() -> int:
+    """Choose intra-op CPU threads scaled to host logical CPU count."""
+    return max(2, min(6, (os.cpu_count() or 4) // 2))
+
+
+def _cpu_compute_type(ctranslate2_module) -> str:
+    """Return CPU int8 when CTranslate2 supports it, otherwise default."""
+    supported = getattr(ctranslate2_module, "get_supported_compute_types", None)
+    if supported is not None:
+        try:
+            if "int8" in supported("cpu"):
+                return "int8"
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return "default"
 
 
 def _load_portable_ct2(key: str, target_token: str | None = None, input_limit: int | None = None):
@@ -58,16 +80,23 @@ def _load_portable_ct2(key: str, target_token: str | None = None, input_limit: i
     path = require_ct2_checkpoint(_ROOT, key)
     max_positions = CT2_ASSETS[key].max_positions
     tokenizer = _load_portable_tokenizer(path, key, min(max_positions, input_limit or max_positions))
+    threads = _cpu_threads()
+
+    def load_cpu():
+        return ctranslate2.Translator(
+            str(path), device="cpu", compute_type=_cpu_compute_type(ctranslate2), intra_threads=threads,
+        )
+
     model = None
     device = "cpu"
     try:
         if ctranslate2.get_cuda_device_count() > 0 and _load_cuda_blas():
-            model = ctranslate2.Translator(str(path), device="cuda", intra_threads=4)
+            model = ctranslate2.Translator(str(path), device="cuda", intra_threads=threads)
             device = "cuda"
     except (RuntimeError, OSError, ValueError):
         _LOG.warning("Could not initialize CTranslate2 CUDA for %s; using CPU", key, exc_info=True)
     if model is None:
-        model = ctranslate2.Translator(str(path), device="cpu", intra_threads=4)
+        model = load_cpu()
 
     def translate(texts: list[str]) -> list[str]:
         nonlocal model, device
@@ -85,7 +114,7 @@ def _load_portable_ct2(key: str, target_token: str | None = None, input_limit: i
             if device != "cuda":
                 raise
             _LOG.warning("CTranslate2 CUDA inference failed for %s; using CPU", key, exc_info=True)
-            model = ctranslate2.Translator(str(path), device="cpu", intra_threads=4)
+            model = load_cpu()
             device = "cpu"
             results = model.translate_batch(batch, **options)
         return [tokenizer.decode(result.hypotheses[0]) for result in results]
@@ -185,9 +214,40 @@ def load_translator(ja_model=DEFAULT_JA_MODEL, *, direct_japanese=False):
     }[ja_model]
     from_japanese = None
     en_to_vi = None
+    japanese_lock = Lock()
+    english_lock = Lock()
+
+    def _ensure_japanese():
+        nonlocal from_japanese
+        with japanese_lock:
+            if from_japanese is None:
+                from_japanese = japanese_loader()
+            return from_japanese
+
+    def _ensure_english():
+        nonlocal en_to_vi
+        with english_lock:
+            if en_to_vi is None:
+                en_to_vi = _load_mbart_translator()
+            return en_to_vi
+
+    def preload() -> None:
+        loaders = []
+        with japanese_lock:
+            if from_japanese is None:
+                loaders.append(_ensure_japanese)
+        with english_lock:
+            if en_to_vi is None:
+                loaders.append(_ensure_english)
+        if len(loaders) == 1:
+            loaders[0]()
+        elif len(loaders) > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(loader) for loader in loaders]
+                for future in futures:
+                    future.result()
 
     def translate(texts: list[str]) -> list[str]:
-        nonlocal from_japanese, en_to_vi
         translations = [""] * len(texts)
         english = {}
         japanese = {}
@@ -199,9 +259,7 @@ def load_translator(ja_model=DEFAULT_JA_MODEL, *, direct_japanese=False):
                 english[index] = text
 
         if japanese:
-            if from_japanese is None:
-                from_japanese = japanese_loader()
-            lines = _translate_batch(from_japanese, list(japanese.values()))
+            lines = _translate_batch(_ensure_japanese(), list(japanese.values()))
             if direct_japanese:
                 for index, line in zip(japanese, lines, strict=True):
                     translations[index] = line
@@ -209,12 +267,11 @@ def load_translator(ja_model=DEFAULT_JA_MODEL, *, direct_japanese=False):
                 english.update(zip(japanese, lines, strict=True))
 
         if english:
-            if en_to_vi is None:
-                en_to_vi = _load_mbart_translator()
             positions = sorted(english)
-            vietnamese = _translate_batch(en_to_vi, [english[index] for index in positions])
+            vietnamese = _translate_batch(_ensure_english(), [english[index] for index in positions])
             for index, line in zip(positions, vietnamese, strict=True):
                 translations[index] = line
         return translations
 
+    translate.preload = preload
     return translate

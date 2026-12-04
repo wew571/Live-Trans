@@ -69,12 +69,12 @@ def test_live_capture_fps_uses_the_environment_setting(monkeypatch):
     assert create_session.call_args.args[0].keywords["ocr_settings"].qwen_context == 3000
 
 
-@pytest.mark.parametrize(("preset", "ocr_size", "prepares_models"), [
+@pytest.mark.parametrize(("preset", "ocr_size", "qwen_pending"), [
     ("Flash", None, False), ("Medium", None, False), ("High", None, True),
     ("Ultra", None, True), ("Extreme", None, True), ("Ultimate", None, True),
     ("High", "small", True), ("Flash", "medium", False), ("Medium", "small", False),
 ])
-def test_live_model_preparation_depends_on_translation_flow(monkeypatch, preset, ocr_size, prepares_models):
+def test_live_model_preparation_depends_on_translation_flow(monkeypatch, preset, ocr_size, qwen_pending):
     from dataclasses import replace
 
     from core import live_translation
@@ -90,7 +90,12 @@ def test_live_model_preparation_depends_on_translation_flow(monkeypatch, preset,
         _live_session_crops=(),
     )
     ControlPanel._create_live_session(dashboard)
-    assert create_session.call_args.kwargs.get("prepare_models", False) is prepares_models
+    assert create_session.call_args.kwargs.get("prepare_models", False) is True
+    client = create_session.call_args.args[0]()
+    try:
+        assert client.qwen_startup_pending is qwen_pending
+    finally:
+        client.close()
 
 
 @pytest.mark.parametrize("resize", [False, True])
