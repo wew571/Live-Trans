@@ -1602,3 +1602,72 @@ def test_live_model_client_cancel_checks_active_request_id(client_type):
     client._closed = True
     client.cancel(request_id=2)
     assert written.tell() == size_before
+
+
+def test_recognize_filters_low_confidence_and_giant_sparse_latin_hallucinations():
+    from core.translation.live_inference_worker import _recognize
+
+    def poly(x1, y1, x2, y2):
+        return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    # 1. Screenshot 2 simulation: giant collar-bow "JN" outlier + low-confidence boxes alongside real dialogue & HUD.
+    screenshot_ocr = SimpleNamespace(
+        predict=lambda img, **kwargs: [{
+            "rec_polys": [
+                poly(330, 80, 610, 210),    # h=130 giant collar-bow hallucination "JN"
+                poly(75, 99, 294, 129),     # h=30 speaker name
+                poly(266, 178, 592, 214),   # h=36 dialogue line
+                poly(400, 300, 440, 324),   # h=24 low rec_score short Latin "II"
+                poly(450, 300, 490, 324),   # h=24 low det_score short Latin "AB"
+                poly(100, 350, 260, 380),   # h=30 low rec_score Japanese
+                poly(100, 400, 260, 430),   # h=30 low det_score Japanese
+                poly(1020, 160, 1070, 186), # h=26 valid HUD button "OK"
+                poly(1100, 160, 1180, 188), # h=28 valid 4-char HUD button "Auto"
+            ],
+            "rec_texts": [
+                "JN",
+                "デアリングタクト",
+                "一緒の風を、感じた方だから。",
+                "II",
+                "AB",
+                "ノイズ文字",
+                "薄い文字",
+                "OK",
+                "Auto",
+            ],
+            "rec_scores": [0.95, 0.96, 0.94, 0.62, 0.91, 0.45, 0.90, 0.96, 0.92],
+            "det_scores": [0.88, 0.91, 0.89, 0.85, 0.65, 0.80, 0.42, 0.90, 0.85],
+        }],
+    )
+    assert _recognize(screenshot_ocr, frame) == [
+        ((75, 99, 294, 129), "デアリングタクト"),
+        ((266, 178, 592, 214), "一緒の風を、感じた方だから。"),
+        ((1020, 160, 1070, 186), "OK"),
+        ((1100, 160, 1180, 188), "Auto"),
+    ]
+
+    # 2. Without any non-short-Latin anchor boxes (median_h is None), a >=72x72 short-Latin blob is dropped,
+    #    while a normal small button "OK" is kept.
+    no_anchor_ocr = SimpleNamespace(
+        predict=lambda img, **kwargs: [{
+            "rec_polys": [
+                poly(330, 80, 610, 210),    # 280x130 giant "JN"
+                poly(1020, 160, 1070, 186), # 50x26 normal "OK"
+            ],
+            "rec_texts": ["JN", "OK"],
+            "rec_scores": [0.95, 0.96],
+            "det_scores": [0.88, 0.90],
+        }],
+    )
+    assert _recognize(no_anchor_ocr, frame) == [((1020, 160, 1070, 186), "OK")]
+
+    # 3. Legacy mock OnnxOCR omitting rec_scores and det_scores passes cleanly without crashing.
+    legacy_ocr = SimpleNamespace(
+        predict=lambda img, **kwargs: [{
+            "rec_polys": [poly(10, 20, 110, 50)],
+            "rec_texts": ["  hello "],
+        }],
+    )
+    assert _recognize(legacy_ocr, frame) == [((10, 20, 110, 50), "hello")]

@@ -219,12 +219,58 @@ def _locate_text(detector, frame):
     return boxes
 
 
+def _is_short_latin_fragment(text: str) -> bool:
+    alnum = [ch for ch in text if ch.isalnum()]
+    return 1 <= len(alnum) <= 3 and all(ch.isascii() for ch in alnum)
+
+
+def _filter_ocr_detections(
+    entries: list[tuple[tuple[int, int, int, int], str, float | None, float | None]],
+) -> list[tuple[tuple[int, int, int, int], str]]:
+    stage1 = []
+    for box, text, rec_score, det_score in entries:
+        if _is_short_latin_fragment(text):
+            if rec_score is not None and rec_score < 0.85:
+                continue
+            if det_score is not None and det_score < 0.72:
+                continue
+        else:
+            if rec_score is not None and rec_score < 0.55:
+                continue
+            if det_score is not None and det_score < 0.50:
+                continue
+        stage1.append((box, text, rec_score, det_score))
+
+    anchor_heights = sorted(box[3] - box[1] for box, text, _, _ in stage1 if not _is_short_latin_fragment(text))
+    median_h = anchor_heights[len(anchor_heights) // 2] if anchor_heights else None
+
+    kept = []
+    for box, text, _, _ in stage1:
+        w = box[2] - box[0]
+        h = box[3] - box[1]
+        if _is_short_latin_fragment(text):
+            if median_h is not None and h > max(56, 2.2 * median_h):
+                continue
+            if median_h is None and h >= 72 and w >= 72:
+                continue
+        kept.append((box, text))
+    return kept
+
+
 def _recognize(ocr, frame):
     height, width = frame.shape[:2]
-    rows = []
+    entries = []
     results = ocr.predict(frame, text_det_limit_side_len=960, text_det_limit_type="max")
     for result in results:
-        for polygon, value in zip(result["rec_polys"], result["rec_texts"], strict=True):
+        polys = list(result["rec_polys"])
+        texts = list(result["rec_texts"])
+        rec_scores = result.get("rec_scores")
+        det_scores = result.get("det_scores")
+        if rec_scores is None:
+            rec_scores = [None] * len(polys)
+        if det_scores is None:
+            det_scores = [None] * len(polys)
+        for polygon, value, rec_score, det_score in zip(polys, texts, rec_scores, det_scores, strict=True):
             text = value.strip()
             if not text:
                 continue
@@ -234,8 +280,13 @@ def _recognize(ocr, frame):
             right = min(width, ceil(max(x)))
             bottom = min(height, ceil(max(y)))
             if left < right and top < bottom:
-                rows.append(((left, top, right, bottom), text))
-    return rows
+                entries.append((
+                    (left, top, right, bottom),
+                    text,
+                    None if rec_score is None else float(rec_score),
+                    None if det_score is None else float(det_score),
+                ))
+    return _filter_ocr_detections(entries)
 
 
 def _load_translation(request, resources):

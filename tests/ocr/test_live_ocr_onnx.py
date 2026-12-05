@@ -267,3 +267,114 @@ def test_onnx_text_recognizer_buckets_and_matches_onnx_ocr(monkeypatch, tmp_path
     assert ocr_result["rec_texts"] == rec_texts
     assert recorded_batches == [(1, _REC_MIN_WIDTH), (2, 640)]
     assert ocr._recognize_batch(crops[:1]) == ["W"]
+
+
+def test_ctc_decoder_with_score_handles_probabilities_and_logits():
+    from types import SimpleNamespace
+
+    from core.ocr.live_ocr_onnx import OnnxOCR, OnnxTextRecognizer, _decode_ctc, _decode_ctc_with_score
+
+    symbols = ("", "あ", "い", "う")
+
+    # 1. Softmax [0, 1] probabilities: blank, 'あ', repeated 'あ' (collapsed), blank, 'い', 'う'.
+    probs = np.array([
+        [0.90, 0.05, 0.03, 0.02],
+        [0.05, 0.80, 0.10, 0.05],
+        [0.05, 0.70, 0.15, 0.10],
+        [0.85, 0.05, 0.05, 0.05],
+        [0.04, 0.03, 0.90, 0.03],
+        [0.10, 0.10, 0.10, 0.70],
+    ], dtype=np.float32)
+    text, score = _decode_ctc_with_score(probs, symbols)
+    assert text == "あいう"
+    assert score == pytest.approx((0.80 + 0.90 + 0.70) / 3.0, abs=1e-6)
+    assert _decode_ctc(probs, symbols) == "あいう"
+
+    # 2. Raw logits outside [0, 1]: numerically stable softmax yields valid probabilities in (0, 1].
+    logits = np.array([
+        [10.0, -10.0, -10.0, -10.0],
+        [-10.0, 20.0, -10.0, -10.0],
+        [-10.0, -10.0, 20.0, -10.0],
+    ], dtype=np.float32)
+    logit_text, logit_score = _decode_ctc_with_score(logits, symbols)
+    assert logit_text == "あい"
+    assert 0.9999 < logit_score <= 1.0
+
+    moderate_logits = np.array([
+        [0.0, 2.0, 0.0, 0.0],
+    ], dtype=np.float32)
+    mod_text, mod_score = _decode_ctc_with_score(moderate_logits, symbols)
+    assert mod_text == "あ"
+    assert mod_score == pytest.approx(float(np.exp(2.0) / (3.0 + np.exp(2.0))), abs=1e-6)
+
+    # 3. Blank-only and empty sequences return ("", 0.0).
+    blanks = np.array([
+        [0.95, 0.02, 0.02, 0.01],
+        [0.90, 0.04, 0.03, 0.03],
+    ], dtype=np.float32)
+    assert _decode_ctc_with_score(blanks, symbols) == ("", 0.0)
+    assert _decode_ctc_with_score(np.zeros((0, len(symbols)), dtype=np.float32), symbols) == ("", 0.0)
+
+    # 4. OnnxOCR.predict aligns rec_scores and det_scores with sorted rec_polys across width buckets.
+    image = np.zeros((260, 700, 3), dtype=np.uint8)
+    box_top = np.array([[10, 10], [610, 10], [610, 58], [10, 58]], dtype=np.float32)
+    box_mid = np.array([[10, 90], [90, 90], [90, 138], [10, 138]], dtype=np.float32)
+    box_bottom = np.array([[10, 170], [650, 170], [650, 218], [10, 218]], dtype=np.float32)
+    image[10:58, 10:610] = (10, 10, 10)
+    image[90:138, 10:90] = (20, 20, 20)
+    image[170:218, 10:650] = (30, 30, 30)
+
+    rec_symbols = ("", "T", "M", "B", " ")
+
+    class FakeRecognizerSession:
+        def run(self, _outputs, feed):
+            batch = feed["x"]
+            out = np.full((batch.shape[0], 3, len(rec_symbols)), 0.01, dtype=np.float32)
+            out[:, :, 0] = 0.96
+            for row in range(batch.shape[0]):
+                code = round((float(batch[row, 0, 24, 10]) + 1.0) * 127.5)
+                sym_idx, conf = {10: (1, 0.92), 20: (2, 0.64), 30: (3, 0.81)}[code]
+                other = (1.0 - conf) / (len(rec_symbols) - 1)
+                out[row, 1, :] = other
+                out[row, 1, sym_idx] = conf
+            return [out]
+
+    recognizer = object.__new__(OnnxTextRecognizer)
+    recognizer.symbols = rec_symbols
+    recognizer.recognizer = FakeRecognizerSession()
+    recognizer.input = "x"
+
+    crops_sorted = [image[10:58, 10:610], image[90:138, 10:90], image[170:218, 10:650]]
+    assert recognizer.recognize_crops(crops_sorted) == ["T", "M", "B"]
+    rec_texts, rec_scores = recognizer.recognize_crops_with_scores(crops_sorted)
+    assert rec_texts == ["T", "M", "B"]
+    assert rec_scores == pytest.approx([0.92, 0.64, 0.81], abs=1e-6)
+
+    ocr = object.__new__(OnnxOCR)
+    ocr.detector = SimpleNamespace(
+        predict=lambda img, **kwargs: iter([{
+            "dt_polys": [box_bottom, box_top, box_mid],
+            "dt_scores": [0.71, 0.95, 0.83],
+        }]),
+    )
+    ocr._recognizer_model = recognizer
+    ocr.recognizer = recognizer.recognizer
+    ocr.symbols = rec_symbols
+    ocr.input = "x"
+
+    result = next(ocr.predict(image))
+    assert [float(box[0, 1]) for box in result["rec_polys"]] == [10.0, 90.0, 170.0]
+    assert result["rec_texts"] == ["T", "M", "B"]
+    assert result["rec_scores"] == pytest.approx([0.92, 0.64, 0.81], abs=1e-6)
+    assert result["det_scores"] == pytest.approx([0.95, 0.83, 0.71], abs=1e-6)
+
+    # Mock detector omitting dt_scores and monkeypatched _recognize_batch both stay compatible.
+    ocr.detector = SimpleNamespace(
+        predict=lambda img, **kwargs: iter([{"dt_polys": [box_bottom, box_top]}]),
+    )
+    ocr._recognize_batch = lambda imgs, widths=None: ["CUSTOM"] * len(imgs)
+    fallback_result = next(ocr.predict(image))
+    assert [float(box[0, 1]) for box in fallback_result["rec_polys"]] == [10.0, 170.0]
+    assert fallback_result["rec_texts"] == ["CUSTOM", "CUSTOM"]
+    assert fallback_result["rec_scores"] == [1.0, 1.0]
+    assert fallback_result["det_scores"] == [None, None]

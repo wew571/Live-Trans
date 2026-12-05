@@ -143,10 +143,28 @@ def _crop(image, box):
     return np.rot90(result) if height >= 1.5 * width else result
 
 
-def _decode_ctc(scores, symbols):
+def _decode_ctc_with_score(scores: np.ndarray, symbols) -> tuple[str, float]:
     indices = scores.argmax(axis=-1)
+    if len(indices) == 0:
+        return "", 0.0
     distinct = np.r_[True, indices[1:] != indices[:-1]] & (indices != 0)
-    return "".join(symbols[index] for index in indices[distinct])
+    if not distinct.any():
+        return "", 0.0
+    selected_indices = indices[distinct]
+    text = "".join(symbols[index] for index in selected_indices)
+    selected_rows = scores[distinct]
+    if selected_rows.max() > 1.001 or selected_rows.min() < -0.001:
+        shifted = selected_rows - selected_rows.max(axis=-1, keepdims=True)
+        exp = np.exp(shifted)
+        probs = exp / exp.sum(axis=-1, keepdims=True)
+        score = float(probs[np.arange(len(probs)), selected_indices].mean())
+    else:
+        score = float(selected_rows[np.arange(len(selected_rows)), selected_indices].mean())
+    return text, score
+
+
+def _decode_ctc(scores, symbols) -> str:
+    return _decode_ctc_with_score(scores, symbols)[0]
 
 
 def _bucket_crop_indices(widths: list[int], max_batch: int = 8, max_ratio: float = 1.6) -> list[list[int]]:
@@ -171,7 +189,9 @@ def _bucket_crop_indices(widths: list[int], max_batch: int = 8, max_ratio: float
     return buckets
 
 
-def _run_recognizer_batch(recognizer, input_name: str, symbols, images, widths=None) -> list[str]:
+def _run_recognizer_batch_with_scores(
+    recognizer, input_name: str, symbols, images, widths=None,
+) -> list[tuple[str, float]]:
     if not images:
         return []
     if widths is None:
@@ -182,19 +202,35 @@ def _run_recognizer_batch(recognizer, input_name: str, symbols, images, widths=N
         resized = cv2.resize(image, (width, 48))
         batch[index, :, :, :width] = cv2.LUT(resized, _REC_LUT).transpose(2, 0, 1)
     output = recognizer.run(None, {input_name: batch})[0]
-    return [_decode_ctc(scores, symbols) for scores in output]
+    return [_decode_ctc_with_score(scores, symbols) for scores in output]
 
 
-def _recognize_crops(crops: list[np.ndarray], recognize_batch) -> list[str]:
+def _run_recognizer_batch(recognizer, input_name: str, symbols, images, widths=None) -> list[str]:
+    return [text for text, _ in _run_recognizer_batch_with_scores(recognizer, input_name, symbols, images, widths)]
+
+
+def _recognize_crops_with_scores(
+    crops: list[np.ndarray], recognize_batch_with_scores,
+) -> tuple[list[str], list[float]]:
     if not crops:
-        return []
+        return [], []
     widths = [min(3200, ceil(48 * crop.shape[1] / crop.shape[0])) for crop in crops]
     texts = [""] * len(crops)
+    scores = [0.0] * len(crops)
     for bucket in _bucket_crop_indices(widths):
         bucket_crops = [crops[index] for index in bucket]
         bucket_widths = [widths[index] for index in bucket]
-        for index, text in zip(bucket, recognize_batch(bucket_crops, bucket_widths), strict=True):
+        for index, (text, score) in zip(bucket, recognize_batch_with_scores(bucket_crops, bucket_widths), strict=True):
             texts[index] = text
+            scores[index] = score
+    return texts, scores
+
+
+def _recognize_crops(crops: list[np.ndarray], recognize_batch) -> list[str]:
+    texts, _ = _recognize_crops_with_scores(
+        crops,
+        lambda batch_crops, batch_widths: [(text, 1.0) for text in recognize_batch(batch_crops, batch_widths)],
+    )
     return texts
 
 
@@ -207,12 +243,25 @@ class OnnxTextRecognizer:
         self.recognizer = _session(recognition)
         self.input = self.recognizer.get_inputs()[0].name
 
+    def _recognize_batch_with_scores(self, images, widths=None) -> list[tuple[str, float]]:
+        return _run_recognizer_batch_with_scores(self.recognizer, self.input, self.symbols, images, widths)
+
     def _recognize_batch(self, images, widths=None) -> list[str]:
-        return _run_recognizer_batch(self.recognizer, self.input, self.symbols, images, widths)
+        return [text for text, _ in self._recognize_batch_with_scores(images, widths)]
+
+    def recognize_crops_with_scores(self, crops: list[np.ndarray]) -> tuple[list[str], list[float]]:
+        """Recognize cropped BGR text images and return texts with CTC confidence scores."""
+        if "_recognize_batch" in self.__dict__ or type(self)._recognize_batch is not _DEFAULT_REC_RECOGNIZE_BATCH:
+            texts = _recognize_crops(crops, self._recognize_batch)
+            return texts, [1.0] * len(texts)
+        return _recognize_crops_with_scores(crops, self._recognize_batch_with_scores)
 
     def recognize_crops(self, crops: list[np.ndarray]) -> list[str]:
         """Recognize cropped BGR text images while preserving the input order."""
-        return _recognize_crops(crops, self._recognize_batch)
+        return self.recognize_crops_with_scores(crops)[0]
+
+
+_DEFAULT_REC_RECOGNIZE_BATCH = OnnxTextRecognizer._recognize_batch
 
 
 class OnnxOCR:
@@ -223,23 +272,47 @@ class OnnxOCR:
         self.recognizer = self._recognizer_model.recognizer
         self.input = self._recognizer_model.input
 
-    def _recognize_batch(self, images, widths=None):
-        return _run_recognizer_batch(self.recognizer, self.input, self.symbols, images, widths)
+    def _recognize_batch_with_scores(self, images, widths=None) -> list[tuple[str, float]]:
+        return _run_recognizer_batch_with_scores(self.recognizer, self.input, self.symbols, images, widths)
+
+    def _recognize_batch(self, images, widths=None) -> list[str]:
+        return [text for text, _ in self._recognize_batch_with_scores(images, widths)]
 
     def predict(self, image, *, text_det_limit_side_len=960, text_det_limit_type="max"):
         result = next(self.detector.predict(image, limit_side_len=text_det_limit_side_len,
                                             limit_type=text_det_limit_type))
-        boxes = sorted(result["dt_polys"], key=lambda box: (box[0, 1], box[0, 0]))
+        dt_polys = result["dt_polys"]
+        raw_det_scores = result.get("dt_scores")
+        if raw_det_scores is None:
+            pairs = [(box, None) for box in dt_polys]
+        else:
+            pairs = [
+                (box, None if score is None else float(score))
+                for box, score in zip(dt_polys, raw_det_scores, strict=True)
+            ]
+        pairs.sort(key=lambda pair: (pair[0][0, 1], pair[0][0, 0]))
+        boxes = [box for box, _ in pairs]
+        det_scores = [score for _, score in pairs]
         crops = [_crop(image, box) for box in boxes]
         recognizer_model = getattr(self, "_recognizer_model", None)
+        custom_recognize_batch = (
+            "_recognize_batch" in self.__dict__
+            or type(self)._recognize_batch is not _DEFAULT_OCR_RECOGNIZE_BATCH
+        )
         if (
-            recognizer_model is not None
+            not custom_recognize_batch
+            and recognizer_model is not None
             and recognizer_model.recognizer is self.recognizer
             and recognizer_model.symbols is self.symbols
             and recognizer_model.input == self.input
-            and "_recognize_batch" not in self.__dict__
         ):
-            texts = recognizer_model.recognize_crops(crops)
+            texts, rec_scores = recognizer_model.recognize_crops_with_scores(crops)
+        elif not custom_recognize_batch:
+            texts, rec_scores = _recognize_crops_with_scores(crops, self._recognize_batch_with_scores)
         else:
             texts = _recognize_crops(crops, self._recognize_batch)
-        yield {"rec_polys": boxes, "rec_texts": texts}
+            rec_scores = [1.0] * len(texts)
+        yield {"rec_polys": boxes, "rec_texts": texts, "rec_scores": rec_scores, "det_scores": det_scores}
+
+
+_DEFAULT_OCR_RECOGNIZE_BATCH = OnnxOCR._recognize_batch
