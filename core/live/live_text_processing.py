@@ -20,10 +20,22 @@ def normalize_live_text(source, preserve_line_breaks, *, minimum_alnum=2):
 
 def canonical_live_key(source: str) -> str:
     normalized = normalize("NFKC", source).casefold()
-    return "".join(
-        ch for ch in normalized
-        if category(ch)[0] in ("L", "N") or ch in ("?", "!")
-    )
+    n = len(normalized)
+    out = []
+    for i, ch in enumerate(normalized):
+        if category(ch)[0] in ("L", "N") or ch in ("?", "!"):
+            out.append(ch)
+        elif ch in ("+", "-", "\u2212") and i + 1 < n and category(normalized[i + 1])[0] == "N":
+            out.append("-" if ch == "\u2212" else ch)
+        elif (
+            ch in (".", "/", "\u2044")
+            and i > 0
+            and i + 1 < n
+            and category(normalized[i - 1])[0] == "N"
+            and category(normalized[i + 1])[0] == "N"
+        ):
+            out.append("/" if ch == "\u2044" else ch)
+    return "".join(out)
 
 
 def is_ocr_noise_variant(
@@ -41,8 +53,8 @@ def is_ocr_noise_variant(
         return False
     if ("?" in previous_key) != ("?" in candidate_key) or ("!" in previous_key) != ("!" in candidate_key):
         return False
-    if [ch for ch in previous_key if category(ch)[0] == "N"] != [
-        ch for ch in candidate_key if category(ch)[0] == "N"
+    if [ch for ch in previous_key if category(ch)[0] == "N" or ch in ("+", "-", ".", "/")] != [
+        ch for ch in candidate_key if category(ch)[0] == "N" or ch in ("+", "-", ".", "/")
     ]:
         return False
     max_len = max(len(previous_key), len(candidate_key))

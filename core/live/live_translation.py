@@ -167,26 +167,38 @@ def _join_line_fragments_with_members(
     for box, text in sorted(detected, key=lambda item: (item[0][0], item[0][1])):
         left, top, right, bottom = box
         height = bottom - top
-        for index, ((row_left, row_top, row_right, row_bottom), row_text, members) in enumerate(rows):
+        center_y = (top + bottom) / 2
+        best_index = None
+        best_score = None
+        for index, ((row_left, row_top, row_right, row_bottom), _, _) in enumerate(rows):
             row_height = row_bottom - row_top
             smaller = min(height, row_height)
+            vert_overlap = min(bottom, row_bottom) - max(top, row_top)
             horiz_overlap = min(right, row_right) - max(left, row_left)
             smaller_width = min(right - left, row_right - row_left)
             if (
-                min(bottom, row_bottom) - max(top, row_top) >= 0.5 * smaller
+                vert_overlap >= 0.5 * smaller
                 and max(height, row_height) <= 1.5 * smaller
                 and left - row_right <= 3 * smaller
                 and right > row_right
                 and horiz_overlap < 0.5 * smaller_width
             ):
-                members.append((box, text))
-                rows[index] = (
-                    (row_left, min(top, row_top), max(right, row_right), max(bottom, row_bottom)),
-                    # OCR drops the separator in the gap, so keep a neutral pause between fragments.
-                    f"{row_text}\u3000{text}",
-                    members,
-                )
-                break
+                row_center_y = (row_top + row_bottom) / 2
+                vert_union = max(1, max(bottom, row_bottom) - min(top, row_top))
+                vert_iou = vert_overlap / vert_union
+                score = (vert_iou, -abs(center_y - row_center_y), -max(0, left - row_right))
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_index = index
+        if best_index is not None:
+            (row_left, row_top, row_right, row_bottom), row_text, members = rows[best_index]
+            members.append((box, text))
+            rows[best_index] = (
+                (row_left, min(top, row_top), max(right, row_right), max(bottom, row_bottom)),
+                # OCR drops the separator in the gap, so keep a neutral pause between fragments.
+                f"{row_text}\u3000{text}",
+                members,
+            )
         else:
             rows.append((box, text, [(box, text)]))
     return rows
@@ -1394,16 +1406,19 @@ class LiveTranslationSession:
                     publish_partial=publish_partial, tile=tile, capture_frame=capture_frame,
                     contextual_cache=contextual_cache,
                 )
+                detected = dialogue
                 if name_lines:
                     speaker = " ".join(line.translation for line in name_lines)
-                    detected = dialogue
             previous_speaker = " ".join(line.translation for line in previous_names)
             previous = tuple(line for line in previous if line.role == "dialogue") if speaker == previous_speaker else ()
+        member_boxes = None
         if self._group_dialogue and role == "dialogue":
             dictionary = self._game_dictionary
-            detected = _group_dialogue_lines(
+            grouped = _group_dialogue_lines_with_members(
                 detected, lookup_name=dictionary.speaker if dictionary is not None else None,
             )
+            detected = [(box, text) for box, text, _ in grouped]
+            member_boxes = [[m_box for m_box, _ in members] for _, _, members in grouped]
         else:
             detected.sort(key=lambda item: (item[0][1], item[0][0]))
         dialogue_partial = (
@@ -1413,14 +1428,15 @@ class LiveTranslationSession:
         lines, dialogue_tokens = self._translate_ocr_lines(
             models, detected, crop_index, role, rules, speaker, history, previous, offset, cache, analysis,
             publish_partial=dialogue_partial, tile=tile, capture_frame=capture_frame,
-            contextual_cache=contextual_cache,
+            contextual_cache=contextual_cache, member_boxes=member_boxes,
         )
         return name_lines + lines, name_tokens if dialogue_tokens is None else dialogue_tokens
 
     def _translate_ocr_lines(self, models, detected, crop_index, role, rules, speaker, history,
                              previous, offset, cache, analysis, *, publish_partial=None,
                              tile: Frame | None = None, capture_frame: Frame | None = None,
-                             contextual_cache: OrderedDict | None = None):
+                             contextual_cache: OrderedDict | None = None,
+                             member_boxes: list[list[Box]] | None = None):
         left, top = offset
         detected = [((x1 + left, y1 + top, x2 + left, y2 + top), source)
                     for (x1, y1, x2, y2), source in detected]
@@ -1465,7 +1481,7 @@ class LiveTranslationSession:
                         recent[raw_norm] = line.translation
         lines = []
         token_count = None
-        for box, source in detected:
+        for entry_index, (box, source) in enumerate(detected):
             text = normalize_live_text(source, True, minimum_alnum=minimum_alnum)
             name_key = normalize_name(source) if is_speaker else None
             canon_key = (canonical_live_key(text or source) or text) if not is_speaker else None
@@ -1514,6 +1530,7 @@ class LiveTranslationSession:
             )
             speaker_cache_key = (name_key, rules) if can_cache_speaker else None
             translation = confirmed
+            matched_source = source
             # 1. Exact canonical match in previous frame of the same crop.
             if (translation is None and prior_line is not None
                     and (not is_speaker or can_cache_speaker) and prior_line._glossary == glossary):
@@ -1537,6 +1554,7 @@ class LiveTranslationSession:
                         )
                         if prev_canon and is_ocr_noise_variant(prev_canon, canon_key):
                             translation = prev_line.translation
+                            matched_source = prev_line.source
                             break
             if confirmed is None and speaker_cache_key is not None:
                 with self._state:
@@ -1605,12 +1623,25 @@ class LiveTranslationSession:
                             publish_partial((*lines, partial_line), getattr(models, "last_token_count", None))
 
                         call_kwargs = _supported_kwargs(models.translate_contextual, on_partial=handle_partial)
+                    entry_members = (
+                        member_boxes[entry_index]
+                        if member_boxes is not None and len(member_boxes) == len(detected) and member_boxes[entry_index]
+                        else None
+                    )
                     if capture_frame is not None:
-                        sig = TextStrokeSignature.from_boxes(capture_frame, [box])
-                    elif tile is not None:
-                        sig = TextStrokeSignature.from_boxes(
-                            tile, [(box[0] - left, box[1] - top, box[2] - left, box[3] - top)],
+                        sig_boxes = (
+                            [(mx1 + left, my1 + top, mx2 + left, my2 + top) for mx1, my1, mx2, my2 in entry_members]
+                            if entry_members is not None
+                            else [box]
                         )
+                        sig = TextStrokeSignature.from_boxes(capture_frame, sig_boxes)
+                    elif tile is not None:
+                        sig_boxes = (
+                            entry_members
+                            if entry_members is not None
+                            else [(box[0] - left, box[1] - top, box[2] - left, box[3] - top)]
+                        )
+                        sig = TextStrokeSignature.from_boxes(tile, sig_boxes)
                     else:
                         sig = None
                     with self._track_inflight(models, analysis, stroke_signature=sig):
@@ -1645,7 +1676,7 @@ class LiveTranslationSession:
                         history[draft_index] = turn
             if translation.strip():
                 lines.append(TranslatedLine(
-                    box, source, translation, role="speaker" if is_name else "dialogue",
+                    box, matched_source, translation, role="speaker" if is_name else "dialogue",
                     _confirmed_name=confirmed is not None, _glossary=glossary,
                 ))
         return tuple(lines), token_count
@@ -1690,7 +1721,7 @@ class LiveTranslationSession:
         lines = []
         tokens = None
         supports_streaming = bool(getattr(models, "supports_streaming", False))
-        for region_index, region in enumerate((*regions, None)):
+        for region_index, (region, members) in enumerate((*region_entries, (None, ()))):
             fallback = region is None
             if fallback and lines:
                 break
@@ -1775,10 +1806,14 @@ class LiveTranslationSession:
                     on_vision_source=handle_vision_source,
                 )
 
-            sig = (
-                TextStrokeSignature.from_boxes(capture_frame, [out_box])
-                if (not fallback and capture_frame is not None) else None
-            )
+            if not fallback and capture_frame is not None:
+                member_out_boxes = [
+                    (left + mx1, top + my1, left + mx2, top + my2)
+                    for mx1, my1, mx2, my2 in (members or [region])
+                ]
+                sig = TextStrokeSignature.from_boxes(capture_frame, member_out_boxes)
+            else:
+                sig = None
             try:
                 with self._track_inflight(models, analysis, stroke_signature=sig):
                     source, translation = models.translate_image(

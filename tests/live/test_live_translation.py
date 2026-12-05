@@ -1512,3 +1512,86 @@ def test_non_contextual_single_crop_stroke_signature_uses_crop_local_coordinates
     finally:
         models.cancel_event.set()
         session.close()
+
+
+def test_contextual_ocr_stroke_signature_uses_constituent_member_boxes(monkeypatch):
+    from collections import deque
+
+    from core.ocr.live_ocr_gate import TextStrokeSignature
+
+    seen_calls = []
+    created_sigs = []
+    original_from_boxes = TextStrokeSignature.from_boxes
+
+    def spy_from_boxes(cls, frame, boxes, **kwargs):
+        seen_calls.append((frame.shape, list(boxes)))
+        sig = original_from_boxes(frame, boxes, **kwargs)
+        created_sigs.append(sig)
+        return sig
+
+    monkeypatch.setattr(TextStrokeSignature, "from_boxes", classmethod(spy_from_boxes))
+
+    # Full capture frame 300x160; crop offset is (40, 30) with tile 220x80.
+    offset = (40, 30)
+    frame = np.full((160, 300, 3), 120, dtype=np.uint8)
+    # Paint L-shaped 2-line dialogue glyphs: short top line + wide bottom line.
+    _paint_outlined_glyphs(frame, offset[0] + 12, offset[1] + 12, count=3)
+    _paint_outlined_glyphs(frame, offset[0] + 12, offset[1] + 38, count=9)
+    # Paint high-contrast background stripes inside the concave empty upper-right corner of the union box.
+    frame[offset[1] + 10:offset[1] + 28, offset[0] + 100:offset[0] + 195:2] = 250
+    frame[offset[1] + 10:offset[1] + 28, offset[0] + 101:offset[0] + 195:2] = 10
+    tile = frame[offset[1]:offset[1] + 80, offset[0]:offset[0] + 220]
+
+    line1_box = (10, 10, 76, 28)
+    line2_box = (10, 36, 196, 54)
+
+    class GroupedModels(Models):
+        def ocr(self, img):
+            return [(line1_box, "だって――"), (line2_box, "一緒の風を、感じた方だから。")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            return f"VI:{text}"
+
+    models = GroupedModels()
+    session = LiveTranslationSession(lambda: models, group_dialogue=True, history_turns=2)
+    try:
+        # 1. With capture_frame: member boxes are offset by (left, top).
+        lines, _ = session._translate_crop(
+            models, tile, 0, "dialogue", "", "", deque(maxlen=2), (), offset,
+            OrderedDict(), None, capture_frame=frame,
+        )
+        assert [line.box for line in lines] == [(50, 40, 236, 84)]
+        assert seen_calls == [(
+            frame.shape,
+            [(50, 40, 116, 58), (50, 66, 236, 84)],
+        )]
+        assert created_sigs[0] is not None
+        # Mutating the concave empty upper-right corner must leave recall intact (1.0).
+        mutated = frame.copy()
+        mutated[offset[1] + 10:offset[1] + 28, offset[0] + 100:offset[0] + 195] = 120
+        assert created_sigs[0].recall(mutated) == 1.0
+
+        # 2. Without capture_frame (tile fallback): member boxes remain tile-relative.
+        seen_calls.clear()
+        created_sigs.clear()
+        session._translate_crop(
+            models, tile, 0, "dialogue", "", "", deque(maxlen=2), (), offset,
+            OrderedDict(), None, capture_frame=None,
+        )
+        assert seen_calls == [(tile.shape, [line1_box, line2_box])]
+        assert created_sigs[0] is not None
+
+        # 3. Mismatched member_boxes length falls back cleanly to [box].
+        seen_calls.clear()
+        session._translate_ocr_lines(
+            models,
+            [((10, 10, 196, 54), "一行目"), ((10, 56, 196, 74), "二行目")],
+            0, "dialogue", "", "", deque(maxlen=2), (), offset, OrderedDict(), None,
+            tile=tile, capture_frame=frame, member_boxes=[[line1_box]],
+        )
+        assert seen_calls == [
+            (frame.shape, [(50, 40, 236, 84)]),
+            (frame.shape, [(50, 86, 236, 104)]),
+        ]
+    finally:
+        session.close()

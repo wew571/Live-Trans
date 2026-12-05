@@ -575,6 +575,76 @@ def test_dialogue_grouping_does_not_merge_vertically_stacked_overlapping_lines_h
     ]
 
 
+def test_join_line_fragments_picks_best_vertical_match_over_first_row():
+    from core.live.live_translation import (
+        _group_dialogue_lines_with_members,
+        _join_line_fragments_with_members,
+    )
+
+    detected = [
+        ((266, 156, 355, 183), "だって――"),
+        ((266, 169, 420, 207), "一緒の風を、"),
+        ((430, 169, 592, 207), "感じた方だから。"),
+    ]
+    joined = _join_line_fragments_with_members(detected)
+    assert joined == [
+        ((266, 156, 355, 183), "だって――", [((266, 156, 355, 183), "だって――")]),
+        (
+            (266, 169, 592, 207),
+            "一緒の風を、\u3000感じた方だから。",
+            [((266, 169, 420, 207), "一緒の風を、"), ((430, 169, 592, 207), "感じた方だから。")],
+        ),
+    ]
+    grouped = _group_dialogue_lines_with_members(detected)
+    assert grouped == [
+        (
+            (266, 156, 592, 207),
+            "だって――\n一緒の風を、\u3000感じた方だから。",
+            [
+                ((266, 156, 355, 183), "だって――"),
+                ((266, 169, 420, 207), "一緒の風を、"),
+                ((430, 169, 592, 207), "感じた方だから。"),
+            ],
+        ),
+    ]
+
+    # Tie-breaker: equal overlap ratio (1.0) prefers the row whose center_y is closest.
+    tie_detected = [
+        ((10, 100, 100, 130), "tall-offset"),  # h=30, center_y=115
+        ((10, 108, 100, 128), "exact-center"), # h=20, center_y=118
+        ((110, 108, 200, 128), "right-part"),  # h=20, center_y=118
+    ]
+    tie_joined = _join_line_fragments_with_members(tie_detected)
+    assert [(box, text) for box, text, _ in tie_joined] == [
+        ((10, 100, 100, 130), "tall-offset"),
+        ((10, 108, 200, 128), "exact-center\u3000right-part"),
+    ]
+
+    # Taller-row saturation: vert_iou (19/21 vs 20/30) picks aligned Row 1 instead of taller Row 0.
+    tall_sat_detected = [
+        ((10, 100, 100, 130), "tall-row"),
+        ((10, 110, 100, 130), "aligned-row"),
+        ((110, 109, 200, 129), "fragment"),
+    ]
+    tall_sat_joined = _join_line_fragments_with_members(tall_sat_detected)
+    assert [(box, text) for box, text, _ in tall_sat_joined] == [
+        ((10, 100, 100, 130), "tall-row"),
+        ((10, 109, 200, 130), "aligned-row\u3000fragment"),
+    ]
+
+    # Symmetric vertical straddle: equal vert_iou and |center_y diff| tie-breaks by smaller horizontal gap.
+    straddle_detected = [
+        ((100, 100, 210, 120), "far-row"),
+        ((100, 110, 255, 130), "near-row"),
+        ((260, 105, 320, 125), "fragment"),
+    ]
+    straddle_joined = _join_line_fragments_with_members(straddle_detected)
+    assert [(box, text) for box, text, _ in straddle_joined] == [
+        ((100, 100, 210, 120), "far-row"),
+        ((100, 105, 320, 130), "near-row\u3000fragment"),
+    ]
+
+
 def test_worker_routes_vision_frames_without_loading_ocr(monkeypatch, tmp_path, client_type, child_modules):
     from core.translation import live_models
     from core.settings.ocr_settings import OCRSettings
@@ -1743,3 +1813,51 @@ def test_recognize_filters_low_confidence_and_giant_sparse_latin_hallucinations(
         }],
     )
     assert _recognize(legacy_ocr, frame) == [((10, 20, 110, 50), "hello")]
+
+
+def test_filter_ocr_detections_scales_giant_limit_and_keeps_high_confidence_short_latin():
+    from core.translation.live_inference_worker import _filter_ocr_detections, _recognize
+
+    def poly(x1, y1, x2, y2):
+        return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+    # 1. Backward-compatible call without frame_height uses giant_limit=72 and keeps crisp high-conf tokens.
+    entries_default = [
+        ((10, 10, 90, 90), "DIO", 0.96, 0.88),  # 80x80 crisp high-conf -> kept
+        ((100, 10, 180, 90), "JN", 0.95, 0.88), # 80x80 rec<0.96 -> dropped
+        ((200, 10, 280, 90), "AB", 0.98, 0.87), # 80x80 det<0.88 -> dropped
+    ]
+    assert _filter_ocr_detections(entries_default) == [((10, 10, 90, 90), "DIO")]
+
+    # 2. 4K frame (height=2160) scales giant_limit to round(2160 * 0.14) = 302.
+    entries_4k = [
+        ((10, 10, 130, 100), "OK", 0.90, 0.80),   # 120x90 < 302 -> kept even below 0.96/0.88
+        ((200, 10, 510, 320), "JN", 0.95, 0.88),  # 310x310 >= 302, rec<0.96 -> dropped
+        ((600, 10, 910, 320), "2B", 0.96, 0.88),  # 310x310 >= 302, high-conf -> kept
+    ]
+    assert _filter_ocr_detections(entries_4k, frame_height=2160) == [
+        ((10, 10, 130, 100), "OK"),
+        ((600, 10, 910, 320), "2B"),
+    ]
+
+    # 3. Speaker-only small crop (height=100) clamps giant_limit to 72 and protects crisp high-conf names.
+    entries_small = [
+        ((5, 5, 85, 85), "2B", 0.97, 0.90),   # 80x80 high-conf -> kept
+        ((100, 5, 180, 85), "JN", 0.94, 0.85), # 80x80 blurry -> dropped
+    ]
+    assert _filter_ocr_detections(entries_small, frame_height=100) == [((5, 5, 85, 85), "2B")]
+
+    # 4. _recognize passes frame height into _filter_ocr_detections.
+    frame_4k = np.zeros((2160, 3840, 3), dtype=np.uint8)
+    ocr_4k = SimpleNamespace(
+        predict=lambda img, **kwargs: [{
+            "rec_polys": [
+                poly(10, 10, 130, 100),    # 120x90 "OK"
+                poly(200, 10, 520, 330),   # 320x320 "JN"
+            ],
+            "rec_texts": ["OK", "JN"],
+            "rec_scores": [0.90, 0.94],
+            "det_scores": [0.80, 0.85],
+        }],
+    )
+    assert _recognize(ocr_4k, frame_4k) == [((10, 10, 130, 100), "OK")]

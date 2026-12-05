@@ -858,3 +858,61 @@ def test_vision_ellipsis_jitter_deduplicates_history_and_reuses_contextual_cache
     finally:
         live_session.close()
 
+
+def test_vision_stroke_signature_uses_constituent_member_boxes(monkeypatch):
+    from core.ocr.live_ocr_gate import TextStrokeSignature
+
+    seen_calls = []
+    created_sigs = []
+    original_from_boxes = TextStrokeSignature.from_boxes
+
+    def spy_from_boxes(cls, frame, boxes, **kwargs):
+        seen_calls.append((frame.shape, list(boxes)))
+        sig = original_from_boxes(frame, boxes, **kwargs)
+        created_sigs.append(sig)
+        return sig
+
+    monkeypatch.setattr(TextStrokeSignature, "from_boxes", classmethod(spy_from_boxes))
+
+    offset = (35, 25)
+    frame = np.full((160, 300, 3), 120, dtype=np.uint8)
+    # Paint bright glyphs inside two L-shaped member boxes.
+    frame[offset[1] + 12:offset[1] + 26, offset[0] + 14:offset[0] + 72:3] = 245
+    frame[offset[1] + 38:offset[1] + 52, offset[0] + 14:offset[0] + 190:3] = 245
+    # Paint high-contrast background stripes inside the concave empty upper-right corner.
+    frame[offset[1] + 10:offset[1] + 28, offset[0] + 100:offset[0] + 195:2] = 250
+    frame[offset[1] + 10:offset[1] + 28, offset[0] + 101:offset[0] + 195:2] = 10
+    tile = frame[offset[1]:offset[1] + 80, offset[0]:offset[0] + 220]
+
+    line1_box = (10, 10, 76, 28)
+    line2_box = (10, 36, 196, 54)
+
+    class Model:
+        def detect_text(self, image):
+            return [(line1_box, 0.95), (line2_box, 0.96)]
+
+        def translate_image(self, image, *, role, rules, speaker, history):
+            return "だって――\n一緒の風を、感じた方だから。", "Bởi vì..."
+
+        def close(self):
+            pass
+
+    model = Model()
+    session = LiveTranslationSession(lambda: model, use_vision=True)
+    try:
+        lines, _ = session._translate_vision_crop(
+            model, tile, 0, "dialogue", "", "", deque(maxlen=2), (), offset,
+            capture_frame=frame,
+        )
+        assert [line.box for line in lines] == [(45, 35, 231, 79)]
+        assert seen_calls == [(
+            frame.shape,
+            [(45, 35, 111, 53), (45, 61, 231, 79)],
+        )]
+        assert created_sigs[0] is not None
+        mutated = frame.copy()
+        mutated[offset[1] + 10:offset[1] + 28, offset[0] + 100:offset[0] + 195] = 120
+        assert created_sigs[0].recall(mutated) == 1.0
+    finally:
+        session.close()
+

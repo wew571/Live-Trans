@@ -1157,13 +1157,24 @@ def test_contextual_ocr_skips_retranslation_and_streaming_across_ellipsis_jitter
         assert len(models.context_calls) == 1
         partials_after_first = len(seen_partials)
 
-        # Jitter frames 2..5, cursor glyph frame, and 1-char OCR noise frame must NOT retranslate or stream.
-        for pixel, variant_text in line_a_variants[1:]:
+        # Jitter frames 2..5 and cursor glyph frame must NOT retranslate or stream.
+        for pixel, variant_text in line_a_variants[1:6]:
             screen.show(np.full_like(screen.frame, pixel))
             upd = wait_final_source(variant_text)
             assert upd.lines[0].translation == first_translation
             assert len(models.context_calls) == 1
             assert len(seen_partials) == partials_after_first
+
+        # 1-char OCR noise frame hits fuzzy gate: reuses translation AND preserves clean prior source (N7a).
+        calls_before_noise = len(models.calls)
+        screen.show(np.full_like(screen.frame, line_a_variants[6][0]))
+        models.wait_calls(calls_before_noise + 1)
+        assert models.calls[-1] == line_a_variants[6][0]
+        noisy_upd = wait_final_source(line_a_variants[5][1])
+        assert noisy_upd.lines[0].source == line_a_variants[5][1]
+        assert noisy_upd.lines[0].translation == first_translation
+        assert len(models.context_calls) == 1
+        assert len(seen_partials) == partials_after_first
 
         # Distinct line B translates once with line A in history.
         screen.show(np.full_like(screen.frame, line_b[0]))
@@ -1478,5 +1489,148 @@ def test_translate_crop_groups_tight_multiline_dialogue_with_and_without_speaker
         update2 = wait_update(session, lambda u: u.request_id == req2)
         assert [line.source for line in update2.lines] == ["だって――\n一緒の風を、\u3000感じた方だから。"]
         assert models.context_calls[-1] == ("dialogue", "だって――\n一緒の風を、\u3000感じた方だから。", "")
+    finally:
+        session.close()
+
+
+def test_canonical_live_key_preserves_numeric_signs_decimals_and_fractions():
+    from core.live.live_text_processing import canonical_live_key
+
+    assert canonical_live_key("+10") == "+10"
+    assert canonical_live_key("-10") == "-10"
+    assert canonical_live_key("+10") != canonical_live_key("-10")
+    assert canonical_live_key("＋１０") == "+10"
+    assert canonical_live_key("－１０") == "-10"
+    assert canonical_live_key("\u221210") == "-10"
+    assert canonical_live_key("\u221210") != canonical_live_key("+10")
+
+    assert canonical_live_key("1.5倍") == "1.5倍"
+    assert canonical_live_key("15倍") == "15倍"
+    assert canonical_live_key("1.5倍") != canonical_live_key("15倍")
+    assert canonical_live_key("１．５倍") == "1.5倍"
+
+    assert canonical_live_key("3/4") == "3/4"
+    assert canonical_live_key("34") == "34"
+    assert canonical_live_key("3/4") != canonical_live_key("34")
+    assert canonical_live_key("３／４") == "3/4"
+    assert canonical_live_key("½") == "1/2"
+    assert canonical_live_key("½") != canonical_live_key("12")
+
+    assert canonical_live_key("わかった….") == canonical_live_key("わかった") == "わかった"
+    assert canonical_live_key("だって――") == canonical_live_key("だって") == "だって"
+    assert canonical_live_key("あ\u2212い") == "あい"
+    assert canonical_live_key("あ\u2044い") == "あい"
+    assert canonical_live_key("a-b+c/d.e") == "abcde"
+    assert canonical_live_key("10.") == "10"
+    assert canonical_live_key(".5") == "5"
+    assert canonical_live_key("10-") == "10"
+    assert canonical_live_key("10+") == "10"
+    assert canonical_live_key("10/") == "10"
+    assert canonical_live_key("1..5") == "15"
+
+
+def test_ocr_noise_variant_rejects_numeric_sign_decimal_and_fraction_changes():
+    from core.live.live_text_processing import canonical_live_key, is_ocr_noise_variant
+
+    assert is_ocr_noise_variant(
+        canonical_live_key("攻撃力が+10アップしました。"),
+        canonical_live_key("攻撃力が-10アップしました。"),
+    ) is False
+    assert is_ocr_noise_variant(
+        canonical_live_key("ダメージが1.5倍になりました。"),
+        canonical_live_key("ダメージが15倍になりました。"),
+    ) is False
+    assert is_ocr_noise_variant(
+        canonical_live_key("ゲージが3/4まで溜まりました。"),
+        canonical_live_key("ゲージが34まで溜まりました。"),
+    ) is False
+
+
+def test_fuzzy_ocr_noise_preserves_clean_source_for_typewriter_continuation():
+    class ContinuationModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.context_calls = []
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            self.context_calls.append((text, history))
+            return f"VI:{text}"
+
+    models = ContinuationModels()
+    session = LiveTranslationSession(lambda: models, group_dialogue=True, history_turns=3)
+    try:
+        ctx_cache = OrderedDict()
+        history = deque(maxlen=3)
+        clean_draft = "愛する故郷の素晴らしさをわかって"
+        noisy_draft = "愛する故郷の素晴らしさをわかっで"
+        completed_line = "愛する故郷の素晴らしさをわかってくれた。"
+
+        lines1, _ = session._translate_ocr_lines(
+            models, [((10, 10, 220, 34), clean_draft)],
+            0, "dialogue", "", "", history, (), (0, 0), OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        assert lines1[0].source == clean_draft
+        assert len(history) == 1
+
+        # 1-char OCR flicker hits fuzzy match and preserves clean_draft as TranslatedLine.source.
+        lines2, _ = session._translate_ocr_lines(
+            models, [((10, 10, 220, 34), noisy_draft)],
+            0, "dialogue", "", "", history, lines1, (0, 0), OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        assert lines2[0].translation == lines1[0].translation
+        assert lines2[0].source == clean_draft
+        assert len(models.context_calls) == 1
+
+        # Typewriter continuation after the noisy frame still recognizes clean_draft and replaces the draft turn.
+        lines3, _ = session._translate_ocr_lines(
+            models, [((10, 10, 280, 34), completed_line)],
+            0, "dialogue", "", "", history, lines2, (0, 0), OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        assert lines3[0].source == completed_line
+        assert [turn.context[1] for turn in history] == [completed_line]
+    finally:
+        session.close()
+
+
+def test_speaker_box_decorative_strokes_are_excluded_from_dialogue():
+    from core.game.live_game_dictionary import GameDictionary
+
+    class DecorativeSpeakerModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.context_calls = []
+
+        def ocr(self, frame):
+            return [
+                ((10, 20, 90, 44), "───"),
+                ((10, 52, 220, 76), "実際のセリフです。"),
+            ]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, glossary=()):
+            self.context_calls.append((role, text, speaker))
+            return f"VI:{text}"
+
+    models = DecorativeSpeakerModels()
+    tile = np.zeros((100, 260, 3), dtype=np.uint8)
+    # Speaker box covers (0, 0, 130, 48), fully enclosing the decorative "───" box at (10, 20, 90, 44).
+    speaker_box = WindowCrop(0.0, 0.0, 0.5, 0.48)
+    session = LiveTranslationSession(
+        lambda: models,
+        group_dialogue=True,
+        history_turns=2,
+        game_dictionary=GameDictionary(),
+    )
+    try:
+        lines, _ = session._translate_crop(
+            models, tile, 0, "dialogue", "", "", deque(maxlen=2), (), (0, 0),
+            OrderedDict(), None, speaker_box=speaker_box,
+        )
+        assert [(line.role, line.source, line.translation) for line in lines] == [
+            ("dialogue", "実際のセリフです。", "VI:実際のセリフです。"),
+        ]
+        assert models.context_calls == [("dialogue", "実際のセリフです。", "")]
     finally:
         session.close()

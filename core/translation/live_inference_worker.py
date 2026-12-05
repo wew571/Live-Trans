@@ -226,6 +226,8 @@ def _is_short_latin_fragment(text: str) -> bool:
 
 def _filter_ocr_detections(
     entries: list[tuple[tuple[int, int, int, int], str, float | None, float | None]],
+    *,
+    frame_height: int | None = None,
 ) -> list[tuple[tuple[int, int, int, int], str]]:
     stage1 = []
     for box, text, rec_score, det_score in entries:
@@ -236,20 +238,28 @@ def _filter_ocr_detections(
             continue
         if det_score is not None and not (isfinite(det_score) and det_score >= det_threshold):
             continue
-        stage1.append((box, text, is_short))
+        stage1.append((box, text, is_short, rec_score, det_score))
 
-    anchor_heights = sorted(box[3] - box[1] for box, _, is_short in stage1 if not is_short)
+    anchor_heights = sorted(box[3] - box[1] for box, _, is_short, _, _ in stage1 if not is_short)
     median_h = anchor_heights[len(anchor_heights) // 2] if anchor_heights else None
+    giant_limit = max(72, round(frame_height * 0.14)) if (frame_height is not None and frame_height > 0) else 72
 
     kept = []
-    for box, text, is_short in stage1:
+    for box, text, is_short, rec_score, det_score in stage1:
         w = box[2] - box[0]
         h = box[3] - box[1]
         if is_short:
             if median_h is not None and h > max(56, 2.2 * median_h):
                 continue
-            if median_h is None and h >= 72 and w >= 72:
-                continue
+            if median_h is None:
+                high_conf = (
+                    rec_score is not None
+                    and det_score is not None
+                    and rec_score >= 0.96
+                    and det_score >= 0.88
+                )
+                if not high_conf and h >= giant_limit and w >= giant_limit:
+                    continue
         kept.append((box, text))
     return kept
 
@@ -283,7 +293,7 @@ def _recognize(ocr, frame):
                     None if rec_score is None else float(rec_score),
                     None if det_score is None else float(det_score),
                 ))
-    return _filter_ocr_detections(entries)
+    return _filter_ocr_detections(entries, frame_height=height)
 
 
 def _load_translation(request, resources):
