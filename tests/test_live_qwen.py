@@ -251,8 +251,8 @@ def test_qwen_vision_sends_png_and_context_and_returns_the_final_pair(monkeypatc
     assert "花" in messages[1]["content"]
     assert "Hoa." in messages[2]["content"]
     image, prompt = messages[3]["content"]
-    assert "Xưng tôi." in messages[0]["content"]
-    assert "Xưng tôi." not in prompt["text"]
+    assert "Xưng tôi." not in messages[0]["content"]
+    assert "Xưng tôi." in prompt["text"]
     assert "Curren" in prompt["text"]
     assert image["type"] == "image_url"
     prefix, encoded = image["image_url"]["url"].split(",", 1)
@@ -518,3 +518,793 @@ def test_qwen_output_validation_raises_recoverable_output_error_only_for_bad_mod
         assert not isinstance(exc_info.value, live_qwen.QwenOutputError)
     finally:
         translator.close()
+
+
+def _sse_response_bytes(chunks: list[dict | str], *, chunked: bool = True) -> bytes:
+    import json
+
+    events = []
+    for item in chunks:
+        payload = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+        raw = f"data: {payload}\n\n".encode("utf-8")
+        if chunked:
+            events.append(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
+        else:
+            events.append(raw)
+    if chunked:
+        events.append(b"0\r\n\r\n")
+    return b"".join(events)
+
+
+def test_qwen_sse_streaming_emits_incremental_deltas_and_records_usage(monkeypatch):
+    import json
+    import socket
+    import threading
+
+    from core.live_qwen import QwenTranslator
+
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    captured_payloads = []
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += conn.recv(4096)
+            head, body = buf.split(b"\r\n\r\n", 1)
+            length = 0
+            for line in head.decode("ascii").split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    length = int(line.split(":", 1)[1].strip())
+            while len(body) < length:
+                body += conn.recv(4096)
+            captured_payloads.append(json.loads(body[:length].decode("utf-8")))
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+            )
+            sse = _sse_response_bytes([
+                {"choices": [{"index": 0, "delta": {"content": "Chào "}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {"content": "buổi "}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {"content": "sáng."}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"total_tokens": 145}},
+                "[DONE]",
+            ])
+            conn.sendall(sse)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    translator._base_url = f"http://127.0.0.1:{port}"
+    monkeypatch.setattr(translator, "_start", Mock())
+    deltas = []
+    try:
+        result = translator.translate_contextual(
+            "おはよう", role="dialogue", rules="", speaker="Alice", history=(), on_delta=deltas.append,
+        )
+        thread.join(timeout=2)
+    finally:
+        translator.close()
+        server.close()
+
+    assert result == "Chào buổi sáng."
+    assert deltas == ["Chào", "Chào buổi", "Chào buổi sáng."]
+    assert translator.last_token_count == 145
+    assert captured_payloads[0]["stream"] is True
+    assert captured_payloads[0]["stream_options"] == {"include_usage": True}
+
+
+def test_qwen_sse_non_contextual_batch_streams_with_index_and_cancels(monkeypatch):
+    import json
+    import socket
+    from threading import Event, Thread
+
+    from core.live_qwen import QwenCancelledError, QwenTranslator
+
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            for item in (
+                [
+                    {"choices": [{"delta": {"content": "M"}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": "ột"}, "finish_reason": "stop"}], "usage": {"total_tokens": 41}},
+                    "[DONE]",
+                ],
+                [
+                    {"choices": [{"delta": {"content": "Ha"}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": "i"}, "finish_reason": "stop"}], "usage": {"total_tokens": 42}},
+                    "[DONE]",
+                ],
+            ):
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                head, body = buf.split(b"\r\n\r\n", 1)
+                length = 0
+                for line in head.decode("ascii").split("\r\n"):
+                    if line.lower().startswith("content-length:"):
+                        length = int(line.split(":", 1)[1].strip())
+                while len(body) < length:
+                    body += conn.recv(4096)
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                )
+                conn.sendall(_sse_response_bytes(item))
+
+    thread = Thread(target=serve, daemon=True)
+    thread.start()
+
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    translator._base_url = f"http://127.0.0.1:{port}"
+    monkeypatch.setattr(translator, "_start", Mock())
+    deltas = []
+    try:
+        assert translator(["One", "", "Two"], on_delta=lambda i, text: deltas.append((i, text))) == ["Một", "", "Hai"]
+        thread.join(timeout=2)
+        assert deltas == [(0, "M"), (0, "Một"), (2, "Ha"), (2, "Hai")]
+        assert translator.last_token_count == 42
+
+        cancel_event = Event()
+        cancel_event.set()
+        with pytest.raises(QwenCancelledError):
+            translator(["One"], cancel_event=cancel_event)
+    finally:
+        translator.close()
+        server.close()
+
+    server2 = socket.create_server(("127.0.0.1", 0))
+    port2 = server2.getsockname()[1]
+
+    def serve_once():
+        conn, _ = server2.accept()
+        with conn:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += conn.recv(4096)
+            head, body = buf.split(b"\r\n\r\n", 1)
+            length = 0
+            for line in head.decode("ascii").split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    length = int(line.split(":", 1)[1].strip())
+            while len(body) < length:
+                body += conn.recv(4096)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+            )
+            conn.sendall(_sse_response_bytes([
+                {"choices": [{"delta": {"content": json.loads(body[:length])["messages"][-1]["content"][-3:]}, "finish_reason": "stop"}]},
+                "[DONE]",
+            ]))
+
+    t2 = Thread(target=serve_once, daemon=True)
+    t2.start()
+    translator2 = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    translator2._base_url = f"http://127.0.0.1:{port2}"
+    monkeypatch.setattr(translator2, "_start", Mock())
+    mid_cancel = Event()
+    batch_deltas = []
+
+    def stop_after_first(idx, text):
+        batch_deltas.append((idx, text))
+        mid_cancel.set()
+
+    try:
+        with pytest.raises(QwenCancelledError):
+            translator2(["One", "Two"], on_delta=stop_after_first, cancel_event=mid_cancel)
+        t2.join(timeout=2)
+        assert [idx for idx, _ in batch_deltas] == [0]
+    finally:
+        translator2.close()
+        server2.close()
+
+
+def test_qwen_sse_never_streams_reasoning_or_think_tags(monkeypatch):
+    from core import live_qwen
+    from core.live_qwen import QwenOutputError, QwenTranslator
+
+    def run_stream(chunks, *, thinking):
+        body_bytes = _sse_response_bytes(chunks, chunked=False)
+
+        class FakeStreamResponse:
+            status = 200
+            reason = "OK"
+            headers = {}
+            will_close = True
+            chunked = False
+            length = None
+
+            def __init__(self):
+                self._lines = body_bytes.splitlines(keepends=True)
+                self._pos = 0
+
+            def readline(self):
+                if self._pos >= len(self._lines):
+                    return b""
+                line = self._lines[self._pos]
+                self._pos += 1
+                return line
+
+            def read(self):
+                return b""
+
+        class FakeConn:
+            def __init__(self, *a, **kw):
+                self.sock = Mock()
+
+            def request(self, *a, **kw):
+                pass
+
+            def getresponse(self):
+                return FakeStreamResponse()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(live_qwen.http.client, "HTTPConnection", FakeConn)
+        translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000, thinking=thinking)
+        translator._base_url = "http://127.0.0.1:4321"
+        monkeypatch.setattr(translator, "_start", Mock())
+        deltas = []
+        try:
+            res = translator.translate_contextual(
+                "Hello", role="dialogue", rules="", speaker="", history=(), on_delta=deltas.append,
+            )
+            return res, deltas
+        finally:
+            translator.close()
+
+    # 1) Thinking enabled: reasoning_content never emitted; only final answer streamed.
+    res, deltas = run_stream([
+        {"choices": [{"delta": {"reasoning_content": "secret chain "}, "finish_reason": None}]},
+        {"choices": [{"delta": {"reasoning_content": "of thought"}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": "Xin "}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": "chào."}, "finish_reason": "stop"}]},
+        "[DONE]",
+    ], thinking=True)
+    assert res == "Xin chào."
+    assert deltas == ["Xin", "Xin chào."]
+    assert all("secret" not in d and "thought" not in d for d in deltas)
+
+    # 2) Thinking disabled + reasoning_content -> nothing emitted, raises QwenOutputError.
+    deltas_disabled = []
+    with pytest.raises(QwenOutputError):
+        body_bytes = _sse_response_bytes([
+            {"choices": [{"delta": {"reasoning_content": "secret"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": "Xin chào"}, "finish_reason": "stop"}]},
+            "[DONE]",
+        ], chunked=False)
+
+        class FakeResp2:
+            status = 200
+            reason = "OK"
+            headers = {}
+            will_close = True
+            chunked = False
+            length = None
+
+            def __init__(self):
+                self._lines = body_bytes.splitlines(keepends=True)
+                self._pos = 0
+
+            def readline(self):
+                if self._pos >= len(self._lines):
+                    return b""
+                line = self._lines[self._pos]
+                self._pos += 1
+                return line
+
+            def read(self):
+                return b""
+
+        class FakeConn2:
+            def __init__(self, *a, **kw):
+                self.sock = Mock()
+
+            def request(self, *a, **kw):
+                pass
+
+            def getresponse(self):
+                return FakeResp2()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(live_qwen.http.client, "HTTPConnection", FakeConn2)
+        t = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000, thinking=False)
+        t._base_url = "http://127.0.0.1:4321"
+        monkeypatch.setattr(t, "_start", Mock())
+        try:
+            t.translate_contextual("Hello", role="dialogue", rules="", speaker="", history=(), on_delta=deltas_disabled.append)
+        finally:
+            t.close()
+    assert deltas_disabled == []
+
+    # 3) Split <think> tag and "Thinking Process:" in content -> never flash partial tags!
+    for bad_chunks in (
+        [
+            {"choices": [{"delta": {"content": "<"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": "think>"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": "private</think>Xin chào"}, "finish_reason": "stop"}]},
+            "[DONE]",
+        ],
+        [
+            {"choices": [{"delta": {"content": "Thinking"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": " Process: private"}, "finish_reason": "stop"}]},
+            "[DONE]",
+        ],
+    ):
+        bad_bytes = _sse_response_bytes(bad_chunks, chunked=False)
+
+        class FakeResp3:
+            status = 200
+            reason = "OK"
+            headers = {}
+            will_close = True
+            chunked = False
+            length = None
+
+            def __init__(self):
+                self._lines = bad_bytes.splitlines(keepends=True)
+                self._pos = 0
+
+            def readline(self):
+                if self._pos >= len(self._lines):
+                    return b""
+                line = self._lines[self._pos]
+                self._pos += 1
+                return line
+
+            def read(self):
+                return b""
+
+        class FakeConn3:
+            def __init__(self, *a, **kw):
+                self.sock = Mock()
+
+            def request(self, *a, **kw):
+                pass
+
+            def getresponse(self):
+                return FakeResp3()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(live_qwen.http.client, "HTTPConnection", FakeConn3)
+        t = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000, thinking=False)
+        t._base_url = "http://127.0.0.1:4321"
+        monkeypatch.setattr(t, "_start", Mock())
+        bad_deltas = []
+        try:
+            with pytest.raises(QwenOutputError):
+                t.translate_contextual("Hello", role="dialogue", rules="", speaker="", history=(), on_delta=bad_deltas.append)
+        finally:
+            t.close()
+        assert bad_deltas == []
+
+
+def test_qwen_vision_sse_emits_source_early_and_suppresses_no_text_partials(monkeypatch):
+    from threading import Event
+    import numpy as np
+
+    from core import live_qwen
+    from core.live_qwen import QwenCancelledError, QwenOutputError, QwenTranslator
+
+    def make_fake_http(chunks):
+        body_bytes = _sse_response_bytes(chunks, chunked=False)
+
+        class FakeResp:
+            status = 200
+            reason = "OK"
+            headers = {}
+            will_close = True
+            chunked = False
+            length = None
+
+            def __init__(self):
+                self._lines = body_bytes.splitlines(keepends=True)
+                self._pos = 0
+
+            def readline(self):
+                if self._pos >= len(self._lines):
+                    return b""
+                line = self._lines[self._pos]
+                self._pos += 1
+                return line
+
+            def read(self):
+                return b""
+
+        class FakeConn:
+            def __init__(self, *a, **kw):
+                self.sock = Mock()
+
+            def request(self, *a, **kw):
+                pass
+
+            def getresponse(self):
+                return FakeResp()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(live_qwen.http.client, "HTTPConnection", FakeConn)
+
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    # 1) Escapes + split \uXXXX + early on_source before translation completes.
+    make_fake_http([
+        {"choices": [{"delta": {"content": '{"status":"readable","source":"Say \\"Hi\\"\\n'}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": '\\u6c34","translation":"N'}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": 'ói \\"Chào\\"\\'}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": 'n\\u01'}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": 'b0\\u1edbc"}'}, "finish_reason": "stop"}], "usage": {"total_tokens": 99}},
+        "[DONE]",
+    ])
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000, mmproj_path=Path("mmproj.gguf"))
+    translator._base_url = "http://127.0.0.1:4321"
+    monkeypatch.setattr(translator, "_start", Mock())
+    events = []
+    try:
+        src, tr = translator.translate_image(
+            frame, role="dialogue", rules="", speaker="", history=(),
+            on_source=lambda s: events.append(("source", s)),
+            on_delta=lambda d: events.append(("delta", d)),
+        )
+    finally:
+        translator.close()
+
+    assert (src, tr) == ('Say "Hi"\n水', 'Nói "Chào"\nước')
+    assert translator.last_token_count == 99
+    assert events[0] == ("source", 'Say "Hi"\n水')
+    assert sum(1 for kind, _ in events if kind == "source") == 1
+    assert [val for kind, val in events if kind == "delta"] == [
+        "N", 'Nói "Chào"', 'Nói "Chào"\nước',
+    ]
+
+    # 2) on_source sets cancel_event -> raises QwenCancelledError immediately without emitting translation.
+    make_fake_http([
+        {"choices": [{"delta": {"content": '{"status":"readable","source":"おはよう","trans'}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": 'lation":"Chào buổi sáng."}'}, "finish_reason": "stop"}]},
+        "[DONE]",
+    ])
+    cancel_ev = Event()
+    sources = []
+    deltas = []
+
+    def on_src_cancel(s):
+        sources.append(s)
+        cancel_ev.set()
+
+    with pytest.raises(QwenCancelledError):
+        translator.translate_image(
+            frame, role="dialogue", rules="", speaker="", history=(),
+            on_source=on_src_cancel, on_delta=deltas.append, cancel_event=cancel_ev,
+        )
+    assert sources == ["おはよう"]
+    assert deltas == []
+
+    # 3) no_text and uncertain NEVER flash partial text to on_delta or non-empty text to on_source.
+    for payload in (
+        '{"status":"no_text","source":"","translation":""}',
+        '{"status":"uncertain","source":"NAJ","translation":"NAJ"}',
+    ):
+        make_fake_http([
+            {"choices": [{"delta": {"content": payload[:22]}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": payload[22:]}, "finish_reason": "stop"}]},
+            "[DONE]",
+        ])
+        s_list, d_list = [], []
+        assert translator.translate_image(
+            frame, role="dialogue", rules="", speaker="", history=(),
+            on_source=s_list.append, on_delta=d_list.append,
+        ) == ("", "")
+        assert s_list == []
+        assert d_list == []
+
+    # 5) Direct unit checks on _extract_vision_stream_fields for incomplete escapes & surrogate pairs.
+    from core.live_qwen import _extract_vision_stream_fields
+    assert _extract_vision_stream_fields('{"status":"readable","source":"A","translation":"Hi\\uD83D') == ("readable", "A", "Hi")
+    assert _extract_vision_stream_fields('{"status":"readable","source":"A","translation":"Hi\\uD83D\\uDE00') == ("readable", "A", "Hi😀")
+    assert _extract_vision_stream_fields('{"status":"readable","source":"A') == ("readable", None, None)
+
+    # 4) Escaped <think> inside Vision translation never flashes to on_delta and raises QwenOutputError.
+    make_fake_http([
+        {"choices": [{"delta": {"content": '{"status":"readable","source":"水","translation":"\\u003cthink'}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": '>secret"}'}, "finish_reason": "stop"}]},
+        "[DONE]",
+    ])
+    d_list = []
+    with pytest.raises(QwenOutputError):
+        translator.translate_image(
+            frame, role="dialogue", rules="", speaker="", history=(), on_delta=d_list.append,
+        )
+    assert d_list == []
+
+    # 5) Direct unit checks on _extract_vision_stream_fields for incomplete escapes & surrogate pairs.
+    from core.live_qwen import _extract_vision_stream_fields
+    assert _extract_vision_stream_fields('{"status":"readable","source":"A","translation":"Hi\\uD83D') == ("readable", "A", "Hi")
+    assert _extract_vision_stream_fields('{"status":"readable","source":"A","translation":"Hi\\uD83D\\uDE00') == ("readable", "A", "Hi😀")
+    assert _extract_vision_stream_fields('{"status":"readable","source":"A') == ("readable", None, None)
+
+
+def test_qwen_cancel_closes_active_http_connection_and_keeps_server_alive(tmp_path):
+    import socket
+    from threading import Event, Thread
+    from time import perf_counter
+
+    from core.live_qwen import QwenCancelledError, QwenTranslator
+
+    model, server_bin = tmp_path / "m.gguf", tmp_path / "llama-server.exe"
+    model.touch()
+    server_bin.touch()
+
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    accepted = []
+
+    def serve():
+        c1, _ = server.accept()
+        accepted.append(c1)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += c1.recv(4096)
+        head, body = buf.split(b"\r\n\r\n", 1)
+        length = int(next(l.split(":", 1)[1] for l in head.decode().split("\r\n") if l.lower().startswith("content-length:")))
+        while len(body) < length:
+            body += c1.recv(4096)
+        c1.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+        )
+        first = 'data: {"choices":[{"delta":{"content":"Đang"},"finish_reason":null}]}\n\n'.encode("utf-8")
+        c1.sendall(f"{len(first):x}\r\n".encode("ascii") + first + b"\r\n")
+
+        c2, _ = server.accept()
+        accepted.append(c2)
+        buf2 = b""
+        while b"\r\n\r\n" not in buf2:
+            buf2 += c2.recv(4096)
+        head2, body2 = buf2.split(b"\r\n\r\n", 1)
+        length2 = int(next(l.split(":", 1)[1] for l in head2.decode().split("\r\n") if l.lower().startswith("content-length:")))
+        while len(body2) < length2:
+            body2 += c2.recv(4096)
+        c2.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+        )
+        c2.sendall(_sse_response_bytes([
+            {"choices": [{"delta": {"content": "Xong rồi."}, "finish_reason": "stop"}]},
+            "[DONE]",
+        ]))
+        c1.close()
+        c2.close()
+
+    thread = Thread(target=serve, daemon=True)
+    thread.start()
+
+    process = Mock()
+    process.poll.return_value = None
+    translator = QwenTranslator(model, server_bin, 3000)
+    translator._base_url = f"http://127.0.0.1:{port}"
+    translator._process = process
+    translator._ready = True
+
+    first_delta = Event()
+    cancel_t0 = []
+
+    def on_first(partial):
+        if partial == "Đang":
+            first_delta.set()
+
+    def trigger_cancel():
+        assert first_delta.wait(timeout=2)
+        cancel_t0.append(perf_counter())
+        translator.cancel()
+
+    canceller = Thread(target=trigger_cancel, daemon=True)
+    canceller.start()
+    try:
+        with pytest.raises(QwenCancelledError):
+            translator.translate_contextual(
+                "Waiting", role="dialogue", rules="", speaker="", history=(), on_delta=on_first,
+            )
+        elapsed_ms = (perf_counter() - cancel_t0[0]) * 1000
+        assert elapsed_ms < 200
+        assert translator._process is process
+        assert translator._ready is True
+        process.kill.assert_not_called()
+
+        assert translator.translate_contextual(
+            "Next", role="dialogue", rules="", speaker="", history=(), on_delta=lambda _: None,
+        ) == "Xong rồi."
+        thread.join(timeout=2)
+        assert len(accepted) == 2
+    finally:
+        translator._process = None
+        translator.close()
+        server.close()
+
+
+def test_qwen_watermark_kv_history_preserves_prefix_across_turns_and_resets_on_clear(monkeypatch):
+    import numpy as np
+
+    from core.live_qwen import _KV_WATERMARK_SLACK, QwenTranslator
+    from core.live_text_processing import normalize_live_text
+
+    assert _KV_WATERMARK_SLACK == 4
+    translator = QwenTranslator(
+        Path("test.gguf"), Path("llama-server.exe"), 3000, mmproj_path=Path("mmproj.gguf"),
+    )
+    sent_histories = []
+
+    def fake_request(endpoint, payload=None, *, timeout=90):
+        messages = payload["messages"]
+        turn_pairs = (len(messages) - 2) // 2
+        turns = tuple(
+            messages[1 + 2 * i]["content"].splitlines()[-1]
+            for i in range(turn_pairs)
+        )
+        sent_histories.append(turns)
+        content = messages[-1]["content"]
+        if isinstance(content, list):
+            idx = len(sent_histories)
+            return {"choices": [{"message": {"content": f'{{"status":"readable","source":"水\\u3000やり{idx}","translation":"Tưới {idx}."}}'}}]}
+        return {"choices": [{"message": {"content": f"tr-{len(sent_histories)}"}}]}
+
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", fake_request)
+
+    # 1) history_turns=2 over 8 turns: prefix grows up to 2 + 4 = 6, then evicts back to 2 on turn 8.
+    all_turns = [("sp", f"s{i}", f"tr-{i + 1}") for i in range(8)]
+    window = ()
+    for i in range(8):
+        translator.translate_contextual(f"s{i}", role="dialogue", rules="", speaker="sp", history=window)
+        window = (*window, all_turns[i])[-2:]
+
+    assert [len(h) for h in sent_histories] == [0, 1, 2, 3, 4, 5, 6, 2]
+    assert sent_histories[6] == ("s0", "s1", "s2", "s3", "s4", "s5")
+    assert sent_histories[7] == ("s5", "s6")
+
+    # Speaker crop then dialogue crop on turn 9 share the exact same KV prefix (extension then suffix hit).
+    sent_histories.clear()
+    translator.translate_contextual("Name", role="speaker", rules="", speaker="", history=window)
+    translator.translate_contextual("s8", role="dialogue", rules="", speaker="sp", history=window)
+    assert sent_histories == [("s5", "s6", "s7"), ("s5", "s6", "s7")]
+
+    # 2) Clear (history=()) resets KV state completely.
+    sent_histories.clear()
+    translator.translate_contextual("fresh", role="dialogue", rules="", speaker="sp", history=())
+    assert sent_histories == [()]
+
+    # 3) history_turns=1 over 7 turns: grows 0 -> 1 -> 2 -> 3 -> 4 -> 5 (1 + 4), then resets to 1.
+    sent_histories.clear()
+    prev_turn = ()
+    for i in range(7):
+        res = translator.translate_contextual(f"u{i}", role="dialogue", rules="", speaker="sp", history=prev_turn)
+        prev_turn = (("sp", f"u{i}", res),)
+    assert [len(h) for h in sent_histories] == [0, 1, 2, 3, 4, 5, 1]
+    assert sent_histories[5] == ("u0", "u1", "u2", "u3", "u4")
+    assert sent_histories[6] == ("u5",)
+
+    # 4) history_turns=1 in Vision when caller normalizes source ("水\u3000やり" -> "水 やり").
+    sent_histories.clear()
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    src0, tr0 = translator.translate_image(frame, role="dialogue", rules="", speaker="", history=())
+    norm0 = normalize_live_text(src0, True)
+    assert norm0 == "水 やり1"
+    src1, tr1 = translator.translate_image(frame, role="dialogue", rules="", speaker="", history=(("", norm0, tr0),))
+    norm1 = normalize_live_text(src1, True)
+    assert norm1 == "水 やり2"
+    translator.translate_image(frame, role="dialogue", rules="", speaker="", history=(("", norm1, tr1),))
+    assert [len(h) for h in sent_histories] == [0, 1, 2]
+
+
+def test_qwen_vision_places_crop_rules_in_user_message_not_system(monkeypatch):
+    import numpy as np
+
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(
+        Path("test.gguf"), Path("llama-server.exe"), 3000,
+        rules="Global rule.", mmproj_path=Path("mmproj.gguf"),
+    )
+    request = Mock(side_effect=[
+        {"choices": [{"message": {"content": '{"status":"readable","source":"アリス","translation":"Alice"}'}}]},
+        {"choices": [{"message": {"content": '{"status":"readable","source":"おはよう","translation":"Chào buổi sáng."}'}}]},
+    ])
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", request)
+
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    translator.translate_image(frame, role="speaker", rules="Keep official English name.", speaker="", history=())
+    translator.translate_image(frame, role="dialogue", rules="Use casual tone.", speaker="Alice", history=())
+
+    msg_speaker = request.call_args_list[0].args[1]["messages"]
+    msg_dialogue = request.call_args_list[1].args[1]["messages"]
+
+    assert msg_speaker[0]["content"] == msg_dialogue[0]["content"]
+    assert "Global rule." in msg_speaker[0]["content"]
+    assert "Keep official English name." not in msg_speaker[0]["content"]
+    assert "Use casual tone." not in msg_dialogue[0]["content"]
+
+    assert "Keep official English name." in msg_speaker[-1]["content"][1]["text"]
+    assert "Use casual tone." in msg_dialogue[-1]["content"][1]["text"]
+
+
+def test_qwen_context_overflow_trims_history_by_binary_halving(monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 2000)
+    monkeypatch.setattr(translator, "_start", Mock())
+
+    seen_turn_counts = []
+
+    def fake_request(endpoint, payload=None, *, timeout=90):
+        turn_count = (len(payload["messages"]) - 2) // 2
+        seen_turn_counts.append(turn_count)
+        if turn_count > 0:
+            raise HTTPError("http://localhost", 400, "Bad Request", {}, BytesIO(b"exceeds context size"))
+        return {"choices": [{"message": {"content": "Cuối cùng."}}]}
+
+    monkeypatch.setattr(translator, "_request", fake_request)
+    history = tuple(("sp", f"s{i}", f"t{i}") for i in range(16))
+    assert translator.translate_contextual("Now", role="dialogue", rules="", speaker="sp", history=history) == "Cuối cùng."
+    assert seen_turn_counts == [16, 8, 4, 2, 1, 0]
+    assert len(seen_turn_counts) - 1 <= 5
+    assert translator._kv_turns == ()
+
+    # Also verify QwenContextLimitError binary halving directly.
+    from core.live_qwen import QwenContextLimitError
+    attempts = []
+
+    def complete_with_limit(messages):
+        count = (len(messages) - 2) // 2
+        attempts.append(count)
+        if count > 4:
+            raise QwenContextLimitError("too long")
+        return "ok"
+
+    prefix = [{"role": "system", "content": "sys"}]
+    for i in range(16):
+        prefix.extend((
+            {"role": "user", "content": f"u{i}"},
+            {"role": "assistant", "content": f"a{i}"},
+        ))
+    assert QwenTranslator._with_recent_history(prefix, "now", complete_with_limit) == "ok"
+    assert attempts == [16, 8, 4]
+
+
+def test_qwen_speaker_role_caps_max_tokens_to_64(monkeypatch):
+    from core.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    request = Mock(side_effect=[
+        {"choices": [{"message": {"content": "Long Speaker Name"}}]},
+        {"choices": [{"message": {"content": "Bản dịch thoại"}}]},
+    ])
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", request)
+
+    long_text = "長い名前" * 20
+    translator.translate_contextual(long_text, role="speaker", rules="", speaker="", history=())
+    translator.translate_contextual(long_text, role="dialogue", rules="", speaker="", history=())
+
+    speaker_payload = request.call_args_list[0].args[1]
+    dialogue_payload = request.call_args_list[1].args[1]
+    assert speaker_payload["max_tokens"] == 64
+    assert dialogue_payload["max_tokens"] == min(512, max(132, len(long_text) * 2))
