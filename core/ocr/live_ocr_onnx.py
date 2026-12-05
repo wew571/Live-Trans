@@ -1,8 +1,10 @@
 """PP-OCRv6 inference with ONNX Runtime and OpenCV."""
 
+import ctypes
 from math import ceil
 import os
 from pathlib import Path
+import struct
 
 import cv2
 import numpy as np
@@ -18,11 +20,56 @@ _REC_LUT = np.arange(256, dtype=np.float32) / np.float32(127.5) - np.float32(1.0
 # PP-OCRv6_{small,medium}_rec use RecResizeImg [3, 48, 320]; widths below 320 drop/corrupt
 # single Kanji and full-width Japanese punctuation on the real small and medium checkpoints.
 _REC_MIN_WIDTH = 320
+_RELATION_PROCESSOR_CORE = 0
+_ERROR_INSUFFICIENT_BUFFER = 122
+
+
+def _performance_core_count() -> int | None:
+    """Return the host P-core count (or physical core count on uniform CPUs) on Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_info = kernel32.GetLogicalProcessorInformationEx
+        if isinstance(get_info, ctypes._CFuncPtr):
+            get_info.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+            get_info.restype = ctypes.c_int
+        length = ctypes.c_uint32(0)
+        if get_info(_RELATION_PROCESSOR_CORE, None, ctypes.byref(length)):
+            return None
+        if ctypes.get_last_error() != _ERROR_INSUFFICIENT_BUFFER or length.value < 10:
+            return None
+        buffer = (ctypes.c_ubyte * length.value)()
+        if not get_info(_RELATION_PROCESSOR_CORE, buffer, ctypes.byref(length)):
+            return None
+        raw = bytes(buffer)[: length.value]
+    except (AttributeError, OSError, ValueError):
+        return None
+    efficiency_classes: list[int] = []
+    offset = 0
+    while offset < len(raw):
+        if offset + 8 > len(raw):
+            return None
+        relationship, size = struct.unpack_from("<II", raw, offset)
+        if size < 8 or offset + size > len(raw):
+            return None
+        if relationship == _RELATION_PROCESSOR_CORE:
+            if size < 10:
+                return None
+            efficiency_classes.append(raw[offset + 9])
+        offset += size
+    if not efficiency_classes:
+        return None
+    max_eff = max(efficiency_classes)
+    return sum(1 for eff in efficiency_classes if eff == max_eff)
 
 
 def _cpu_threads() -> int:
-    """Choose intra-op CPU threads scaled to host logical CPU count."""
-    return max(2, min(6, (os.cpu_count() or 4) // 2))
+    """Choose intra-op CPU threads using host P-core count when available."""
+    p_cores = _performance_core_count()
+    if isinstance(p_cores, int) and not isinstance(p_cores, bool) and p_cores > 0:
+        return max(2, min(6, p_cores))
+    return max(2, min(4, (os.cpu_count() or 4) // 2))
 
 
 def _session(directory):

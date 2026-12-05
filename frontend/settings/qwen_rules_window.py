@@ -4,8 +4,8 @@ from tkinter import StringVar, messagebox
 
 import customtkinter as ctk
 
-from core.settings.ocr_settings import delete_saved_qwen_rule
-from core.settings.qwen_rules import load_rule_slots, save_rule_slot
+from core.settings.ocr_settings import delete_saved_qwen_rule, save_saved_qwen_rule
+from core.settings.qwen_rules import load_rule_slots
 from frontend.windows_shell import set_dark_title_bar
 
 
@@ -29,7 +29,7 @@ _LABELS = {
 
 class QwenRulesWindow(ctk.CTkToplevel):
     def __init__(self, parent, root, language, selected, on_select, *, on_delete,
-                 restore_parent_grab=True, appearance=None):
+                 on_update=None, restore_parent_grab=True, appearance=None):
         # The WebView will restore its own focus. Avoid CustomTkinter's deferred
         # Windows title-bar redraw, which can reenter Tk while this editor closes.
         self._deactivate_windows_window_header_manipulation = not restore_parent_grab
@@ -40,6 +40,7 @@ class QwenRulesWindow(ctk.CTkToplevel):
         self._texts = _LABELS[language]
         self._on_select = on_select
         self._on_delete = on_delete
+        self._on_update = on_update
         self._current_id = None
         self._slots = []
         self.no_rule_label = self._texts["none"]
@@ -152,14 +153,20 @@ class QwenRulesWindow(ctk.CTkToplevel):
 
     def _save(self):
         try:
-            rule = save_rule_slot(self._root_path, name=self.name_text.get(),
-                                  text=self.rule_text.get("1.0", "end-1c"), slot_id=self._current_id)
+            rule = save_saved_qwen_rule(
+                self._root_path,
+                name=self.name_text.get(),
+                text=self.rule_text.get("1.0", "end-1c"),
+                slot_id=self._current_id,
+            )
         except (ValueError, OSError) as error:
             self.status.configure(text=f"{self._texts['error']}\n{error}", text_color="#f38ba8")
             return
         self._reload()
         index = next((i for i, item in enumerate(self._slots) if item.id == rule.id), None)
         self._display_snapshot(rule, index)
+        if self._on_update is not None:
+            self._on_update(rule)
         self._on_select(rule)
         self.status.configure(text=self._texts["saved"].format(name=rule.name), text_color="#a6e3a1")
 

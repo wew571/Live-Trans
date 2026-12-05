@@ -735,3 +735,62 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener()
     script_file.write_text(harness, encoding="utf-8")
     completed = subprocess.run([node_bin, str(script_file)], capture_output=True, text=True, check=False)
     assert completed.returncode == 0, f"Node Vision JS check failed:\n{completed.stderr}"
+
+
+def test_web_settings_manage_rules_syncs_updated_active_rule(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from frontend.settings import web_settings
+    from frontend.settings.web_settings import WebSettingsSession
+
+    rule = QwenRule("a" * 32, "Game A", "Old text")
+    edited = QwenRule("a" * 32, "Game A v2", "New text")
+    other = QwenRule("b" * 32, "Game B", "Other text")
+    original = OCRSettings(flow="direct", qwen_rule=rule)
+    applied = Mock()
+    session = WebSettingsSession(Mock(), tmp_path, original, "EN", applied)
+
+    fake_window = Mock()
+    captured = {}
+
+    def fake_rules_window(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return fake_window
+
+    monkeypatch.setattr(web_settings, "QwenRulesWindow", fake_rules_window)
+    reply = Mock()
+    session.request("manage_rules", {}, reply)
+    assert captured["kwargs"]["on_delete"] == session._rule_deleted
+    assert captured["kwargs"]["on_update"] == session._rule_updated
+
+    # Updating a different slot leaves _selected_rule and _original untouched and does not invoke on_save.
+    captured["kwargs"]["on_update"](other)
+    assert session._selected_rule == rule
+    assert session._original == original
+    applied.assert_not_called()
+
+    # Updating the active global rule refreshes _selected_rule, syncs _original, and notifies on_save.
+    captured["kwargs"]["on_update"](edited)
+    expected = replace(original, qwen_rule=edited)
+    assert session._selected_rule == edited
+    assert session._original == expected
+    applied.assert_called_once_with(expected)
+
+    # Re-applying the exact same rule is a no-op.
+    captured["kwargs"]["on_update"](edited)
+    assert applied.call_count == 1
+
+    # Closing the window returns the refreshed rule_name even without an extra _select_rule call.
+    destroy_cb = fake_window.bind.call_args.args[1]
+    destroy_cb(SimpleNamespace(widget=fake_window))
+    reply.assert_called_once_with({"rule_name": edited.name})
+
+    # When no global rule is active, on_update leaves _original.qwen_rule as None but refreshes matching _selected_rule.
+    applied_none = Mock()
+    none_session = WebSettingsSession(Mock(), tmp_path, OCRSettings(flow="direct"), "EN", applied_none)
+    none_session._select_rule(rule)
+    none_session._rule_updated(edited)
+    assert none_session._original.qwen_rule is None
+    assert none_session._selected_rule == edited
+    applied_none.assert_not_called()

@@ -230,7 +230,8 @@ class WebSettingsSession:
             settings_hwnd = None
         window = QwenRulesWindow(
             self._parent, self._root, self._language, self._selected_rule, self._select_rule,
-            on_delete=self._rule_deleted, restore_parent_grab=False, appearance=appearance,
+            on_delete=self._rule_deleted, on_update=self._rule_updated,
+            restore_parent_grab=False, appearance=appearance,
         )
         self._rules_window = window
 
@@ -257,6 +258,14 @@ class WebSettingsSession:
 
     def _rule_deleted(self, slot_id):
         updated = self._original.without_qwen_rule(slot_id)
+        if updated != self._original:
+            self._original = updated
+            self._on_save(updated)
+
+    def _rule_updated(self, rule):
+        if self._selected_rule is not None and self._selected_rule.id == rule.id:
+            self._selected_rule = rule
+        updated = self._original.with_synced_qwen_rule(rule)
         if updated != self._original:
             self._original = updated
             self._on_save(updated)

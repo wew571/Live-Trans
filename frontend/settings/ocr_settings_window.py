@@ -998,13 +998,22 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self._original = updated
             self._on_save(updated)
 
+    def _rule_updated(self, rule):
+        if self._selected_rule is not None and self._selected_rule.id == rule.id:
+            self._selected_rule = rule
+            self._update_rule_label()
+        updated = self._original.with_synced_qwen_rule(rule)
+        if updated != self._original:
+            self._original = updated
+            self._on_save(updated)
+
     def _manage_rules(self):
         if self._rules_window is not None and self._rules_window.winfo_exists():
             self._rules_window.focus_set()
             return
         self._rules_window = QwenRulesWindow(
             self, self._root_path, self._language, self._selected_rule, self._select_rule,
-            on_delete=self._rule_deleted, appearance=self._child_appearance(),
+            on_delete=self._rule_deleted, on_update=self._rule_updated, appearance=self._child_appearance(),
         )
 
     def _show_status(self, message="", color="#f9e2af"):

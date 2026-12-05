@@ -77,6 +77,18 @@ class QwenCancelledError(RuntimeError):
     """The active Qwen translation request was cancelled."""
 
 
+def _normalize_rule_paragraph(text: str) -> str:
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+def _split_rule_paragraphs(text: str) -> list[str]:
+    normalized_newlines = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized_newlines:
+        return []
+    return [part.strip() for part in re.split(r"\n\s*\n+", normalized_newlines) if part.strip()]
+
+
 def _looks_like_reasoning_prefix(text: str) -> bool:
     if _REASONING_MARKER.search(text) or _PARTIAL_THINK_TAG.search(text):
         return True
@@ -273,11 +285,17 @@ class QwenTranslator:
         if not isinstance(rules, str):
             raise ValueError("Qwen rules must be text.")
         _, rules = parse_crop_rule(rules)
+        self._global_rules: str = rules.strip()
+        self._global_rule_paragraphs: frozenset[str] = frozenset(
+            norm
+            for paragraph in _split_rule_paragraphs(self._global_rules)
+            if (norm := _normalize_rule_paragraph(paragraph))
+        )
         self._system_prompt = _VISION_PROMPT if self._mmproj_path is not None else _SYSTEM_PROMPT
-        if rules := rules.strip():
+        if self._global_rules:
             self._system_prompt += (
                 "\n\nÁp dụng các quy tắc dịch tùy chỉnh sau khi phù hợp với chỉ dẫn dịch ở trên.\n"
-                + rules
+                + self._global_rules
             )
         self._conn: http.client.HTTPConnection | None = None
         self._conn_expires_at: float | None = None
@@ -415,7 +433,7 @@ class QwenTranslator:
                 "Mỗi cặp gồm chữ gốc và cách viết mong muốn.\n"
                 f"{json.dumps(glossary, ensure_ascii=False)}\n\n{current}"
             )
-        current = self._with_crop_rules(current, rules)
+        current = self._with_crop_rules(current, self._deduplicate_crop_rules(rules))
         used_history = self._effective_history(system, history, role=role)
         prefix = [{"role": "system", "content": system}]
         for old_speaker, source, translation in used_history:
@@ -470,7 +488,7 @@ class QwenTranslator:
         if role == "dialogue" and speaker:
             region += f" Speaker context: {speaker}."
         region += ' For an empty image, output {"status":"no_text","source":"","translation":""}.'
-        region = self._with_crop_rules(region, rules)
+        region = self._with_crop_rules(region, self._deduplicate_crop_rules(rules))
         current = [
             {"type": "image_url", "image_url": {"url": data_url}},
             {"type": "text", "text": region},
@@ -488,6 +506,18 @@ class QwenTranslator:
             alt_source=source if norm and norm != source else None,
         )
         return source, translation
+
+    def _deduplicate_crop_rules(self, rules: str) -> str:
+        stripped = rules.strip()
+        if not stripped or not self._global_rule_paragraphs:
+            return stripped
+        kept: list[str] = []
+        for paragraph in _split_rule_paragraphs(stripped):
+            norm = _normalize_rule_paragraph(paragraph)
+            if not norm or norm in self._global_rule_paragraphs:
+                continue
+            kept.append(paragraph)
+        return "\n\n".join(kept)
 
     @staticmethod
     def _with_crop_rules(current, rules):

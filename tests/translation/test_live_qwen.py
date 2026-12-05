@@ -1664,3 +1664,134 @@ def test_qwen_proactively_rotates_connection_before_keepalive_timeout_or_max(mon
         assert created[1].closed is True
     finally:
         translator.close()
+
+
+def test_qwen_deduplicates_crop_rules_matching_global_rules_in_text_and_vision(monkeypatch):
+    import numpy as np
+
+    from core.translation.live_qwen import QwenTranslator, _normalize_rule_paragraph
+
+    # Direct unit test of _normalize_rule_paragraph
+    assert _normalize_rule_paragraph("  Keep   names.\t\r\n\r\n  Use  tôi.  ") == "Keep names.\nUse tôi."
+    assert _normalize_rule_paragraph("  \t \n\n  ") == ""
+
+    global_rules = (
+        "Role: Dialogue\n"
+        "Keep official names.\nLine two of global.\n\n"
+        "Use natural Vietnamese.\n\n"
+        "Third global paragraph."
+    )
+    translator = QwenTranslator(
+        Path("test.gguf"), Path("llama-server.exe"), 3000,
+        rules=global_rules, mmproj_path=Path("mmproj.gguf"),
+    )
+    assert translator._global_rules == (
+        "Keep official names.\nLine two of global.\n\n"
+        "Use natural Vietnamese.\n\n"
+        "Third global paragraph."
+    )
+    assert translator._global_rule_paragraphs == frozenset({
+        "Keep official names.\nLine two of global.",
+        "Use natural Vietnamese.",
+        "Third global paragraph.",
+    })
+
+    text_request = Mock(return_value={"choices": [{"message": {"content": "Xin chào."}}]})
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", text_request)
+
+    # 1. Exact duplicate of full global rules -> omit crop rule section completely.
+    translator.translate_contextual(
+        "こんにちは", role="dialogue",
+        rules=translator._global_rules,
+        speaker="Alice", history=(),
+    )
+    user_msg = text_request.call_args.args[1]["messages"][-1]["content"]
+    assert "Quy tắc của vùng hiện tại:" not in user_msg
+    assert "Keep official names." not in user_msg
+
+    # 2. Exact subset of paragraphs (2 of 3) with CRLF, bare CR, and extra whitespace -> omit completely.
+    translator.translate_contextual(
+        "こんにちは", role="dialogue",
+        rules="  Keep   official\tnames.  \r\n  Line two   of global.\r\n\r\n  Use   natural Vietnamese. \r",
+        speaker="Alice", history=(),
+    )
+    user_msg_ws = text_request.call_args.args[1]["messages"][-1]["content"]
+    assert "Quy tắc của vùng hiện tại:" not in user_msg_ws
+
+    # 3. Mixed duplicate + new paragraphs -> keep ONLY the new paragraphs in order.
+    translator.translate_contextual(
+        "こんにちは", role="dialogue",
+        rules="Keep official names.\nLine two of global.\n\nSpeak gently.\n\nUse natural Vietnamese.\n\nKeep honorifics.",
+        speaker="Alice", history=(),
+    )
+    user_msg_mixed = text_request.call_args.args[1]["messages"][-1]["content"]
+    assert user_msg_mixed.startswith("Quy tắc của vùng hiện tại:\nSpeak gently.\n\nKeep honorifics.\n\n")
+    assert "Keep official names." not in user_msg_mixed
+    assert "Use natural Vietnamese." not in user_msg_mixed
+
+    # 4. Completely distinct crop rule -> kept verbatim in current message.
+    translator.translate_contextual(
+        "こんにちは", role="dialogue",
+        rules="Use casual slang.",
+        speaker="Alice", history=(),
+    )
+    user_msg_distinct = text_request.call_args.args[1]["messages"][-1]["content"]
+    assert user_msg_distinct.startswith("Quy tắc của vùng hiện tại:\nUse casual slang.\n\n")
+
+    # 4b. Contradictory / partial substrings are NEVER dropped (exact paragraph match only).
+    for global_text, crop_text in (
+        ("Do not use em.", "use em."),
+        ("Do NOT: Use em.", "Use em."),
+        ("Alice: xưng tôi", "xưng tôi"),
+        ("Keep official names.\nLine two of global.", "Keep official names."),
+    ):
+        sub_translator = QwenTranslator(
+            Path("test.gguf"), Path("llama-server.exe"), 3000, rules=global_text,
+        )
+        assert sub_translator._deduplicate_crop_rules(crop_text) == crop_text
+        sub_req = Mock(return_value={"choices": [{"message": {"content": "Xin chào."}}]})
+        monkeypatch.setattr(sub_translator, "_start", Mock())
+        monkeypatch.setattr(sub_translator, "_request", sub_req)
+        sub_translator.translate_contextual(
+            "こんにちは", role="dialogue", rules=crop_text, speaker="Alice", history=(),
+        )
+        sent_user = sub_req.call_args.args[1]["messages"][-1]["content"]
+        assert sent_user.startswith(f"Quy tắc của vùng hiện tại:\n{crop_text}\n\n")
+
+    # 5. Vision (translate_image): exact duplicate omitted, mixed keeps only new paragraphs, distinct stays verbatim.
+    vision_request = Mock(return_value={
+        "choices": [{"message": {"content": '{"status":"readable","source":"おはよう","translation":"Chào."}'}}],
+    })
+    monkeypatch.setattr(translator, "_request", vision_request)
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    translator.translate_image(
+        frame, role="dialogue",
+        rules="Keep official names.\r\nLine two of global.\r\n\r\nUse natural Vietnamese.",
+        speaker="Alice", history=(),
+    )
+    vision_dup = vision_request.call_args.args[1]["messages"][-1]["content"][1]["text"]
+    assert "Quy tắc của vùng hiện tại:" not in vision_dup
+
+    translator.translate_image(
+        frame, role="dialogue",
+        rules="Use natural Vietnamese.\n\nOnly new vision rule.",
+        speaker="Alice", history=(),
+    )
+    vision_mixed = vision_request.call_args.args[1]["messages"][-1]["content"][1]["text"]
+    assert vision_mixed.startswith("Quy tắc của vùng hiện tại:\nOnly new vision rule.\n\n")
+    assert "Use natural Vietnamese." not in vision_mixed
+
+    translator.translate_image(
+        frame, role="dialogue",
+        rules="Distinct vision rule.",
+        speaker="Alice", history=(),
+    )
+    vision_distinct = vision_request.call_args.args[1]["messages"][-1]["content"][1]["text"]
+    assert vision_distinct.startswith("Quy tắc của vùng hiện tại:\nDistinct vision rule.\n\n")
+    assert "Distinct vision rule." not in vision_request.call_args.args[1]["messages"][0]["content"]
+
+    # 6. No global rules -> crop rules returned stripped verbatim.
+    no_global = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000, rules="")
+    assert no_global._deduplicate_crop_rules("  Custom rule.  ") == "Custom rule."

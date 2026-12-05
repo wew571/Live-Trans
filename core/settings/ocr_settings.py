@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 
 from core.config import config_dir
 from core.translation.qwen_assets import DEFAULT_QWEN_QUANT, qwen_projector_variants, qwen_quant_options
-from core.settings.qwen_rules import QwenRule, delete_rule_slot
+from core.settings.qwen_rules import QwenRule, delete_rule_slot, save_rule_slot
 
 OCR_SIZES = ("tiny", "small", "medium")
 TEXT_HOOK_DET_SIZE = "tiny"
@@ -143,6 +143,11 @@ class OCRSettings:
         return replace(self, qwen_rule=rule,
                        crop_rule_slots=tuple("" if slot == slot_id else slot for slot in self.crop_rule_slots))
 
+    def with_synced_qwen_rule(self, rule: QwenRule) -> "OCRSettings":
+        if self.qwen_rule is not None and self.qwen_rule.id == rule.id and self.qwen_rule != rule:
+            return replace(self, qwen_rule=rule)
+        return self
+
     def same_pipeline_as(self, other: "OCRSettings") -> bool:
         return replace(
             self, animation_enabled=other.animation_enabled, settings_interface=other.settings_interface,
@@ -274,6 +279,36 @@ class OCRSettings:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+
+def sync_saved_qwen_rule(root: Path, rule: QwenRule) -> OCRSettings:
+    previous = OCRSettings.load(root)
+    updated = previous.with_synced_qwen_rule(rule)
+    if updated != previous:
+        updated.save(root)
+    return updated
+
+
+def save_saved_qwen_rule(
+    root: Path, *, name: str, text: str, slot_id: str | None = None,
+) -> QwenRule:
+    if slot_id is None:
+        return save_rule_slot(root, name=name, text=text, slot_id=None)
+    previous = OCRSettings.load(root)
+    if previous.qwen_rule is None or previous.qwen_rule.id != slot_id:
+        return save_rule_slot(root, name=name, text=text, slot_id=slot_id)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Enter a name for the rule slot.")
+    candidate = QwenRule(slot_id, name.strip(), text)
+    updated = previous.with_synced_qwen_rule(candidate)
+    if updated != previous:
+        updated.save(root)
+    try:
+        return save_rule_slot(root, name=name, text=text, slot_id=slot_id)
+    except (OSError, ValueError):
+        if updated != previous:
+            previous.save(root)
+        raise
 
 
 def delete_saved_qwen_rule(root: Path, slot_id: str) -> None:

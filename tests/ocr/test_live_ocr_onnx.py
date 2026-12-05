@@ -143,11 +143,114 @@ def test_crop_uses_perspective_warp_for_skewed_and_vertical_boxes(monkeypatch):
 def test_cpu_threads_clamps_between_two_and_six(monkeypatch):
     import os
 
+    from core.ocr import live_ocr_onnx
     from core.ocr.live_ocr_onnx import _cpu_threads
 
-    for reported, expected in [(None, 2), (2, 2), (4, 2), (8, 4), (12, 6), (32, 6)]:
+    # Fallback path when P-core detection returns None clamps to [2, 4].
+    monkeypatch.setattr(live_ocr_onnx, "_performance_core_count", lambda: None)
+    for reported, expected in [(None, 2), (2, 2), (4, 2), (8, 4), (12, 4), (32, 4)]:
         monkeypatch.setattr(os, "cpu_count", lambda val=reported: val)
         assert _cpu_threads() == expected
+
+    # Non-positive P-core results also fall back to os.cpu_count().
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    for invalid in (0, -2):
+        monkeypatch.setattr(live_ocr_onnx, "_performance_core_count", lambda val=invalid: val)
+        assert _cpu_threads() == 4
+
+    # Positive P-core counts clamp to [2, 6].
+    for p_cores, expected in [(1, 2), (2, 2), (4, 4), (6, 6), (8, 6), (16, 6)]:
+        monkeypatch.setattr(live_ocr_onnx, "_performance_core_count", lambda val=p_cores: val)
+        assert _cpu_threads() == expected
+
+
+def test_performance_core_count_parses_hybrid_uniform_and_error_cases(monkeypatch):
+    import ctypes
+    import os
+    import struct
+
+    from core.ocr import live_ocr_onnx
+    from core.ocr.live_ocr_onnx import _cpu_threads, _performance_core_count
+
+    def make_records(entries):
+        chunks = []
+        for relationship, eff_class in entries:
+            rec = bytearray(48)
+            struct.pack_into("<IIBB", rec, 0, relationship, 48, 1 if eff_class else 0, eff_class)
+            chunks.append(bytes(rec))
+        return b"".join(chunks)
+
+    def install_fake_win32(raw_bytes, *, first_error=122, second_ok=1, raise_exc=None):
+        last_error = [0]
+
+        class FakeKernel32:
+            def GetLogicalProcessorInformationEx(self, relationship, buf, length_ptr):
+                if raise_exc is not None:
+                    raise raise_exc
+                assert relationship == 0
+                length_obj = length_ptr._obj
+                if buf is None:
+                    last_error[0] = first_error
+                    length_obj.value = len(raw_bytes)
+                    return 0
+                if not second_ok:
+                    last_error[0] = 5
+                    return 0
+                ctypes.memmove(buf, raw_bytes, len(raw_bytes))
+                length_obj.value = len(raw_bytes)
+                last_error[0] = 0
+                return 1
+
+        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: FakeKernel32(), raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error[0], raising=False)
+
+    # Host sanity check before monkeypatching on Windows.
+    if os.name == "nt":
+        host_p_cores = _performance_core_count()
+        assert isinstance(host_p_cores, int) and host_p_cores >= 1
+        assert _cpu_threads() == max(2, min(6, host_p_cores))
+
+    # Hybrid 4 P-cores + 4 E-cores -> 4.
+    install_fake_win32(make_records([(0, 1)] * 4 + [(0, 0)] * 4))
+    assert _performance_core_count() == 4
+
+    # 3-tier hybrid (6 P + 8 E + 2 LP-E) plus a non-core record -> 6.
+    install_fake_win32(make_records([(0, 2)] * 6 + [(0, 1)] * 8 + [(0, 0)] * 2 + [(2, 9)]))
+    assert _performance_core_count() == 6
+
+    # Uniform CPU (all EfficiencyClass == 0) -> physical core count (8).
+    install_fake_win32(make_records([(0, 0)] * 8))
+    assert _performance_core_count() == 8
+
+    # Empty buffer / API error / OSError -> None.
+    install_fake_win32(b"")
+    assert _performance_core_count() is None
+    install_fake_win32(make_records([(0, 1)] * 4), first_error=5)
+    assert _performance_core_count() is None
+    install_fake_win32(make_records([(0, 1)] * 4), second_ok=0)
+    assert _performance_core_count() is None
+    install_fake_win32(b"", raise_exc=OSError("unavailable"))
+    assert _performance_core_count() is None
+
+    # Corrupt / truncated records fail closed to None even after valid records.
+    valid_prefix = make_records([(0, 1)] * 2)
+    zero_size_rec = struct.pack("<IIBB", 0, 0, 1, 1) + bytes(38)
+    install_fake_win32(valid_prefix + zero_size_rec)
+    assert _performance_core_count() is None
+    truncated_rec = struct.pack("<IIBB", 0, 48, 1, 1) + bytes(10)  # declares 48 bytes, only 20 present
+    install_fake_win32(valid_prefix + truncated_rec)
+    assert _performance_core_count() is None
+    short_core_rec = struct.pack("<II", 0, 8)  # core record missing Flags/EfficiencyClass
+    install_fake_win32(valid_prefix + short_core_rec)
+    assert _performance_core_count() is None
+    trailing_garbage = b"\x00\x00\x00\x00"  # < 8 trailing bytes
+    install_fake_win32(valid_prefix + trailing_garbage)
+    assert _performance_core_count() is None
+
+    # Non-Windows -> None.
+    monkeypatch.setattr(os, "name", "posix")
+    assert _performance_core_count() is None
 
 
 def test_text_detector_uses_lut_and_contiguous_nchw():
