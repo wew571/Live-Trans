@@ -51,7 +51,7 @@ def test_installer_only_passes_selected_package_to_pip(tmp_path, monkeypatch):
     _items(setup, root)["main:sample-missing"].install(lambda *_: None)
 
     assert len(commands) == 1
-    assert commands[0][:4] == [sys.executable, "-m", "pip", "install"]
+    assert commands[0][:9] == [sys.executable, "-E", "-s", "-u", "-X", "utf8", "-m", "pip", "install"]
     assert commands[0][-1] == "sample-missing==3.0"
     assert "other-missing==7.0" not in commands[0]
 
@@ -235,7 +235,9 @@ def test_live_worker_checks_the_alternate_interpreters_packages(tmp_path, monkey
     def inspect(command, **kwargs):
         import json
 
-        assert command[0] == str(root / "worker" / "python.exe")
+        assert command[:4] == [str(root / "worker" / "python.exe"), "-E", "-s", "-c"]
+        assert str(root / "models" / "live-runtime") in command[-1].split(setup.os.pathsep)
+        assert str(root) in command[-1].split(setup.os.pathsep)
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps([str(external)]))
 
     monkeypatch.setattr(setup.subprocess, "run", inspect)
@@ -466,3 +468,31 @@ def test_distributions_snapshot_nested_preserves_outer_cache_and_multi_path_keys
         assert setup._distribution("pkg-main", main_paths) is not None
         assert setup._distribution("pkg-live", live_paths) is not None
         assert len(discover_calls) == 2
+
+
+def test_interpreter_paths_isolates_python_and_prepends_overlay(tmp_path, monkeypatch):
+    from core.setup import setup_libraries as setup
+
+    root = tmp_path / "repo"
+    runtime = root / "models" / "live-runtime"
+    poisoned = tmp_path / "poisoned-pythonpath"
+    for directory in (root, runtime, poisoned):
+        directory.mkdir(parents=True)
+    monkeypatch.setenv("PYTHONPATH", str(poisoned))
+
+    pythonpath = setup.os.pathsep.join((str(runtime), str(root)))
+    paths = setup._interpreter_paths(sys.executable, root, pythonpath)
+
+    assert paths[:2] == [str(runtime), str(root)]
+    assert str(poisoned) not in paths
+
+
+def test_live_requirements_pins_pywin32_matching_main_requirements():
+    from core.setup import setup_libraries as setup
+
+    project = Path(__file__).resolve().parents[2]
+    main_pins = {pin.name: pin.version for pin in setup._read_pins(project / "requirements.txt")}
+    live_pins = {pin.name: pin.version for pin in setup._read_pins(project / "requirements-live.txt")}
+
+    assert "pywin32" in live_pins
+    assert live_pins["pywin32"] == main_pins["pywin32"] == "312"

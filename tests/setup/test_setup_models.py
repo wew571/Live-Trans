@@ -501,3 +501,38 @@ def test_cache_path_supports_dotenv_default(tmp_path):
         encoding="utf-8-sig",
     )
     assert read_setup_environment(tmp_path)["HF_HOME"] == "weights/hub-cache"
+
+
+def test_nllb_custom_model_spec_uses_pinned_revision(tmp_path):
+    from core.setup.setup_models import NLLB_CUSTOM_MODEL_KEY, _REVISION, _model_specs
+
+    spec = _model_specs(tmp_path)[NLLB_CUSTOM_MODEL_KEY]
+    assert spec.revision == "ba0c7ead1b04a9a6f063f03e733fce297308ac54"
+    assert _REVISION.fullmatch(spec.revision)
+
+
+def test_model_request_refuses_hf_token_over_plain_http(monkeypatch):
+    from core.setup import setup_models
+
+    calls = []
+    response = object()
+
+    def open_url(request, timeout, context=None):
+        calls.append(request)
+        return response
+
+    monkeypatch.setattr(setup_models, "urlopen", open_url)
+
+    with pytest.raises(RuntimeError, match="HTTPS") as failure:
+        setup_models._request({"HF_TOKEN": "hf_secret_token"}, "http://127.0.0.1:8080/model")
+    assert "hf_secret_token" not in str(failure.value)
+    assert calls == []
+
+    assert setup_models._request({"HF_TOKEN": "hf_secret_token"}, "https://huggingface.co/model") is response
+    assert calls[-1].get_header("Authorization") == "Bearer hf_secret_token"
+
+    assert setup_models._request({}, "http://127.0.0.1:8080/model") is response
+    assert calls[-1].get_header("Authorization") is None
+
+    assert setup_models._request({"HF_TOKEN": ""}, "http://127.0.0.1:8080/model") is response
+    assert calls[-1].get_header("Authorization") is None

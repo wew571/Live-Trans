@@ -790,12 +790,16 @@ def test_live_routes_japanese_lines_and_preserves_mixed_batch_order(monkeypatch)
 @pytest.mark.parametrize("ja_model", [None, "nllb"])
 def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, client_type, child_modules, ja_model):
     from core.settings.ocr_settings import OCRSettings
+    from core.translation import live_models
 
-    child_modules("sitecustomize", """
+    child_modules("fixed_models_worker", """
         import os
         from pathlib import Path
         import sys
         from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core" / "translation"))
+        import live_inference_worker
         from core.translation import live_translator
 
         root = Path(os.environ["TEST_CT2_ROOT"])
@@ -819,7 +823,9 @@ def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, c
 
         live_translator.require_ct2_checkpoint = checkpoint
         live_translator._load_portable_tokenizer = tokenizer
+        live_inference_worker.main()
     """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "fixed_models_worker.py")
     child_modules("ctranslate2", """
         from pathlib import Path
         from types import SimpleNamespace
@@ -873,17 +879,20 @@ def test_worker_uses_fixed_model_weights_and_tokenizers(monkeypatch, tmp_path, c
 
 
 @pytest.mark.parametrize("det,rec", [("small", "small"), ("medium", "small"), ("small", "medium"), ("medium", "medium")])
-def test_ocr_sends_noncontiguous_bgr_and_clips_local_boxes(client_type, child_modules, monkeypatch, det, rec):
+def test_ocr_sends_noncontiguous_bgr_and_clips_local_boxes(client_type, child_modules, monkeypatch, tmp_path, det, rec):
     from core.settings.ocr_settings import OCRSettings, ocr_model_key
+    from core.translation import live_models
 
     monkeypatch.setenv("MANGALENS_OCR_ENGINE", "transformers")
     child_modules("torch", "raise AssertionError('ONNX OCR imported torch')")
     child_modules("paddleocr", "raise AssertionError('ONNX OCR imported PaddleOCR')")
-    child_modules("sitecustomize", """
+    child_modules("ocr_worker", """
         from pathlib import Path
         import sys
         from types import ModuleType
 
+        sys.path.insert(0, str(Path.cwd() / "core" / "translation"))
+        import live_inference_worker
         from core.setup import setup_models
 
         def resolve_model(root, key):
@@ -912,10 +921,13 @@ def test_ocr_sends_noncontiguous_bgr_and_clips_local_boxes(client_type, child_mo
                 }]
 
         setup_models.resolve_model = resolve_model
+        live_inference_worker.resolve_model = resolve_model
         module = ModuleType('core.ocr.live_ocr_onnx')
         module.OnnxOCR = OnnxOCR
         sys.modules[module.__name__] = module
+        live_inference_worker.main()
     """.replace("DET_KEY", ocr_model_key("det", det)).replace("REC_KEY", ocr_model_key("rec", rec)))
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "ocr_worker.py")
     source = np.zeros((4, 10, 3), dtype=np.uint8)
     source[1, 2] = (19, 23, 29)
     client = client_type(ocr_settings=OCRSettings(det, rec))
@@ -1861,3 +1873,134 @@ def test_filter_ocr_detections_scales_giant_limit_and_keeps_high_confidence_shor
         }],
     )
     assert _recognize(ocr_4k, frame_4k) == [((10, 10, 130, 100), "OK")]
+
+
+def test_worker_launches_isolated_and_bootstraps_runtime_ahead_of_site_packages(
+    monkeypatch, tmp_path, client_type,
+):
+    import os
+    from pathlib import Path
+
+    from core.translation import live_models
+
+    poisoned = tmp_path / "poisoned"
+    (poisoned / "core").mkdir(parents=True)
+    (poisoned / "core" / "__init__.py").write_text("raise AssertionError('poisoned PYTHONPATH imported')\n", encoding="utf-8")
+    marker = tmp_path / "sitecustomize_ran"
+    (poisoned / "sitecustomize.py").write_text(
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    runtime = tmp_path / "live-runtime"
+    runtime.mkdir()
+
+    monkeypatch.setenv("MANGALENS_LIVE_PYTHON", sys.executable)
+    monkeypatch.setenv("LIVE_PYTHONPATH", str(runtime))
+    monkeypatch.setenv("PYTHONPATH", str(poisoned))
+
+    worker_env = live_models._worker_environment()
+    assert str(poisoned) not in worker_env.get("PYTHONPATH", "").split(os.pathsep)
+
+    commands = []
+    real_popen = subprocess.Popen
+
+    def record_popen(command, *args, **kwargs):
+        commands.append(command)
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", record_popen)
+    client = client_type()
+    try:
+        with pytest.raises(live_models.LiveModelError, match="Unknown live inference request"):
+            client._request({"op": "isolation_probe"})
+    finally:
+        client.close()
+
+    assert len(commands) == 1
+    assert commands[0] == [sys.executable, "-E", "-s", "-u", str(live_models._WORKER)]
+    assert not marker.exists()
+
+    # Verify a real -E -s subprocess importing live_inference_worker places runtime before root before site-packages.
+    probe = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-c",
+            (
+                "import json, sys; from pathlib import Path; "
+                "sys.path.insert(0, str(Path.cwd() / 'core' / 'translation')); "
+                "import live_inference_worker as w; "
+                "print(json.dumps({'ignore_env': sys.flags.ignore_environment, "
+                "'no_user_site': sys.flags.no_user_site, 'path': sys.path, 'root': str(w._ROOT)}))"
+            ),
+        ],
+        cwd=live_models._ROOT,
+        env={**os.environ, "LIVE_PYTHONPATH": str(runtime), "PYTHONPATH": str(poisoned)},
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    info = json.loads(probe.stdout)
+    assert info["ignore_env"] == 1
+    assert info["no_user_site"] == 1
+    norm = [os.path.normcase(os.path.abspath(p)) if p else "" for p in info["path"]]
+    runtime_norm = os.path.normcase(os.path.abspath(str(runtime)))
+    root_norm = os.path.normcase(os.path.abspath(info["root"]))
+    poisoned_norm = os.path.normcase(os.path.abspath(str(poisoned)))
+    assert poisoned_norm not in norm
+    assert norm[0] == runtime_norm
+    assert norm[1] == root_norm
+    assert norm.count(runtime_norm) == 1
+    assert norm.count(root_norm) == 1
+
+    # Also verify default models/live-runtime fallback when LIVE_PYTHONPATH is unset.
+    from core.translation import live_inference_worker
+
+    fake_root = tmp_path / "fake-root"
+    default_runtime = fake_root / "models" / "live-runtime"
+    default_runtime.mkdir(parents=True)
+    saved_path = list(sys.path)
+    try:
+        sys.path[:] = [str(tmp_path / "site-packages"), str(fake_root)]
+        live_inference_worker._bootstrap_sys_path(fake_root, env={})
+        assert sys.path[:3] == [str(default_runtime), str(fake_root), str(tmp_path / "site-packages")]
+    finally:
+        sys.path[:] = saved_path
+
+
+def test_worker_bootstrap_processes_pth_files_and_preserves_precedence(tmp_path):
+    import os
+
+    from core.translation import live_inference_worker
+
+    fake_root = tmp_path / "fake-root"
+    fake_root.mkdir()
+    fake_runtime = tmp_path / "live-runtime"
+    sub_pkg = fake_runtime / "win32_sub"
+    sub_pkg.mkdir(parents=True)
+    marker = tmp_path / "pth_executed"
+    (sub_pkg / "pth_probe_mod.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (fake_runtime / "pywin32_fake.pth").write_text(
+        "win32_sub\nimport pth_probe_mod\n",
+        encoding="utf-8",
+    )
+    missing_runtime = tmp_path / "does-not-exist"
+    fake_site = tmp_path / "site-packages"
+    fake_site.mkdir()
+
+    saved_path = list(sys.path)
+    try:
+        sys.path[:] = [str(fake_site), str(fake_root)]
+        live_inference_worker._bootstrap_sys_path(
+            fake_root,
+            env={"LIVE_PYTHONPATH": os.pathsep.join((str(fake_runtime), str(missing_runtime)))},
+        )
+        assert marker.read_text(encoding="utf-8") == "ok"
+        norm = [os.path.normcase(os.path.abspath(p)) if p else "" for p in sys.path]
+        expected_order = [
+            os.path.normcase(os.path.abspath(str(p)))
+            for p in (fake_runtime, sub_pkg, missing_runtime, fake_root, fake_site)
+        ]
+        assert norm == expected_order
+    finally:
+        sys.path[:] = saved_path
+        sys.modules.pop("pth_probe_mod", None)

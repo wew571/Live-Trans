@@ -480,3 +480,65 @@ def test_flash_setup_uses_portable_checkpoint_instead_of_upstream_weights(projec
     resource = _resources(_catalog(project))[key]
     assert resource.path == ct2_checkpoint_path(project, key)
     assert resource.installed_version() == CT2_ASSETS[key].revision
+
+
+def test_installer_gates_install_delete_on_existing_live_trans_install():
+    installer = Path(__file__).resolve().parents[2] / "installer" / "LiveTrans.iss"
+    text = installer.read_text(encoding="utf-8")
+
+    sections: dict[str, list[str]] = {}
+    current = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            sections.setdefault(current, [])
+        elif current is not None:
+            sections[current].append(line)
+
+    install_delete = sections.get("InstallDelete", [])
+    assert len(install_delete) == 2
+    assert any(r'"{app}\core"' in entry for entry in install_delete)
+    assert any(r'"{app}\frontend"' in entry for entry in install_delete)
+    for entry in install_delete:
+        assert "Check: IsExistingLiveTransInstall" in entry
+
+    code_section = "\n".join(sections.get("Code", []))
+    assert "function IsExistingLiveTransInstall: Boolean;" in code_section
+    assert r"ExpandConstant('{app}\main.py')" in code_section
+    assert r"ExpandConstant('{app}\app-version.txt')" in code_section
+    assert r"ExpandConstant('{app}\requirements-live.txt')" in code_section
+    assert r"ExpandConstant('{app}\runtime\python\pythonw.exe')" in code_section
+
+
+def test_ct2_sources_use_browsable_hf_tree_and_preserve_custom_mirrors(project, monkeypatch):
+    from core.translation.live_ct2_assets import CT2_ASSETS
+
+    monkeypatch.delenv("MANGALENS_CT2_BUNDLE_URL", raising=False)
+    resources = _resources(_catalog(project))
+    for key, asset in CT2_ASSETS.items():
+        source = resources[key].source
+        assert source == f"https://huggingface.co/{asset.bundle_repository}/tree/{asset.bundle_revision}"
+        assert "/resolve/" not in source
+
+    monkeypatch.setenv("MANGALENS_CT2_BUNDLE_URL", "https://mirror.example.test/resolve/ct2/")
+    mirrored = _resources(_catalog(project))
+    for key, asset in CT2_ASSETS.items():
+        assert mirrored[key].source == f"https://mirror.example.test/resolve/ct2/{asset.name}"
+
+    from core.setup.setup_catalog import _ct2_browse_url
+
+    sample_asset = next(iter(CT2_ASSETS.values()))
+    www_url = f"https://www.huggingface.co/{sample_asset.bundle_repository}/resolve/{sample_asset.bundle_revision}"
+    assert _ct2_browse_url(www_url, sample_asset) == (
+        f"https://www.huggingface.co/{sample_asset.bundle_repository}/tree/{sample_asset.bundle_revision}"
+    )
+
+
+def test_main_library_description_uses_live_trans_app_name(project):
+    (project / "requirements.txt").write_text("pywebview==6.2.1\n", encoding="utf-8")
+    resource = _resources(_catalog(project))["main:pywebview"]
+    assert "Live Trans" in resource.description
+    assert "MangaLens" not in resource.description

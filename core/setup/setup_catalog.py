@@ -13,7 +13,9 @@ import stat
 import sys
 import sysconfig
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
+from core.config import APP_NAME
 from core.setup import setup_libraries as libraries
 from core.setup import setup_models as models
 from core.translation.live_ct2_assets import (
@@ -341,6 +343,15 @@ def _runtime_resource(root: Path, item: InstallationItem) -> SetupResource:
     )
 
 
+def _ct2_browse_url(bundle_source: str | None, asset) -> str:
+    if not bundle_source:
+        return f"https://huggingface.co/{asset.repository}/tree/{asset.revision}"
+    parsed = urlsplit(bundle_source)
+    if parsed.hostname in {"huggingface.co", "www.huggingface.co"} and "/resolve/" in parsed.path:
+        return urlunsplit(parsed._replace(path=parsed.path.replace("/resolve/", "/tree/", 1)))
+    return bundle_source
+
+
 def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
     specs = models._model_specs(root)
     projectors = {models.qwen_mmproj_key(variant): variant for variant in qwen_projector_variants()}
@@ -369,7 +380,7 @@ def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
                 item, "models", _FLASH_GROUP if flash else _NLLB_GROUP, _TRANSLATION_LABELS[item.key],
                 "Bản model CTranslate2 dùng cho Live Trans.", expected_version=asset.revision,
                 download_size=ct2_download_size(item.key),
-                source=bundle_source or f"https://huggingface.co/{asset.repository}/tree/{asset.revision}",
+                source=_ct2_browse_url(bundle_source, asset),
                 _location=ct2_checkpoint_path(root, item.key),
                 _version=partial(_recorded_version, item, asset.revision),
                 _partial=partial(ct2_downloaded_bytes, root, item.key),
@@ -420,7 +431,7 @@ def _library_resources(root: Path, items) -> tuple[SetupResource, ...]:
             group = "Live Trans · OCR và xử lý ảnh"
         else:
             group = "Live Trans · Dịch và suy luận"
-        purpose = "Gói Python cho tiến trình dịch trực tiếp." if live else "Gói Python cho ứng dụng MangaLens."
+        purpose = "Gói Python cho tiến trình dịch trực tiếp." if live else f"Gói Python cho ứng dụng {APP_NAME}."
         resources.append(SetupResource(
             item, "libraries", group, name, purpose, expected_version=version,
             source=f"https://pypi.org/project/{name}/", _location=partial(path_for, name, live),

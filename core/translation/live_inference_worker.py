@@ -12,9 +12,53 @@ from math import ceil, floor, isfinite
 import os
 from pathlib import Path
 from queue import Queue
+import site
 import sys
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _bootstrap_sys_path(root: Path, env=os.environ) -> None:
+    runtime = env.get("LIVE_PYTHONPATH")
+    default_runtime = root / "models" / "live-runtime"
+    if runtime is None and default_runtime.is_dir():
+        runtime = str(default_runtime)
+    runtime_entries = [str(root / entry) for entry in (runtime.split(os.pathsep) if runtime else ()) if entry]
+    prefix: list[str] = []
+    for entry in runtime_entries:
+        if os.path.isdir(entry):
+            before = list(sys.path)
+            site.addsitedir(entry, known_paths=set())
+            if sys.path[:len(before)] == before:
+                added = sys.path[len(before):]
+                del sys.path[len(before):]
+            else:
+                before_keys = {os.path.normcase(os.path.abspath(p)) if p else "" for p in before}
+                added = [
+                    p for p in sys.path
+                    if (os.path.normcase(os.path.abspath(p)) if p else "") not in before_keys
+                ]
+                sys.path[:] = before
+            prefix.append(entry)
+            prefix.extend(added)
+        else:
+            prefix.append(entry)
+    prefix.append(str(root))
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for entry in (*prefix, *sys.path):
+        key = os.path.normcase(os.path.abspath(entry)) if entry else ""
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(entry)
+    sys.path[:] = ordered
+
+
+if __name__ in ("__main__", "live_inference_worker"):
+    _bootstrap_sys_path(_ROOT)
 
 from core.translation.live_models import (
     _is_image_translation, _is_translation_batch, _validate_recognition_boxes, read_packet, write_packet,
@@ -34,7 +78,6 @@ from core.settings.ocr_settings import (
 from core.translation.qwen_assets import DEFAULT_QWEN_QUANT
 from core.setup.setup_models import resolve_model
 
-_ROOT = Path(__file__).resolve().parents[2]
 _STREAM_MIN_INTERVAL = 0.06
 _FILE_TYPE_PIPE = 3
 _ERROR_BROKEN_PIPE = 109

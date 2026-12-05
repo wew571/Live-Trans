@@ -35,6 +35,7 @@ from core.setup.setup_types import DownloadCertificateError, DownloadInterrupted
 _MITSUA = "Mitsua/elan-mt-bt-ja-en"
 _NLLB = "facebook/nllb-200-distilled-600M"
 _NLLB_CUSTOM = "belumind/nllb-trilingual-en-vi-ja-onnx"
+_NLLB_CUSTOM_REVISION = "ba0c7ead1b04a9a6f063f03e733fce297308ac54"
 NLLB_CUSTOM_MODEL_KEY = "translate-ja-vi-nllb-custom"
 NLLB_ONNX_FILES = (
     "encoder_model_quantized.onnx", "decoder_model_quantized.onnx", "decoder_with_past_model_quantized.onnx",
@@ -159,7 +160,7 @@ def _model_specs(root: Path) -> dict[str, _Model]:
         _Model("live-translate-en-vi", "English → Vietnamese (VinAI Translate v2)", _VINAI, _PROFILES["mbart"]),
         _Model(JA_MODEL_KEYS["nllb"], "Japanese → English (NLLB-200 Distilled 600M)", _NLLB, _PROFILES["nllb"]),
         _Model(NLLB_CUSTOM_MODEL_KEY, "Japanese → Vietnamese (NLLB Custom ONNX)", _NLLB_CUSTOM,
-               _PROFILES["nllb-onnx"]),
+               _PROFILES["nllb-onnx"], revision=_NLLB_CUSTOM_REVISION),
     ]
     for size in OCR_SIZES:
         for role in ("det", "rec"):
@@ -501,6 +502,8 @@ def _open_model_url(request):
 def _request(env, url, **headers):
     request = Request(url, headers={"Accept-Encoding": "identity", **headers})
     if token := env.get("HF_TOKEN"):
+        if urlsplit(url).scheme.lower() != "https":
+            raise RuntimeError("HF_TOKEN can only be sent to an HTTPS model server.")
         if not token.isascii() or not token.isprintable() or " " in token:
             raise RuntimeError("The configured Hugging Face token has an invalid format.")
         request.add_unredirected_header("Authorization", f"Bearer {token}")

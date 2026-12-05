@@ -91,7 +91,7 @@ def _worker_environment():
     if runtime is None and default_runtime.is_dir():
         runtime = str(default_runtime)
     env["PYTHONPATH"] = os.pathsep.join(
-        path for path in (runtime, str(_ROOT), env.get("PYTHONPATH")) if path
+        path for path in (runtime, str(_ROOT)) if path
     )
     return env
 
@@ -334,7 +334,7 @@ class LiveModelClient:
                 env = _worker_environment()
                 executable = env.get("MANGALENS_LIVE_PYTHON") or sys.executable
                 self._process = subprocess.Popen(
-                    [executable, "-u", str(_WORKER)],
+                    [executable, "-E", "-s", "-u", str(_WORKER)],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL if sys.stderr is None else None,

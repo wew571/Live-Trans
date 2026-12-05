@@ -212,8 +212,8 @@ def _matches(expected: str, actual: str | None) -> bool:
 
 
 def _pip(executable, arguments, root, progress: Progress, label, log: InstallLog | None):
-    command = [executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-               "--no-color", *arguments]
+    command = [executable, "-E", "-s", "-u", "-X", "utf8", "-m", "pip", "install",
+               "--disable-pip-version-check", "--no-input", "--no-color", *arguments]
     progress(0, None)
     lines = []
     try:
@@ -300,7 +300,7 @@ def _compute_live_paths(root, runtime):
     overlay = str(runtime) if configured_path is None else configured_path
     if executable == sys.executable:
         return [*(str(root / entry) for entry in overlay.split(os.pathsep) if entry), *sys.path]
-    pythonpath = os.pathsep.join(path for path in (overlay, str(root), settings.get("PYTHONPATH")) if path)
+    pythonpath = os.pathsep.join(path for path in (overlay, str(root)) if path)
     return _interpreter_paths(executable, root, pythonpath)
 
 
@@ -316,11 +316,14 @@ def _live_paths(root, runtime):
 
 
 def _interpreter_paths(executable, root, pythonpath):
-    env = dict(os.environ, PYTHONPATH=pythonpath)
     try:
         result = subprocess.run(
-            [executable, "-c", "import json, sys; print(json.dumps(sys.path))"],
-            env=env, cwd=root, capture_output=True, text=True, timeout=10,
+            [
+                executable, "-E", "-s", "-c",
+                "import json, os, sys; p = [os.path.abspath(e) for e in sys.argv[1].split(os.pathsep) if e]; print(json.dumps(p + sys.path))",
+                pythonpath,
+            ],
+            cwd=root, capture_output=True, text=True, timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode == 0:

@@ -30,8 +30,8 @@ WizardStyle=modern
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
-Type: filesandordirs; Name: "{app}\core"
-Type: filesandordirs; Name: "{app}\frontend"
+Type: filesandordirs; Name: "{app}\core"; Check: IsExistingLiveTransInstall
+Type: filesandordirs; Name: "{app}\frontend"; Check: IsExistingLiveTransInstall
 
 [Files]
 Source: "app-version.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -50,3 +50,12 @@ Name: "{autoprograms}\Uninstall Live Trans"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-E -s ""{app}\main.py"""; WorkingDir: "{app}"; Description: "Open Live Trans"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function IsExistingLiveTransInstall: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\main.py')) and
+            (FileExists(ExpandConstant('{app}\app-version.txt')) or
+             (FileExists(ExpandConstant('{app}\requirements-live.txt')) and
+              FileExists(ExpandConstant('{app}\runtime\python\pythonw.exe'))));
+end;
