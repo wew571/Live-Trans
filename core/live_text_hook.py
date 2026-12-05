@@ -9,7 +9,7 @@ import subprocess
 import sys
 from collections import OrderedDict, deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -20,9 +20,10 @@ from time import monotonic
 import numpy as np
 from pywintypes import error as Win32Error
 
-from core.live_models import RecoverableLiveModelError
+from core.live_game_script import GameScript
+from core.live_models import LiveRequestCancelled, RecoverableLiveModelError
 from core.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
-from core.live_translation import Box, _vision_text_regions
+from core.live_translation import Box, _supported_kwargs, _vision_text_regions
 from core.ocr_settings import valid_history_turns
 from core.window_capture import list_windows, open_window_capture
 from core.window_capture import window_executable as _window_executable
@@ -191,13 +192,15 @@ class HookSubtitle:
     translation: str
     size: tuple[int, int] | None = None
     box: Box | None = None
+    is_partial: bool = False
 
 
 class LiveTextHookSession:
     """Translate hook text and optionally locate the original dialogue on screen."""
 
     def __init__(self, root, target, models_factory, *, detector_factory=None, detector_size="small",
-                 game_path=None, contextual=False, history_turns=2, rules=""):
+                 game_path=None, contextual=False, history_turns=2, rules="",
+                 game_script: GameScript | None = None):
         if not valid_history_turns(history_turns):
             raise ValueError("Invalid live translation history length.")
         self._root = root
@@ -217,9 +220,11 @@ class LiveTextHookSession:
         self._cache = OrderedDict()
         self._contextual = contextual
         self._rules = rules
+        self._game_script = game_script
         self._history = deque(maxlen=history_turns)
         self._helper = None
         self._models = None
+        self._inflight_models = None
         self._detector = None
         self._detector_errors = 0
         self._detector_retry_at = 0.0
@@ -259,7 +264,7 @@ class LiveTextHookSession:
                 self._saved_stream = saved_stream
                 if _is_atri(game):
                     self._dialogue = AtriDialogue(self._target.pid)
-                if self._saved_stream is not None or self._dialogue is not None:
+                if (self._saved_stream is not None or self._dialogue is not None) and not self._has_script_entries():
                     self._preload_models = True
                     self._condition.notify_all()
                 worker = self._root / "third_party/lunahook/worker.py"
@@ -276,10 +281,13 @@ class LiveTextHookSession:
                         raise ValueError("Invalid Text Hook response.")
                     if event.get("error"):
                         raise RuntimeError(event["error"])
+                    inflight = None
                     with self._condition:
                         if self._closed:
                             return
-                        self._read_event(event)
+                        if self._read_event(event):
+                            inflight = self._inflight_models
+                    self._invoke_cancel(inflight)
             raise RuntimeError("Text Hook disconnected from the selected game.")
         except (OSError, RuntimeError, ValueError) as error:
             self._fail(error)
@@ -289,10 +297,10 @@ class LiveTextHookSession:
         stream_id = event.get("stream", event.get("hook"))
         if (event.get("pid") != self._target.pid or not isinstance(stream_id, str) or not stream_id
                 or not isinstance(raw, str)):
-            return
+            return False
         preview = normalize_live_text(raw, True, minimum_alnum=1)
         if not preview:
-            return
+            return False
         if stream_id not in self._streams and len(self._streams) >= _MAX_STREAMS:
             oldest = next(key for key in self._stream_events if key != self._selected_stream)
             self._streams.pop(oldest)
@@ -313,10 +321,11 @@ class LiveTextHookSession:
                     # A read-only configuration must not stop the default ATRI stream.
                     with suppress(OSError):
                         self._save_stream(stream_id)
-                    self._queue_text(dialogue)
-                return
+                    return self._queue_text(dialogue)
+                return False
         if self._selected_stream == stream_id:
-            self._queue_event(event)
+            return self._queue_event(event)
+        return False
 
     def _queue_event(self, event):
         if self._dialogue is not None and event.get("hook") == "EmbedKrkrZ":
@@ -324,17 +333,19 @@ class LiveTextHookSession:
         else:
             text = event["text"]
         if text:
-            self._queue_text(text)
+            return self._queue_text(text)
+        return False
 
     def _queue_text(self, text):
         normalized = normalize_live_text(text, True, minimum_alnum=1)
         if not normalized or normalized == self._previous:
-            return
+            return False
         self._previous = normalized
         self._revision += 1
         self._pending = normalized
         self._result = None
         self._condition.notify_all()
+        return True
 
     def streams(self) -> tuple[HookStream, ...]:
         with self._condition:
@@ -346,6 +357,7 @@ class LiveTextHookSession:
             return self._selected_stream
 
     def select_stream(self, stream_id: str) -> None:
+        inflight = None
         with self._condition:
             if self._closed or stream_id not in self._streams:
                 raise ValueError("The selected text stream is unavailable.")
@@ -355,6 +367,8 @@ class LiveTextHookSession:
                 self._selected_stream = stream_id
                 self._clear_context()
                 self._queue_event(self._stream_events[stream_id])
+                inflight = self._inflight_models
+        self._invoke_cancel(inflight)
 
     def _save_stream(self, stream_id):
         _write_setting(self._stream_path, json.dumps(stream_id))
@@ -363,6 +377,7 @@ class LiveTextHookSession:
     def configure_context(self, *, history_turns, rules):
         if not valid_history_turns(history_turns) or not isinstance(rules, str):
             raise ValueError("Invalid live translation context settings.")
+        inflight = None
         with self._condition:
             if self._closed or not self._contextual:
                 return
@@ -372,15 +387,75 @@ class LiveTextHookSession:
             self._rules = rules
             if rules_changed:
                 self._history.clear()
+                self._published_revision = None
             elif self._history and self._published_revision == self._revision:
                 # The line being retranslated must not appear in its own context.
                 self._history.pop()
+                self._published_revision = None
             latest = self._previous
             self._cache.clear()
             self._clear_subtitle()
             self._history = deque(self._history, maxlen=history_turns)
             if latest is not None:
                 self._queue_text(latest)
+            inflight = self._inflight_models
+        self._invoke_cancel(inflight)
+
+    def _has_script_entries(self) -> bool:
+        return self._game_script is not None and bool(self._game_script.entries)
+
+    @staticmethod
+    def _invoke_cancel(models) -> None:
+        cancel_fn = getattr(models, "cancel", None) if models is not None else None
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception:
+                _LOG.exception("Error cancelling text hook translation request")
+
+    @contextmanager
+    def _track_inflight(self, models, revision: int):
+        with self._condition:
+            if self._closed or revision != self._revision:
+                raise LiveRequestCancelled("Stale text hook translation request cancelled")
+            self._inflight_models = models
+        try:
+            yield
+        finally:
+            with self._condition:
+                if self._inflight_models is models:
+                    self._inflight_models = None
+
+    def _requeue_for_script_change_locked(self):
+        if self._contextual and self._history and self._published_revision == self._revision:
+            # Avoid duplicating the current line when re-evaluating with a different script state.
+            self._history.pop()
+            self._published_revision = None
+        latest = self._previous
+        self._cache.clear()
+        self._clear_subtitle()
+        if latest is not None:
+            self._queue_text(latest)
+        inflight = self._inflight_models
+        self._condition.notify_all()
+        return inflight
+
+    def refresh_game_script(self) -> None:
+        inflight = None
+        with self._condition:
+            if self._closed or self._game_script is None:
+                return
+            inflight = self._requeue_for_script_change_locked()
+        self._invoke_cancel(inflight)
+
+    def configure_script(self, game_script: GameScript | None) -> None:
+        inflight = None
+        with self._condition:
+            if self._closed or game_script is self._game_script:
+                return
+            self._game_script = game_script
+            inflight = self._requeue_for_script_change_locked()
+        self._invoke_cancel(inflight)
 
     def _should_locate(self):
         return self._dialogue is not None and self._detector_factory is not None
@@ -454,18 +529,35 @@ class LiveTextHookSession:
             return last_size, last_box
         return None, None
 
+    def _abort_inflight_turn(self, revision: int, locate_future) -> None:
+        if locate_future is not None:
+            locate_future.cancel()
+        with self._condition:
+            if (
+                not self._closed
+                and revision == self._revision
+                and self._result is not None
+                and self._result.is_partial
+            ):
+                self._result = None
+
     def _translate(self):
         try:
             while True:
                 with self._condition:
                     self._condition.wait_for(
                         lambda: self._closed or self._pending is not None or (
-                            self._preload_models and self._models is None
+                            self._preload_models and self._models is None and not self._has_script_entries()
                         )
                     )
                     if self._closed:
                         return
-                    if self._pending is None and self._preload_models and self._models is None:
+                    if (
+                        self._pending is None
+                        and self._preload_models
+                        and self._models is None
+                        and not self._has_script_entries()
+                    ):
                         self._preload_models = False
                         preload = True
                     else:
@@ -474,10 +566,23 @@ class LiveTextHookSession:
                         revision = self._revision
                         history = tuple(self._history)
                         rules = self._rules
+                        script_hit = (
+                            self._game_script.lookup(text)
+                            if self._has_script_entries()
+                            else None
+                        )
                         cache_key = (text, history) if self._contextual else text
-                        translated = read_cached_translation(self._cache, cache_key)
+                        translated = (
+                            script_hit
+                            if script_hit is not None
+                            else read_cached_translation(self._cache, cache_key)
+                        )
                         models = self._models
-                        locate_future = self._submit_locate() if translated is None else None
+                        locate_future = (
+                            self._submit_locate()
+                            if (script_hit is not None or translated is None)
+                            else None
+                        )
                 if preload:
                     models = self._ensure_models()
                     if models is None:
@@ -492,28 +597,59 @@ class LiveTextHookSession:
 
                 size, box = None, None
                 token_count = 0
-                cache_hit = translated is not None
-                if not cache_hit:
+                from_script = script_hit is not None
+                cache_hit = not from_script and translated is not None
+                if not from_script and not cache_hit:
                     if models is None:
                         models = self._ensure_models()
                         if models is None:
                             if locate_future is not None:
                                 locate_future.cancel()
                             return
-                    try:
-                        if self._contextual:
-                            translated = models.translate_contextual(
-                                text, role="dialogue", rules=rules, speaker="", history=history,
+
+                    def emit_partial(partial_text: str) -> None:
+                        if not isinstance(partial_text, str) or not partial_text.strip():
+                            return
+                        partial_size, partial_box = None, None
+                        if locate_future is not None and locate_future.done():
+                            try:
+                                partial_size, partial_box = locate_future.result()
+                            except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
+                                partial_size, partial_box = None, None
+                        if partial_box is None:
+                            partial_size, partial_box = self._cached_dialogue_box()
+                        with self._condition:
+                            if self._closed or revision != self._revision:
+                                return
+                            if partial_size is not None and partial_box is not None:
+                                self._last_box = (partial_size, partial_box)
+                            self._result = HookSubtitle(
+                                text, partial_text, partial_size, partial_box, is_partial=True,
                             )
-                        else:
-                            translated = models.translate([text])[0]
+
+                    try:
+                        with self._track_inflight(models, revision):
+                            if self._contextual:
+                                call_kwargs = {}
+                                if getattr(models, "supports_streaming", False) is True:
+                                    call_kwargs = _supported_kwargs(
+                                        models.translate_contextual, on_partial=emit_partial,
+                                    )
+                                translated = models.translate_contextual(
+                                    text, role="dialogue", rules=rules, speaker="", history=history,
+                                    **call_kwargs,
+                                )
+                            else:
+                                translated = models.translate([text])[0]
+                    except LiveRequestCancelled:
+                        self._abort_inflight_turn(revision, locate_future)
+                        continue
                     except RecoverableLiveModelError as error:
                         _LOG.warning("Skipping text hook line after recoverable translation error: %s", error)
-                        if locate_future is not None:
-                            locate_future.cancel()
+                        self._abort_inflight_turn(revision, locate_future)
                         continue
                     token_count = getattr(models, "last_token_count", 0)
-                else:
+                elif cache_hit:
                     size, box = self._cached_dialogue_box()
 
                 with self._condition:
@@ -538,9 +674,10 @@ class LiveTextHookSession:
                     if not self._closed and revision == self._revision:
                         if size is not None and box is not None:
                             self._last_box = (size, box)
-                        remember_translation(self._cache, cache_key, translated)
+                        if not from_script:
+                            remember_translation(self._cache, cache_key, translated)
                         if translated.strip():
-                            self._result = HookSubtitle(text, translated, size, box)
+                            self._result = HookSubtitle(text, translated, size, box, is_partial=False)
                             if self._contextual:
                                 self._history.append(("", text, translated))
                                 self._published_revision = revision
@@ -695,8 +832,11 @@ class LiveTextHookSession:
             return self._revision
 
     def clear(self):
+        inflight = None
         with self._condition:
             self._clear_subtitle()
+            inflight = self._inflight_models
+        self._invoke_cancel(inflight)
 
     def _clear_subtitle(self):
         self._revision += 1
@@ -706,13 +846,17 @@ class LiveTextHookSession:
         self._result = self._pending = None
 
     def clear_context(self):
+        inflight = None
         with self._condition:
             self._clear_context()
+            inflight = self._inflight_models
+        self._invoke_cancel(inflight)
 
     def _clear_context(self):
         self._clear_subtitle()
         self._cache.clear()
         self._history.clear()
+        self._published_revision = None
 
     def close(self):
         with self._condition:
@@ -720,6 +864,7 @@ class LiveTextHookSession:
                 return
             self._closed = True
             self._stop.set()
+            inflight, self._inflight_models = self._inflight_models, None
             helper, models, detector = self._helper, self._models, self._detector
             self._models = self._detector = None
             capture_stack, self._capture_stack = self._capture_stack, None
@@ -731,13 +876,14 @@ class LiveTextHookSession:
                 with _SHUTDOWNS_LOCK:
                     _HELPER_SHUTDOWNS.setdefault(pid, set()).add(detached)
             self._condition.notify_all()
-            # Finish reaping children before Python exits. Setup can replace its runtime after that.
-            if helper is not None:
-                Thread(target=self._stop_helper, args=(pid, helper, detached), daemon=False).start()
-            if models is not None:
-                Thread(target=models.close, daemon=False).start()
-            if detector is not None:
-                Thread(target=detector.close, daemon=False).start()
+        self._invoke_cancel(inflight)
+        # Finish reaping children before Python exits. Setup can replace its runtime after that.
+        if helper is not None:
+            Thread(target=self._stop_helper, args=(pid, helper, detached), daemon=False).start()
+        if models is not None:
+            Thread(target=models.close, daemon=False).start()
+        if detector is not None:
+            Thread(target=detector.close, daemon=False).start()
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
         if capture_stack is not None:

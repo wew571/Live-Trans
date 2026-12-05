@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 
 from core import live_text_hook
+from core.live_game_script import GameScript, ScriptEntry
+from core.live_models import LiveRequestCancelled
 
 
 def test_only_the_selected_executable_matches(monkeypatch, tmp_path):
@@ -475,7 +477,7 @@ def test_text_hook_skips_recoverable_model_error_without_closing_session(monkeyp
 
 def _start_atri_hook_session(
     monkeypatch, tmp_path, models_factory, *, detector_factory=None, bounds=(0, 0, 1000, 900),
-    contextual=False,
+    contextual=False, game_script=None,
 ):
     game = tmp_path / "ATRI-MyDearMoments-.exe"
     game.touch()
@@ -493,7 +495,7 @@ def _start_atri_hook_session(
     target.bounds.return_value = bounds
     session = live_text_hook.LiveTextHookSession(
         tmp_path, target, models_factory, detector_factory=detector_factory, detector_size="tiny",
-        contextual=contextual,
+        contextual=contextual, game_script=game_script,
     )
     session.start()
 
@@ -1071,4 +1073,409 @@ def test_text_hook_cache_hit_stale_revision_skips_submit_locate(monkeypatch, tmp
         # Only the uncached "次。" line should have submitted locate; stale-revision cache hit "同じ。" must not.
         assert len(submit_calls) == 1
     finally:
+        session.close()
+
+
+def test_text_hook_script_hit_skips_model_startup_and_records_history(monkeypatch, tmp_path):
+    assert live_text_hook.HookSubtitle("a", "b").is_partial is False
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: np.zeros((900, 1000, 3), dtype=np.uint8))
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+    detect_calls = 0
+
+    class FakeDetector:
+        def detect_text(self, frame, *, size="medium"):
+            nonlocal detect_calls
+            detect_calls += 1
+            return [((160, 195, 790, 230), 0.95), ((160, 235, 650, 270), 0.94)]
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=9)
+    models.prepare = Mock()
+    models.translate_contextual.side_effect = lambda text, **_: f"Vi: {text}"
+    models_factory = Mock(side_effect=lambda: models)
+    script = GameScript()
+    script.replace((ScriptEntry("一行目。", "Dòng một."),))
+
+    session, send, _ = _start_atri_hook_session(
+        monkeypatch, tmp_path, models_factory, detector_factory=FakeDetector,
+        contextual=True, game_script=script,
+    )
+    try:
+        send("一行目。")
+        first = _wait_for(session.poll)
+        assert first == live_text_hook.HookSubtitle(
+            "一行目。", "Dòng một.", (1000, 900), (160, 690, 790, 765), is_partial=False,
+        )
+        models_factory.assert_not_called()
+        models.translate_contextual.assert_not_called()
+        assert detect_calls == 1
+        assert len(session._cache) == 0
+        assert list(session._history) == [("", "一行目。", "Dòng một.")]
+
+        send("二行目。")
+        second = _wait_for(session.poll)
+        assert second == live_text_hook.HookSubtitle(
+            "二行目。", "Vi: 二行目。", (1000, 900), (160, 690, 790, 765), is_partial=False,
+        )
+        models_factory.assert_called_once_with()
+        assert models.translate_contextual.call_args.kwargs["history"] == (("", "一行目。", "Dòng một."),)
+        assert list(session._history) == [
+            ("", "一行目。", "Dòng một."),
+            ("", "二行目。", "Vi: 二行目。"),
+        ]
+    finally:
+        session.close()
+
+
+def test_text_hook_streams_partials_and_cancels_on_new_line_keeping_worker_warm(monkeypatch, tmp_path):
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: np.zeros((900, 1000, 3), dtype=np.uint8))
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+    detector = SimpleNamespace(
+        detect_text=lambda *_args, **_kwargs: [((160, 195, 790, 230), 0.95)],
+        close=lambda: None,
+    )
+
+    line1_started = Event()
+    line1_cancelled = Event()
+    cancel_lock_states = []
+    closed = Event()
+
+    class StreamingModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 0
+            self.calls = []
+            self.cancel_calls = 0
+            self._active_on_partial = None
+
+        def prepare(self):
+            pass
+
+        def cancel(self):
+            self.cancel_calls += 1
+            cancel_lock_states.append(session._condition._is_owned())
+            line1_cancelled.set()
+            if self._active_on_partial is not None:
+                # Must not deadlock or overwrite newer revision when cancel fires concurrently.
+                self._active_on_partial("Phần cũ bị hủy")
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.calls.append((text, history))
+            self._active_on_partial = on_partial
+            try:
+                if text == "前提。":
+                    self.last_token_count = 5
+                    return "Vi: 前提。"
+                if text == "最初の行":
+                    assert on_partial is not None
+                    on_partial("")
+                    on_partial("   ")
+                    assert session.poll() is None
+                    on_partial("Một phần")
+                    line1_started.set()
+                    assert line1_cancelled.wait(3)
+                    raise LiveRequestCancelled("cancelled by new line")
+                on_partial("Dòng mới...")
+                self.last_token_count = 14
+                return "Dòng mới xong"
+            finally:
+                self._active_on_partial = None
+
+        def close(self):
+            closed.set()
+
+    models = StreamingModels()
+    models_factory = Mock(side_effect=lambda: models)
+    session, send, _ = _start_atri_hook_session(
+        monkeypatch, tmp_path, models_factory, detector_factory=lambda: detector, contextual=True,
+    )
+    try:
+        send("前提。")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "前提。", "Vi: 前提。", (1000, 900), (160, 690, 790, 725), is_partial=False,
+        )
+        baseline_rev = session._published_revision
+
+        send("最初の行")
+        assert line1_started.wait(3)
+        partial = _wait_for(session.poll)
+        assert partial == live_text_hook.HookSubtitle(
+            "最初の行", "Một phần", (1000, 900), (160, 690, 790, 725), is_partial=True,
+        )
+        assert list(session._history) == [("", "前提。", "Vi: 前提。")]
+        assert len(session._cache) == 1
+        assert session._published_revision == baseline_rev
+
+        send("次の行")
+
+        def poll_final():
+            update = session.poll()
+            return update if update is not None and not update.is_partial else None
+
+        final = _wait_for(poll_final)
+        assert final == live_text_hook.HookSubtitle(
+            "次の行", "Dòng mới xong", (1000, 900), (160, 690, 790, 725), is_partial=False,
+        )
+        assert models.cancel_calls >= 1
+        assert cancel_lock_states == [False] * len(cancel_lock_states)
+        assert not closed.is_set()
+        models_factory.assert_called_once_with()
+        assert session.token_count == 14
+        assert models.calls[2] == ("次の行", (("", "前提。", "Vi: 前提。"),))
+        assert list(session._history) == [
+            ("", "前提。", "Vi: 前提。"),
+            ("", "次の行", "Dòng mới xong"),
+        ]
+        assert all("最初の行" not in key[0] and "Một phần" not in val for key, val in session._cache.items())
+    finally:
+        line1_cancelled.set()
+        session.close()
+
+
+def test_text_hook_configure_script_and_refresh_hot_swap_without_reconnecting_or_duplicating_history(
+    monkeypatch, tmp_path,
+):
+    game = tmp_path / "Novel.exe"
+    game.touch()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game)
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    close_stdin = Mock(side_effect=lambda: messages.put(None))
+    helper = Mock(stdout=events(), stdin=Mock(close=close_stdin))
+    popen_calls = 0
+
+    def fake_popen(*_args, **_kwargs):
+        nonlocal popen_calls
+        popen_calls += 1
+        return helper
+
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", fake_popen)
+
+    inflight_started = Event()
+    inflight_cancelled = Event()
+    lock_owned_in_cancel = []
+    closed = Event()
+
+    class HotSwapModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 6
+            self.calls = []
+            self.block_next_line = None
+
+        def cancel(self):
+            lock_owned_in_cancel.append(session._condition._is_owned())
+            inflight_cancelled.set()
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.calls.append((text, history))
+            if self.block_next_line == text:
+                inflight_started.set()
+                assert inflight_cancelled.wait(3)
+                raise LiveRequestCancelled("cancelled on configure_script")
+            return f"Vi: {text}"
+
+        def close(self):
+            closed.set()
+
+    models = HotSwapModels()
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path, Mock(pid=7), lambda: models, game_path=game, contextual=True, history_turns=4,
+    )
+    session.start()
+
+    def send(text):
+        messages.put({"pid": 7, "hook": "Generic", "stream": "dialogue", "label": "Dialogue", "text": text})
+
+    try:
+        send("おはよう。")
+        _wait_for(session.streams)
+        session.select_stream("dialogue")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("おはよう。", "Vi: おはよう。")
+
+        send("元気？")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("元気？", "Vi: 元気？")
+        assert list(session._history) == [
+            ("", "おはよう。", "Vi: おはよう。"),
+            ("", "元気？", "Vi: 元気？"),
+        ]
+        calls_before_script = len(models.calls)
+
+        script = GameScript()
+        script.replace((ScriptEntry("元気？", "Khỏe không?"),))
+        session.configure_script(script)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("元気？", "Khỏe không?", is_partial=False)
+        assert popen_calls == 1
+        close_stdin.assert_not_called()
+        assert len(models.calls) == calls_before_script
+        assert list(session._history) == [
+            ("", "おはよう。", "Vi: おはよう。"),
+            ("", "元気？", "Khỏe không?"),
+        ]
+
+        # Calling configure_script again with the same unchanged script on the same line preserves history.
+        session.configure_script(script)
+        sleep(0.05)
+        assert session.poll() is None
+        assert list(session._history) == [
+            ("", "おはよう。", "Vi: おはよう。"),
+            ("", "元気？", "Khỏe không?"),
+        ]
+
+        # Editing the active script and calling refresh_game_script updates immediately without duplicate history.
+        script.replace((ScriptEntry("元気？", "Khỏe hẳn chưa?"),))
+        session.refresh_game_script()
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("元気？", "Khỏe hẳn chưa?", is_partial=False)
+        assert list(session._history) == [
+            ("", "おはよう。", "Vi: おはよう。"),
+            ("", "元気？", "Khỏe hẳn chưa?"),
+        ]
+
+        # Detaching script via configure_script(None) falls back to model without duplicating history.
+        session.configure_script(None)
+        detached = _wait_for(session.poll)
+        assert detached == live_text_hook.HookSubtitle("元気？", "Vi: 元気？", is_partial=False)
+        assert models.calls[-1] == ("元気？", (("", "おはよう。", "Vi: おはよう。"),))
+        assert list(session._history) == [
+            ("", "おはよう。", "Vi: おはよう。"),
+            ("", "元気？", "Vi: 元気？"),
+        ]
+        assert popen_calls == 1
+
+        # Hot-attaching script while an in-flight model call is running cancels cleanly outside lock.
+        models.block_next_line = "おやすみ。"
+        script_night = GameScript()
+        script_night.replace((ScriptEntry("おやすみ。", "Chúc ngủ ngon."),))
+        send("おやすみ。")
+        assert inflight_started.wait(3)
+        session.configure_script(script_night)
+        swapped = _wait_for(session.poll)
+        assert swapped == live_text_hook.HookSubtitle("おやすみ。", "Chúc ngủ ngon.", is_partial=False)
+        assert lock_owned_in_cancel == [False]
+        assert not closed.is_set()
+        assert popen_calls == 1
+        assert list(session._history) == [
+            ("", "おはよう。", "Vi: おはよう。"),
+            ("", "元気？", "Vi: 元気？"),
+            ("", "おやすみ。", "Chúc ngủ ngon."),
+        ]
+
+        # Calling configure_script twice in succession with different scripts on the same line never duplicates history.
+        script_night_alt = GameScript()
+        script_night_alt.replace((ScriptEntry("おやすみ。", "Ngủ ngon nhé."),))
+        session.configure_script(script_night_alt)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("おやすみ。", "Ngủ ngon nhé.", is_partial=False)
+        assert list(session._history) == [
+            ("", "おはよう。", "Vi: おはよう。"),
+            ("", "元気？", "Vi: 元気？"),
+            ("", "おやすみ。", "Ngủ ngon nhé."),
+        ]
+    finally:
+        inflight_cancelled.set()
+        session.close()
+
+
+def test_text_hook_control_actions_cancel_inflight_outside_lock(monkeypatch, tmp_path):
+    started = Event()
+    cancelled = Event()
+    lock_states = []
+    closed = Event()
+
+    class CancellableModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 3
+            self.block_text = None
+
+        def cancel(self):
+            lock_states.append(session._condition._is_owned())
+            cancelled.set()
+
+        def translate_contextual(self, text, **_):
+            if text == self.block_text:
+                self.block_text = None
+                started.set()
+                assert cancelled.wait(3)
+                raise LiveRequestCancelled("cancelled")
+            return f"Vi: {text}"
+
+        def close(self):
+            closed.set()
+
+    models = CancellableModels()
+    session, send = _game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        send("s1", "Line 1")
+        send("s2", "Line 2")
+        _wait_for(lambda: len(session.streams()) == 2)
+
+        # 1. clear() cancels inflight outside lock.
+        models.block_text = "Line 1"
+        session.select_stream("s1")
+        assert started.wait(3)
+        session.clear()
+        assert cancelled.wait(3)
+        assert not closed.is_set()
+
+        # 2. clear_context() cancels inflight outside lock.
+        started.clear()
+        cancelled.clear()
+        models.block_text = "Line 3"
+        send("s1", "Line 3")
+        assert started.wait(3)
+        session.clear_context()
+        assert cancelled.wait(3)
+        assert not closed.is_set()
+
+        # 3. configure_context() cancels inflight outside lock and retranslates line.
+        started.clear()
+        cancelled.clear()
+        models.block_text = "Line 4"
+        send("s1", "Line 4")
+        assert started.wait(3)
+        session.configure_context(history_turns=1, rules="new-rules")
+        assert cancelled.wait(3)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("Line 4", "Vi: Line 4", is_partial=False)
+        assert not closed.is_set()
+
+        # 4. select_stream() cancels inflight outside lock and translates new stream on warm models.
+        started.clear()
+        cancelled.clear()
+        models.block_text = "Line 4b"
+        send("s1", "Line 4b")
+        assert started.wait(3)
+        session.select_stream("s2")
+        assert cancelled.wait(3)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("Line 2", "Vi: Line 2", is_partial=False)
+        assert not closed.is_set()
+
+        # 5. close() cancels inflight outside lock before closing models.
+        started.clear()
+        cancelled.clear()
+        models.block_text = "Line 5"
+        send("s2", "Line 5")
+        assert started.wait(3)
+        session.close()
+        assert cancelled.wait(3)
+        assert closed.wait(3)
+        assert len(lock_states) == 5
+        assert all(not owned for owned in lock_states)
+    finally:
+        cancelled.set()
         session.close()
