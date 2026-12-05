@@ -2990,7 +2990,72 @@ def test_overlay_default_vn_two_line_subtitle_fits_without_wrapping_or_double_pa
         overlay.prepare(tight_region)
         overlay.render(tight_region, (SimpleNamespace(box=(10, 0, 290, 30), translation="Hello world"),))
         tight_box = overlay.rendered_boxes[0]
-        assert tight_box[3] - tight_box[1] == 21 + 2 * _PAD_Y
+        assert tight_box[3] - tight_box[1] == 30
+
+        overlay.render(
+            tight_region,
+            (SimpleNamespace(box=(10, 0, 290, 30), translation="Hello world", box_policy="fit_text"),),
+        )
+        fit_box = overlay.rendered_boxes[0]
+        assert fit_box[3] - fit_box[1] == 21 + 2 * _PAD_Y
+    finally:
+        overlay.close()
+
+
+def test_overlay_cover_box_policy_spans_full_source_dialogue_bounds_with_translucent_opacity(panel):
+    import numpy as np
+
+    from core.live.live_translation import TranslatedLine
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 1200, 680)
+    subtitle = "Giữa những người đang xem bài thi,\ntiếng xì xào đã lan rộng."
+    line = TranslatedLine(
+        (180, 520, 980, 590),
+        "試験を見守る者たちの間に、\nざわめきが広がっていた。",
+        subtitle,
+        cover_source=False,
+    )
+    try:
+        overlay.prepare(region)
+        overlay.set_appearance(bg_opacity=75)
+        overlay.render(region, (line,))
+
+        assert len(overlay.rendered_boxes) == 1
+        box = overlay.rendered_boxes[0]
+        assert box[0] <= 180
+        assert box[2] >= 980
+        assert box[3] - box[1] >= 70
+
+        pixels = np.asarray(overlay.last_frame)
+        right_half_pixel = tuple(int(c) for c in pixels[555, 900])
+        assert right_half_pixel[:3] == (22, 25, 37)
+        assert right_half_pixel[3] == round(255 * 0.75) == 191
+        assert line.box_policy == "cover_box"
+
+        fit_line = TranslatedLine(
+            (180, 520, 980, 590),
+            line.source,
+            subtitle,
+            cover_source=False,
+            box_policy="fit_text",
+        )
+        overlay.render(region, (fit_line,))
+        assert overlay.rendered_boxes[0][2] < 900
+        assert int(np.asarray(overlay.last_frame)[555, 900, 3]) == 0
+
+        compact_line = TranslatedLine(
+            (180, 520, 980, 590),
+            line.source,
+            subtitle,
+            compact_background=True,
+            cover_source=False,
+        )
+        overlay.render(region, (compact_line,))
+        assert overlay.rendered_boxes[0][2] < 900
+        assert overlay.rendered_boxes[0][3] <= 590
     finally:
         overlay.close()
 

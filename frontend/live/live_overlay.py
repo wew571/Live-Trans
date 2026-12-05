@@ -360,6 +360,11 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, strok
     return "\n".join(wrapped_lines)
 
 
+def _resolve_box_policy(line) -> str:
+    compact = bool(getattr(line, "compact_background", False))
+    return "compact_bottom" if compact else getattr(line, "box_policy", "cover_box")
+
+
 class LiveOverlay:
     """Single per-pixel alpha layered overlay rendered via Pillow and UpdateLayeredWindow."""
 
@@ -557,8 +562,9 @@ class LiveOverlay:
             (
                 tuple(line.box),
                 line.translation,
-                getattr(line, "compact_background", False),
+                bool(getattr(line, "compact_background", False)),
                 getattr(line, "cover_source", False),
+                _resolve_box_policy(line),
                 getattr(line, "role", ""),
                 getattr(line, "source", ""),
             )
@@ -614,14 +620,17 @@ class LiveOverlay:
         edit_count = 0
         min_box_top = 0
         for box, _order, line in projected:
+            compact = bool(getattr(line, "compact_background", False))
+            box_policy = _resolve_box_policy(line)
             tile_box = self._draw_label(
                 draw, line.translation, box, size,
                 min_box_top=min_box_top,
                 text_rgba=text_rgba,
                 stroke_width=stroke_width,
                 stroke_fill=stroke_fill,
-                compact_background=getattr(line, "compact_background", False),
+                compact_background=compact,
                 cover_source=getattr(line, "cover_source", False),
+                box_policy=box_policy,
             )
             boxes.append(tile_box)
             min_box_top = tile_box[3] + _BOX_GAP
@@ -643,6 +652,7 @@ class LiveOverlay:
         self, draw: ImageDraw.ImageDraw, translation: str, box, size, *,
         min_box_top: int, text_rgba, stroke_width: int, stroke_fill,
         compact_background: bool = False, cover_source: bool = False,
+        box_policy: str = "cover_box",
     ) -> tuple[int, int, int, int]:
         left, top, right, bottom = box
         canvas_width, canvas_height = size
@@ -667,7 +677,8 @@ class LiveOverlay:
 
         font, wrapped, text_bbox, text_w, text_h = chosen
         ink_x = max(_PAD_X, min(round(left) + _PAD_X, canvas_width - text_w - _PAD_X))
-        if cover_source:
+        effective_policy = "compact_bottom" if compact_background else box_policy
+        if effective_policy == "cover_box" or cover_source:
             tile_left = max(0, min(round(left), ink_x - _PAD_X))
             tile_right = min(canvas_width, max(round(right), ink_x + text_w + _PAD_X))
             tile_h = max(round(bottom - top), text_h + 2 * _PAD_Y)
@@ -678,7 +689,7 @@ class LiveOverlay:
 
         limit_bottom = (
             min(canvas_height, round(bottom))
-            if (compact_background and round(bottom) > min_box_top + tile_h)
+            if (effective_policy == "compact_bottom" and round(bottom) > min_box_top + tile_h)
             else canvas_height
         )
         desired_top = max(0, round(top))
@@ -690,8 +701,8 @@ class LiveOverlay:
         tile_bottom = min(canvas_height, tile_top + tile_h)
         ink_y = max(_PAD_Y, tile_top + _PAD_Y)
 
-        if cover_source or self._bg_opacity > 0:
-            bg_alpha = 255 if cover_source else round(255 * self._bg_opacity / 100)
+        bg_alpha = 255 if cover_source else round(255 * self._bg_opacity / 100)
+        if bg_alpha > 0:
             draw.rounded_rectangle(
                 (tile_left, tile_top, max(tile_left + 1, tile_right), max(tile_top + 1, tile_bottom)),
                 radius=_BOX_RADIUS,

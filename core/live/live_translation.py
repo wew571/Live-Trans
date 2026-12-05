@@ -103,6 +103,7 @@ class TranslatedLine:
     compact_background: bool = False
     cover_source: bool = False
     role: str = "dialogue"
+    box_policy: str = "cover_box"
     _confirmed_name: bool = field(default=False, repr=False, compare=False)
     _glossary: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
 
