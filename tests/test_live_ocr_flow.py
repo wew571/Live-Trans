@@ -450,3 +450,440 @@ def test_multi_crop_recoverable_error_resets_only_failing_gate_and_keeps_waiting
         assert 50 not in models.calls
     finally:
         session.close()
+
+
+def test_flash_and_medium_script_hits_multiline_and_single_line_without_calling_translator():
+    from core.live_game_script import GameScript, ScriptEntry
+
+    class MultiLineModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.frames_detections = {}
+
+        def ocr(self, frame):
+            value = int(frame[0, 0, 0])
+            with self.condition:
+                self.calls.append(value)
+                self.condition.notify_all()
+            return list(self.frames_detections[value])
+
+    script = GameScript()
+    script.replace((
+        ScriptEntry("もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+        ScriptEntry("メニュー", "Bảng chọn"),
+    ))
+    screen, models = Screen(), MultiLineModels()
+    models.frames_detections = {
+        30: [
+            ((10, 10, 100, 30), "もっと近くで"),
+            ((10, 34, 100, 54), "見てみたい"),
+            ((10, 100, 80, 120), "メニュー"),
+        ],
+        90: [
+            ((10, 10, 100, 30), "未知の行"),
+            ((10, 34, 100, 54), "メニュー"),
+        ],
+    }
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        group_dialogue=False, history_turns=0, game_script=script,
+    )
+    try:
+        req1 = session.request_once(REGION)
+        update1 = wait_update(session, lambda u: u.request_id == req1)
+        assert [(line.box, line.source, line.translation) for line in update1.lines] == [
+            ((10, 10, 100, 54), "もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+            ((10, 100, 80, 120), "メニュー", "Bảng chọn"),
+        ]
+        assert models.batches == []
+
+        screen.show(np.full_like(screen.frame, 90))
+        req2 = session.request_once(REGION)
+        update2 = wait_update(session, lambda u: u.request_id == req2)
+        assert [(line.box, line.source, line.translation) for line in update2.lines] == [
+            ((10, 10, 100, 30), "未知の行", "VI 未知の行"),
+            ((10, 34, 100, 54), "メニュー", "Bảng chọn"),
+        ]
+        assert models.batches == [["未知の行"]]
+
+        # refresh_game_script() also replays Flash/Medium one-shot frames without calling translator.
+        script.replace((
+            ScriptEntry("もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+            ScriptEntry("メニュー", "Bảng chọn"),
+            ScriptEntry("未知の行", "Dòng đã biết"),
+        ))
+        replay_id = session.refresh_game_script()
+        assert replay_id == req2
+        update3 = wait_update(session, lambda u: u.request_id == replay_id)
+        assert [(line.box, line.source, line.translation) for line in update3.lines] == [
+            ((10, 10, 100, 30), "未知の行", "Dòng đã biết"),
+            ((10, 34, 100, 54), "メニュー", "Bảng chọn"),
+        ]
+        assert models.batches == [["未知の行"]]
+    finally:
+        session.close()
+
+
+def test_qwen_ocr_script_hit_skips_model_and_feeds_history_for_next_line():
+    from core.live_game_script import GameScript, ScriptEntry
+
+    class ContextModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.context_calls = []
+
+        def ocr(self, frame):
+            value = int(frame[0, 0, 0])
+            with self.condition:
+                self.calls.append(value)
+                self.condition.notify_all()
+            return [((10, 10, 100, 30), self.texts[value])]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, glossary=()):
+            self.context_calls.append((text, history))
+            return f"VI {text}"
+
+    script = GameScript()
+    script.replace((ScriptEntry("おはよう", "Chào buổi sáng"),))
+    screen, models = Screen(), ContextModels()
+    models.texts = {30: "おはよう", 90: "元気？", 150: "次は？", 180: "テスト"}
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        group_dialogue=True, history_turns=2, game_script=script,
+    )
+    try:
+        session.start(REGION)
+        first = wait_update(session, lambda u: bool(u.lines) and u.lines[0].source == "おはよう")
+        assert first.lines[0].translation == "Chào buổi sáng"
+        assert models.context_calls == []
+
+        screen.show(np.full_like(screen.frame, 90))
+        second = wait_update(session, lambda u: bool(u.lines) and u.lines[0].source == "元気？")
+        assert second.lines[0].translation == "VI 元気？"
+        assert models.context_calls == [("元気？", (("", "おはよう", "Chào buổi sáng"),))]
+
+        # Live continuous refresh_game_script updates displayed line without calling Qwen and preserves context.
+        script.replace((
+            ScriptEntry("おはよう", "Chào buổi sáng"),
+            ScriptEntry("元気？", "Khỏe không?"),
+        ))
+        assert session.refresh_game_script() is None
+        refreshed = wait_update(session, lambda u: bool(u.lines) and u.lines[0].translation == "Khỏe không?")
+        assert refreshed.lines[0].source == "元気？"
+        assert len(models.context_calls) == 1
+
+        screen.show(np.full_like(screen.frame, 150))
+        third = wait_update(session, lambda u: bool(u.lines) and u.lines[0].source == "次は？")
+        assert third.lines[0].translation == "VI 次は？"
+        assert models.context_calls[-1] == (
+            "次は？",
+            (("", "おはよう", "Chào buổi sáng"), ("", "元気？", "Khỏe không?")),
+        )
+    finally:
+        session.close()
+
+    # One-shot refresh_game_script replays completed one-shot frame and returns request_id.
+    once_models = ContextModels()
+    once_models.texts = {30: "テスト"}
+    once_screen = Screen()
+    once_script = GameScript()
+    once_session = LiveTranslationSession(
+        lambda: once_models, capture_factory=once_screen.open,
+        group_dialogue=True, history_turns=2, game_script=once_script,
+    )
+    try:
+        req = once_session.request_once(REGION)
+        initial = wait_update(once_session, lambda u: u.request_id == req)
+        assert initial.lines[0].translation == "VI テスト"
+        once_script.replace((ScriptEntry("テスト", "Kiểm tra"),))
+        replay_id = once_session.refresh_game_script()
+        assert replay_id == req
+        replayed = wait_update(once_session, lambda u: u.request_id == replay_id)
+        assert replayed.lines[0].translation == "Kiểm tra"
+        assert len(once_models.context_calls) == 1
+    finally:
+        once_session.close()
+
+
+@pytest.mark.parametrize("history_turns", [0, 2])
+def test_qwen_ocr_streams_partials_without_committing_history_or_render_gate(history_turns):
+    from core.live_models import LiveRequestCancelled
+
+    class StreamingModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.cancelled = threading.Event()
+            self.context_calls = []
+
+        def ocr(self, frame):
+            value = int(frame[0, 0, 0])
+            with self.condition:
+                self.calls.append(value)
+                self.condition.notify_all()
+            return [((0, 0, 40, 20), self.texts[value])]
+
+        def translate(self, texts, *, on_partial=None):
+            self.batches.append(list(texts))
+            self.started.set()
+            if on_partial is not None:
+                on_partial(0, "")
+                on_partial(0, "Đang")
+                on_partial(0, "Đang dịch")
+            assert self.release.wait(3)
+            if self.cancelled.is_set():
+                self.cancelled.clear()
+                raise LiveRequestCancelled("cancelled")
+            return [f"Hoàn tất {t}" for t in texts]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.context_calls.append((text, history))
+            self.started.set()
+            if text == "Line 1" and on_partial is not None:
+                on_partial("")
+                on_partial("Đang")
+                on_partial("Đang dịch")
+                assert self.release.wait(3)
+            return f"Hoàn tất {text}"
+
+    screen, models = Screen(), StreamingModels()
+    models.texts = {30: "Line 1", 90: "Line 2", 150: "Line 3"}
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        group_dialogue=True, history_turns=history_turns, post_translation_delay_ms=120,
+    )
+    try:
+        session.start(REGION)
+        assert models.started.wait(3)
+        partial = wait_update(session, lambda u: u.is_partial)
+        assert partial.is_partial is True
+        assert partial.render_id is None
+        assert [(l.source, l.translation) for l in partial.lines] == [("Line 1", "Đang dịch")]
+        with session._state:
+            assert session._render_gate is None
+
+        models.release.set()
+        final = wait_update(session, lambda u: not u.is_partial and bool(u.lines))
+        assert final.is_partial is False
+        assert final.render_id is not None
+        assert final.lines[0].translation == "Hoàn tất Line 1"
+        session.acknowledge_render(final.render_id)
+
+        screen.show(np.full_like(screen.frame, 90))
+        second = wait_update(
+            session, lambda u: not u.is_partial and bool(u.lines) and u.lines[0].source == "Line 2",
+        )
+        assert second.lines[0].translation == "Hoàn tất Line 2"
+        if history_turns > 0:
+            assert models.context_calls[-1] == ("Line 2", (("", "Line 1", "Hoàn tất Line 1"),))
+        else:
+            session.acknowledge_render(second.render_id)
+            models.cancelled.set()
+            models.release.clear()
+            models.started.clear()
+            screen.show(np.full_like(screen.frame, 150))
+            assert models.started.wait(3)
+            wait_update(session, lambda u: u.is_partial and u.lines[0].source == "Line 3")
+            models.release.set()
+            # Cancelled mid-stream must NOT cache partial into cache; stop+restart re-translates cleanly.
+            time.sleep(0.05)
+            session.stop(reset_context=False)
+            session.start(REGION, reset_context=False)
+            third = wait_update(
+                session, lambda u: not u.is_partial and bool(u.lines) and u.lines[0].source == "Line 3",
+            )
+            assert third.lines[0].translation == "Hoàn tất Line 3"
+            assert models.batches[-1] == ["Line 3"]
+    finally:
+        models.release.set()
+        session.close()
+
+
+def test_mid_generation_cancel_ignores_tiny_blink_and_cancels_on_dialogue_change():
+    from core.live_models import LiveRequestCancelled
+
+    session_holder = []
+
+    class CancelModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self.first_entered = threading.Event()
+            self.cancel_event = threading.Event()
+            self.cancel_calls = 0
+            self.lock_held_in_cancel = False
+            self.closed = 0
+            self.context_calls = []
+
+        def ocr(self, frame):
+            # Blink test keeps top-left corner at 30; dialogue change sets whole frame to 90.
+            value = int(frame[0, 0, 0])
+            with self.condition:
+                self.calls.append(value)
+                self.condition.notify_all()
+            return [((0, 0, 40, 20), "First" if value == 30 else "Second")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.context_calls.append(text)
+            if text == "First" and not self.cancel_event.is_set():
+                if on_partial is not None:
+                    on_partial("Đang...")
+                self.first_entered.set()
+                assert self.cancel_event.wait(3)
+                raise LiveRequestCancelled("cancelled")
+            return f"VI {text}"
+
+        def cancel(self):
+            # Must NEVER be called while holding session._state (on_partial acquires _state).
+            session = session_holder[0]
+            self.lock_held_in_cancel = session._state._is_owned()
+            self.cancel_calls += 1
+            self.cancel_event.set()
+
+        def close(self):
+            self.closed += 1
+
+    screen, models = Screen(), CancelModels()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        group_dialogue=True, history_turns=2,
+    )
+    session_holder.append(session)
+    try:
+        session.start(REGION)
+        assert models.first_entered.wait(3)
+
+        # Tiny 4x4 blinking cursor inside 64x128 frame: mean_abs_diff = (16*3*200)/(64*128*3) ~= 0.39 < 2.0
+        blink = screen.frame.copy()
+        blink[20:24, 20:24] = 230
+        count = screen.show(blink)
+        screen.wait_captures(count + 5)
+        assert models.cancel_calls == 0
+
+        # Genuine dialogue change: mean_abs_diff = 60.0 >= 2.0 -> cancels immediately, keeps models warm.
+        dialogue_change = np.full_like(screen.frame, 90)
+        screen.show(dialogue_change)
+        update = wait_update(
+            session, lambda u: not u.is_partial and any(l.source == "Second" for l in u.lines),
+        )
+        assert update.error is None
+        assert update.lines[0].translation == "VI Second"
+        assert models.cancel_calls == 1
+        assert not models.lock_held_in_cancel
+        assert models.closed == 0
+    finally:
+        models.cancel_event.set()
+        session.close()
+
+
+def test_multicrop_speaker_script_hit_skips_speaker_cache_and_cancel_rolls_back_crop_state():
+    from core.live_game_script import GameScript, ScriptEntry
+    from core.live_models import LiveRequestCancelled
+
+    class MultiCropModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self.dialogue_entered = threading.Event()
+            self.cancel_event = threading.Event()
+            self.context_calls = []
+
+        def ocr(self, frame):
+            value = int(frame[0, 0, 0])
+            with self.condition:
+                self.calls.append(value)
+                self.condition.notify_all()
+            mapping = {10: "アリス", 20: "ボブ", 30: "First line", 40: "Cancelled line", 50: "Recovered line"}
+            return [((0, 0, 20, 20), mapping[value])]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.context_calls.append((role, text, speaker, history))
+            if text == "Cancelled line" and not self.cancel_event.is_set():
+                if on_partial is not None:
+                    on_partial("Đang...")
+                self.dialogue_entered.set()
+                assert self.cancel_event.wait(3)
+                raise LiveRequestCancelled("cancelled")
+            return f"{speaker or '?'} · {text}"
+
+        def cancel(self):
+            self.cancel_event.set()
+
+    script = GameScript()
+    script.replace((ScriptEntry("アリス", "AliceScript"), ScriptEntry("ボブ", "BobScript")))
+    screen, models = Screen(), MultiCropModels()
+    screen.frame[:, :64] = 10
+    screen.frame[:, 64:] = 30
+    crops = (
+        (WindowCrop(0, 0, .5, 1), "speaker", "Names"),
+        (WindowCrop(.5, 0, 1, 1), "dialogue", "Dialogue"),
+    )
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        frame_crops=crops, group_dialogue=True, history_turns=2, game_script=script,
+    )
+    try:
+        session.start(REGION)
+        first = wait_update(session, lambda u: not u.is_partial and len(u.lines) == 2)
+        assert [line.translation for line in first.lines] == ["AliceScript", "AliceScript · First line"]
+        assert [call for call in models.context_calls if call[0] == "speaker"] == []
+        with session._state:
+            assert not session._speaker_cache
+
+        # Change both speaker (10->20) and dialogue (30->40); Crop 0 (BobScript) finishes before Crop 1 cancels.
+        frame2 = screen.frame.copy()
+        frame2[:, :64] = 20
+        frame2[:, 64:] = 40
+        screen.show(frame2)
+        assert models.dialogue_entered.wait(3)
+
+        # Next frame keeps speaker at 20 (BobScript) and changes dialogue to 50.
+        # Rollback must restore crop 0's gate & previous_tiles so BobScript is emitted with Recovered line.
+        frame3 = screen.frame.copy()
+        frame3[:, :64] = 20
+        frame3[:, 64:] = 50
+        screen.show(frame3)
+        recovered = wait_update(
+            session, lambda u: not u.is_partial and any(line.source == "Recovered line" for line in u.lines),
+        )
+        assert [(line.source, line.translation) for line in recovered.lines] == [
+            ("ボブ", "BobScript"),
+            ("Recovered line", "BobScript · Recovered line"),
+        ]
+        assert models.context_calls[-1] == (
+            "dialogue", "Recovered line", "BobScript", (("AliceScript", "First line", "AliceScript · First line"),),
+        )
+    finally:
+        models.cancel_event.set()
+        session.close()
+
+
+def test_flash_and_medium_frame_crops_support_multiline_script():
+    from core.live_game_script import GameScript, ScriptEntry
+
+    class CroppedModels(Models):
+        def ocr(self, frame):
+            return [((10, 10, 60, 22), "もっと近くで"), ((10, 26, 60, 38), "見てみたい")]
+
+    script = GameScript()
+    script.replace((ScriptEntry("もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),))
+    screen, models = Screen(), CroppedModels()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        frame_crops=((WindowCrop(0, 0, 1, 1), "dialogue", ""),),
+        group_dialogue=False, history_turns=0, game_script=script,
+    )
+    try:
+        req = session.request_once(REGION)
+        update = wait_update(session, lambda u: u.request_id == req)
+        assert [(line.box, line.source, line.translation) for line in update.lines] == [
+            ((10, 10, 60, 38), "もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+        ]
+        assert models.batches == []
+    finally:
+        session.close()

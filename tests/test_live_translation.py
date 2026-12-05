@@ -1229,3 +1229,81 @@ def test_context_clear_keeps_a_completed_unpolled_one_shot():
         assert [line.source for line in completed.lines] == ["How was your day?"]
     finally:
         session.close()
+
+
+def test_frame_changed_significantly_and_control_actions_cancel_inflight_outside_lock():
+    from core.live_models import LiveRequestCancelled
+    from core.live_translation import LiveUpdate, WindowCrop
+
+    assert LiveUpdate(REGION, ()).is_partial is False
+
+    base = np.full((64, 128, 3), 30, dtype=np.uint8)
+    blink = base.copy()
+    blink[20:24, 20:24] = 230  # 16/8192 * 200 ~= 0.39 < 2.0
+    assert not LiveTranslationSession._frame_changed_significantly(base, blink, ())
+
+    big = base.copy()
+    big[0:10, 0:128] = 80  # 10/64 * 50 ~= 7.81 >= 2.0
+    assert LiveTranslationSession._frame_changed_significantly(base, big, ())
+    # Inside lower crop only (y >= 32), top change is ignored.
+    assert not LiveTranslationSession._frame_changed_significantly(base, big, ((0, 32, 128, 64),))
+    big_lower = base.copy()
+    big_lower[32:40, 0:64] = 100  # 8*64/(32*128) * 70 = 8.75 >= 2.0
+    assert LiveTranslationSession._frame_changed_significantly(base, big_lower, ((0, 32, 128, 64),))
+
+    # Control actions (clear_context / configure_live / stop) must cancel inflight outside _state and keep models warm.
+    session_holder = []
+
+    class CancellableModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self.entered_translate = threading.Event()
+            self.cancel_event = threading.Event()
+            self.cancel_calls = 0
+            self.lock_held = False
+            self.closed_count = 0
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            if not self.cancel_event.is_set() and self.cancel_calls == 0:
+                self.entered_translate.set()
+                assert self.cancel_event.wait(3)
+                raise LiveRequestCancelled("cancelled")
+            return f"VI {text} ({len(history)})"
+
+        def cancel(self):
+            s = session_holder[0]
+            self.lock_held = s._state._is_owned()
+            self.cancel_calls += 1
+            self.cancel_event.set()
+
+        def close(self):
+            self.closed_count += 1
+            super().close()
+
+    screen, models = Screen(), CancellableModels()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        frame_crop=WindowCrop(0, 0, 1, 1), group_dialogue=True, history_turns=2,
+    )
+    session_holder.append(session)
+    try:
+        session.start((0, 0, 4, 3))
+        assert models.entered_translate.wait(3)
+        session.clear_context()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None and not update.is_partial and update.lines:
+                assert update.lines[0].translation == "VI First line (0)"
+                break
+            time.sleep(0.005)
+        else:
+            pytest.fail("Expected post-cancel update after clear_context")
+        assert models.cancel_calls == 1
+        assert not models.lock_held
+        assert models.closed_count == 0
+    finally:
+        models.cancel_event.set()
+        session.close()

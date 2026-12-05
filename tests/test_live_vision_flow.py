@@ -402,3 +402,196 @@ def test_worker_disconnect_retries_once_without_game_dictionary():
         pytest.fail("Expected disconnect retry update")
     finally:
         session.close()
+
+
+def test_vision_approach_a_rec_script_hit_skips_translate_image_and_feeds_history():
+    from core.live_game_script import GameScript, ScriptEntry
+
+    tile = np.zeros((100, 180, 3), dtype=np.uint8)
+    history = deque(maxlen=5)
+    script = GameScript()
+    script.replace((ScriptEntry("もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),))
+
+    class Model:
+        def __init__(self):
+            self.rec_calls = []
+            self.image_calls = []
+
+        def detect_text(self, image):
+            return [
+                ((10, 20, 120, 36), 0.95),
+                ((10, 40, 120, 56), 0.96),
+                ((10, 70, 120, 86), 0.95),
+            ]
+
+        def recognize_boxes(self, image, boxes):
+            self.rec_calls.append(list(boxes))
+            return ["もっと近くで", "見てみたい", "次の文"]
+
+        def translate_image(self, image, *, role, rules, speaker, history):
+            self.image_calls.append((image.shape, history))
+            return "次の文", "Câu tiếp theo"
+
+        def close(self):
+            pass
+
+    model = Model()
+    session = LiveTranslationSession(lambda: model, use_vision=True, game_script=script)
+    try:
+        lines, _ = session._translate_vision_crop(
+            model, tile, 0, "dialogue", "", "", history, (), (0, 0),
+        )
+        assert len(model.rec_calls) == 1
+        assert model.rec_calls[0] == [(10, 20, 120, 36), (10, 40, 120, 56), (10, 70, 120, 86)]
+        assert len(model.image_calls) == 1
+        assert model.image_calls[0][1] == (("", "もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),)
+        assert [(line.box, line.source, line.translation) for line in lines] == [
+            ((10, 20, 120, 56), "もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+            ((10, 70, 120, 86), "次の文", "Câu tiếp theo"),
+        ]
+        assert [turn.context for turn in history] == [
+            ("", "もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+            ("", "次の文", "Câu tiếp theo"),
+        ]
+
+        # When every region hits via recognize_boxes, translate_image is never called at all.
+        model.image_calls.clear()
+        model.rec_calls.clear()
+        script.replace((
+            ScriptEntry("もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+            ScriptEntry("次の文", "Câu tiếp từ script"),
+        ))
+        all_hit_lines, _ = session._translate_vision_crop(
+            model, tile, 0, "dialogue", "", "", deque(maxlen=5), (), (0, 0),
+        )
+        assert len(model.rec_calls) == 1
+        assert model.image_calls == []
+        assert [line.translation for line in all_hit_lines] == ["Muốn nhìn gần hơn", "Câu tiếp từ script"]
+    finally:
+        session.close()
+
+
+def test_vision_approach_a_fallback_aborts_mid_stream_on_vision_source_hit():
+    import threading
+    from core.live_game_script import GameScript, ScriptEntry
+    from core.live_models import LiveRequestCancelled
+
+    script = GameScript()
+    script.replace((
+        ScriptEntry("もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+        ScriptEntry("おはよう", "Chào buổi sáng"),
+    ))
+
+    class Capture:
+        def __init__(self):
+            self.frame = np.full((30, 60, 3), 10, dtype=np.uint8)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def grab(self, region):
+            return self.frame.copy()
+
+    class StreamingVisionModel:
+        supports_streaming = True
+
+        def __init__(self):
+            self.cancelled = False
+            self.cancel_calls = 0
+            self.closed = 0
+            self.calls = []
+            self.partial_gate = threading.Event()
+            self.release_no_text = threading.Event()
+
+        def detect_text(self, image):
+            return [((0, 0, image.shape[1], image.shape[0]), 0.95)]
+
+        def recognize_boxes(self, image, boxes):
+            return None
+
+        def translate_image(self, image, *, role, rules, speaker, history, on_partial=None, on_vision_source=None):
+            value = int(image[0, 0, 0])
+            self.calls.append((value, history))
+            if value == 10:
+                if on_vision_source is not None:
+                    on_vision_source("もっと近くで\n見てみたい")
+                assert self.cancelled
+                raise LiveRequestCancelled("aborted on script hit")
+            if value == 20:
+                # Post-completion script override even if stream didn't abort early.
+                return "おはよう", "Sai model"
+            if value == 30:
+                if on_partial is not None:
+                    on_partial("")  # Empty partial must NEVER be emitted.
+                    on_partial("Đang dịch...")
+                self.partial_gate.set()
+                assert self.release_no_text.wait(3)
+                return "", ""  # Vision status=no_text clears any stale partial cleanly.
+            return "普通の文", "Câu bình thường"
+
+        def cancel(self):
+            self.cancel_calls += 1
+            self.cancelled = True
+
+        def close(self):
+            self.closed += 1
+
+    capture, model = Capture(), StreamingVisionModel()
+    session = LiveTranslationSession(
+        lambda: model, capture_factory=lambda: capture,
+        use_vision=True, history_turns=2, game_script=script,
+    )
+
+    def poll_all_until(predicate):
+        seen = []
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None:
+                seen.append(update)
+                if predicate(update):
+                    return seen, update
+            time.sleep(0.005)
+        pytest.fail("Expected Vision update did not arrive")
+
+    try:
+        req1 = session.request_once((0, 0, 60, 30))
+        _, u1 = poll_all_until(lambda u: u.request_id == req1 and not u.is_partial)
+        assert [(l.source, l.translation) for l in u1.lines] == [
+            ("もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+        ]
+        assert model.cancel_calls == 1
+        assert model.closed == 0
+
+        capture.frame = np.full((30, 60, 3), 20, dtype=np.uint8)
+        req2 = session.request_once((0, 0, 60, 30))
+        _, u2 = poll_all_until(lambda u: u.request_id == req2 and not u.is_partial)
+        assert u2.lines[0].translation == "Chào buổi sáng"
+        assert model.calls[-1][1] == (("", "もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),)
+
+        capture.frame = np.full((30, 60, 3), 30, dtype=np.uint8)
+        req3 = session.request_once((0, 0, 60, 30))
+        assert model.partial_gate.wait(3)
+        seen_partials, p3 = poll_all_until(lambda u: u.request_id == req3 and u.is_partial)
+        assert all(u.lines and u.lines[0].translation != "" for u in seen_partials)
+        assert p3.lines[0].translation == "Đang dịch..."
+
+        model.release_no_text.set()
+        _, u3 = poll_all_until(lambda u: u.request_id == req3 and not u.is_partial)
+        assert u3.lines == ()
+
+        # Stale partial and no_text turn must NOT pollute history.
+        capture.frame = np.full((30, 60, 3), 40, dtype=np.uint8)
+        req4 = session.request_once((0, 0, 60, 30))
+        _, u4 = poll_all_until(lambda u: u.request_id == req4 and not u.is_partial)
+        assert u4.lines[0].translation == "Câu bình thường"
+        assert model.calls[-1][1] == (
+            ("", "もっと近くで\n見てみたい", "Muốn nhìn gần hơn"),
+            ("", "おはよう", "Chào buổi sáng"),
+        )
+    finally:
+        model.release_no_text.set()
+        session.close()
