@@ -1,6 +1,7 @@
 """Text cleanup and translation caching shared by live OCR and Text Hook."""
 
-from unicodedata import normalize
+from difflib import SequenceMatcher
+from unicodedata import category, normalize
 
 
 _CACHE_SIZE = 1024
@@ -17,6 +18,35 @@ def normalize_live_text(source, preserve_line_breaks, *, minimum_alnum=2):
     ) >= minimum_alnum else ""
 
 
+def canonical_live_key(source: str) -> str:
+    normalized = normalize("NFKC", source).casefold()
+    return "".join(
+        ch for ch in normalized
+        if category(ch)[0] in ("L", "N") or ch in ("?", "!")
+    )
+
+
+def is_ocr_noise_variant(
+    previous_key: str,
+    candidate_key: str,
+    *,
+    min_length: int = 12,
+    min_similarity: float = 0.92,
+) -> bool:
+    if len(previous_key) < min_length or len(candidate_key) < min_length:
+        return False
+    if previous_key == candidate_key:
+        return True
+    if candidate_key.startswith(previous_key) or previous_key.startswith(candidate_key):
+        return False
+    if ("?" in previous_key) != ("?" in candidate_key) or ("!" in previous_key) != ("!" in candidate_key):
+        return False
+    max_len = max(len(previous_key), len(candidate_key))
+    if abs(len(previous_key) - len(candidate_key)) / max_len > (1.0 - min_similarity):
+        return False
+    return SequenceMatcher(None, previous_key, candidate_key).ratio() >= min_similarity
+
+
 def read_cached_translation(cache, key):
     if key not in cache:
         return None
@@ -24,7 +54,8 @@ def read_cached_translation(cache, key):
     return cache[key]
 
 
-def remember_translation(cache, key, translation):
+def remember_translation(cache, key, translation, *, max_size=_CACHE_SIZE):
     cache[key] = translation
-    if len(cache) > _CACHE_SIZE:
+    cache.move_to_end(key)
+    while len(cache) > max_size:
         cache.popitem(last=False)

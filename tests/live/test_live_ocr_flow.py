@@ -972,3 +972,277 @@ def test_session_keyed_cancel_passes_active_request_id_and_skips_idle_client():
     finally:
         models.release.set()
         session.close()
+
+
+def test_canonical_live_key_preserves_katakana_choonpu_and_question_intent():
+    from core.live.live_text_processing import canonical_live_key
+
+    jitter_variants = (
+        "愛する故郷の素晴らしさを、わかってくれた….。",
+        "愛する故郷の素晴らしさを、わかってくれた……….。",
+        "愛する故郷の素晴らしさを、わかってくれた…….。",
+        "愛する故郷の素晴らしさを、わかってくれた……。",
+        "愛する故郷の素晴らしさを、わかってくれた…..…。",
+        "愛する故郷の素晴らしさを、わかってくれた….。▼",
+    )
+    for variant in jitter_variants:
+        assert canonical_live_key(variant) == "愛する故郷の素晴らしさをわかってくれた"
+
+    assert canonical_live_key("デアリングタクト") == "デアリングタクト"
+    assert canonical_live_key("トレーナー") != canonical_live_key("トレナ")
+    assert canonical_live_key("「あ―い！」 ▽") == "あい!"
+    assert canonical_live_key("行く。") != canonical_live_key("行く？")
+    assert canonical_live_key("行く。") != canonical_live_key("行く！")
+
+
+def test_typewriter_prefix_extension_is_not_treated_as_ocr_noise():
+    from core.live.live_text_processing import canonical_live_key, is_ocr_noise_variant
+
+    assert is_ocr_noise_variant(
+        canonical_live_key("愛する故郷の素晴らしさ"),
+        canonical_live_key("愛する故郷の素晴らしさを"),
+    ) is False
+    assert is_ocr_noise_variant(
+        canonical_live_key("愛する故郷の素晴らしさをわ"),
+        canonical_live_key("愛する故郷の素晴らしさをわか"),
+    ) is False
+    assert is_ocr_noise_variant(
+        canonical_live_key("愛する故郷の素晴らしさをわか"),
+        canonical_live_key("愛する故郷の素晴らしさをわ"),
+    ) is False
+    assert is_ocr_noise_variant(
+        canonical_live_key("愛する故郷の素晴らしさをわかってくれた？"),
+        canonical_live_key("愛する故郷の素晴らしさをわかってくれた。"),
+    ) is False
+    assert is_ocr_noise_variant(
+        canonical_live_key("愛する故郷の素晴らしさをわかってくれた"),
+        canonical_live_key("愛する故郷の素晴らしさをわかってくれだ"),
+    ) is True
+
+
+def test_contextual_ocr_skips_retranslation_and_streaming_across_ellipsis_jitter_and_multi_turn_revisit():
+    class JitterStreamingModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self.context_calls = []
+            self.partial_emissions = []
+
+        def ocr(self, frame):
+            value = int(frame[0, 0, 0])
+            with self.condition:
+                self.calls.append(value)
+                self.condition.notify_all()
+            return [((10, 10, 110, 34), self.texts[value])]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            call_num = len(self.context_calls) + 1
+            self.context_calls.append((text, history))
+            if on_partial is not None:
+                partial = f"Đang dịch #{call_num}"
+                self.partial_emissions.append(partial)
+                on_partial(partial)
+            return f"Bản dịch #{call_num}: {text}"
+
+    line_a_variants = [
+        (10, "愛する故郷の素晴らしさを、わかってくれた….。"),
+        (20, "愛する故郷の素晴らしさを、わかってくれた……….。"),
+        (30, "愛する故郷の素晴らしさを、わかってくれた…….。"),
+        (40, "愛する故郷の素晴らしさを、わかってくれた……。"),
+        (50, "愛する故郷の素晴らしさを、わかってくれた…..…。"),
+        (60, "愛する故郷の素晴らしさを、わかってくれた….。▼"),
+        (70, "愛する故郷の素晴らしさを、わかってくれだ……。"),
+    ]
+    line_b = (80, "次の目的地へ向かおう。")
+    revisit_a = (90, "愛する故郷の素晴らしさを、わかってくれた….。")
+    post_clear_a = (100, "愛する故郷の素晴らしさを、わかってくれた….。")
+
+    screen, models = Screen(), JitterStreamingModels()
+    for pixel, text in (*line_a_variants, line_b, revisit_a, post_clear_a):
+        models.texts[pixel] = text
+    screen.frame[:, :] = 10
+
+    seen_partials = []
+
+    def wait_final_source(expected_source):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None:
+                if update.is_partial:
+                    seen_partials.append(update)
+                elif update.lines and update.lines[0].source == expected_source:
+                    return update
+            time.sleep(0.005)
+        raise AssertionError(f"Timed out waiting for final update of {expected_source!r}")
+
+    session = LiveTranslationSession(
+        lambda: models,
+        capture_factory=screen.open,
+        group_dialogue=True,
+        history_turns=3,
+    )
+    try:
+        session.start(REGION)
+        first = wait_final_source(line_a_variants[0][1])
+        first_translation = first.lines[0].translation
+        assert len(models.context_calls) == 1
+        partials_after_first = len(seen_partials)
+
+        # Jitter frames 2..5, cursor glyph frame, and 1-char OCR noise frame must NOT retranslate or stream.
+        for pixel, variant_text in line_a_variants[1:]:
+            screen.show(np.full_like(screen.frame, pixel))
+            upd = wait_final_source(variant_text)
+            assert upd.lines[0].translation == first_translation
+            assert len(models.context_calls) == 1
+            assert len(seen_partials) == partials_after_first
+
+        # Distinct line B translates once with line A in history.
+        screen.show(np.full_like(screen.frame, line_b[0]))
+        second = wait_final_source(line_b[1])
+        assert second.lines[0].translation.startswith("Bản dịch #2:")
+        assert len(models.context_calls) == 2
+        assert len(models.context_calls[1][1]) == 1
+        partials_after_second = len(seen_partials)
+
+        # Revisiting line A hits contextual_cache without calling translate_contextual or streaming partials.
+        screen.show(np.full_like(screen.frame, revisit_a[0]))
+        revisited = wait_final_source(revisit_a[1])
+        assert revisited.lines[0].translation == first_translation
+        assert len(models.context_calls) == 2
+        assert len(seen_partials) == partials_after_second
+
+        # clear_context() clears contextual_cache so a post-clear replay translates fresh with empty history.
+        session.clear_context()
+        screen.show(np.full_like(screen.frame, post_clear_a[0]))
+        replayed = wait_final_source(post_clear_a[1])
+        assert replayed.lines[0].translation.startswith("Bản dịch #3:")
+        assert len(models.context_calls) == 3
+        assert models.context_calls[2][1] == ()
+    finally:
+        session.close()
+
+
+def test_non_contextual_and_typewriter_continuation_handle_punctuation_jitter():
+    screen, models = Screen(), Models()
+    models.texts = {
+        30: "愛する故郷の素晴らしさを、わかってくれた….。",
+        90: "愛する故郷の素晴らしさを、わかってくれた……….。",
+        150: "愛する故郷の素晴らしさを、わかってくれた……。▼",
+    }
+    session = LiveTranslationSession(lambda: models, capture_factory=screen.open)
+    try:
+        session.start(REGION)
+        first = wait_update(session, lambda u: bool(u.lines) and u.lines[0].source == models.texts[30])
+        for pixel in (90, 150):
+            screen.show(np.full_like(screen.frame, pixel))
+            upd = wait_update(session, lambda u: bool(u.lines) and u.lines[0].source == models.texts[pixel])
+            assert upd.lines[0].translation == first.lines[0].translation
+        assert models.batches == [["愛する故郷の素晴らしさを、わかってくれた….。"]]
+    finally:
+        session.close()
+
+    # Typewriter reveal where comma/spacing jitters between partial and full reveal replaces draft in history.
+    class TypewriterModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.context_calls = []
+
+        def ocr(self, frame):
+            return [((10, 10, 110, 34), self.texts[int(frame[0, 0, 0])])]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            self.context_calls.append((text, history))
+            return f"VI {text}"
+
+    tw_screen, tw_models = Screen(), TypewriterModels()
+    tw_models.texts = {
+        30: "愛する故郷の素晴らしさを、",
+        90: "愛する故郷の素晴らしさをわかってくれた……。",
+        150: "次のセリフです。",
+    }
+    tw_session = LiveTranslationSession(
+        lambda: tw_models, capture_factory=tw_screen.open, group_dialogue=True, history_turns=3,
+    )
+    try:
+        tw_session.start(REGION)
+        wait_update(tw_session, lambda u: bool(u.lines) and u.lines[0].source == tw_models.texts[30])
+        tw_screen.show(np.full_like(tw_screen.frame, 90))
+        wait_update(tw_session, lambda u: bool(u.lines) and u.lines[0].source == tw_models.texts[90])
+        tw_screen.show(np.full_like(tw_screen.frame, 150))
+        wait_update(tw_session, lambda u: bool(u.lines) and u.lines[0].source == tw_models.texts[150])
+        assert tw_models.context_calls[-1] == (
+            "次のセリフです。",
+            (("", "愛する故郷の素晴らしさをわかってくれた……。", "VI 愛する故郷の素晴らしさをわかってくれた……。"),),
+        )
+    finally:
+        tw_session.close()
+
+
+def test_fuzzy_noise_gate_checks_spatial_overlap_and_short_utterances_respect_history():
+    from collections import deque
+
+    class SpatialAndShortModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.context_calls = []
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            self.context_calls.append((text, history))
+            return f"Turn#{len(self.context_calls)}:{text}"
+
+    models = SpatialAndShortModels()
+    session = LiveTranslationSession(lambda: models, group_dialogue=True, history_turns=2)
+    try:
+        ctx_cache = __import__("collections").OrderedDict()
+        history = deque(maxlen=2)
+        base_lines, _ = session._translate_ocr_lines(
+            models,
+            [((10, 10, 200, 30), "愛する故郷の素晴らしさをわかってくれた")],
+            0, "dialogue", "", "", history, (), (0, 0), __import__("collections").OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        assert len(models.context_calls) == 1
+
+        # Overlapping box with 1-char OCR noise reuses prior translation without calling model.
+        same_spot, _ = session._translate_ocr_lines(
+            models,
+            [((12, 12, 198, 32), "愛する故郷の素晴らしさをわかってくれだ")],
+            0, "dialogue", "", "", history, base_lines, (0, 0), __import__("collections").OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        assert same_spot[0].translation == base_lines[0].translation
+        assert len(models.context_calls) == 1
+
+        # Non-overlapping distant box (top=80 vs top=10) does NOT falsely reuse via fuzzy gate.
+        different_spot, _ = session._translate_ocr_lines(
+            models,
+            [((10, 80, 200, 100), "愛する故郷の素晴らしさをわかってくれだ")],
+            0, "dialogue", "", "", history, base_lines, (0, 0), __import__("collections").OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        assert different_spot[0].translation != base_lines[0].translation
+        assert len(models.context_calls) == 2
+
+        # Short (< 6 canonical chars) utterance with history_turns > 0 is NOT cached across distinct turns.
+        short1, _ = session._translate_ocr_lines(
+            models, [((10, 10, 60, 30), "うん。")],
+            0, "dialogue", "", "", history, (), (0, 0), __import__("collections").OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        intervening, _ = session._translate_ocr_lines(
+            models, [((10, 10, 180, 30), "本当にそれでいいの？")],
+            0, "dialogue", "", "", history, short1, (0, 0), __import__("collections").OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        short2, _ = session._translate_ocr_lines(
+            models, [((10, 10, 60, 30), "うん。")],
+            0, "dialogue", "", "", history, intervening, (0, 0), __import__("collections").OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        assert short2[0].translation != short1[0].translation
+        assert len(models.context_calls) == 5
+    finally:
+        session.close()
+

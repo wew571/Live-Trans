@@ -735,3 +735,121 @@ def test_vision_single_char_source_is_deduped_in_history_on_reanalysis():
         assert [turn.context for turn in history] == [("", "あ", "Á!")]
     finally:
         session.close()
+
+
+def test_vision_ellipsis_jitter_deduplicates_history_and_reuses_contextual_cache():
+    tile = np.zeros((30, 80, 3), dtype=np.uint8)
+    history = deque(maxlen=4)
+    replies = iter([
+        ("愛する故郷の素晴らしさを、わかってくれた….。", "Hiểu được vẻ đẹp quê hương."),
+        ("愛する故郷の素晴らしさを、わかってくれた……….。", "Bản dịch khác nếu không cache."),
+    ])
+
+    class DirectVisionModel:
+        def detect_text(self, image):
+            return [((4, 4, 76, 26), 0.95)]
+
+        def translate_image(self, image, **kwargs):
+            return next(replies)
+
+        def close(self):
+            pass
+
+    direct_session = LiveTranslationSession(DirectVisionModel, use_vision=True)
+    try:
+        cache = live_cache = __import__("collections").OrderedDict()
+        lines1, _ = direct_session._translate_vision_crop(
+            DirectVisionModel(), tile, 0, "dialogue", "", "", history, (), (0, 0), contextual_cache=live_cache,
+        )
+        lines2, _ = direct_session._translate_vision_crop(
+            DirectVisionModel(), tile, 0, "dialogue", "", "", history, lines1, (0, 0), contextual_cache=cache,
+        )
+        assert lines1[0].translation == "Hiểu được vẻ đẹp quê hương."
+        assert lines2[0].translation == "Hiểu được vẻ đẹp quê hương."
+        assert len(history) == 1
+    finally:
+        direct_session.close()
+
+    # Streaming Vision aborts mid-stream on contextual_cache hit via on_vision_source without emitting partials.
+    from core.translation.live_models import LiveRequestCancelled
+
+    class Capture:
+        def __init__(self):
+            self.frame = np.full((30, 80, 3), 10, dtype=np.uint8)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def grab(self, region):
+            return self.frame.copy()
+
+    class StreamingJitterVisionModel:
+        supports_streaming = True
+
+        def __init__(self):
+            self.cancel_calls = 0
+            self.cancelled = False
+            self.completed_generations = 0
+
+        def detect_text(self, image):
+            return [((0, 0, image.shape[1], image.shape[0]), 0.95)]
+
+        def translate_image(self, image, *, role, rules, speaker, history, on_partial=None, on_vision_source=None):
+            self.cancelled = False
+            value = int(image[0, 0, 0])
+            sources = {
+                10: "愛する故郷の素晴らしさを、わかってくれた….。",
+                20: "次の目的地へ向かおう。",
+                30: "愛する故郷の素晴らしさを、わかってくれた……….。",
+            }
+            src = sources[value]
+            if on_vision_source is not None:
+                on_vision_source(src)
+            if self.cancelled:
+                raise LiveRequestCancelled("aborted on contextual cache hit")
+            self.completed_generations += 1
+            if on_partial is not None:
+                on_partial(f"Đang dịch {self.completed_generations}")
+            return src, f"Vision#{self.completed_generations}: {src}"
+
+        def cancel(self):
+            self.cancel_calls += 1
+            self.cancelled = True
+
+        def close(self):
+            pass
+
+    capture, stream_model = Capture(), StreamingJitterVisionModel()
+    live_session = LiveTranslationSession(
+        lambda: stream_model, capture_factory=lambda: capture, use_vision=True, history_turns=3,
+    )
+    try:
+        for val, expected_prefix, expected_completed, expected_cancels in (
+            (10, "Vision#1:", 1, 0),
+            (20, "Vision#2:", 2, 0),
+            (30, "Vision#1:", 2, 1),
+        ):
+            capture.frame = np.full((30, 80, 3), val, dtype=np.uint8)
+            req = live_session.request_once((0, 0, 80, 30))
+            seen = []
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                u = live_session.poll()
+                if u is not None:
+                    seen.append(u)
+                    if u.request_id == req and not u.is_partial:
+                        assert u.lines[0].translation.startswith(expected_prefix)
+                        break
+                time.sleep(0.005)
+            else:
+                pytest.fail(f"Missing Vision update for frame {val}")
+            if val == 30:
+                assert not any(u.is_partial for u in seen)
+            assert stream_model.completed_generations == expected_completed
+            assert stream_model.cancel_calls == expected_cancels
+    finally:
+        live_session.close()
+
