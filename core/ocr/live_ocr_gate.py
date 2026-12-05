@@ -78,7 +78,7 @@ class TextStrokeSignature:
             if count > 0:
                 entries.append((cx1, cy1, cx2, cy2, mask))
                 total_ref_pixels += count
-        if total_ref_pixels < min_stroke_pixels:
+        if not entries or total_ref_pixels <= 0 or total_ref_pixels < min_stroke_pixels:
             return None
         return cls(
             frame.shape,

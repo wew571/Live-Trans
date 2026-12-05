@@ -1,6 +1,7 @@
+from collections import OrderedDict, deque
+from contextlib import contextmanager
 import threading
 import time
-from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -973,6 +974,64 @@ def test_session_keyed_cancel_passes_active_request_id_and_skips_idle_client():
         models.release.set()
         session.close()
 
+    # Warm-cancel in _capture_frames must use the captured (models, request_id) tuple without a TOCTOU
+    # second read of active_request_id that could wipe _inflight_signature when request_id was still None.
+    class RacingKeyedModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self._rid_reads = 0
+            self._assigned = False
+            self.cancel_args = []
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        @property
+        def active_request_id(self):
+            if not self._assigned:
+                return None
+            self._rid_reads += 1
+            # Simulate request_id being None on the first _capture_inflight read, then becoming 99 immediately.
+            return None if self._rid_reads == 1 else 99
+
+        def ocr(self, frame):
+            value = int(frame[0, 0, 0])
+            return [((0, 0, 40, 20), "First" if value == 30 else "Second")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            if text == "First" and not self.release.is_set():
+                self._assigned = True
+                self.entered.set()
+                assert self.release.wait(3)
+                self._assigned = False
+                raise LiveRequestCancelled("warm-cancelled")
+            return f"VI {text}"
+
+        def cancel(self, request_id=None):
+            self.cancel_args.append(request_id)
+            if request_id == 99:
+                self.release.set()
+
+    race_screen, race_models = Screen(), RacingKeyedModels()
+    race_screen.frame[4:16, 6:36:4] = 240
+    race_session = LiveTranslationSession(
+        lambda: race_models, capture_factory=race_screen.open,
+        group_dialogue=True, history_turns=2,
+    )
+    try:
+        race_session.start(REGION)
+        assert race_models.entered.wait(3)
+        race_screen.show(np.full_like(race_screen.frame, 90))
+        recovered = wait_update(
+            race_session, lambda u: not u.is_partial and any(l.source == "Second" for l in u.lines),
+        )
+        assert recovered.lines[0].translation == "VI Second"
+        assert race_models.cancel_args == [99]
+    finally:
+        race_models.release.set()
+        race_session.close()
+
 
 def test_canonical_live_key_preserves_katakana_choonpu_and_question_intent():
     from core.live.live_text_processing import canonical_live_key
@@ -1018,6 +1077,14 @@ def test_typewriter_prefix_extension_is_not_treated_as_ocr_noise():
         canonical_live_key("愛する故郷の素晴らしさをわかってくれた"),
         canonical_live_key("愛する故郷の素晴らしさをわかってくれだ"),
     ) is True
+    assert is_ocr_noise_variant(
+        canonical_live_key("スピードのトレーニングLvが2になった！"),
+        canonical_live_key("スピードのトレーニングLvが3になった！"),
+    ) is False
+    assert is_ocr_noise_variant(
+        canonical_live_key("スキルポイントを30獲得した！"),
+        canonical_live_key("スキルポイントを35獲得した！"),
+    ) is False
 
 
 def test_contextual_ocr_skips_retranslation_and_streaming_across_ellipsis_jitter_and_multi_turn_revisit():
@@ -1181,8 +1248,6 @@ def test_non_contextual_and_typewriter_continuation_handle_punctuation_jitter():
 
 
 def test_fuzzy_noise_gate_checks_spatial_overlap_and_short_utterances_respect_history():
-    from collections import deque
-
     class SpatialAndShortModels(Models):
         def __init__(self):
             super().__init__()
@@ -1195,21 +1260,33 @@ def test_fuzzy_noise_gate_checks_spatial_overlap_and_short_utterances_respect_hi
     models = SpatialAndShortModels()
     session = LiveTranslationSession(lambda: models, group_dialogue=True, history_turns=2)
     try:
-        ctx_cache = __import__("collections").OrderedDict()
+        ctx_cache = OrderedDict()
         history = deque(maxlen=2)
         base_lines, _ = session._translate_ocr_lines(
             models,
             [((10, 10, 200, 30), "愛する故郷の素晴らしさをわかってくれた")],
-            0, "dialogue", "", "", history, (), (0, 0), __import__("collections").OrderedDict(), None,
+            0, "dialogue", "", "", history, (), (0, 0), OrderedDict(), None,
             contextual_cache=ctx_cache,
         )
         assert len(models.context_calls) == 1
+        assert len(history) == 1
+
+        # Contextual cache hit when previous=() (e.g. after a blank transition frame) does NOT duplicate history[-1].
+        cached_after_blank, _ = session._translate_ocr_lines(
+            models,
+            [((10, 10, 200, 30), "愛する故郷の素晴らしさを、わかってくれた……。")],
+            0, "dialogue", "", "", history, (), (0, 0), OrderedDict(), None,
+            contextual_cache=ctx_cache,
+        )
+        assert cached_after_blank[0].translation == base_lines[0].translation
+        assert len(models.context_calls) == 1
+        assert len(history) == 1
 
         # Overlapping box with 1-char OCR noise reuses prior translation without calling model.
         same_spot, _ = session._translate_ocr_lines(
             models,
             [((12, 12, 198, 32), "愛する故郷の素晴らしさをわかってくれだ")],
-            0, "dialogue", "", "", history, base_lines, (0, 0), __import__("collections").OrderedDict(), None,
+            0, "dialogue", "", "", history, base_lines, (0, 0), OrderedDict(), None,
             contextual_cache=ctx_cache,
         )
         assert same_spot[0].translation == base_lines[0].translation
@@ -1219,7 +1296,7 @@ def test_fuzzy_noise_gate_checks_spatial_overlap_and_short_utterances_respect_hi
         different_spot, _ = session._translate_ocr_lines(
             models,
             [((10, 80, 200, 100), "愛する故郷の素晴らしさをわかってくれだ")],
-            0, "dialogue", "", "", history, base_lines, (0, 0), __import__("collections").OrderedDict(), None,
+            0, "dialogue", "", "", history, base_lines, (0, 0), OrderedDict(), None,
             contextual_cache=ctx_cache,
         )
         assert different_spot[0].translation != base_lines[0].translation
@@ -1228,17 +1305,17 @@ def test_fuzzy_noise_gate_checks_spatial_overlap_and_short_utterances_respect_hi
         # Short (< 6 canonical chars) utterance with history_turns > 0 is NOT cached across distinct turns.
         short1, _ = session._translate_ocr_lines(
             models, [((10, 10, 60, 30), "うん。")],
-            0, "dialogue", "", "", history, (), (0, 0), __import__("collections").OrderedDict(), None,
+            0, "dialogue", "", "", history, (), (0, 0), OrderedDict(), None,
             contextual_cache=ctx_cache,
         )
         intervening, _ = session._translate_ocr_lines(
             models, [((10, 10, 180, 30), "本当にそれでいいの？")],
-            0, "dialogue", "", "", history, short1, (0, 0), __import__("collections").OrderedDict(), None,
+            0, "dialogue", "", "", history, short1, (0, 0), OrderedDict(), None,
             contextual_cache=ctx_cache,
         )
         short2, _ = session._translate_ocr_lines(
             models, [((10, 10, 60, 30), "うん。")],
-            0, "dialogue", "", "", history, intervening, (0, 0), __import__("collections").OrderedDict(), None,
+            0, "dialogue", "", "", history, intervening, (0, 0), OrderedDict(), None,
             contextual_cache=ctx_cache,
         )
         assert short2[0].translation != short1[0].translation

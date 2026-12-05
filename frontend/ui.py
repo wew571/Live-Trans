@@ -2445,6 +2445,7 @@ class ControlPanel(ctk.CTk):
                 self._retired_live_sessions.append(self._live_session)
             self._live_session = None
         self._live_session_crops = None
+        self._reset_live_history_dedup()
         self._active_dictionary = None
         self._active_dictionary_id = None
         if self._hook_session is None:

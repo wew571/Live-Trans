@@ -1,5 +1,5 @@
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 import numpy as np
 import pytest
@@ -743,6 +743,7 @@ def test_vision_ellipsis_jitter_deduplicates_history_and_reuses_contextual_cache
     replies = iter([
         ("愛する故郷の素晴らしさを、わかってくれた….。", "Hiểu được vẻ đẹp quê hương."),
         ("愛する故郷の素晴らしさを、わかってくれた……….。", "Bản dịch khác nếu không cache."),
+        ("愛する故郷の素晴らしさを、わかってくれた……。▼", "Bản dịch thứ ba nếu không cache."),
     ])
 
     class DirectVisionModel:
@@ -757,15 +758,19 @@ def test_vision_ellipsis_jitter_deduplicates_history_and_reuses_contextual_cache
 
     direct_session = LiveTranslationSession(DirectVisionModel, use_vision=True)
     try:
-        cache = live_cache = __import__("collections").OrderedDict()
+        ctx_cache = OrderedDict()
         lines1, _ = direct_session._translate_vision_crop(
-            DirectVisionModel(), tile, 0, "dialogue", "", "", history, (), (0, 0), contextual_cache=live_cache,
+            DirectVisionModel(), tile, 0, "dialogue", "", "", history, (), (0, 0), contextual_cache=ctx_cache,
         )
         lines2, _ = direct_session._translate_vision_crop(
-            DirectVisionModel(), tile, 0, "dialogue", "", "", history, lines1, (0, 0), contextual_cache=cache,
+            DirectVisionModel(), tile, 0, "dialogue", "", "", history, lines1, (0, 0), contextual_cache=ctx_cache,
+        )
+        lines3, _ = direct_session._translate_vision_crop(
+            DirectVisionModel(), tile, 0, "dialogue", "", "", history, (), (0, 0), contextual_cache=ctx_cache,
         )
         assert lines1[0].translation == "Hiểu được vẻ đẹp quê hương."
         assert lines2[0].translation == "Hiểu được vẻ đẹp quê hương."
+        assert lines3[0].translation == "Hiểu được vẻ đẹp quê hương."
         assert len(history) == 1
     finally:
         direct_session.close()

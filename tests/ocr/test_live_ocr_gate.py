@@ -212,6 +212,7 @@ def test_text_stroke_signature_edge_cases_and_shape_mismatch():
     assert TextStrokeSignature.from_boxes(normal[:, :, 0], [(25, 29, 278, 56)]) is None
     assert TextStrokeSignature.from_boxes(normal[:, :, :2], [(25, 29, 278, 56)]) is None
     assert TextStrokeSignature.from_boxes(np.full_like(normal, 80), [(25, 29, 278, 56)]) is None
+    assert TextStrokeSignature.from_boxes(np.full_like(normal, 80), [(25, 29, 278, 56)], min_stroke_pixels=0) is None
     assert TextStrokeSignature.from_boxes(normal, [(10, 10, 11, 50)]) is None
 
     sig = TextStrokeSignature.from_boxes(normal, [(25, 29, 278, 56)])

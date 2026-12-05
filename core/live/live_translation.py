@@ -873,8 +873,12 @@ class LiveTranslationSession:
                         and self._inflight_signature.should_cancel(sample, perf_counter())
                     ):
                         inflight_to_cancel = self._capture_inflight(self._inflight_models)
-                        if getattr(inflight_to_cancel[0], "active_request_id", 0) is not None:
+                        if inflight_to_cancel[1] is not None or not hasattr(
+                            inflight_to_cancel[0], "active_request_id",
+                        ):
                             self._inflight_signature = None
+                        else:
+                            inflight_to_cancel = (None, None)
             if inflight_to_cancel[0] is not None:
                 self._invoke_cancel(*inflight_to_cancel)
 
@@ -1257,19 +1261,10 @@ class LiveTranslationSession:
                             continue
                         active_gate = gate
                     detected = models.ocr(ocr_frame)
-                    if request_id is None:
-                        if ocr_frame.shape == frame.shape:
-                            raw_boxes = [b for b, _ in detected]
-                            sig = TextStrokeSignature.from_boxes(ocr_frame, raw_boxes)
-                        elif crop_box:
-                            left, top, _, _ = crop_box
-                            sig = TextStrokeSignature.from_boxes(
-                                frame, [(x1 + left, y1 + top, x2 + left, y2 + top) for (x1, y1, x2, y2), _ in detected],
-                            )
-                        else:
-                            sig = TextStrokeSignature.from_boxes(frame, [b for b, _ in detected])
-                    else:
-                        sig = None
+                    sig = (
+                        TextStrokeSignature.from_boxes(ocr_frame, [b for b, _ in detected])
+                        if request_id is None else None
+                    )
                     if crop_box:
                         left, top, _, _ = crop_box
                         detected = [
@@ -1489,7 +1484,8 @@ class LiveTranslationSession:
                     )
                     turn = _DialogueTurn(crop_index, box, perf_counter(), (speaker, turn_text, translation))
                     if draft_index is None:
-                        history.append(turn)
+                        if not self._same_as_last_turn(history, turn):
+                            history.append(turn)
                     else:
                         history[draft_index] = turn
                 if translation.strip():
@@ -1558,7 +1554,8 @@ class LiveTranslationSession:
                     )
                     turn = _DialogueTurn(crop_index, box, perf_counter(), (speaker, text, translation))
                     if draft_index is None:
-                        history.append(turn)
+                        if not self._same_as_last_turn(history, turn):
+                            history.append(turn)
                     else:
                         history[draft_index] = turn
             if translation is None:
@@ -1629,7 +1626,8 @@ class LiveTranslationSession:
                 if history.maxlen and translation.strip() and role == "dialogue":
                     turn = _DialogueTurn(crop_index, box, perf_counter(), (speaker, text, translation))
                     if draft_index is None:
-                        history.append(turn)
+                        if not self._same_as_last_turn(history, turn):
+                            history.append(turn)
                     else:
                         history[draft_index] = turn
             if translation.strip():
@@ -1698,7 +1696,7 @@ class LiveTranslationSession:
                     draft_index = self._continuing_turn(history, crop_index, box, speaker, text, recent)
                     if draft_index is not None:
                         history[draft_index] = turn
-                    elif canon not in recent and text not in recent:
+                    elif canon not in recent and text not in recent and not self._same_as_last_turn(history, turn):
                         history.append(turn)
                 if translation.strip():
                     lines.append(TranslatedLine(box, source, translation))
@@ -1811,10 +1809,22 @@ class LiveTranslationSession:
                 draft_index = self._continuing_turn(history, crop_index, out_box, speaker, text, recent)
                 if draft_index is not None:
                     history[draft_index] = turn
-                elif canon not in recent and text not in recent:
+                elif canon not in recent and text not in recent and not self._same_as_last_turn(history, turn):
                     history.append(turn)
             lines.append(TranslatedLine(out_box, source, translation, compact_background=fallback))
         return tuple(lines), tokens
+
+    @staticmethod
+    def _same_as_last_turn(history, turn: _DialogueTurn) -> bool:
+        if not history:
+            return False
+        last_speaker, last_text, last_translation = history[-1].context
+        speaker, text, translation = turn.context
+        return (
+            last_speaker == speaker
+            and last_translation == translation
+            and (canonical_live_key(last_text) or last_text) == (canonical_live_key(text) or text)
+        )
 
     @staticmethod
     def _continuing_turn(history, crop_index, box, speaker, text, recent):

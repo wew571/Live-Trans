@@ -41,6 +41,10 @@ def is_ocr_noise_variant(
         return False
     if ("?" in previous_key) != ("?" in candidate_key) or ("!" in previous_key) != ("!" in candidate_key):
         return False
+    if [ch for ch in previous_key if category(ch)[0] == "N"] != [
+        ch for ch in candidate_key if category(ch)[0] == "N"
+    ]:
+        return False
     max_len = max(len(previous_key), len(candidate_key))
     if abs(len(previous_key) - len(candidate_key)) / max_len > (1.0 - min_similarity):
         return False

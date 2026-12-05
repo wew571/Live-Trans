@@ -3056,6 +3056,31 @@ def test_overlay_cover_box_policy_spans_full_source_dialogue_bounds_with_translu
         overlay.render(region, (compact_line,))
         assert overlay.rendered_boxes[0][2] < 900
         assert overlay.rendered_boxes[0][3] <= 590
+
+        explicit_compact_policy_line = TranslatedLine(
+            (180, 520, 980, 590),
+            line.source,
+            subtitle,
+            compact_background=False,
+            cover_source=False,
+            box_policy="compact_bottom",
+        )
+        overlay.render(region, (explicit_compact_policy_line,))
+        assert overlay.rendered_boxes[0][2] < 900
+        assert overlay.rendered_boxes[0][3] <= 590
+
+        for fallback_policy in (None, "unrecognized_policy"):
+            fallback_line = TranslatedLine(
+                (180, 520, 980, 590),
+                line.source,
+                subtitle,
+                compact_background=False,
+                cover_source=False,
+                box_policy=fallback_policy,
+            )
+            overlay.render(region, (fallback_line,))
+            assert overlay.rendered_boxes[0][0] <= 180
+            assert overlay.rendered_boxes[0][2] >= 980
     finally:
         overlay.close()
 
@@ -3768,6 +3793,25 @@ def test_history_log_suppresses_punctuation_jitter_but_logs_updated_translation(
         logged_after_update = dashboard.history_box.get("1.0", "end")
         assert logged_after_update.count(steady_translation) == 1
         assert logged_after_update.count(updated_translation) == 1
+
+        # _clear_crop_context() resets _recent_live_history so polling the same line logs it again.
+        dashboard._clear_crop_context()
+        assert not dashboard._recent_live_history
+        session.poll.return_value = LiveUpdate(region, (updated_line,))
+        dashboard._poll_live()
+        assert dashboard.history_box.get("1.0", "end").count(updated_translation) == 2
+
+        # clear_screen() also resets _recent_live_history so polling the same line logs it again.
+        dashboard.clear_screen()
+        assert not dashboard._recent_live_history
+        session.poll.return_value = LiveUpdate(region, (updated_line,))
+        dashboard._poll_live()
+        assert dashboard.history_box.get("1.0", "end").count(updated_translation) == 3
     finally:
         dashboard._stop_live()
+
+    # _close_live_session() also clears _recent_live_history.
+    dashboard._recent_live_history.append(("stale", "stale"))
+    dashboard._close_live_session()
+    assert not dashboard._recent_live_history
 

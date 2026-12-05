@@ -360,9 +360,20 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, strok
     return "\n".join(wrapped_lines)
 
 
+_VALID_BOX_POLICIES = frozenset({"cover_box", "fit_text", "compact_bottom"})
+
+
+def _normalize_box_policy(box_policy: object, *, compact_background: bool = False) -> str:
+    if compact_background:
+        return "compact_bottom"
+    return box_policy if box_policy in _VALID_BOX_POLICIES else "cover_box"
+
+
 def _resolve_box_policy(line) -> str:
-    compact = bool(getattr(line, "compact_background", False))
-    return "compact_bottom" if compact else getattr(line, "box_policy", "cover_box")
+    return _normalize_box_policy(
+        getattr(line, "box_policy", "cover_box"),
+        compact_background=bool(getattr(line, "compact_background", False)),
+    )
 
 
 class LiveOverlay:
@@ -677,7 +688,7 @@ class LiveOverlay:
 
         font, wrapped, text_bbox, text_w, text_h = chosen
         ink_x = max(_PAD_X, min(round(left) + _PAD_X, canvas_width - text_w - _PAD_X))
-        effective_policy = "compact_bottom" if compact_background else box_policy
+        effective_policy = _normalize_box_policy(box_policy, compact_background=compact_background)
         if effective_policy == "cover_box" or cover_source:
             tile_left = max(0, min(round(left), ink_x - _PAD_X))
             tile_right = min(canvas_width, max(round(right), ink_x + text_w + _PAD_X))
