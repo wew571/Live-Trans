@@ -120,7 +120,7 @@ def test_vision_inventory_requires_selected_quant_projector_vulkan_and_detection
     assert OCRSettings.load(tmp_path) == settings
     projector_key = f"live-qwen-mmproj-{variant}"
     assert qwen_mmproj_path(tmp_path, variant) == tmp_path / "model" / projector_file
-    required = {f"{model_key}-q8_0", projector_key, "live-qwen-runtime", "live-ocr-medium-det"}
+    required = {f"{model_key}-q8_0", projector_key, "live-qwen-runtime", "live-ocr-tiny-det"}
     direct = model_items(tmp_path, settings)
     assert {item.key for item in direct} == required
     inventory = {item.key: item for item in model_items(tmp_path, settings, include_optional=True)}
@@ -129,9 +129,14 @@ def test_vision_inventory_requires_selected_quant_projector_vulkan_and_detection
         "live-qwen-mmproj-2b", "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
     }
     assert inventory[model_key].optional
+    assert inventory["live-ocr-medium-det"].optional
     assert inventory["live-ocr-medium-rec"].optional
+    assert inventory["live-ocr-rec"].optional
     assert inventory["translate-ja-en-nllb"].optional
     assert inventory["translate-ja-vi-nllb-custom"].optional
+
+    with_script = replace(settings, game_script_enabled=True)
+    assert {item.key for item in model_items(tmp_path, with_script)} == required | {"live-ocr-rec"}
 
 
 @pytest.mark.parametrize("variant,key,filename", [

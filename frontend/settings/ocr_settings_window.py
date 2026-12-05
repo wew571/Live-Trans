@@ -520,7 +520,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
     def _sync_game_dictionary_visibility(self):
         if self.game_dictionary_switch is None:
             return
-        if self.game_dictionary_switch.get():
+        if self.game_dictionary_switch.get() and self.game_dictionary_switch.winfo_manager():
             self.game_dictionary_button.pack(fill="x", pady=(4, 0), after=self.game_dictionary_switch)
             if self.speaker_boxes_button is not None:
                 self.speaker_boxes_button.pack(fill="x", pady=(4, 0), after=self.game_dictionary_button)
@@ -944,9 +944,13 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             if flow == FLOW_DIRECT:
                 return None
             context = self._original.qwen_context
+        using_vision = flow == FLOW_DIRECT and bool(self.vision_checkbox.get())
         game_dictionary_enabled = (
-            bool(self.game_dictionary_switch.get()) if self.game_dictionary_switch is not None
-            else self._original.game_dictionary_enabled
+            False if using_vision
+            else (
+                bool(self.game_dictionary_switch.get()) if self.game_dictionary_switch is not None
+                else self._original.game_dictionary_enabled
+            )
         )
         game_script_enabled = (
             bool(self.game_script_switch.get()) if self.game_script_switch is not None
@@ -962,7 +966,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             qwen_rule=self._selected_rule, qwen_model=self._qwen_model,
             qwen_quant=self.quant_menu.get(),
             qwen_thinking=bool(self.thinking_checkbox.get()),
-            qwen_vision=bool(self.vision_checkbox.get()),
+            qwen_vision=using_vision,
             game_dictionary_enabled=game_dictionary_enabled,
             game_script_enabled=game_script_enabled,
             animation_enabled=bool(self.animation_switch.get()),
@@ -1025,6 +1029,28 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             else:
                 frame.pack_forget()
         settings = self._selection()
+        using_vision = direct and bool(self.vision_checkbox.get())
+        if using_vision:
+            for widget in (self._field_labels["det"], self.det_menu, self._field_labels["rec"], self.rec_menu):
+                widget.pack_forget()
+            if self.game_dictionary_switch is not None:
+                if self.game_dictionary_switch.get():
+                    self.game_dictionary_switch.deselect()
+                self.game_dictionary_switch.pack_forget()
+                self._sync_game_dictionary_visibility()
+        else:
+            if not self.det_menu.winfo_manager():
+                flow_label = self._field_labels["flow"]
+                self._field_labels["det"].pack(anchor="w", pady=(8, 2), before=flow_label)
+                self.det_menu.pack(fill="x", before=flow_label)
+                self._field_labels["rec"].pack(anchor="w", pady=(8, 2), before=flow_label)
+                self.rec_menu.pack(fill="x", before=flow_label)
+            if self.game_dictionary_switch is not None and not self.game_dictionary_switch.winfo_manager():
+                if self.game_script_switch is not None:
+                    self.game_dictionary_switch.pack(anchor="w", pady=(8, 0), before=self.game_script_switch)
+                else:
+                    self.game_dictionary_switch.pack(anchor="w", pady=(8, 0))
+                self._sync_game_dictionary_visibility()
         self.bg_opacity_value.configure(text=f"{round(self.bg_opacity_slider.get())}%")
         qwen_label = f"{_QWEN_MODEL_NAMES[self._qwen_model]} {self.quant_menu.get()}"
         self.context_label.configure(text=self._texts["context"].format(model=qwen_label))
@@ -1037,7 +1063,11 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.slider.set(index)
         self._apply_appearance(index, preset)
         self.flow_menu.configure(state="disabled" if self._locked_flow else "normal")
-        ocr = f"PP-OCRv6 · {self.det_menu.get().split()[-1]} det · {self.rec_menu.get().split()[-1]} rec"
+        if using_vision:
+            script_on = self.game_script_switch is not None and bool(self.game_script_switch.get())
+            ocr = "PP-OCRv6 · Tiny det · Small rec · Vision" if script_on else "PP-OCRv6 · Tiny det · Vision"
+        else:
+            ocr = f"PP-OCRv6 · {self.det_menu.get().split()[-1]} det · {self.rec_menu.get().split()[-1]} rec"
         route = self._texts[FLOW_DIRECT]
         if direct:
             translator = qwen_label

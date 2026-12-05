@@ -29,7 +29,7 @@ except ImportError:
         pass
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, HISTORY_TURNS_MAX, OCR_SIZES, QWEN_4B,
-    QWEN_CONTEXT_DEFAULT, OCRSettings, ocr_model_key,
+    QWEN_CONTEXT_DEFAULT, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE, OCRSettings, ocr_model_key,
 )
 from core.translation.qwen_assets import DEFAULT_QWEN_QUANT
 from core.setup.setup_models import resolve_model
@@ -429,9 +429,12 @@ def _serve(input_stream, output_stream, resources):
                         else:
                             translator.report_phase = report_phase
                         if request.get("qwen_vision"):
-                            need_det = "medium" not in detectors
+                            det_size = request.get("det", VISION_DET_SIZE)
+                            if det_size not in OCR_SIZES:
+                                det_size = VISION_DET_SIZE
+                            need_det = det_size not in detectors
                             rec_size = (
-                                _resolve_recognizer_size(request.get("rec", "small"))
+                                _resolve_recognizer_size(request.get("rec", VISION_SCRIPT_REC_SIZE))
                                 if request.get("preload_rec") is True
                                 else None
                             )
@@ -439,7 +442,7 @@ def _serve(input_stream, output_stream, resources):
                             if need_det or need_rec:
                                 report_phase("loading_ocr")
                             if need_det:
-                                detectors["medium"] = _load_text_detector("medium")
+                                detectors[det_size] = _load_text_detector(det_size)
                             if need_rec:
                                 recognizers[rec_size] = _load_text_recognizer(rec_size)
                         elif ocr is None:
@@ -482,7 +485,7 @@ def _serve(input_stream, output_stream, resources):
                     result = _recognize(ocr, frame)
                 elif operation == "detect_text":
                     frame = _decode_frame(request, binary)
-                    size = request.get("det", "medium")
+                    size = request.get("det", VISION_DET_SIZE)
                     if size not in OCR_SIZES:
                         raise ValueError("Unsupported text detection size")
                     if size not in detectors:

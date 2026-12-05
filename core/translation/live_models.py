@@ -15,7 +15,13 @@ from threading import Lock, Thread
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from core.settings.ocr_settings import FLOW_DIRECT, FLOW_NLLB_VINAI, OCRSettings
+from core.settings.ocr_settings import (
+    FLOW_DIRECT,
+    FLOW_NLLB_VINAI,
+    OCRSettings,
+    VISION_DET_SIZE,
+    VISION_SCRIPT_REC_SIZE,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -190,8 +196,11 @@ class LiveModelClient:
         }
         if self._ocr_settings.flow == FLOW_DIRECT:
             metadata.update(self._qwen_metadata())
-            if self._ocr_settings.qwen_vision and self._ocr_settings.game_script_enabled:
-                metadata["preload_rec"] = True
+            if self._ocr_settings.qwen_vision:
+                metadata["det"] = VISION_DET_SIZE
+                if self._ocr_settings.game_script_enabled:
+                    metadata["rec"] = VISION_SCRIPT_REC_SIZE
+                    metadata["preload_rec"] = True
         result = self._request(metadata)
         if result is not None:
             self._invalid_response("invalid model preparation result")
@@ -212,7 +221,7 @@ class LiveModelClient:
             "height": height,
             "width": width,
             "boxes": validated_boxes,
-            "rec": self._ocr_settings.rec,
+            "rec": VISION_SCRIPT_REC_SIZE if self._ocr_settings.qwen_vision else self._ocr_settings.rec,
         }, binary)
         if result is None:
             return None
@@ -223,7 +232,7 @@ class LiveModelClient:
     def translate(self, texts: list[str], *, on_partial=None) -> list[str]:
         return self._translate(texts, on_partial=on_partial)
 
-    def detect_text(self, frame: np.ndarray, *, size="medium"):
+    def detect_text(self, frame: np.ndarray, *, size=VISION_DET_SIZE):
         height, width, binary = self._frame_packet(frame, "text detection")
         rows = self._request({"op": "detect_text", "height": height, "width": width, "det": size}, binary)
         if not isinstance(rows, list):

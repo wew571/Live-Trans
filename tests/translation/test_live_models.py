@@ -181,7 +181,7 @@ def test_worker_prepares_qwen_before_waiting_for_a_frame(
 
         def load_text_detector(size):
             assert events == ["qwen launched"]
-            assert size == "medium"
+            assert size == "tiny"
             return detector_sentinel
 
         translator = Translator()
@@ -249,7 +249,7 @@ def test_prepare_supports_pivot_and_qwen_vision_detector_preload(monkeypatch, tm
 
             def translate_image(self, frame, **context):
                 assert "qwen_launched" in events
-                assert ("detector_loaded", "medium") in events
+                assert ("detector_loaded", "tiny") in events
                 assert not any(event[0] == "ocr_start" for event in events)
                 self.report_phase("translating")
                 return "設定", "Cài đặt"
@@ -273,8 +273,8 @@ def test_prepare_supports_pivot_and_qwen_vision_detector_preload(monkeypatch, tm
 
         def load_text_detector(size):
             assert "qwen_launched" in events
-            assert ("detector_loaded", "medium") not in events
-            assert size == "medium"
+            assert ("detector_loaded", "tiny") not in events
+            assert size == "tiny"
             events.append(("detector_loaded", size))
             return detector_sentinel
 
@@ -282,11 +282,29 @@ def test_prepare_supports_pivot_and_qwen_vision_detector_preload(monkeypatch, tm
             assert detector is detector_sentinel
             return [[[0, 0, 2, 2], 0.95]]
 
+        class FakeRecognizer:
+            def __init__(self, size):
+                self.size = size
+
+            def recognize_crops(self, crops):
+                return [f"{self.size}:{len(crops)}" for _ in crops]
+
+        def resolve_recognizer_size(preferred):
+            assert preferred == "small"
+            return preferred
+
+        def load_text_recognizer(size):
+            assert size == "small"
+            events.append(("recognizer_loaded", size))
+            return FakeRecognizer(size)
+
         worker._load_translation = load_translation
         worker._load_ocr = load_ocr
         worker._recognize = recognize
         worker._load_text_detector = load_text_detector
         worker._locate_text = locate_text
+        worker._resolve_recognizer_size = resolve_recognizer_size
+        worker._load_text_recognizer = load_text_recognizer
         worker.main()
     """)
     monkeypatch.setattr(live_models, "_WORKER", tmp_path / "prepare_all_flows_worker.py")
@@ -315,6 +333,16 @@ def test_prepare_supports_pivot_and_qwen_vision_detector_preload(monkeypatch, tm
         assert not vision_client.qwen_startup_pending
     finally:
         vision_client.close()
+
+    vision_script_client = client_type(ocr_settings=OCRSettings(
+        det="medium", rec="medium", flow=FLOW_DIRECT, qwen_vision=True, game_script_enabled=True,
+    ))
+    try:
+        vision_script_client.prepare()
+        assert vision_script_client.detect_text(frame) == [((0, 0, 2, 2), 0.95)]
+        assert vision_script_client.recognize_boxes(frame, [(0, 0, 2, 2)]) == ["small:1"]
+    finally:
+        vision_script_client.close()
 
 
 @pytest.mark.parametrize("variant", ["2b", "4b", "9b", "27b"])
@@ -1266,7 +1294,7 @@ def test_worker_recognize_boxes_returns_texts_or_none_when_rec_missing(
         def resolve_model(root, key):
             folder = Path(os.environ["TEST_MODEL_DIR"]) / key
             folder.mkdir(parents=True, exist_ok=True)
-            if key == "live-ocr-medium-det":
+            if key == "live-ocr-tiny-det":
                 for name in ("inference.onnx", "inference.yml"):
                     (folder / name).touch()
             for size in available_sizes():

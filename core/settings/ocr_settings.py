@@ -12,6 +12,8 @@ from core.settings.qwen_rules import QwenRule, delete_rule_slot
 
 OCR_SIZES = ("tiny", "small", "medium")
 TEXT_HOOK_DET_SIZE = "tiny"
+VISION_DET_SIZE = "tiny"
+VISION_SCRIPT_REC_SIZE = "small"
 DEFAULT_JA_MODEL = "mitsua"
 FLOW_PIVOT = "pivot"
 FLOW_DIRECT = "direct"
@@ -219,8 +221,15 @@ class OCRSettings:
                 font_scale = values.get("overlay_font_scale")
                 bg_opacity = values.get("overlay_bg_opacity")
                 text_outline = values.get("overlay_text_outline")
+                qwen_vision = (
+                    values.get("qwen_vision") is True and flow == FLOW_DIRECT and supports_qwen_vision(qwen_model)
+                )
                 game_script_enabled = values.get("game_script_enabled") is True
-                game_dictionary_enabled = values.get("game_dictionary_enabled") is True and not game_script_enabled
+                game_dictionary_enabled = (
+                    values.get("game_dictionary_enabled") is True
+                    and not game_script_enabled
+                    and not qwen_vision
+                )
                 return cls(
                     det, rec,
                     ja_model, flow, context, rule, qwen_model,
@@ -236,8 +245,7 @@ class OCRSettings:
                     post_translation_delay_ms=delay if valid_post_translation_delay(delay) else 0,
                     qwen_quant=quant,
                     qwen_thinking=values.get("qwen_thinking") is True,
-                    qwen_vision=(values.get("qwen_vision") is True and flow == FLOW_DIRECT
-                                 and supports_qwen_vision(qwen_model)),
+                    qwen_vision=qwen_vision,
                     game_dictionary_enabled=game_dictionary_enabled,
                     game_script_enabled=game_script_enabled,
                     overlay_font_scale=(

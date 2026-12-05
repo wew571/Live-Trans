@@ -597,3 +597,141 @@ def test_web_settings_html_syncs_tier_colors_in_static_and_animated_modes():
     ):
         line = html.split(label_id)[0].splitlines()[-1]
         assert "tier-text" in line, f"Missing tier-text on {label_id}"
+
+
+def test_web_settings_hides_dictionary_and_ocr_fields_under_vision(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    original = OCRSettings(det="medium", rec="medium", flow="direct", qwen_model="4b", game_dictionary_enabled=True)
+    session = WebSettingsSession(
+        Mock(), tmp_path, original, "VI", Mock(),
+        on_dictionary=Mock(return_value=Mock()),
+        on_script=Mock(return_value=Mock()),
+    )
+    boot = _request(session, "bootstrap")
+    saved_draft = _draft(original) | {"qwen_vision": True, "game_dictionary_enabled": True, "game_script_enabled": True}
+    assert _request(session, "save", saved_draft)["ok"]
+    saved = OCRSettings.load(tmp_path)
+    assert saved.qwen_vision is True
+    assert saved.game_dictionary_enabled is False
+    assert saved.game_script_enabled is True
+
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    assert 'id="det-field"' in html
+    assert 'id="rec-field"' in html
+    assert "$('#game-dictionary-settings').hidden = usingVision || !boot?.game_dictionary;" in html
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+    harness = f"""
+const assert = require('assert');
+const elements = new Map();
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), style: {{ setProperty() {{}} }}, dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '', innerHTML: '',
+    options: [{{}}, {{}}, {{}}], selectedOptions: [{{ textContent: 'PP-OCRv6 Medium' }}],
+    classList: {{ toggle() {{}} }},
+    setAttribute() {{}},
+    animate() {{ return {{ onfinish: null }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, width: 374 }}; }},
+    clientWidth: 374,
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll() {{ return []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, key: '', preventDefault() {{}} }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{ scale(){{}}, clearRect(){{}}, fillRect(){{}}, createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}}, beginPath(){{}}, arc(){{}},
+        moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, fill(){{}}, stroke(){{}}, drawImage(){{}} }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) elements.set(key, makeEl(key));
+  return elements.get(key);
+}}
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate() {{ return {{ ok: true, message: '' }}; }},
+  async save() {{ return {{ ok: true }}; }},
+  async close() {{}},
+}};
+global.performance = {{ now: () => 0 }};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {{}};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: true,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const vision = getEl('#qwen-vision');
+  const dictSettings = getEl('#game-dictionary-settings');
+  const dictToggle = getEl('#game-dictionary-enabled');
+  const scriptToggle = getEl('#game-script-enabled');
+  const detField = getEl('#det-field');
+  const recField = getEl('#rec-field');
+  const ocrEl = getEl('.xm-ocr');
+
+  assert.strictEqual(detField.hidden, false);
+  assert.strictEqual(recField.hidden, false);
+  assert.strictEqual(dictSettings.hidden, false);
+  assert.strictEqual(dictToggle.checked, true);
+
+  vision.checked = true;
+  vision.dispatch('change');
+  assert.strictEqual(detField.hidden, true);
+  assert.strictEqual(recField.hidden, true);
+  assert.strictEqual(dictSettings.hidden, true);
+  assert.strictEqual(dictToggle.checked, false);
+  assert.ok(ocrEl.innerHTML.includes('Tiny det'));
+  assert.ok(ocrEl.innerHTML.includes('Vision'));
+  assert.ok(!ocrEl.innerHTML.includes('Small rec'));
+
+  scriptToggle.checked = true;
+  scriptToggle.dispatch('change');
+  assert.ok(ocrEl.innerHTML.includes('Tiny det'));
+  assert.ok(ocrEl.innerHTML.includes('Small rec'));
+  assert.ok(ocrEl.innerHTML.includes('Vision'));
+
+  vision.checked = false;
+  vision.dispatch('change');
+  assert.strictEqual(detField.hidden, false);
+  assert.strictEqual(recField.hidden, false);
+  assert.strictEqual(dictSettings.hidden, false);
+  assert.ok(!ocrEl.innerHTML.includes('Vision'));
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    script_file = tmp_path / "web_settings_vision_check.js"
+    script_file.write_text(harness, encoding="utf-8")
+    completed = subprocess.run([node_bin, str(script_file)], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, f"Node Vision JS check failed:\n{completed.stderr}"

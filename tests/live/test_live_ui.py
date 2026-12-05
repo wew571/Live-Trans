@@ -3596,3 +3596,56 @@ def test_game_script_and_dictionary_editors_inherit_preset_theme(panel, tmp_path
         dict_win.destroy()
     finally:
         session.close()
+
+
+def test_native_settings_hides_dictionary_and_ocr_selectors_when_vision_enabled(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings
+    from frontend import ui
+    from frontend.settings import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(
+        dashboard,
+        "_ocr_settings",
+        OCRSettings(det="medium", rec="medium", flow=FLOW_DIRECT, game_dictionary_enabled=True),
+    )
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        assert dialog.det_menu.winfo_manager() == "pack"
+        assert dialog.rec_menu.winfo_manager() == "pack"
+        assert dialog.game_dictionary_switch.winfo_manager() == "pack"
+        assert dialog.game_dictionary_switch.get() == 1
+        assert dialog.game_dictionary_button.winfo_manager() == "pack"
+
+        dialog.vision_checkbox.select()
+        dialog._update_selection()
+        assert not dialog._field_labels["det"].winfo_manager()
+        assert not dialog.det_menu.winfo_manager()
+        assert not dialog._field_labels["rec"].winfo_manager()
+        assert not dialog.rec_menu.winfo_manager()
+        assert not dialog.game_dictionary_switch.winfo_manager()
+        assert not dialog.game_dictionary_button.winfo_manager()
+        assert dialog.game_dictionary_switch.get() == 0
+        assert "Tiny det · Vision" in dialog.summary.cget("text")
+        assert dialog._selection().qwen_vision is True
+        assert dialog._selection().game_dictionary_enabled is False
+
+        dialog.game_script_switch.select()
+        dialog._sync_game_script_button()
+        assert "Tiny det · Small rec · Vision" in dialog.summary.cget("text")
+        assert dialog._selection().game_script_enabled is True
+        assert dialog._selection().game_dictionary_enabled is False
+
+        dialog.vision_checkbox.deselect()
+        dialog._update_selection()
+        slaves = dialog.advanced_scroll.pack_slaves()
+        assert dialog.det_menu in slaves
+        assert dialog.rec_menu in slaves
+        assert slaves.index(dialog.det_menu) < slaves.index(dialog.rec_menu) < slaves.index(dialog.flow_menu)
+        assert slaves.index(dialog.game_dictionary_switch) < slaves.index(dialog.game_script_switch)
+        assert "Medium det · Medium rec" in dialog.summary.cget("text")
+    finally:
+        dialog.destroy()

@@ -294,7 +294,7 @@ def _hf_resource(root: Path, item: InstallationItem, spec: models._Model) -> Set
         purpose = "Dịch văn bản cho quy trình Live Trans."
     if item.key == _TEXT_HOOK_DET_KEY:
         group = _FLASH_GROUP
-        purpose = "Tìm vị trí đặt phụ đề khi dùng Text Hook."
+        purpose = "Tìm vị trí chữ cho Text Hook và Qwen Vision."
     elif item.key in _FLASH_KEYS:
         group = _FLASH_GROUP
     elif item.key in _OCR_LABELS:

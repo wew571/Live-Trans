@@ -22,7 +22,7 @@ from zipfile import ZipFile, is_zipfile
 from core.translation.live_ct2_assets import CT2_ASSETS, ct2_checkpoint_ready, install_ct2_checkpoint
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, JA_MODEL_KEYS, OCR_SIZES,
-    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B,
+    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE,
     OCRSettings, ocr_model_key,
 )
 from core.translation.qwen_assets import (
@@ -394,7 +394,9 @@ def model_items(
     vision = settings.flow == FLOW_DIRECT and settings.qwen_vision
     selected = set()
     if vision:
-        selected.add(ocr_model_key("det", "medium"))
+        selected.add(ocr_model_key("det", VISION_DET_SIZE))
+        if settings.game_script_enabled:
+            selected.add(ocr_model_key("rec", VISION_SCRIPT_REC_SIZE))
     else:
         selected.update((ocr_model_key("det", settings.det), ocr_model_key("rec", settings.rec)))
     if settings.flow == FLOW_DIRECT:

@@ -176,7 +176,9 @@ class WebSettingsSession:
             vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(variant)
             vision = draft.get("qwen_vision", vision_supported and self._original.qwen_vision)
             game_script_enabled = draft.get("game_script_enabled", self._original.game_script_enabled)
-            if "game_dictionary_enabled" in draft:
+            if vision is True:
+                game_dictionary_enabled = False
+            elif "game_dictionary_enabled" in draft:
                 game_dictionary_enabled = draft["game_dictionary_enabled"]
             elif game_script_enabled is True:
                 game_dictionary_enabled = False
