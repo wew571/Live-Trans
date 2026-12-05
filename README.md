@@ -153,9 +153,9 @@ Mục **Nâng cao** cho phép chọn riêng det, rec và model Nhật → Anh kh
 
 Qwen dùng **llama.cpp Vulkan** cho cả dịch văn bản và Vision. Cấu hình đã lưu với bộ chạy CUDA cũ tự chuyển sang Vulkan và dùng lại model GGUF hiện có. Nếu thiếu bộ chạy Vulkan, cài mục **llama.cpp Vulkan (Qwen)** trong **Quản lý mô hình**.
 
-Trong **Nâng cao**, **Lượng tử** chọn bản GGUF của model Qwen đang dùng và mặc định là `Q4_K_M`. **Thinking** mặc định tắt. Khi bật, Live Trans chỉ đưa phần trả lời cuối vào bản dịch. **Vision** hỗ trợ các mức High, Ultra, Extreme và Ultimate với bộ chạy llama.cpp Vulkan. Trong **Quản lý mô hình**, cài tệp Vision (`mmproj`) đúng mức đã chọn và PP-OCRv6 Medium Det. Medium Det tìm các khung chữ và Qwen xác nhận, đọc, dịch ảnh từng cụm. Nếu không có cụm nào được xác nhận, Qwen thử đọc ảnh toàn vùng và app đặt bản dịch ở cuối vùng.
+Trong **Nâng cao**, **Lượng tử** chọn bản GGUF của model Qwen đang dùng và mặc định là `Q4_K_M`. **Thinking** mặc định tắt. Khi bật, Live Trans chỉ đưa phần trả lời cuối vào bản dịch. **Vision** hỗ trợ các mức High, Ultra, Extreme và Ultimate với bộ chạy llama.cpp Vulkan. Trong **Quản lý mô hình**, cài tệp Vision (`mmproj`) đúng mức đã chọn và **PP-OCRv6 Tiny Det** (cùng **PP-OCRv6 Small Rec** khi bật **Kịch bản game**). Tiny Det tìm các khung chữ; nếu bật Kịch bản game, app dùng Small Rec khớp nhanh kịch bản trước rồi mới gọi Qwen Vision đọc và dịch ảnh các vùng còn lại. Nếu không có cụm nào được xác nhận, Qwen thử đọc ảnh toàn vùng và app đặt bản dịch ở cuối vùng.
 
-Trong luồng Qwen, mở **Quản lý quy tắc** để lưu từng bộ quy tắc theo slot có tên. Chọn slot hoặc chọn **Không dùng quy tắc**, rồi bấm **Lưu** trong **Cài đặt** để áp dụng ở lần **Bắt đầu** tiếp theo. Các slot được lưu cục bộ trong `models/live-ocr/qwen-rules/`.
+Trong luồng Qwen, mở **Quản lý quy tắc** để lưu từng bộ quy tắc theo slot có tên. Chọn slot hoặc chọn **Không dùng quy tắc**, rồi bấm **Lưu** trong **Cài đặt** để áp dụng ở lần **Bắt đầu** tiếp theo. Các slot được lưu cục bộ trong `config/qwen-rules/`.
 
 Khi Cài đặt báo thiếu model hoặc runtime, đóng cửa sổ đó, mở **Quản lý mô hình** từ màn hình chính rồi tải các mục được liệt kê. Quay lại **Cài đặt** để chọn và lưu mức. Nếu đang dịch, Live Trans dừng phiên hiện tại và dùng cấu hình đã lưu ở lần **Bắt đầu** tiếp theo.
 
@@ -167,7 +167,7 @@ Chế độ **Nâng cao** dùng **pywebview** và **Microsoft Edge WebView2 Runt
 
 Live Trans mặc định chạy PP-OCRv6 bằng ONNX Runtime trên CPU. Trong **Cài đặt Live Trans → Nâng cao**, chọn **Tiny**, **Small** hoặc **Medium** riêng cho **Dò vùng chữ (det)** và **Đọc nội dung (rec)**. **Tiny Rec** thiếu hiragana và katakana. Với chữ Nhật, chọn **Small Rec** hoặc **Medium Rec**. Bạn có thể kết hợp **Tiny Det + Small Rec**. Nếu muốn dùng **Tiny Rec**, cài model này trong **Quản lý mô hình → Mô hình → OCR bổ sung**.
 
-Ở các mức **High, Ultra, Extreme và Ultimate**, khi tắt Vision, app nạp cặp Det/Rec đã chọn trong lúc Qwen khởi động. Khi bật Vision, app dùng **Medium Det** để tìm vùng chữ và Qwen đọc ảnh.
+Ở các mức **High, Ultra, Extreme và Ultimate**, khi tắt Vision, app nạp cặp Det/Rec đã chọn trong lúc Qwen khởi động. Khi bật Vision, app dùng **Tiny Det** để tìm vùng chữ (kèm **Small Rec** nếu bật Kịch bản game để khớp kịch bản trước) rồi gọi Qwen đọc ảnh.
 
 App và Setup không cần PyTorch. PP-OCRv6 luôn dùng ONNX Runtime, kể cả khi `.env` còn cấu hình OCR cũ. Có thể cài thêm cuBLAS trong **Thư viện** để tăng tốc dịch CTranslate2 trên CUDA.
 
@@ -222,8 +222,8 @@ py -3.12 main.py
 - [`tests/`](tests/) chứa các bài kiểm thử phân theo từng nhóm chức năng.
 - `config/` *(tự tạo khi chạy)* lưu cài đặt ứng dụng, quy tắc Qwen, cấu hình Text Hook và trạng thái cập nhật (tách riêng khỏi `models/`).
 
-## Ghi nhận nguồn
+## Ghi nhận nguồn & Giấy phép thành phần độc lập
 
-
+Live Trans được phát hành theo giấy phép [Apache-2.0](LICENSE). Gói thành phần Text Hook độc lập trong [`third_party/lunahook/`](third_party/lunahook/) (chạy tiến trình tách biệt) được phát hành theo giấy phép **GPL-3.0-only** cùng mã nguồn đính kèm.
 
 VinAI Translate được giới thiệu trong bài báo *A Vietnamese-English Neural Machine Translation System* của Nguyen và cộng sự, INTERSPEECH 2022. [Thông tin trích dẫn](https://huggingface.co/vinai/vinai-translate-en2vi-v2)
