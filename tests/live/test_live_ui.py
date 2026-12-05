@@ -3977,3 +3977,403 @@ def test_overlay_2d_collision_keeps_horizontally_separate_boxes_unshifted(panel)
         assert b3[1] >= max(b1[3], b2[3])
     finally:
         overlay.close()
+
+
+def test_history_dedup_allows_alternating_speakers_short_lines_and_text_hook_repeats(panel):
+    from core.live import live_text_hook
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+
+    dashboard, session, overlay = panel
+    dashboard._start_live()
+    region = dashboard._live_region
+    try:
+        # 1. Alternating speakers A -> A (consecutive) -> B -> A:
+        # Consecutive duplicate stays suppressed, but A returning after B is logged again.
+        spk_a = TranslatedLine((10, 10, 160, 36), "シェリルトーマス", "Cheryl Thomas", role="speaker")
+        spk_b = TranslatedLine((10, 10, 160, 36), "カレンチャン", "Curren Chan", role="speaker")
+        for line in (spk_a, spk_a, spk_b, spk_a):
+            session.poll.return_value = LiveUpdate(region, (line,))
+            dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Cheryl Thomas") == 2
+        assert history.count("Curren Chan") == 1
+
+        # 2. Short repeated dialogue ("はい。", "うん") suppresses consecutive duplicates
+        # but logs again on non-adjacent turns.
+        short_yes = TranslatedLine((10, 50, 200, 80), "はい。", "Vâng ngắn.")
+        short_yes_jitter = TranslatedLine((10, 50, 200, 80), "はい...", "Vâng ngắn.")
+        short_un = TranslatedLine((10, 50, 200, 80), "うん", "Ừm ngắn.")
+        for line in (short_yes, short_yes_jitter, short_un, short_yes, short_un):
+            session.poll.return_value = LiveUpdate(region, (line,))
+            dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Vâng ngắn.") == 2
+        assert history.count("Ừm ngắn.") == 2
+
+        # 2b. Punctuation-only beats ("………………", "......") with >= 6 raw chars still have empty
+        # canonical_live_key, so consecutive frames stay deduplicated while non-adjacent turns log again.
+        beat = TranslatedLine((10, 50, 200, 80), "………………", "…… im lặng")
+        beat_dots = TranslatedLine((10, 50, 200, 80), "......", "...... lặng thinh")
+        beat_sep = TranslatedLine((10, 50, 200, 80), "どうしたの？", "Có chuyện gì vậy?")
+        for line in (beat, beat, beat_dots, beat_sep, beat, beat_dots):
+            session.poll.return_value = LiveUpdate(region, (line,))
+            dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("…… im lặng") == 2
+        assert history.count("...... lặng thinh") == 2
+        assert history.count("Có chuyện gì vậy?") == 1
+
+        # 3. Long dialogue (>= 6 canonical chars) with OCR punctuation jitter within 32 turns
+        # is still deduplicated across interspersed lines.
+        long_1 = TranslatedLine((10, 50, 300, 84), "これは長いテストのセリフです。", "Câu thoại dài kiểm tra.")
+        mid_line = TranslatedLine((10, 50, 300, 84), "別のセリフを挟みますね。", "Câu thoại xen giữa.")
+        long_2 = TranslatedLine((10, 50, 300, 84), "これは長いテストのセリフです……。", "Câu thoại dài kiểm tra.")
+        for line in (long_1, mid_line, long_2):
+            session.poll.return_value = LiveUpdate(region, (line,))
+            dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Câu thoại dài kiểm tra.") == 1
+        assert history.count("Câu thoại xen giữa.") == 1
+
+        # _reset_live_history_dedup() clears _last_canon_pairs as well.
+        assert dashboard._last_canon_pairs
+        dashboard._reset_live_history_dedup()
+        assert not dashboard._last_canon_pairs
+    finally:
+        dashboard._stop_live()
+
+    # 4. Text Hook logs repeated lines (short & long), while window-resize re-render does NOT double-log.
+    hook = Mock(selected_stream="dialogue", source_revision=1, token_count=10)
+    hook.streams.return_value = ()
+    hook_target = Mock()
+    hook_target.bounds.return_value = (50, 60, 800, 600)
+    hook_target.is_foreground.return_value = True
+    dashboard._hook_session = hook
+    dashboard._hook_target = hook_target
+    dashboard._hook_region = (50, 60, 800, 600)
+    dashboard._hook_revision = 1
+    dashboard._hook_pair = None
+    dashboard._live_overlay = overlay
+    try:
+        sub_short = live_text_hook.HookSubtitle("はい。", "Hook vâng.")
+        hook.poll.return_value = sub_short
+        dashboard._poll_live()
+        dashboard._poll_live()
+        assert dashboard.history_box.get("1.0", "end").count("Hook vâng.") == 2
+
+        sub_long = live_text_hook.HookSubtitle("これは長いフックのセリフです。", "Hook thoại dài.")
+        hook.poll.return_value = sub_long
+        dashboard._poll_live()
+        dashboard._poll_live()
+        assert dashboard.history_box.get("1.0", "end").count("Hook thoại dài.") == 2
+
+        # Window resize triggers overlay re-render of _hook_pair with subtitle=None -> no extra history log.
+        hook.poll.return_value = None
+        hook_target.bounds.return_value = (50, 60, 900, 650)
+        overlay.render.reset_mock()
+        dashboard._poll_live()
+        overlay.render.assert_called_once()
+        assert dashboard.history_box.get("1.0", "end").count("Hook thoại dài.") == 2
+    finally:
+        dashboard._hook_session = None
+        dashboard._hook_target = None
+        dashboard._hook_region = None
+        dashboard._hook_pair = None
+        dashboard._reset_live_history_dedup()
+
+
+def test_overlay_stacked_cover_boxes_near_bottom_do_not_overlap(panel):
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 800, 140)
+    lines = (
+        SimpleNamespace(box=(20, 10, 780, 60), translation="Dòng đầu tiên ở phía trên cùng."),
+        SimpleNamespace(box=(20, 50, 780, 100), translation="Dòng thứ hai ngay bên dưới."),
+        SimpleNamespace(box=(20, 88, 780, 138), translation="Dòng thứ ba sát mép dưới cùng."),
+    )
+    try:
+        overlay.prepare(region)
+        overlay.render(region, lines)
+        assert len(overlay.rendered_boxes) == 3
+        b1, b2, b3 = overlay.rendered_boxes
+        assert b2[1] >= b1[3]
+        assert b3[1] >= b2[3]
+        assert b3[3] <= 140
+
+        # Case A (exact_min_top < local_min_top): side-by-side boxes where est_right overlaps Box 1,
+        # but actual tile_right does not -> Box 2 must still cover its full source height y=20..140.
+        region_a = (0, 0, 800, 300)
+        overlay.prepare(region_a)
+        overlay.render(region_a, (
+            SimpleNamespace(box=(220, 10, 420, 120), translation="Hộp bên phải"),
+            SimpleNamespace(box=(10, 20, 210, 140), translation="Hi"),
+        ))
+        assert len(overlay.rendered_boxes) == 2
+        box_right, box_left = overlay.rendered_boxes
+        assert box_left[1] <= 20
+        assert box_left[3] >= 140
+
+        # Case B (exact_min_top > local_min_top): Box 2 shifts left into Box 1's X-range so it stacks
+        # below Box 1, and its height must shrink to uncovered_h so it does not extend past bottom=140.
+        region_b = (0, 0, 400, 220)
+        overlay.prepare(region_b)
+        overlay.render(region_b, (
+            SimpleNamespace(box=(0, 10, 330, 90), translation="Dòng trên bên trái"),
+            SimpleNamespace(box=(340, 40, 390, 140), translation="Chào!"),
+        ))
+        assert len(overlay.rendered_boxes) == 2
+        box_top, box_shifted = overlay.rendered_boxes
+        assert box_shifted[1] >= box_top[3]
+        assert box_shifted[3] <= 140
+    finally:
+        overlay.close()
+
+
+def test_overlay_strips_invisible_render_chars_and_includes_msyh_fallback(panel):
+    import numpy as np
+
+    from frontend.live import live_overlay
+    from frontend.live.live_overlay import (
+        LiveOverlay,
+        _FALLBACK_FONT_CANDIDATES,
+        _FONTS_DIR,
+        _get_font,
+        _split_font_runs,
+    )
+
+    # msyh.ttc is listed right after msgothic.ttc and before malgun.ttf.
+    msgothic = _FONTS_DIR / "msgothic.ttc"
+    msyh = _FONTS_DIR / "msyh.ttc"
+    malgun = _FONTS_DIR / "malgun.ttf"
+    assert msyh in _FALLBACK_FONT_CANDIDATES
+    assert (
+        _FALLBACK_FONT_CANDIDATES.index(msgothic)
+        < _FALLBACK_FONT_CANDIDATES.index(msyh)
+        < _FALLBACK_FONT_CANDIDATES.index(malgun)
+    )
+    assert hasattr(live_overlay, "_INVISIBLE_RENDER_CHARS")
+
+    # Direct callers of _split_font_runs get invisible variation selectors & BOM stripped.
+    primary_font = _get_font(16)
+    bom_runs = _split_font_runs("\ufeffXin\ufe0f chào\ufe0e", 16)
+    assert bom_runs == [("Xin chào", primary_font)]
+
+    sym_runs = _split_font_runs("♥\ufe0f★\ufe0e\ufeff", 16)
+    joined = "".join(seg for seg, _font in sym_runs)
+    assert joined == "♥★"
+    assert all(ch not in joined for ch in ("\ufe0e", "\ufe0f", "\ufeff"))
+
+    if msyh.is_file():
+        sc_runs = _split_font_runs("这简", 16)
+        assert all(live_overlay.Path(font.path).name.lower() == "msyh.ttc" for _seg, font in sc_runs)
+
+    # Direct callers of _wrap_text and _draw_multiline also strip invisible render chars.
+    from PIL import Image, ImageDraw
+    probe_img_dirty = Image.new("RGBA", (240, 60), (0, 0, 0, 0))
+    probe_draw_dirty = ImageDraw.Draw(probe_img_dirty)
+    probe_img_clean = Image.new("RGBA", (240, 60), (0, 0, 0, 0))
+    probe_draw_clean = ImageDraw.Draw(probe_img_clean)
+    assert live_overlay._wrap_text(probe_draw_dirty, "\ufeffXin\ufe0f chào\ufe0e", primary_font, 200, 0, size=16) == "Xin chào"
+    dirty_layout = live_overlay._measure_multiline(probe_draw_dirty, "\ufeffXin\ufe0f chào\ufe0e", 16, 2, 0)
+    clean_layout = live_overlay._measure_multiline(probe_draw_clean, "Xin chào", 16, 2, 0)
+    live_overlay._draw_multiline(
+        probe_draw_dirty, "\ufeffXin\ufe0f chào\ufe0e", dirty_layout, 4, 4,
+        text_rgba=(248, 250, 252, 255), spacing=2, stroke_width=0, stroke_fill=None,
+    )
+    live_overlay._draw_multiline(
+        probe_draw_clean, "Xin chào", clean_layout, 4, 4,
+        text_rgba=(248, 250, 252, 255), spacing=2, stroke_width=0, stroke_fill=None,
+    )
+    assert np.array_equal(np.asarray(probe_img_dirty), np.asarray(probe_img_clean))
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 360, 120)
+    try:
+        overlay.prepare(region)
+        overlay.render(region, (SimpleNamespace(box=(20, 20, 320, 70), translation="♥\ufe0f \ufeffXin chào\ufe0e"),))
+        dirty_frame = np.asarray(overlay.last_frame).copy()
+        dirty_boxes = overlay.rendered_boxes
+
+        overlay.render(region, (SimpleNamespace(box=(20, 20, 320, 70), translation="♥ Xin chào"),))
+        clean_frame = np.asarray(overlay.last_frame).copy()
+        clean_boxes = overlay.rendered_boxes
+
+        assert dirty_boxes == clean_boxes
+        assert np.array_equal(dirty_frame, clean_frame)
+
+        # Pure invisible chars render as empty rather than a blank box / tofu.
+        overlay.render(region, (SimpleNamespace(box=(20, 20, 320, 70), translation="\ufeff\ufe0f\ufe0e"),))
+        assert overlay.last_frame is None
+        assert overlay.rendered_boxes == ()
+    finally:
+        overlay.close()
+
+
+def test_overlay_font_fit_uses_binary_search_matching_linear_scan(panel, monkeypatch):
+    from PIL import Image, ImageDraw
+
+    from frontend.live import live_overlay
+    from frontend.live.live_overlay import (
+        LiveOverlay,
+        _MIN_FONT_SIZE,
+        _PAD_X,
+        _PAD_Y,
+        _STROKE_WIDTH,
+        _get_font,
+        _wrap_text,
+    )
+
+    real_measure = live_overlay._measure_multiline
+    recorded_sizes: list[int] = []
+
+    def spy_measure(draw, wrapped, size, spacing, stroke_width):
+        recorded_sizes.append(size)
+        return real_measure(draw, wrapped, size, spacing, stroke_width)
+
+    def linear_expected_size(text: str, box, canvas_size, font_scale: int) -> int:
+        left, top, right, bottom = box
+        canvas_w, canvas_h = canvas_size
+        base_size = max(11, min(22, round((bottom - top) * 0.72)))
+        font_size = max(_MIN_FONT_SIZE, min(48, round(base_size * font_scale / 100)))
+        target_w = max(1, min(canvas_w - 2 * _PAD_X, max(60, round(right - left))))
+        max_region_h = max(1, canvas_h - _PAD_Y - _PAD_Y)
+        img = Image.new("RGBA", canvas_size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        chosen = _MIN_FONT_SIZE
+        for candidate in range(font_size, _MIN_FONT_SIZE - 1, -1):
+            wrapped = _wrap_text(draw, text, _get_font(candidate), target_w, _STROKE_WIDTH, size=candidate)
+            measured = real_measure(draw, wrapped, candidate, 2, _STROKE_WIDTH)
+            chosen = candidate
+            if measured.text_h <= max_region_h:
+                break
+        return chosen
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    monkeypatch.setattr(live_overlay, "_measure_multiline", spy_measure)
+    try:
+        # Use font_scale=220 so starting font_size hits the ceiling (48) on tall boxes.
+        overlay._font_scale = 220
+
+        # 1. Fast path: short text fits at initial font_size=48 in 1 measurement.
+        region_tall = (0, 0, 400, 120)
+        overlay.prepare(region_tall)
+        recorded_sizes.clear()
+        overlay.render(region_tall, (SimpleNamespace(box=(10, 10, 380, 50), translation="Hi"),))
+        assert recorded_sizes == [48]
+
+        # 2. Mid-range shrink: long text in a 220x60 box shrinks from 48 to the exact linear-scan size in <= 7 tries.
+        region_mid = (0, 0, 220, 60)
+        long_text = "Đây là một câu thoại dài cần thu nhỏ cỡ chữ vừa khung."
+        box_mid = (10, 0, 210, 40)
+        expected_mid = linear_expected_size(long_text, box_mid, (220, 60), 220)
+        assert _MIN_FONT_SIZE < expected_mid < 48
+        overlay.prepare(region_mid)
+        recorded_sizes.clear()
+        overlay.render(region_mid, (SimpleNamespace(box=box_mid, translation=long_text),))
+        assert len(recorded_sizes) <= 7
+        assert expected_mid in recorded_sizes
+
+        # Verify rendered box height matches exact linear-scan size.
+        img = Image.new("RGBA", (220, 60), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        w_exp = _wrap_text(d, long_text, _get_font(expected_mid), 200, _STROKE_WIDTH, size=expected_mid)
+        m_exp = real_measure(d, w_exp, expected_mid, 2, _STROKE_WIDTH)
+        rendered_h = overlay.rendered_boxes[0][3] - overlay.rendered_boxes[0][1]
+        assert rendered_h == max(40, m_exp.text_h + 2 * _PAD_Y)
+
+        # 3. Extreme overflow (even _MIN_FONT_SIZE overflows): finishes in <= 7 tries instead of 41, falls back to 8.
+        region_tiny = (0, 0, 100, 20)
+        huge_text = " ".join(["Siêu dài"] * 20)
+        box_tiny = (5, 0, 95, 40)
+        overlay.prepare(region_tiny)
+        recorded_sizes.clear()
+        overlay.render(region_tiny, (SimpleNamespace(box=box_tiny, translation=huge_text),))
+        assert len(recorded_sizes) <= 7
+        assert _MIN_FONT_SIZE in recorded_sizes
+    finally:
+        overlay.close()
+
+
+def test_region_picker_preview_draws_localized_speaker_label(panel, monkeypatch):
+    from core.live.live_translation import WindowCrop
+    from frontend.live.live_overlay import RegionPicker
+
+    def bboxes_overlap(a, b):
+        return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+    dashboard, _, _ = panel
+    crop_without_speaker = WindowCrop(0.1, 0.1, 0.9, 0.9)
+    speaker_layouts = (
+        ("top-left-flush", WindowCrop(0.0, 0.0, 0.35, 0.25)),
+        ("top-left-offset", WindowCrop(0.05, 0.05, 0.35, 0.25)),
+        ("top-full-width", WindowCrop(0.0, 0.0, 1.0, 0.25)),
+        ("thin-strip", WindowCrop(0.0, 0.0, 0.35, 0.08)),
+        ("bottom-right", WindowCrop(0.55, 0.55, 0.95, 0.85)),
+    )
+
+    for label in (None, "Ô tên"):
+        expected_label = "Speaker" if label is None else label
+        first_crop = WindowCrop(0.1, 0.1, 0.9, 0.9, speaker_box=speaker_layouts[0][1])
+        kwargs = {"region": (40, 40, 400, 300), "preview": ((1, first_crop),)}
+        if label is not None:
+            kwargs["speaker_label"] = label
+        picker = RegionPicker(dashboard, Mock(), "Preview", "Close", **kwargs)
+        try:
+            for layout_name, speaker_box in speaker_layouts:
+                crop_with_speaker = WindowCrop(0.1, 0.1, 0.9, 0.9, speaker_box=speaker_box)
+                picker._draw_preview(SimpleNamespace(width=400, height=300), ((1, crop_with_speaker),))
+                text_items = {
+                    picker.canvas.itemcget(item, "text"): item
+                    for item in picker.canvas.find_withtag("crop-preview")
+                    if picker.canvas.type(item) == "text"
+                }
+                assert "Crop 1" in text_items and expected_label in text_items, layout_name
+                crop_item = text_items["Crop 1"]
+                speaker_item = text_items[expected_label]
+                assert picker.canvas.itemcget(speaker_item, "fill") == "#f9e2af"
+                crop_bbox = picker.canvas.bbox(crop_item)
+                speaker_bbox = picker.canvas.bbox(speaker_item)
+                assert crop_bbox and speaker_bbox
+                assert not bboxes_overlap(crop_bbox, speaker_bbox), (
+                    f"{layout_name}: crop {crop_bbox} overlapped speaker {speaker_bbox}"
+                )
+                if layout_name == "bottom-right":
+                    left, top, right, bottom = crop_with_speaker.box(400, 300)
+                    name_left, name_top, _, _ = speaker_box.box(right - left, bottom - top)
+                    assert picker.canvas.itemcget(speaker_item, "anchor") == "nw"
+                    assert picker.canvas.coords(speaker_item) == [left + name_left + 6, top + name_top + 4]
+
+            # Crop without speaker_box draws only the crop label.
+            picker._draw_preview(SimpleNamespace(width=400, height=300), ((1, crop_without_speaker),))
+            only_crop_texts = [
+                picker.canvas.itemcget(item, "text")
+                for item in picker.canvas.find_withtag("crop-preview")
+                if picker.canvas.type(item) == "text"
+            ]
+            assert only_crop_texts == ["Crop 1"]
+        finally:
+            if picker.window.winfo_exists():
+                picker.close()
+
+    # Verify ControlPanel passes localized speaker_label when opening preview.
+    mock_picker = Mock()
+    monkeypatch.setattr("frontend.ui.RegionPicker", mock_picker)
+    dashboard._set_area((10, 20, 200, 120))
+    try:
+        dashboard._change_language("VI")
+        dashboard.start_area_selection(preview=True)
+        assert mock_picker.call_args.kwargs["speaker_label"] == "Ô tên"
+        mock_picker.call_args.args[1](None)
+
+        dashboard._change_language("EN")
+        dashboard.start_area_selection(preview=True)
+        assert mock_picker.call_args.kwargs["speaker_label"] == "Speaker"
+        mock_picker.call_args.args[1](None)
+    finally:
+        dashboard._picker = None
+        dashboard._change_language("VI")
+

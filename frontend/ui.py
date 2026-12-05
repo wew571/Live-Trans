@@ -354,6 +354,7 @@ class ControlPanel(ctk.CTk):
         self._extra_crops = {"desktop": {}, "window": {}}
         self._live_window_paused = False
         self._last_live_pairs = set()
+        self._last_canon_pairs: set[tuple[str, str]] = set()
         self._recent_live_history: deque[tuple[str, str]] = deque(maxlen=32)
         self._excluded_controls = []
         self._hook_session = None
@@ -1431,6 +1432,7 @@ class ControlPanel(ctk.CTk):
                     "Đóng" if self.current_lang == "VI" else "Close", region=bounds or source,
                     preview=tuple((index + 1, crop) for index, crop in crop_preview),
                     exclude_from_capture=(was_live or self._once_request_id is not None) and target is None,
+                    speaker_label="Ô tên" if self.current_lang == "VI" else "Speaker",
                 )
             except (OSError, RuntimeError, Win32Error) as error:
                 finish(None)
@@ -1726,6 +1728,7 @@ class ControlPanel(ctk.CTk):
         elif self._live_session is not None:
             self._live_session.clear_context()
             self._recent_live_history.clear()
+            self._last_canon_pairs.clear()
 
     def _reset_area(self):
         window_mode = self._live_capture_mode == "window"
@@ -1880,6 +1883,7 @@ class ControlPanel(ctk.CTk):
 
     def _reset_live_history_dedup(self):
         self._last_live_pairs.clear()
+        self._last_canon_pairs.clear()
         self._recent_live_history.clear()
 
     def _reset_hook_subtitle(self):
@@ -2102,7 +2106,7 @@ class ControlPanel(ctk.CTk):
                 token_count=self._hook_session.token_count,
                 is_partial=subtitle_is_partial,
             )
-            self._render_live_update(update, self._hook_region)
+            self._render_live_update(update, self._hook_region, record_history=subtitle is not None)
 
     def _close_text_hook(self):
         if self._hook_session is not None:
@@ -2379,30 +2383,46 @@ class ControlPanel(ctk.CTk):
             self._live_overlay.hide()
             self._set_status("status_once_empty", "#f9e2af")
 
-    def _render_live_update(self, update, region):
+    def _render_live_update(self, update, region, *, record_history=True):
         token_count = getattr(update, "token_count", None)
         if token_count is not None and token_count != self._token_count:
             self._update_token_meter(token_count)
         self._rendered_lines = update.lines
         self._live_overlay.render(region, update.lines)
-        if getattr(update, "is_partial", False) is True:
+        if getattr(update, "is_partial", False) is True or not record_history:
             return
+        is_hook = self._hook_session is not None
+        current_canon_pairs: set[tuple[str, str]] = set()
         pairs = set()
         seen_in_update = set()
         for line in update.lines:
             pair = (line.source, line.translation)
             pairs.add(pair)
-            canon_source = canonical_live_key(line.source) or line.source.strip()
+            canonical_key = canonical_live_key(line.source)
+            canon_source = canonical_key or line.source.strip()
             dedup_key = (canon_source, line.translation.strip())
-            if dedup_key not in seen_in_update:
-                seen_in_update.add(dedup_key)
-                if dedup_key in self._recent_live_history:
+            current_canon_pairs.add(dedup_key)
+            if dedup_key in seen_in_update:
+                continue
+            seen_in_update.add(dedup_key)
+            use_recent_window = (
+                not is_hook
+                and getattr(line, "role", "dialogue") != "speaker"
+                and len(canonical_key) >= 6
+            )
+            if not is_hook and dedup_key in self._last_canon_pairs:
+                if use_recent_window and dedup_key in self._recent_live_history:
                     self._recent_live_history.remove(dedup_key)
-                else:
-                    self.add_history_log(line.source, line.translation)
-                if line.source.strip():
+                    self._recent_live_history.append(dedup_key)
+            elif use_recent_window and dedup_key in self._recent_live_history:
+                self._recent_live_history.remove(dedup_key)
+                self._recent_live_history.append(dedup_key)
+            else:
+                self.add_history_log(line.source, line.translation)
+                if use_recent_window and line.source.strip():
                     self._recent_live_history.append(dedup_key)
         self._last_live_pairs = pairs
+        self._last_canon_pairs = current_canon_pairs
 
     def _track_live_window(self):
         region = self._live_window.bounds()

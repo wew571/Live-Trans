@@ -51,8 +51,10 @@ _FALLBACK_FONT_CANDIDATES: tuple[Path, ...] = (
     _FONTS_DIR / "YuGothR.ttc",
     _FONTS_DIR / "meiryo.ttc",
     _FONTS_DIR / "msgothic.ttc",
+    _FONTS_DIR / "msyh.ttc",
     _FONTS_DIR / "malgun.ttf",
 )
+_INVISIBLE_RENDER_CHARS = str.maketrans("", "", "\ufe0e\ufe0f\ufeff")
 _FONT_CACHE: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 _FALLBACK_FACE_CACHE: dict[tuple[Path, int], ImageFont.FreeTypeFont | None] = {}
 
@@ -503,6 +505,7 @@ def _get_fallback_face(path: Path, size: int) -> ImageFont.FreeTypeFont | None:
 
 
 def _split_font_runs(line: str, size: int) -> list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]:
+    line = line.translate(_INVISIBLE_RENDER_CHARS)
     primary_font = _get_font(size)
     if not line:
         return [(line, primary_font)]
@@ -584,6 +587,7 @@ class _MultilineLayout(NamedTuple):
 
 
 def _layout_line_runs(draw: ImageDraw.ImageDraw, line: str, size: int, stroke_width: int) -> _LineLayout:
+    line = line.translate(_INVISIBLE_RENDER_CHARS)
     primary_font = _get_font(size)
     runs = _split_font_runs(line, size)
     if not line:
@@ -640,6 +644,7 @@ def _measure_multiline(
     spacing: int,
     stroke_width: int,
 ) -> _MultilineLayout:
+    wrapped = wrapped.translate(_INVISIBLE_RENDER_CHARS)
     primary_font = _get_font(size)
     raw_lines = wrapped.split("\n")
     line_layouts = tuple(_layout_line_runs(draw, ln, size, stroke_width) for ln in raw_lines)
@@ -701,6 +706,7 @@ def _draw_multiline(
     stroke_fill,
 ) -> None:
     if layout.use_single_primary:
+        wrapped = wrapped.translate(_INVISIBLE_RENDER_CHARS)
         draw_kwargs = {
             "font": layout.font,
             "fill": text_rgba,
@@ -756,6 +762,7 @@ def _text_width(draw: ImageDraw.ImageDraw, text: str, font, stroke_width: int, *
 def _wrap_text(
     draw: ImageDraw.ImageDraw, text: str, font, max_width: int, stroke_width: int, *, size: int | None = None,
 ) -> str:
+    text = text.translate(_INVISIBLE_RENDER_CHARS)
     wrapped_lines = []
     for paragraph in text.splitlines() or [""]:
         words = paragraph.split()
@@ -1046,7 +1053,7 @@ class LiveOverlay:
                 self._rendered_pos = region[:2]
             return
 
-        active_lines = [line for line in lines if line.translation.strip()]
+        active_lines = [line for line in lines if line.translation.translate(_INVISIBLE_RENDER_CHARS).strip()]
         if not active_lines:
             self._rendered_lines = ()
             self.last_frame = None
@@ -1112,6 +1119,7 @@ class LiveOverlay:
         compact_background: bool = False, cover_source: bool = False,
         box_policy: str = "cover_box",
     ) -> tuple[int, int, int, int]:
+        translation = translation.translate(_INVISIBLE_RENDER_CHARS)
         left, top, right, bottom = box
         canvas_width, canvas_height = size
         base_size = max(11, min(22, round((bottom - top) * 0.72)))
@@ -1126,24 +1134,44 @@ class LiveOverlay:
 
         def _fit_for_min_top(bound_top: int):
             max_region_h = max(1, canvas_height - max(_PAD_Y, bound_top + _PAD_Y) - _PAD_Y)
-            chosen_layout = None
-            for candidate_size in range(font_size, _MIN_FONT_SIZE - 1, -1):
+
+            def _measure_size(candidate_size: int):
                 font = _get_font(candidate_size)
                 wrapped = _wrap_text(
                     draw, translation, font, target_width, stroke_width, size=candidate_size,
                 )
                 measured = _measure_multiline(draw, wrapped, candidate_size, spacing, stroke_width)
-                chosen_layout = (wrapped, measured)
-                if measured.text_h <= max_region_h:
-                    break
-            return chosen_layout
+                return wrapped, measured
 
-        def _compute_tile_bounds(text_w: int, text_h: int):
+            top_layout = _measure_size(font_size)
+            if top_layout[1].text_h <= max_region_h or font_size <= _MIN_FONT_SIZE:
+                return top_layout
+
+            low = _MIN_FONT_SIZE
+            high = font_size - 1
+            best_layout = None
+            min_layout = None
+            while low <= high:
+                mid = (low + high) // 2
+                layout = _measure_size(mid)
+                if mid == _MIN_FONT_SIZE:
+                    min_layout = layout
+                if layout[1].text_h <= max_region_h:
+                    best_layout = layout
+                    low = mid + 1
+                else:
+                    high = mid - 1
+            if best_layout is not None:
+                return best_layout
+            return min_layout if min_layout is not None else _measure_size(_MIN_FONT_SIZE)
+
+        def _compute_tile_bounds(text_w: int, text_h: int, bound_top: int):
             ink_x = max(_PAD_X, min(round(left) + _PAD_X, canvas_width - text_w - _PAD_X))
             if effective_policy == "cover_box" or cover_source:
                 t_left = max(0, min(round(left), ink_x - _PAD_X))
                 t_right = min(canvas_width, max(round(right), ink_x + text_w + _PAD_X))
-                t_h = max(round(bottom - top), text_h + 2 * _PAD_Y)
+                uncovered_h = max(0, min(canvas_height, round(bottom)) - max(bound_top, round(top)))
+                t_h = max(uncovered_h, text_h + 2 * _PAD_Y)
             else:
                 t_left = max(0, ink_x - _PAD_X)
                 t_right = min(canvas_width, ink_x + text_w + _PAD_X)
@@ -1151,23 +1179,40 @@ class LiveOverlay:
             return ink_x, t_left, t_right, t_h
 
         wrapped, measured = _fit_for_min_top(local_min_top)
-        ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(measured.text_w, measured.text_h)
+        ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(
+            measured.text_w, measured.text_h, local_min_top,
+        )
 
         exact_min_top = _overlapping_min_top(placed_boxes, tile_left, tile_right, min_box_top)
+        if exact_min_top != local_min_top:
+            ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(
+                measured.text_w, measured.text_h, exact_min_top,
+            )
         if exact_min_top > local_min_top and exact_min_top + tile_h > canvas_height:
             wrapped, measured = _fit_for_min_top(exact_min_top)
-            ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(measured.text_w, measured.text_h)
-            exact_min_top = _overlapping_min_top(placed_boxes, tile_left, tile_right, min_box_top)
+            ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(
+                measured.text_w, measured.text_h, exact_min_top,
+            )
+            post_min_top = _overlapping_min_top(placed_boxes, tile_left, tile_right, min_box_top)
+            if post_min_top != exact_min_top:
+                exact_min_top = post_min_top
+                ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(
+                    measured.text_w, measured.text_h, exact_min_top,
+                )
         elif exact_min_top < local_min_top and measured.size < font_size:
             cand_wrapped, cand_measured = _fit_for_min_top(exact_min_top)
             cand_ink_x, cand_left, cand_right, cand_h = _compute_tile_bounds(
-                cand_measured.text_w, cand_measured.text_h,
+                cand_measured.text_w, cand_measured.text_h, exact_min_top,
             )
             cand_min_top = _overlapping_min_top(placed_boxes, cand_left, cand_right, min_box_top)
             if cand_min_top <= exact_min_top:
                 wrapped, measured = cand_wrapped, cand_measured
                 ink_x, tile_left, tile_right, tile_h = cand_ink_x, cand_left, cand_right, cand_h
-                exact_min_top = cand_min_top
+                if cand_min_top != exact_min_top:
+                    exact_min_top = cand_min_top
+                    ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(
+                        measured.text_w, measured.text_h, exact_min_top,
+                    )
 
         limit_bottom = (
             min(canvas_height, round(bottom))
@@ -1291,9 +1336,10 @@ class RegionPicker:
     """Asynchronous drag selection within screen bounds."""
 
     def __init__(self, parent, callback, prompt, cancel_label, *, region=None, preview=None,
-                 exclude_from_capture=False):
+                 exclude_from_capture=False, speaker_label: str = "Speaker"):
         self.callback = callback
         self.region = region if region is not None else virtual_screen_region()
+        self._speaker_label = speaker_label
         self.start = None
         self.rect = None
         self.window = tk.Toplevel(parent)
@@ -1371,6 +1417,12 @@ class RegionPicker:
             pass
         return bar_x, bar_y
 
+    @staticmethod
+    def _bboxes_overlap(first, second) -> bool:
+        if not first or not second:
+            return False
+        return first[0] < second[2] and first[2] > second[0] and first[1] < second[3] and first[3] > second[1]
+
     def _draw_preview(self, event, preview):
         self.canvas.delete("crop-preview")
         for index, crop in preview:
@@ -1379,16 +1431,39 @@ class RegionPicker:
                 left, top, right, bottom, outline="#89b4fa", width=4,
                 fill=_PICKER_TRANSPARENT_COLOR, tags="crop-preview",
             )
-            self.canvas.create_text(
+            crop_text_id = self.canvas.create_text(
                 left + 8, top + 5, text=f"Crop {index}", anchor="nw",
                 fill="#89b4fa", font=("Segoe UI", 16, "bold"), tags="crop-preview",
             )
             if crop.speaker_box is not None:
                 name_left, name_top, name_right, name_bottom = crop.speaker_box.box(right - left, bottom - top)
+                sx1, sy1 = left + name_left, top + name_top
+                sx2, sy2 = left + name_right, top + name_bottom
                 self.canvas.create_rectangle(
-                    left + name_left, top + name_top, left + name_right, top + name_bottom,
+                    sx1, sy1, sx2, sy2,
                     outline="#f9e2af", width=3, tags="crop-preview",
                 )
+                speaker_y = sy1 + (2 if (sy2 - sy1) < 26 else 4)
+                speaker_text_id = self.canvas.create_text(
+                    sx1 + 6, speaker_y, text=self._speaker_label, anchor="nw",
+                    fill="#f9e2af", font=("Segoe UI", 12, "bold"), tags="crop-preview",
+                )
+                crop_bbox = self.canvas.bbox(crop_text_id)
+                speaker_bbox = self.canvas.bbox(speaker_text_id)
+                if self._bboxes_overlap(crop_bbox, speaker_bbox):
+                    self.canvas.coords(speaker_text_id, sx2 - 6, speaker_y)
+                    self.canvas.itemconfigure(speaker_text_id, anchor="ne")
+                    speaker_bbox = self.canvas.bbox(speaker_text_id)
+                    if self._bboxes_overlap(crop_bbox, speaker_bbox) or (speaker_bbox and speaker_bbox[0] < sx1):
+                        self.canvas.coords(speaker_text_id, sx1 + 6, speaker_y)
+                        self.canvas.itemconfigure(speaker_text_id, anchor="nw")
+                        speaker_bbox = self.canvas.bbox(speaker_text_id)
+                        self.canvas.coords(crop_text_id, right - 8, top + 5)
+                        self.canvas.itemconfigure(crop_text_id, anchor="ne")
+                        crop_bbox = self.canvas.bbox(crop_text_id)
+                        if self._bboxes_overlap(crop_bbox, speaker_bbox):
+                            self.canvas.coords(crop_text_id, left + 8, bottom - 5)
+                            self.canvas.itemconfigure(crop_text_id, anchor="sw")
 
     def _press(self, event):
         self.start = (event.x, event.y)
