@@ -20,10 +20,93 @@ _DOS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9])", re.IGNORECASE)
 _LATIN_WORD_CHARACTER = r"[a-z0-9_\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff]"
 _SPEAKER_ROW = re.compile(r"((?:\\[\\=]|\\(?![\\=])|[^\\=])*)=(.*)")
 _ESCAPED_NAME_CHAR = re.compile(r"\\([\\=])")
+_CJK_KANA_CHAR = r"[\u3040-\u30ff\u3400-\u9fff\u3005\u30fc\uff66-\uff9f]"
+_CJK_KANA_TERM = re.compile(rf"\s*{_CJK_KANA_CHAR}(?:{_CJK_KANA_CHAR}|\s)*")
+_CJK_KANA_RUN = re.compile(rf"{_CJK_KANA_CHAR}+")
+_HONORIFIC_SUFFIXES = ("さん", "ちゃん", "くん", "さま", "様", "殿", "先輩", "先生", "氏")
 
 
 def normalize_name(text: str) -> str:
     return " ".join(normalize("NFKC", text).casefold().split())
+
+
+def _is_cjk_or_kana_term(text: str) -> bool:
+    return bool(text) and _CJK_KANA_TERM.fullmatch(text) is not None
+
+
+def _non_ws_len(text: str) -> int:
+    return sum(not ch.isspace() for ch in text)
+
+
+def _char_bag_l1_le(a: str, b: str, limit: int) -> bool:
+    if abs(len(a) - len(b)) > limit:
+        return False
+    counts: dict[str, int] = {}
+    for ch in a:
+        counts[ch] = counts.get(ch, 0) + 1
+    for ch in b:
+        counts[ch] = counts.get(ch, 0) - 1
+    total = 0
+    for diff in counts.values():
+        total += diff if diff >= 0 else -diff
+        if total > limit:
+            return False
+    return True
+
+
+def _levenshtein(a: str, b: str, max_dist: int) -> int:
+    if a == b:
+        return 0
+    if max_dist <= 0:
+        return max_dist + 1
+    len_a = len(a)
+    len_b = len(b)
+    if abs(len_a - len_b) > max_dist:
+        return max_dist + 1
+    if len_a == 0:
+        return len_b
+    if len_b == 0:
+        return len_a
+    if len_a > len_b:
+        a, b = b, a
+        len_a, len_b = len_b, len_a
+    if max_dist == 1:
+        if len_a == len_b:
+            for i in range(len_a):
+                if a[i] != b[i]:
+                    return 1 if a[i + 1:] == b[i + 1:] else 2
+            return 0
+        for i in range(len_a):
+            if a[i] != b[i]:
+                return 1 if a[i:] == b[i + 1:] else 2
+        return 1
+    limit = max_dist + 1
+    prev = list(range(len_b + 1))
+    curr = [limit] * (len_b + 1)
+    for i, ca in enumerate(a, start=1):
+        lo = max(1, i - max_dist)
+        hi = min(len_b, i + max_dist)
+        curr[0] = i if i <= max_dist else limit
+        if lo > 1:
+            curr[lo - 1] = limit
+        row_min = curr[0]
+        prev_hi = i - 1 + max_dist
+        for j in range(lo, hi + 1):
+            cost = 0 if ca == b[j - 1] else 1
+            del_cost = prev[j] + 1 if j <= prev_hi else limit
+            ins_cost = curr[j - 1] + 1
+            sub_cost = prev[j - 1] + cost
+            val = del_cost if del_cost < ins_cost else ins_cost
+            if sub_cost < val:
+                val = sub_cost
+            curr[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return limit
+        prev, curr = curr, prev
+    result = prev[len_b]
+    return result if result <= max_dist else limit
 
 
 def _storage() -> Path:
@@ -114,6 +197,11 @@ class _DictionaryState:
     dialogue_pattern: re.Pattern[str] | None
     glossary_forms: dict[str, tuple[str, GameTerm]]
     glossary_pattern: re.Pattern[str] | None
+    fuzzy_speakers: tuple[tuple[str, GameTerm], ...]
+    fuzzy_dialogue: tuple[tuple[str, str, GameTerm], ...]
+    fuzzy_glossary: tuple[tuple[str, str, GameTerm], ...]
+    fuzzy_dialogue_pool: tuple[tuple[str, GameTerm], ...] = ()
+    fuzzy_glossary_pool: tuple[tuple[str, GameTerm], ...] = ()
 
 
 class GameDictionary:
@@ -159,8 +247,42 @@ class GameDictionary:
             self._state = state
 
     def speaker(self, text: str) -> str | None:
-        term = self._state.speakers.get(normalize_name(text))
-        return term.target if term is not None else None
+        state = self._state
+        key = normalize_name(text)
+        term = state.speakers.get(key)
+        if term is not None:
+            return term.target
+        key_len = len(key)
+        if _non_ws_len(key) < 5 or not state.fuzzy_speakers or not _is_cjk_or_kana_term(key):
+            return None
+        best_dist: int | None = None
+        best_targets: set[str] = set()
+        for cand_key, cand_term in state.fuzzy_speakers:
+            cand_len = len(cand_key)
+            if abs(key_len - cand_len) > 1:
+                continue
+            if key.startswith(cand_key) and key[cand_len:] in _HONORIFIC_SUFFIXES:
+                continue
+            if cand_key.startswith(key) and cand_key[key_len:] in _HONORIFIC_SUFFIXES:
+                continue
+            min_len = key_len if key_len < cand_len else cand_len
+            max_dist = 1 if min_len <= 7 else 2
+            if best_dist is not None and max_dist > best_dist:
+                max_dist = best_dist
+            if not _char_bag_l1_le(key, cand_key, 2 * max_dist):
+                continue
+            dist = _levenshtein(key, cand_key, max_dist)
+            if dist > max_dist:
+                continue
+            total_len = key_len + cand_len
+            if (total_len - dist) / total_len < 0.85:
+                continue
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_targets = {cand_term.target}
+            elif dist == best_dist:
+                best_targets.add(cand_term.target)
+        return next(iter(best_targets)) if len(best_targets) == 1 else None
 
     def speaker_list_text(self) -> str:
         return "\n".join(
@@ -201,15 +323,69 @@ class GameDictionary:
     def dialogue(self, text: str, *, include_speaker_names: bool = False) -> tuple[tuple[str, str], ...]:
         state = self._state
         if include_speaker_names:
-            forms, pattern = state.glossary_forms, state.glossary_pattern
+            forms = state.glossary_forms
+            pattern = state.glossary_pattern
+            fuzzy_candidates = state.fuzzy_glossary
+            ambiguity_pool = state.fuzzy_glossary_pool
         else:
-            forms, pattern = state.dialogue_forms, state.dialogue_pattern
+            forms = state.dialogue_forms
+            pattern = state.dialogue_pattern
+            fuzzy_candidates = state.fuzzy_dialogue
+            ambiguity_pool = state.fuzzy_dialogue_pool
         if pattern is None:
             return ()
-        found = {}
-        for match in pattern.finditer(normalize_name(text)):
+        normalized = normalize_name(text)
+        matches: list[tuple[int, int, str, str]] = []
+        covered: list[tuple[int, int]] = []
+        for match in pattern.finditer(normalized):
             source, term = forms[match.group()]
-            found[(source, term.target)] = None
+            matches.append((match.start(), 0, source, term.target))
+            covered.append(match.span())
+        if fuzzy_candidates:
+            segments = _uncovered_cjk_segments(normalized, covered)
+            if segments:
+                has_fuzzy = False
+                for cand_key, _, term in fuzzy_candidates:
+                    cand_len = len(cand_key)
+                    min_win = cand_len - 1
+                    mid = cand_len // 2
+                    left_half = cand_key[:mid]
+                    right_half = cand_key[mid:]
+                    window_lengths = (cand_len, cand_len + 1, cand_len - 1)
+                    next_segments: list[tuple[int, int]] = []
+                    for seg_start, seg_end in segments:
+                        seg_len = seg_end - seg_start
+                        if seg_len < min_win:
+                            next_segments.append((seg_start, seg_end))
+                            continue
+                        seg = normalized[seg_start:seg_end]
+                        if left_half not in seg and right_half not in seg:
+                            next_segments.append((seg_start, seg_end))
+                            continue
+                        selected = _find_fuzzy_dialogue_matches(
+                            seg, cand_key, term.target, window_lengths, ambiguity_pool,
+                        )
+                        if not selected:
+                            next_segments.append((seg_start, seg_end))
+                            continue
+                        has_fuzzy = True
+                        cursor = 0
+                        for win_start, win_end in selected:
+                            abs_start = seg_start + win_start
+                            matches.append((abs_start, 1, seg[win_start:win_end], term.target))
+                            if win_start - cursor >= 5:
+                                next_segments.append((seg_start + cursor, abs_start))
+                            cursor = win_end
+                        if seg_len - cursor >= 5:
+                            next_segments.append((seg_start + cursor, seg_end))
+                    segments = next_segments
+                    if not segments:
+                        break
+                if has_fuzzy:
+                    matches.sort(key=lambda item: (item[0], item[1]))
+        found: dict[tuple[str, str], None] = {}
+        for _, _, matched_source, target in matches:
+            found[(matched_source, target)] = None
         return tuple(found)
 
     def confirm_speaker(self, source: str, target: str, include_dialogue: bool = False) -> None:
@@ -304,10 +480,149 @@ def _compile_terms(entries: Iterable[GameTerm], revision: int) -> _DictionarySta
                 dialogue_forms[key] = (form, term)
 
     glossary_forms = speaker_forms | dialogue_forms
+    fuzzy_speakers = tuple(
+        (key, term) for key, term in speakers.items()
+        if _non_ws_len(key) >= 5 and _is_cjk_or_kana_term(key)
+    )
+    fuzzy_dialogue = _fuzzy_dialogue_candidates(dialogue_forms)
+    fuzzy_glossary = _fuzzy_dialogue_candidates(glossary_forms)
+    fuzzy_dialogue_pool = _fuzzy_ambiguity_pool(dialogue_forms)
+    fuzzy_glossary_pool = _fuzzy_ambiguity_pool(glossary_forms)
     return _DictionaryState(
         tuple(validated), revision, speakers, dialogue_forms, _dialogue_pattern(dialogue_forms),
         glossary_forms, _dialogue_pattern(glossary_forms),
+        fuzzy_speakers, fuzzy_dialogue, fuzzy_glossary,
+        fuzzy_dialogue_pool, fuzzy_glossary_pool,
     )
+
+
+def _fuzzy_dialogue_candidates(
+    forms: dict[str, tuple[str, GameTerm]],
+) -> tuple[tuple[str, str, GameTerm], ...]:
+    candidates = [
+        (key, form, term)
+        for key, (form, term) in forms.items()
+        if len(key) >= 6 and _is_cjk_or_kana_term(key)
+    ]
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
+    return tuple(candidates)
+
+
+def _fuzzy_ambiguity_pool(
+    forms: dict[str, tuple[str, GameTerm]],
+) -> tuple[tuple[str, GameTerm], ...]:
+    return tuple(
+        (key, term)
+        for key, (_, term) in forms.items()
+        if len(key) >= 4 and _is_cjk_or_kana_term(key)
+    )
+
+
+def _uncovered_cjk_segments(
+    normalized: str,
+    covered: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    segments: list[tuple[int, int]] = []
+    cov_idx = 0
+    cov_count = len(covered)
+    for match in _CJK_KANA_RUN.finditer(normalized):
+        run_start, run_end = match.span()
+        if run_end - run_start < 5:
+            continue
+        while cov_idx < cov_count and covered[cov_idx][1] <= run_start:
+            cov_idx += 1
+        cursor = run_start
+        idx = cov_idx
+        while idx < cov_count and covered[idx][0] < run_end:
+            cov_start, cov_end = covered[idx]
+            if cov_start - cursor >= 5:
+                segments.append((cursor, cov_start))
+            if cov_end > cursor:
+                cursor = cov_end
+            idx += 1
+        if run_end - cursor >= 5:
+            segments.append((cursor, run_end))
+    return segments
+
+
+def _has_stray_honorific_tail(segment: str, start: int, end: int, cand_key: str) -> bool:
+    window = segment[start:end]
+    for suffix in _HONORIFIC_SUFFIXES:
+        if window.endswith(suffix) and not cand_key.endswith(suffix):
+            prefix = window[:-len(suffix)]
+            if prefix and _levenshtein(prefix, cand_key, 1) <= 1:
+                return True
+    if window:
+        tail = segment[end - 1:]
+        for suffix in _HONORIFIC_SUFFIXES:
+            if len(suffix) > 1 and tail.startswith(suffix) and not cand_key.endswith(suffix):
+                prefix = window[:-1]
+                if prefix and _levenshtein(prefix, cand_key, 1) <= 1:
+                    return True
+    return False
+
+
+def _is_ambiguous_dialogue_window(
+    window: str,
+    target: str,
+    ambiguity_pool: tuple[tuple[str, GameTerm], ...],
+) -> bool:
+    win_len = len(window)
+    for other_key, other_term in ambiguity_pool:
+        if other_term.target == target:
+            continue
+        if abs(win_len - len(other_key)) > 1:
+            continue
+        if _char_bag_l1_le(window, other_key, 2) and _levenshtein(window, other_key, 1) <= 1:
+            return True
+    return False
+
+
+def _find_fuzzy_dialogue_matches(
+    segment: str,
+    cand_key: str,
+    target: str,
+    window_lengths: tuple[int, int, int],
+    ambiguity_pool: tuple[tuple[str, GameTerm], ...],
+) -> list[tuple[int, int]]:
+    seg_len = len(segment)
+    first_ch = cand_key[0]
+    last_ch = cand_key[-1]
+    hits: list[tuple[int, int, int, int]] = []
+    for length_rank, wlen in enumerate(window_lengths):
+        if wlen > seg_len:
+            continue
+        limit = seg_len - wlen + 1
+        for pos in range(limit):
+            end = pos + wlen
+            match_first = segment[pos] == first_ch
+            match_last = segment[end - 1] == last_ch
+            if not (match_first or match_last):
+                continue
+            window = segment[pos:end]
+            if not _char_bag_l1_le(window, cand_key, 2):
+                continue
+            if _levenshtein(window, cand_key, 1) != 1:
+                continue
+            if _has_stray_honorific_tail(segment, pos, end, cand_key):
+                continue
+            endpoint_score = (1 if match_first else 0) + (1 if match_last else 0)
+            hits.append((pos, end, endpoint_score, length_rank))
+    if not hits:
+        return []
+    hits.sort(key=lambda item: (-item[2], item[3], item[0]))
+    selected: list[tuple[int, int]] = []
+    for start, end, _, _ in hits:
+        if any(start < sel_end and sel_start < end for sel_start, sel_end in selected):
+            continue
+        selected.append((start, end))
+    resolved = [
+        (start, end)
+        for start, end in selected
+        if not _is_ambiguous_dialogue_window(segment[start:end], target, ambiguity_pool)
+    ]
+    resolved.sort(key=lambda span: span[0])
+    return resolved
 
 
 def _dialogue_pattern(forms):

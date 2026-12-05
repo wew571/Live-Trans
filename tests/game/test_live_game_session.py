@@ -503,3 +503,62 @@ def test_speaker_cache_keeps_the_most_recently_used_128_names():
         assert names.count("Person 81") == 2
     finally:
         session.close()
+
+
+def test_fuzzy_dictionary_resolves_ocr_typo_speaker_and_dialogue_glossary_end_to_end():
+    scene = Scene()
+    scene.detections = {
+        20: [((2, 2, 25, 11), "デアリノングタクト")],
+        21: [((2, 18, 33, 29), "デアリノングタクトさん、待って！")],
+    }
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("デアリングタクト", "Daring Tact", "speaker"),))
+    session = new_session(scene, dictionary)
+    try:
+        update = wait_result(session, request=session.request_once(REGION))
+        assert [(line.role, line.source, line.translation) for line in update.lines] == [
+            ("speaker", "デアリノングタクト", "Daring Tact"),
+            ("dialogue", "デアリノングタクトさん、待って！", "Daring Tact · デアリノングタクトさん、待って！"),
+        ]
+        # Speaker resolved via fuzzy GameDictionary without calling Qwen; dialogue gets the typo in glossary.
+        assert scene.calls == [
+            (
+                "dialogue",
+                "デアリノングタクトさん、待って！",
+                "Daring Tact",
+                (),
+                (("デアリノングタクト", "Daring Tact"),),
+            ),
+        ]
+    finally:
+        session.close()
+
+
+def test_fuzzy_dictionary_resolves_ocr_typo_without_speaker_crop():
+    scene = Scene()
+    scene.detections = {
+        20: [
+            ((2, 2, 25, 11), "デアリノングタクト"),
+            ((2, 13, 60, 22), "デアリノングタクト、待って！"),
+        ],
+    }
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("デアリングタクト", "Daring Tact", "speaker"),))
+    session = new_session(scene, dictionary, crops=())
+    try:
+        update = wait_result(session, request=session.request_once(REGION))
+        assert [(line.source, line.translation, line.role) for line in update.lines] == [
+            ("デアリノングタクト", "Daring Tact", "dialogue"),
+            ("デアリノングタクト、待って！", "? · デアリノングタクト、待って！", "dialogue"),
+        ]
+        assert scene.calls == [
+            (
+                "dialogue",
+                "デアリノングタクト、待って！",
+                "",
+                (),
+                (("デアリノングタクト", "Daring Tact"),),
+            ),
+        ]
+    finally:
+        session.close()

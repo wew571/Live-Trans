@@ -220,3 +220,229 @@ def test_replacement_rejects_variants_entered_as_one_string():
         dictionary.replace([GameTerm("アトリ", "ATRI", variants="Atri")])
 
     assert dictionary.entries == ()
+
+
+def test_cjk_or_kana_term_predicate_and_distance_helpers():
+    from core.game.live_game_dictionary import (
+        _HONORIFIC_SUFFIXES,
+        _char_bag_l1_le,
+        _is_cjk_or_kana_term,
+        _levenshtein,
+    )
+
+    assert "さん" in _HONORIFIC_SUFFIXES
+    assert "様" in _HONORIFIC_SUFFIXES
+    assert _is_cjk_or_kana_term("デアリングタクト")
+    assert _is_cjk_or_kana_term("カレンブ一ケドール")
+    assert _is_cjk_or_kana_term("佐々木")
+    assert _is_cjk_or_kana_term("ﾌﾞｴﾅﾋﾞｽﾀ")
+    assert _is_cjk_or_kana_term("デアリング タクト")
+    assert not _is_cjk_or_kana_term("")
+    assert not _is_cjk_or_kana_term("   ")
+    assert not _is_cjk_or_kana_term("ann bell")
+    assert not _is_cjk_or_kana_term("アnn bell")
+    assert not _is_cjk_or_kana_term("デアリング!")
+    assert not _is_cjk_or_kana_term("デアリング1")
+
+    assert _levenshtein("デアリングタクト", "デアリングタクト", 1) == 0
+    assert _levenshtein("デアリングタクト", "デアリングタクト", 0) == 0
+    assert _levenshtein("デアリングタクト", "デアリノングタクト", 0) == 1
+    assert _levenshtein("", "", 1) == 0
+    assert _levenshtein("", "あ", 1) == 1
+    assert _levenshtein("", "あい", 1) == 2
+    assert _levenshtein("デアリノングタクト", "デアリングタクト", 1) == 1
+    assert _levenshtein("デアリリングタクト", "デアリングタクト", 1) == 1
+    assert _levenshtein("カレンブ一ケドール", "カレンブーケドール", 1) == 1
+    assert _levenshtein("カレンブ一ケド一ル", "カレンブーケドール", 1) == 2
+    assert _levenshtein("カレンブ一ケド一ル", "カレンブーケドール", 2) == 2
+    assert _levenshtein("テアリングタク卜", "デアリングタクト", 2) == 2
+    assert _levenshtein("あいうえお", "あいうえおかき", 1) == 2
+    assert _levenshtein("あいうえお", "かきくけこ", 2) == 3
+    assert _levenshtein("ab", "ba", 1) == 2
+    assert _levenshtein("ab", "ba", 2) == 2
+
+    assert _char_bag_l1_le("デアリングタクト", "デアリノングタクト", 2)
+    assert _char_bag_l1_le("カレンブ一ケドール", "カレンブーケドール", 2)
+    assert not _char_bag_l1_le("カレンブ一ケド一ル", "カレンブーケドール", 2)
+    assert _char_bag_l1_le("カレンブ一ケド一ル", "カレンブーケドール", 4)
+    assert not _char_bag_l1_le("あいうえお", "あいうえおかきく", 2)
+
+
+def test_speaker_fuzzy_matches_cjk_kana_ocr_typos():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("デアリングタクト", "Daring Tact", "speaker"),
+        GameTerm("カレンブーケドール", "Curren Bouquetd'or", "both"),
+        GameTerm("スペシャル", "Special", "speaker"),
+        GameTerm("アトリ", "ATRI", "speaker"),
+    ])
+
+    assert dictionary.speaker("デアリノングタクト") == "Daring Tact"
+    assert dictionary.speaker("ﾃﾞｱﾘﾉﾝｸﾞﾀｸﾄ") == "Daring Tact"
+    assert dictionary.speaker("デアリリングタクト") == "Daring Tact"
+    assert dictionary.speaker("デアリグタクト") == "Daring Tact"
+    assert dictionary.speaker("カレンブ一ケドール") == "Curren Bouquetd'or"
+    assert dictionary.speaker("カレンブ一ケド一ル") == "Curren Bouquetd'or"
+    assert dictionary.speaker("スペシヤル") == "Special"
+    # Too short (< 5) or too many edits for short/medium name.
+    assert dictionary.speaker("アトり") is None
+    assert dictionary.speaker("スぺシヤル") is None
+
+
+def test_speaker_fuzzy_rejects_ascii_honorifics_prefixes_and_ambiguous_ties():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("ブエナビスタ", "Buena Vista", "both"),
+        GameTerm("デアリングタクト", "Daring Tact", "speaker"),
+        GameTerm("Ａｎｎ  Bell", "Ann Bell", "speaker"),
+        GameTerm("アグネスタキオン", "Agnes Tachyon", "speaker"),
+        GameTerm("アグネスタキアン", "Agnes Tachian", "speaker"),
+        GameTerm("カレンブーケドール", "Curren Bouquetd'or", "speaker", ("カレンブーケド一ル",)),
+        GameTerm("佐藤 健太", "Kenta Sato", "speaker"),
+    ])
+
+    assert dictionary.speaker("  ｱＮＮ Bell  ") is None
+    assert dictionary.speaker("ブエナビスタさん") is None
+    assert dictionary.speaker("デアリングタクト様") is None
+    assert dictionary.speaker("デアリングタクト殿") is None
+    assert dictionary.speaker("デアリングタクト氏") is None
+    assert dictionary.speaker("ブエナ") is None
+    # 4-kanji name with internal space must not bypass the 5-char threshold.
+    assert dictionary.speaker("佐藤 健太") == "Kenta Sato"
+    assert dictionary.speaker("佐藤 健大") is None
+    assert dictionary.speaker("佐藤 健大大") is None
+    # Ambiguous 1-edit tie between two distinct targets must return None.
+    assert dictionary.speaker("アグネスタキエン") is None
+    # 1-edit tie across variants of the SAME target is unambiguous.
+    assert dictionary.speaker("カレンブーケドオル") == "Curren Bouquetd'or"
+    # Strictly closer distance wins over a farther target.
+    assert dictionary.speaker("アグネスタキオソ") == "Agnes Tachyon"
+
+
+def test_dialogue_fuzzy_matches_ocr_typos_and_preserves_boundaries():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("デアリングタクト", "Daring Tact", "speaker"),
+        GameTerm("カレンブーケドール", "Curren Bouquetd'or", "dialogue"),
+        GameTerm("ブエナビスタ", "Buena Vista", "both"),
+        GameTerm("スペシャル", "Special", "both"),
+        GameTerm("Annabelle", "Annabelle", "dialogue"),
+    ])
+
+    # Speaker-only entries require include_speaker_names=True.
+    assert dictionary.dialogue("デアリノングタクトさん、待って！") == ()
+    assert dictionary.dialogue("デアリノングタクトさん、待って！", include_speaker_names=True) == (
+        ("デアリノングタクト", "Daring Tact"),
+    )
+    assert dictionary.dialogue("デアリノングタクト様とカレンブ一ケドール", include_speaker_names=True) == (
+        ("デアリノングタクト", "Daring Tact"),
+        ("カレンブ一ケドール", "Curren Bouquetd'or"),
+    )
+    # Deletion typo before honorific must not swallow the honorific or its prefix.
+    assert dictionary.dialogue("デアリングタク様、ありがとう", include_speaker_names=True) == (
+        ("デアリングタク", "Daring Tact"),
+    )
+    assert dictionary.dialogue("デアリングタクさん、ありがとう", include_speaker_names=True) == (
+        ("デアリングタク", "Daring Tact"),
+    )
+    # Real substitution at the last character (not an honorific) keeps full length L.
+    assert dictionary.dialogue("ブエナビス夕さんが来た") == (
+        ("ブエナビス夕", "Buena Vista"),
+    )
+    # Candidates shorter than 6 chars and ASCII terms are not fuzzily matched in dialogue.
+    assert dictionary.dialogue("スペシヤルが来た") == ()
+    assert dictionary.dialogue("Annabe1le arrived") == ()
+
+
+def test_dialogue_preserves_reading_order_when_fuzzy_precedes_exact():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("デアリングタクト", "Daring Tact", "both"),
+        GameTerm("ブエナビスタ", "Buena Vista", "both"),
+    ])
+
+    assert dictionary.dialogue("デアリノングタクトとブエナビスタが話している") == (
+        ("デアリノングタクト", "Daring Tact"),
+        ("ブエナビスタ", "Buena Vista"),
+    )
+    assert dictionary.dialogue("デアリノングタクトとデアリングタクトが話している") == (
+        ("デアリノングタクト", "Daring Tact"),
+        ("デアリングタクト", "Daring Tact"),
+    )
+
+
+def test_dialogue_ambiguity_runs_after_span_selection_blocking_truncated_subwindows():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("アグネスタキオン", "Agnes Tachyon", "both"),
+        GameTerm("アグネスタキアン", "Agnes Tachian", "both"),
+        GameTerm("カレンブーケドール", "Target A", "both"),
+        GameTerm("カレンブーケドル", "Target B", "both"),
+    ])
+
+    assert dictionary.dialogue("アグネスタキオアンが走った") == ()
+    assert dictionary.dialogue("アグネスタキアオンが走った") == ()
+    assert dictionary.dialogue("カレンブーケドオルが走った") == ()
+
+
+def test_dialogue_honorific_guard_does_not_swallow_matching_last_char_prefix():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("みうらあずさ", "Miura Azusa", "both"),
+    ])
+
+    assert dictionary.dialogue("みうらあささん、こんにちは") == (
+        ("みうらあさ", "Miura Azusa"),
+    )
+
+
+def test_dialogue_fuzzy_respects_exact_spans_deduplication_and_ambiguity_guard():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("デアリングタクト", "Daring Tact", "both"),
+        GameTerm("アグネスタキオン", "Agnes Tachyon", "dialogue"),
+        GameTerm("アグネスタキアン", "Agnes Tachian", "speaker"),
+        GameTerm("カレンブーケドール", "Curren Bouquetd'or", "dialogue", ("カレンブーケド一ル",)),
+    ])
+
+    # Exact match and separate fuzzy typo in the same line both appear, deduplicated.
+    assert dictionary.dialogue("デアリングタクト！デアリノングタクトとデアリノングタクト！") == (
+        ("デアリングタクト", "Daring Tact"),
+        ("デアリノングタクト", "Daring Tact"),
+    )
+    # Ambiguity guard checks only the active pool.
+    assert dictionary.dialogue("アグネスタキエンが走った", include_speaker_names=False) == (
+        ("アグネスタキエン", "Agnes Tachyon"),
+    )
+    assert dictionary.dialogue("アグネスタキエンが走った", include_speaker_names=True) == ()
+    # Same-target variants are not ambiguous.
+    assert dictionary.dialogue("カレンブーケドオルが走った") == (
+        ("カレンブーケドオル", "Curren Bouquetd'or"),
+    )
+    # Halfwidth katakana OCR typo normalizes before fuzzy dialogue matching.
+    assert dictionary.dialogue("ﾃﾞｱﾘﾉﾝｸﾞﾀｸﾄさん、待って！") == (
+        ("デアリノングタクト", "Daring Tact"),
+    )
+
+
+def test_compiled_state_precompiles_fuzzy_tuples_longest_first():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("ブエナビスタ", "Buena Vista", "both"),
+        GameTerm("カレンブーケドール", "Curren Bouquetd'or", "dialogue"),
+        GameTerm("デアリングタクト", "Daring Tact", "speaker"),
+        GameTerm("スペシャル", "Special", "both"),
+        GameTerm("アトリ", "ATRI", "both"),
+        GameTerm("Annabelle", "Annabelle", "both"),
+    ])
+
+    state = dictionary._state
+    assert {key for key, _ in state.fuzzy_speakers} == {
+        "ブエナビスタ", "デアリングタクト", "スペシャル",
+    }
+    assert [key for key, _, _ in state.fuzzy_dialogue] == [
+        "カレンブーケドール", "ブエナビスタ",
+    ]
+    assert [key for key, _, _ in state.fuzzy_glossary] == [
+        "カレンブーケドール", "デアリングタクト", "ブエナビスタ",
+    ]
