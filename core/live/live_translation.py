@@ -31,6 +31,7 @@ from core.live.live_text_processing import (
     normalize_live_text,
     read_cached_translation,
     remember_translation,
+    strip_lone_surrogates,
 )
 
 
@@ -720,12 +721,31 @@ class LiveTranslationSession:
         # All shared state changes here occur under the condition lock.
         self._generation += 1
         self._render_gate = None
+        self._dictionary_refresh = None
+        dictionary_changed = False
+        script_changed = False
+        if region is not None:
+            if self._game_dictionary is not None and self._game_dictionary.revision != self._dictionary_revision:
+                self._dictionary_revision = self._game_dictionary.revision
+                dictionary_changed = True
+            if self._game_script is not None and self._game_script.revision != self._script_revision:
+                self._script_revision = self._game_script.revision
+                script_changed = True
         if reset_context:
             self._context_revision += 1
             self._live_cache_revision = max(self._live_cache_revision + 1, self._context_revision)
             self._suppress_unchanged = False
             if not preserve_speaker_cache:
                 self._speaker_cache.clear()
+        elif dictionary_changed:
+            self._context_revision += 1
+            self._live_cache_revision = max(self._live_cache_revision + 1, self._context_revision)
+        elif script_changed:
+            self._live_cache_revision = max(self._live_cache_revision + 1, self._context_revision)
+        if dictionary_changed and self._speaker_cache:
+            for key in tuple(self._speaker_cache):
+                if self._game_dictionary.speaker(key[0]) is not None:
+                    del self._speaker_cache[key]
         self._region = region
         self._once_id = None
         self._once_needs_frame = False
@@ -1391,7 +1411,7 @@ class LiveTranslationSession:
                 analysis=analysis, publish_partial=publish_partial, capture_frame=capture_frame,
                 contextual_cache=contextual_cache,
             )
-        detected = models.ocr(np.ascontiguousarray(tile))
+        detected = [(box, strip_lone_surrogates(text)) for box, text in models.ocr(np.ascontiguousarray(tile))]
         name_lines, name_tokens = (), None
         if speaker_box is not None:
             height, width = tile.shape[:2]
@@ -1438,7 +1458,7 @@ class LiveTranslationSession:
                              contextual_cache: OrderedDict | None = None,
                              member_boxes: list[list[Box]] | None = None):
         left, top = offset
-        detected = [((x1 + left, y1 + top, x2 + left, y2 + top), source)
+        detected = [((x1 + left, y1 + top, x2 + left, y2 + top), strip_lone_surrogates(source))
                     for (x1, y1, x2, y2), source in detected]
         if not self._group_dialogue and role == "dialogue":
             if capture_frame is not None:
@@ -1704,7 +1724,10 @@ class LiveTranslationSession:
                 recognized = rec_fn(np.ascontiguousarray(tile), flat_boxes)
                 if recognized is not None:
                     for idx, (start_idx, end_idx) in enumerate(slices):
-                        ocr_text = "\n".join(t for t in recognized[start_idx:end_idx] if t.strip())
+                        ocr_text = "\n".join(
+                            cleaned for t in recognized[start_idx:end_idx]
+                            if (cleaned := strip_lone_surrogates(t)).strip()
+                        )
                         if ocr_text:
                             hit = script.lookup(ocr_text)
                             if hit is not None:
@@ -1779,7 +1802,10 @@ class LiveTranslationSession:
 
                 def handle_vision_source(src: str) -> None:
                     nonlocal script_override, cache_override, vision_source
-                    if not isinstance(src, str) or not src.strip():
+                    if not isinstance(src, str):
+                        return
+                    src = strip_lone_surrogates(src)
+                    if not src.strip():
                         return
                     vision_source = src
                     if script_override is not None or cache_override is not None:
@@ -1830,6 +1856,7 @@ class LiveTranslationSession:
                         if not self._analysis_is_current(analysis):
                             raise
                 source, translation = override
+            source = strip_lone_surrogates(source)
             tokens = getattr(models, "last_token_count", None)
             matched_script = False
             if script is not None and source.strip():
@@ -1895,6 +1922,7 @@ class LiveTranslationSession:
         publish_partial: Callable[[tuple[TranslatedLine, ...], int | None], None] | None = None,
         stroke_signature: TextStrokeSignature | None = None,
     ):
+        detected = [(box, strip_lone_surrogates(source)) for box, source in detected]
         script = self._game_script if (self._game_script is not None and self._game_script.entries) else None
         track = (
             (lambda: self._track_inflight(models, analysis, stroke_signature=stroke_signature))
@@ -1954,6 +1982,7 @@ class LiveTranslationSession:
         translations: dict[str, str] = {}
         missing: dict[str, str] = {}
         for box, source in detected:
+            source = strip_lone_surrogates(source)
             text = LiveTranslationSession._normalize(source, preserve_line_breaks)
             script_hit = None
             if script is not None:

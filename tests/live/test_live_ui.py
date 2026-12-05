@@ -4377,3 +4377,185 @@ def test_region_picker_preview_draws_localized_speaker_label(panel, monkeypatch)
         dashboard._picker = None
         dashboard._change_language("VI")
 
+
+@pytest.mark.parametrize("hotkey_error", [
+    ValueError("Key ` is not mapped to any known key."),
+    OSError("Global hook registration failed"),
+    KeyError("`"),
+])
+def test_control_panel_tolerates_unmapped_translation_hotkey_and_quits_cleanly(monkeypatch, caplog, hotkey_error):
+    import logging
+    from core.settings.ocr_settings import OCRSettings
+    from frontend import ui
+
+    class StubPanel(ControlPanel):
+        def title(self, *_a, **_kw): pass
+        def geometry(self, *_a, **_kw): pass
+        def resizable(self, *_a, **_kw): pass
+        def attributes(self, *_a, **_kw): pass
+        def configure(self, *_a, **_kw): pass
+        def iconbitmap(self, *_a, **_kw): pass
+        def bind(self, *_a, **_kw): pass
+        def protocol(self, *_a, **_kw): pass
+        def after(self, *_a, **_kw): return "poll-job"
+        def after_idle(self, *_a, **_kw): return "idle-job"
+        def after_cancel(self, *_a, **_kw): pass
+        def destroy(self): self._destroyed = True
+        def _build_ui(self): pass
+        def _show_update_notice(self): pass
+        def _sync_capture_widgets(self): pass
+        def _update_area_label(self): pass
+        def _restore_game_layout(self, *_a, **_kw): return False
+
+    monkeypatch.setattr(ui.ctk.CTk, "__init__", lambda self: None)
+    monkeypatch.setattr(ui, "configure_runtime", lambda: None)
+    monkeypatch.setattr(ui, "set_process_app_id", lambda: None)
+    monkeypatch.setattr(ui, "set_taskbar_window", lambda _w: None)
+    monkeypatch.setattr(ui, "available_model_settings", lambda _root: OCRSettings())
+    monkeypatch.setattr(keyboard, "add_hotkey", Mock(side_effect=hotkey_error))
+    remove_hotkey = Mock()
+    monkeypatch.setattr(keyboard, "remove_hotkey", remove_hotkey)
+
+    with caplog.at_level(logging.WARNING, logger="frontend.ui"):
+        stub = StubPanel(live_session_factory=Mock, live_overlay_factory=lambda _p: Mock())
+
+    assert stub._translation_hotkey is None
+    assert any("hotkey" in record.getMessage().lower() for record in caplog.records)
+    stub.quit_all()
+    assert stub._destroyed is True
+    remove_hotkey.assert_not_called()
+
+
+def test_trigger_scan_returns_early_when_settings_rules_or_guide_window_is_open(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend import ui
+    from frontend.settings import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(flow="direct"))
+    start_live = Mock()
+    monkeypatch.setattr(dashboard, "_start_live", start_live)
+
+    try:
+        # 1. Native OCRSettingsWindow open blocks trigger_scan (even without -disabled).
+        dashboard.btn_settings.invoke()
+        settings = dashboard._settings_window
+        assert settings is not None and settings.winfo_exists()
+        assert not dashboard.attributes("-disabled")
+        dashboard.trigger_scan()
+        start_live.assert_not_called()
+
+        # 2. Rules sub-window on _settings_window also blocks trigger_scan.
+        settings.advanced_button.invoke()
+        settings.manage_rules_button.invoke()
+        rules_win = settings._rules_window
+        assert rules_win is not None and rules_win.winfo_exists()
+        dashboard.trigger_scan()
+        start_live.assert_not_called()
+        rules_win.destroy()
+        settings.destroy()
+
+        # 3. WebSettingsWindow-like settings window blocks trigger_scan via winfo_exists() even if not disabled.
+        web_stub = SimpleNamespace(winfo_exists=lambda: True)
+        dashboard._settings_window = web_stub
+        dashboard.trigger_scan()
+        start_live.assert_not_called()
+        dashboard._settings_window = None
+
+        # 4. Standalone _rules_window attached to a closed settings stub still blocks trigger_scan.
+        rules_stub = SimpleNamespace(winfo_exists=lambda: True)
+        dashboard._settings_window = SimpleNamespace(winfo_exists=lambda: False, _rules_window=rules_stub)
+        dashboard.trigger_scan()
+        start_live.assert_not_called()
+        dashboard._settings_window = None
+
+        # 5. GuideWindow open blocks trigger_scan.
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        assert guide is not None and guide.winfo_exists()
+        dashboard.trigger_scan()
+        start_live.assert_not_called()
+        guide.destroy()
+
+        # 6. Once all modal/auxiliary windows are closed, trigger_scan proceeds.
+        dashboard.trigger_scan()
+        start_live.assert_called_once()
+    finally:
+        for attr in ("_settings_window", "_guide_window"):
+            win = getattr(dashboard, attr, None)
+            if win is not None and hasattr(win, "destroy") and win.winfo_exists():
+                win.destroy()
+            setattr(dashboard, attr, None)
+
+
+def test_exclude_control_excludes_new_ctk_toplevel_and_skips_intentionally_hidden_windows(panel):
+    import ctypes
+    import customtkinter as ctk
+    import win32con
+    import win32gui
+
+    from frontend.ui import FloatingWidget
+
+    dashboard, _, _ = panel
+    get_affinity = ctypes.WinDLL("user32", use_last_error=True).GetWindowDisplayAffinity
+    get_affinity.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+
+    def window_affinity(win):
+        hwnd = win32gui.GetAncestor(win.winfo_id(), win32con.GA_ROOT)
+        affinity = ctypes.c_uint()
+        assert get_affinity(hwnd, ctypes.byref(affinity))
+        return affinity.value
+
+    created = []
+    try:
+        # 1. Newly created CTkToplevel (FloatingWidget) starts in CTk's transient ~5ms withdrawn state,
+        #    but MUST still be excluded immediately and keep WDA_EXCLUDEFROMCAPTURE after deiconify.
+        floating = FloatingWidget(dashboard)
+        created.append(floating)
+        assert floating.state() == "withdrawn"
+        dashboard._exclude_control(floating)
+        assert floating in dashboard._excluded_controls
+        assert window_affinity(floating) == 0x11
+
+        deadline = monotonic() + 0.5
+        while floating.state() != "normal" and monotonic() < deadline:
+            dashboard.update()
+            sleep(0.005)
+        assert floating.state() == "normal"
+        assert window_affinity(floating) == 0x11
+
+        # 2. Explicitly withdrawn CTkToplevel (both within 5ms and after settling) MUST be skipped.
+        hidden_immediate = ctk.CTkToplevel(dashboard)
+        created.append(hidden_immediate)
+        hidden_immediate.withdraw()
+        dashboard._exclude_control(hidden_immediate)
+        assert hidden_immediate not in dashboard._excluded_controls
+        assert window_affinity(hidden_immediate) == 0
+
+        dashboard._restore_capture_controls()
+        assert window_affinity(floating) == 0
+
+        floating.withdraw()
+        dashboard.update()
+        assert floating.state() == "withdrawn"
+        dashboard._exclude_control(floating)
+        assert floating not in dashboard._excluded_controls
+        assert window_affinity(floating) == 0
+
+        # 3. Withdrawn or iconified main ControlPanel (self) MUST still be skipped.
+        dashboard.iconify()
+        dashboard.update()
+        assert dashboard.state() == "iconic"
+        dashboard._exclude_control(dashboard)
+        assert dashboard not in dashboard._excluded_controls
+    finally:
+        dashboard._restore_capture_controls()
+        for win in created:
+            if win.winfo_exists():
+                win.destroy()
+        dashboard.restore_dashboard()
+        dashboard.update()
+
+

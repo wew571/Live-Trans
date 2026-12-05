@@ -139,3 +139,150 @@ def test_closing_settings_releases_dashboard_before_child_exits(monkeypatch):
     assert events == ['closed']
     assert not host.winfo_exists()
     assert root.tasks == []
+
+
+def test_web_settings_window_spawns_isolated_python_subprocess(monkeypatch):
+    import sys
+    from pathlib import Path
+
+    captured = {}
+    root, process = Root(), Process()
+
+    def fake_popen(cmd, **kwargs):
+        captured['cmd'] = cmd
+        captured['kwargs'] = kwargs
+        return process
+
+    monkeypatch.setattr('frontend.settings.web_settings_host.subprocess.Popen', fake_popen)
+    monkeypatch.setattr('frontend.settings.web_settings_host.threading.Thread.start', lambda self: None)
+    host = WebSettingsWindow(root, lambda *args: None, lambda: None, lambda: None)
+    try:
+        assert captured['cmd'] == [
+            sys.executable, '-E', '-s', '-u', '-m', 'frontend.settings.web_settings_host',
+        ]
+        assert Path(captured['kwargs']['cwd']) == Path(__file__).resolve().parents[2]
+    finally:
+        host.destroy()
+
+
+def test_child_bridge_drains_pending_requests_before_destroying_window_and_rejects_late_calls(monkeypatch):
+    import io
+    import threading
+    import pytest
+    from frontend.settings.web_settings_host import _ChildBridge
+
+    bridge = _ChildBridge(Pipe())
+    events = []
+
+    class Window:
+        native = None
+
+        def show(self):
+            events.append('show')
+
+        def hide(self):
+            events.append('hide')
+
+        def destroy(self):
+            events.append(('destroy', len(bridge._pending)))
+
+    bridge._window = Window()
+    started = threading.Event()
+    errors = []
+
+    orig_write = bridge._output.write
+
+    def signal_write(text):
+        orig_write(text)
+        started.set()
+
+    bridge._output.write = signal_write
+
+    def run_request():
+        try:
+            bridge.manage_rules('Extreme')
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    worker = threading.Thread(target=run_request, daemon=True)
+    worker.start()
+    assert started.wait(timeout=2)
+
+    # Simulate parent closing stdin (EOF) while manage_rules is awaiting reply.
+    monkeypatch.setattr('frontend.settings.web_settings_host.sys.stdin', io.StringIO(''))
+    bridge._read_parent()
+    worker.join(timeout=2)
+
+    assert not worker.is_alive()
+    assert errors == ['Settings window closed']
+    assert ('destroy', 0) in events
+    assert 'show' not in events
+
+    # Any subsequent request after close fails immediately without writing or blocking.
+    written_before = len(bridge._output.lines)
+    with pytest.raises(RuntimeError, match='Settings window closed'):
+        bridge._request('validate', {})
+    assert len(bridge._output.lines) == written_before
+
+
+def test_child_bridge_closing_event_drains_pending_and_open_editor_tolerates_teardown_show_race():
+    import io
+    import pytest
+    from frontend.settings.web_settings_host import _ChildBridge
+
+    # 1. _closing() immediately writes {'event': 'closing'}, sets _closed = True, and drains pending requests.
+    pipe = Pipe()
+    bridge = _ChildBridge(pipe)
+    pending = queue.Queue(maxsize=1)
+    bridge._pending[1] = pending
+    bridge._closing()
+
+    assert pipe.lines == [{'event': 'closing'}]
+    assert bridge._closed is True
+    assert bridge._pending == {}
+    assert pending.get_nowait() == {'error': 'Settings window closed'}
+
+    # 2. _open_editor() tolerates a show() exception when _closed becomes True concurrently during teardown.
+    bridge2 = _ChildBridge(Pipe())
+
+    class RacingWindow:
+        native = None
+
+        def show(self):
+            # Simulate concurrent teardown setting _closed=True while WinForms form is disposed.
+            bridge2._closed = True
+            raise RuntimeError('Cannot access a disposed object')
+
+        def destroy(self):
+            raise RuntimeError('Already disposed')
+
+    bridge2._window = RacingWindow()
+    bridge2._request = lambda method, draft=None: {'rule_name': 'Qwen'}
+    assert bridge2.manage_rules('Extreme') == {'rule_name': 'Qwen'}
+    assert not bridge2._rules_open.is_set()
+
+    # 3. _read_parent() suppresses destroy() exceptions from an already-disposed window.
+    import sys
+    orig_stdin = sys.stdin
+    try:
+        sys.stdin = io.StringIO('')
+        bridge2._read_parent()
+    finally:
+        sys.stdin = orig_stdin
+    assert bridge2._closed is True
+
+    # 4. If _closed is still False, an unexpected show() exception is NOT swallowed.
+    bridge3 = _ChildBridge(Pipe())
+
+    class BrokenWindow:
+        native = None
+
+        def show(self):
+            raise RuntimeError('Unexpected show failure')
+
+    bridge3._window = BrokenWindow()
+    bridge3._request = lambda method, draft=None: {'rule_name': 'Qwen'}
+    with pytest.raises(RuntimeError, match='Unexpected show failure'):
+        bridge3.manage_rules('Extreme')
+
+

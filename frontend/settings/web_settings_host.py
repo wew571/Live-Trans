@@ -32,7 +32,7 @@ class WebSettingsWindow:
         self._alive = True
         self._deadline = time.monotonic() + _STARTUP_TIMEOUT
         self._process = subprocess.Popen(
-            [sys.executable, '-u', '-m', 'frontend.settings.web_settings_host'],
+            [sys.executable, '-E', '-s', '-u', '-m', 'frontend.settings.web_settings_host'],
             cwd=str(_ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
@@ -173,16 +173,23 @@ class _ChildBridge:
         self._pending = {}
         self._next_id = 0
         self._window = None
+        self._closed = False
         self._rules_open = threading.Event()
 
     def _request(self, method, draft=None):
         with self._lock:
+            if self._closed:
+                raise RuntimeError('Settings window closed')
             self._next_id += 1
             request_id = self._next_id
             pending = queue.Queue(maxsize=1)
             self._pending[request_id] = pending
-            self._output.write(json.dumps({'id': request_id, 'method': method, 'draft': draft}, ensure_ascii=True) + '\n')
-            self._output.flush()
+            try:
+                self._output.write(json.dumps({'id': request_id, 'method': method, 'draft': draft}, ensure_ascii=True) + '\n')
+                self._output.flush()
+            except Exception:
+                self._pending.pop(request_id, None)
+                raise
         try:
             response = pending.get()
             if 'error' in response:
@@ -234,15 +241,38 @@ class _ChildBridge:
         finally:
             self._rules_open.clear()
             # Activate the existing WebView after the editor releases focus.
-            self._window.show()
+            with self._lock:
+                closed = self._closed
+            if not closed:
+                try:
+                    self._window.show()
+                except Exception:
+                    with self._lock:
+                        if not self._closed:
+                            raise
+
+    def _close_pending_locked(self):
+        self._closed = True
+        pending_queues = tuple(self._pending.values())
+        self._pending.clear()
+        for pending in pending_queues:
+            try:
+                pending.put_nowait({'error': 'Settings window closed'})
+            except queue.Full:
+                pass
+
+    def _close_pending(self):
+        with self._lock:
+            self._close_pending_locked()
 
     def _closing(self):
-        try:
-            with self._lock:
+        with self._lock:
+            try:
                 self._output.write(json.dumps({'event': 'closing'}) + '\n')
                 self._output.flush()
-        except (OSError, ValueError):
-            pass
+            except (OSError, ValueError):
+                pass
+            self._close_pending_locked()
 
     def close(self):
         self._window.destroy()
@@ -264,9 +294,15 @@ class _ChildBridge:
                             pending.put_nowait(msg)
                 except (ValueError, TypeError, queue.Full):
                     continue
+        except (OSError, ValueError):
+            pass
         finally:
+            self._close_pending()
             if self._window is not None:
-                self._window.destroy()
+                try:
+                    self._window.destroy()
+                except Exception:
+                    pass
 
 
 def _main():

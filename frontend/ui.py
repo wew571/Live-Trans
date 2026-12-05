@@ -1,3 +1,4 @@
+import logging
 import os
 from collections import deque
 from dataclasses import replace
@@ -44,6 +45,7 @@ from frontend.windows_shell import set_process_app_id, set_taskbar_window
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
+_LOG = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parents[1]
 _INFERENCE_STATUS = {
     "starting": "status_live_starting",
@@ -380,7 +382,11 @@ class ControlPanel(ctk.CTk):
         self.bind("<Unmap>", self._on_minimize)
         self.bind("<Map>", self._on_restore)
         self.protocol("WM_DELETE_WINDOW", self.quit_all)
-        self._translation_hotkey = keyboard.add_hotkey("`", lambda: self.post_ui(self.trigger_scan))
+        try:
+            self._translation_hotkey = keyboard.add_hotkey("`", lambda: self.post_ui(self.trigger_scan))
+        except (ValueError, OSError, KeyError) as error:
+            _LOG.warning("Could not register live translation hotkey: %s", error)
+            self._translation_hotkey = None
         self._poll_id = self.after(33, self._poll_activity)
         self.after_idle(self._app_updates.check_automatically)
 
@@ -1935,9 +1941,18 @@ class ControlPanel(ctk.CTk):
     def trigger_scan(self):
         if self._picker is not None or self.attributes("-disabled"):
             return
-        if any(window is not None and window.winfo_exists()
-               for window in (self._dictionary_window, self._script_window,
-                              self._speaker_boxes_window, self._speaker_editor)):
+        if any(
+            window is not None and window.winfo_exists()
+            for window in (
+                self._dictionary_window,
+                self._script_window,
+                self._speaker_boxes_window,
+                self._speaker_editor,
+                self._settings_window,
+                self._guide_window,
+                getattr(self._settings_window, "_rules_window", None),
+            )
+        ):
             return
         if self._live_region is not None or self._once_request_id is not None or self._hook_session is not None:
             self._cancel_live()
@@ -2247,8 +2262,21 @@ class ControlPanel(ctk.CTk):
                 pass
         self._excluded_controls.clear()
 
+    @staticmethod
+    def _control_pending_show(control):
+        return (
+            isinstance(control, ctk.CTkToplevel)
+            and bool(getattr(control, "_windows_set_titlebar_color_called", False))
+            and not getattr(control, "_withdraw_called_after_windows_set_titlebar_color", False)
+            and not getattr(control, "_iconify_called_after_windows_set_titlebar_color", False)
+            and getattr(control, "_state_before_windows_set_titlebar_color", "normal") == "normal"
+        )
+
     def _exclude_control(self, control):
-        if control in self._excluded_controls or control.state() != "normal":
+        if control in self._excluded_controls or not control.winfo_exists():
+            return
+        state = control.state()
+        if state != "normal" and not (state == "withdrawn" and self._control_pending_show(control)):
             return
         control.update_idletasks()
         try:

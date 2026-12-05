@@ -1634,3 +1634,146 @@ def test_speaker_box_decorative_strokes_are_excluded_from_dialogue():
         assert models.context_calls == [("dialogue", "実際のセリフです。", "")]
     finally:
         session.close()
+
+
+def test_live_text_processing_strips_lone_surrogates_and_preserves_valid_unicode():
+    import json
+    from core.live.live_text_processing import (
+        _strip_lone_surrogates,
+        canonical_live_key,
+        normalize_live_text,
+        strip_lone_surrogates,
+    )
+
+    assert _strip_lone_surrogates is strip_lone_surrogates
+    # Lone high/low surrogates (including broken surrogate code units) are removed,
+    # while valid non-BMP characters (e.g. emoji, CJK Ext-B) survive intact.
+    raw = "こんにちは\ud800世界\udfff!\ud83d\ude00\U0001f600\U00020000"
+    stripped = strip_lone_surrogates(raw)
+    assert stripped == "こんにちは世界!\U0001f600\U00020000"
+    stripped.encode("utf-8")
+
+    norm_single = normalize_live_text("  Hello\ud800  \udc00world\U0001f600  ", preserve_line_breaks=False)
+    assert norm_single == "Hello world\U0001f600"
+    json.dumps(norm_single, ensure_ascii=False).encode("utf-8")
+
+    norm_multi = normalize_live_text("一行目\ud800\n\udfff二行目", preserve_line_breaks=True)
+    assert norm_multi == "一行目\n二行目"
+    json.dumps(norm_multi, ensure_ascii=False).encode("utf-8")
+
+    # Surrogate-only strings must normalize to empty string and empty canonical key.
+    assert normalize_live_text("\ud800\udc00\udfff", preserve_line_breaks=False) == ""
+    assert canonical_live_key("\ud800\udc00\udfff") == ""
+
+    key = canonical_live_key("Hello\ud83d, World\udc00!")
+    assert key == "helloworld!"
+    key.encode("utf-8")
+
+
+def test_ocr_and_vision_translation_paths_strip_lone_surrogates_from_source():
+    from core.game.live_game_dictionary import GameDictionary, GameTerm
+    from core.game.live_game_script import GameScript, ScriptEntry
+
+    class SurrogateModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.contextual_sources = []
+            self.non_contextual_batches = []
+
+        def translate(self, texts):
+            self.non_contextual_batches.append(list(texts))
+            return [f"VI:{t}" for t in texts]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, glossary=()):
+            self.contextual_sources.append((role, text, history, glossary))
+            text.encode("utf-8")
+            return f"VI:{text}"
+
+        def detect_text(self, frame):
+            return [((0, 0, 40, 20), "")]
+
+        def translate_image(self, image, *, role, rules, speaker, history, on_partial=None, on_vision_source=None):
+            if on_vision_source is not None:
+                on_vision_source("ビジョン\ud800テキスト")
+            if on_partial is not None:
+                on_partial("VI:partial")
+            return "ビジョン\ud800テキスト", "VI:vision"
+
+    # 1. GameDictionary + role="dialogue" passes raw source to translate_contextual:
+    #    lone surrogates must be stripped before translate_contextual, history, and TranslatedLine.source.
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("ブエナビスタ", "Buena Vista", "speaker"),))
+    models = SurrogateModels()
+    session = LiveTranslationSession(
+        lambda: models,
+        group_dialogue=True,
+        history_turns=2,
+        game_dictionary=dictionary,
+    )
+    try:
+        history = deque(maxlen=2)
+        lines, _ = session._translate_ocr_lines(
+            models,
+            [((10, 10, 180, 34), "ブエナビスタ\ud800だ！")],
+            0, "dialogue", "", "", history, (), (0, 0), OrderedDict(), None,
+            contextual_cache=OrderedDict(),
+        )
+        assert len(lines) == 1
+        assert lines[0].source == "ブエナビスタだ！"
+        lines[0].source.encode("utf-8")
+        assert models.contextual_sources[0][1] == "ブエナビスタだ！"
+        assert history[0].context[1] == "ブエナビスタだ！"
+
+        # 2. Non-contextual path (_translate / _translate_non_contextual) also strips surrogates from source.
+        non_ctx_lines, _ = session._translate_non_contextual(
+            models,
+            [((10, 10, 180, 34), "テスト\udc00文章")],
+            OrderedDict(),
+        )
+        assert non_ctx_lines[0].source == "テスト文章"
+        non_ctx_lines[0].source.encode("utf-8")
+
+        # 3. Vision path strips surrogates from translate_image source and streaming on_vision_source.
+        vision_history = deque(maxlen=2)
+        partial_sources = []
+        models.supports_streaming = True
+        tile = np.zeros((40, 80, 3), dtype=np.uint8)
+        vision_lines, _ = session._translate_vision_crop(
+            models, tile, 0, "dialogue", "", "", vision_history, (), (0, 0),
+            publish_partial=lambda partial_lines, _tokens: partial_sources.append(partial_lines[0].source),
+        )
+        assert partial_sources == ["ビジョンテキスト"]
+        assert vision_lines[0].source == "ビジョンテキスト"
+        vision_lines[0].source.encode("utf-8")
+        assert vision_history[0].context[1] == "ビジョンテキスト"
+    finally:
+        session.close()
+
+    # 4. Vision rec_hits script path also strips surrogates from recognized source.
+    script = GameScript()
+    script.replace((ScriptEntry("おはよう", "Chào buổi sáng"),))
+
+    class VisionRecModels(SurrogateModels):
+        def recognize_boxes(self, tile, boxes):
+            return ["おは\ud800よう"]
+
+    rec_models = VisionRecModels()
+    rec_session = LiveTranslationSession(
+        lambda: rec_models,
+        group_dialogue=True,
+        history_turns=2,
+        game_script=script,
+        use_vision=True,
+    )
+    try:
+        rec_history = deque(maxlen=2)
+        rec_lines, _ = rec_session._translate_vision_crop(
+            rec_models, np.zeros((40, 80, 3), dtype=np.uint8), 0, "dialogue", "", "", rec_history, (), (0, 0),
+        )
+        assert rec_lines[0].source == "おはよう"
+        assert rec_lines[0].translation == "Chào buổi sáng"
+        rec_lines[0].source.encode("utf-8")
+    finally:
+        rec_session.close()
+
+

@@ -1,14 +1,23 @@
 """Text cleanup and translation caching shared by live OCR and Text Hook."""
 
 from difflib import SequenceMatcher
+import re
 from unicodedata import category, normalize
 
 
 _CACHE_SIZE = 1024
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def strip_lone_surrogates(text: str) -> str:
+    return _LONE_SURROGATE_RE.sub("", text)
+
+
+_strip_lone_surrogates = strip_lone_surrogates
 
 
 def normalize_live_text(source, preserve_line_breaks, *, minimum_alnum=2):
-    normalized = normalize("NFC", source)
+    normalized = normalize("NFC", strip_lone_surrogates(source))
     if preserve_line_breaks:
         text = "\n".join(" ".join(line.split()) for line in normalized.splitlines() if line.strip())
     else:
@@ -19,7 +28,7 @@ def normalize_live_text(source, preserve_line_breaks, *, minimum_alnum=2):
 
 
 def canonical_live_key(source: str) -> str:
-    normalized = normalize("NFKC", source).casefold()
+    normalized = normalize("NFKC", strip_lone_surrogates(source)).casefold()
     n = len(normalized)
     out = []
     for i, ch in enumerate(normalized):

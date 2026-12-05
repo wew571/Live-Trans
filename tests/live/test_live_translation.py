@@ -1595,3 +1595,159 @@ def test_contextual_ocr_stroke_signature_uses_constituent_member_boxes(monkeypat
         ]
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("restart_mode", ["start_reset", "start_keep_context", "request_once"])
+def test_restart_syncs_dictionary_edited_while_stopped_and_clears_confirmed_speaker_cache(restart_mode):
+    from contextlib import nullcontext
+    from core.game.live_game_dictionary import GameDictionary, GameTerm
+    from core.live.live_translation import WindowCrop
+
+    class DictScene:
+        def __init__(self):
+            self.calls = []
+            self.dialogue_val = 21
+
+        def grab(self, region):
+            frame = np.empty((region[3], region[2], 3), dtype=np.uint8)
+            frame[:, :40] = 20
+            frame[:, 40:] = self.dialogue_val
+            return frame
+
+        def ocr(self, frame):
+            val = int(frame[0, 0, 0])
+            if val == 20:
+                return [((2, 2, 25, 11), "アリス")]
+            return [((2, 18, 33, 29), "First line" if val == 21 else "Second line")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, glossary=()):
+            self.calls.append((role, text, speaker, glossary))
+            if role == "speaker":
+                return "Alice"
+            return f"{speaker or '?'} · {text}"
+
+        def close(self):
+            pass
+
+    scene = DictScene()
+    dictionary = GameDictionary()
+    crops = (
+        (WindowCrop(0, 0, .5, 1), "speaker", "Names"),
+        (WindowCrop(.5, 0, 1, 1), "dialogue", "Dialogue"),
+    )
+    region = (50, 60, 80, 40)
+    session = LiveTranslationSession(
+        lambda: scene,
+        capture_factory=lambda: nullcontext(scene),
+        group_dialogue=True,
+        frame_crops=crops,
+        history_turns=2,
+        game_dictionary=dictionary,
+    )
+
+    def wait_update(expected_request=None):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None and (expected_request is None or update.request_id == expected_request):
+                assert update.error is None
+                return update
+            time.sleep(0.005)
+        pytest.fail("Expected live update did not arrive after restarting with edited dictionary")
+
+    try:
+        # Warm up session and populate speaker cache ("アリス" -> "Alice").
+        if restart_mode == "request_once":
+            first = wait_update(session.request_once(region))
+        else:
+            session.start(region)
+            first = wait_update()
+            session.stop(reset_context=(restart_mode == "start_reset"))
+        assert [line.translation for line in first.lines] == ["Alice", "Alice · First line"]
+
+        # Mutate dictionary while stopped WITHOUT calling refresh_game_dictionary().
+        dictionary.replace((
+            GameTerm("アリス", "Arisu", "speaker"),
+            GameTerm("First", "Đầu tiên", "dialogue"),
+        ))
+
+        if restart_mode == "request_once":
+            restarted = wait_update(session.request_once(region))
+        elif restart_mode == "start_keep_context":
+            session.start(region, reset_context=False)
+            restarted = wait_update()
+        else:
+            session.start(region, reset_context=True)
+            restarted = wait_update()
+
+        assert [line.translation for line in restarted.lines] == ["Arisu", "Arisu · First line"]
+        assert scene.calls[-1] == ("dialogue", "First line", "Arisu", (("First", "Đầu tiên"),))
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("restart_mode", ["start_reset", "start_keep_context", "request_once"])
+def test_restart_syncs_script_edited_while_stopped(restart_mode):
+    from contextlib import nullcontext
+    from core.game.live_game_script import GameScript, ScriptEntry
+
+    class ScriptScene:
+        def grab(self, region):
+            return np.full((region[3], region[2], 3), 30, dtype=np.uint8)
+
+        def ocr(self, frame):
+            return [((2, 2, 30, 12), "おはよう")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            return f"MODEL:{text}"
+
+        def close(self):
+            pass
+
+    scene = ScriptScene()
+    script = GameScript()
+    script.replace((ScriptEntry("おはよう", "Chào buổi sáng v1"),))
+    region = (10, 20, 64, 32)
+    session = LiveTranslationSession(
+        lambda: scene,
+        capture_factory=lambda: nullcontext(scene),
+        group_dialogue=True,
+        history_turns=2,
+        game_script=script,
+    )
+
+    def wait_update(expected_request=None):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None and (expected_request is None or update.request_id == expected_request):
+                assert update.error is None
+                return update
+            time.sleep(0.005)
+        pytest.fail("Expected live update did not arrive after restarting with edited script")
+
+    try:
+        if restart_mode == "request_once":
+            first = wait_update(session.request_once(region))
+        else:
+            session.start(region)
+            first = wait_update()
+            session.stop(reset_context=(restart_mode == "start_reset"))
+        assert first.lines[0].translation == "Chào buổi sáng v1"
+
+        # Mutate script while stopped WITHOUT calling refresh_game_script().
+        script.replace((ScriptEntry("おはよう", "Chào buổi sáng v2"),))
+
+        if restart_mode == "request_once":
+            restarted = wait_update(session.request_once(region))
+        elif restart_mode == "start_keep_context":
+            session.start(region, reset_context=False)
+            restarted = wait_update()
+        else:
+            session.start(region, reset_context=True)
+            restarted = wait_update()
+
+        assert restarted.lines[0].translation == "Chào buổi sáng v2"
+    finally:
+        session.close()
+
