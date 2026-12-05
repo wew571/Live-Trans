@@ -65,7 +65,7 @@ Setup tự tải các gói CTranslate2 từ [wew571/elan-mt-bt-ja-en](https://hu
 $ct2BuildEnv = Join-Path $env:TEMP "mangalens-ct2-build"
 py -3.12 -m venv $ct2BuildEnv
 & "$ct2BuildEnv/Scripts/python.exe" -m pip install torch==2.11.0 transformers==5.23.0 ctranslate2==4.8.5 sentencepiece==0.2.1
-& "$ct2BuildEnv/Scripts/python.exe" -m core.build_live_ct2 --download
+& "$ct2BuildEnv/Scripts/python.exe" -m core.translation.build_live_ct2 --download
 ```
 
 PyTorch và Transformers chỉ dùng trong môi trường tạo bundle. App đọc các bundle đã chuyển bằng CTranslate2, SentencePiece và Tokenizers. Xem giấy phép khi phân phối các checkpoint. [Mitsua ElanMT](https://huggingface.co/Mitsua/elan-mt-bt-ja-en) · [VinAI Translate](https://huggingface.co/vinai/vinai-translate-en2vi-v2) · [NLLB-200 Distilled 600M](https://huggingface.co/facebook/nllb-200-distilled-600M)

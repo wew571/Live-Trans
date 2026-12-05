@@ -1,0 +1,548 @@
+"""Inventory and metadata for MangaLens Setup Manager."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from functools import cache, cached_property, partial
+import json
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import sysconfig
+from typing import Literal
+
+from core.setup import setup_libraries as libraries
+from core.setup import setup_models as models
+from core.translation.live_ct2_assets import (
+    CT2_ASSETS, ct2_bundle_url, ct2_checkpoint_files, ct2_checkpoint_path, ct2_download_size, ct2_downloaded_bytes,
+)
+from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, OCR_SIZES, PRESETS, TEXT_HOOK_DET_SIZE, ocr_model_key
+from core.translation.qwen_assets import QwenAsset, qwen_asset, qwen_projector, qwen_projector_variants
+from core.setup.setup_environment import read_setup_environment
+from core.setup.setup_types import InstallationItem
+
+
+_PART_FILE = re.compile(r"([\w.-]+)\.(?:[a-f0-9]{40}|[a-f0-9]{64})\.part", re.ASCII)
+_TRANSLATION_LABELS = {
+    "translate-ja-en": "Nhật → Anh (Mitsua ElanMT)",
+    "translate-ja-en-nllb": "Nhật → Anh (NLLB-200 Distilled 600M)",
+    "live-translate-en-vi": "Anh → Việt (VinAI Translate v2)",
+    models.NLLB_CUSTOM_MODEL_KEY: "Nhật → Việt (NLLB Custom ONNX)",
+}
+_OCR_LABELS = {
+    ocr_model_key(role, size): f"PP-OCRv6 {size.title()} · {label}"
+    for size in OCR_SIZES
+    for role, label in (("det", "Phát hiện"), ("rec", "Nhận dạng"))
+}
+_FLASH_KEYS = {"translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec"}
+_TEXT_HOOK_DET_KEY = ocr_model_key("det", TEXT_HOOK_DET_SIZE)
+_FLASH_GROUP = "Flash · Model cơ bản"
+_OCR_GROUP = "OCR · Model bổ sung"
+_NLLB_GROUP = "Dịch thuật · NLLB"
+_QWEN_GROUPS = {
+    preset.qwen_model: f"Qwen · {name}" for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
+}
+_MODEL_GROUP_ORDER = {
+    group: rank for rank, group in enumerate((_FLASH_GROUP, _OCR_GROUP, _NLLB_GROUP, *_QWEN_GROUPS.values()))
+}
+_LIVE_OCR_PACKAGES = {"numpy", "opencv-contrib-python", "pyyaml", "pyclipper"}
+VC_REDIST_X64_KEY = "system:vc-redist-x64"
+_VC_REDIST_X64_MINIMUM = (14, 44, 35207)
+_VC_REDIST_X64_URL = "https://aka.ms/vc14/vc_redist.x64.exe"
+
+
+@dataclass(frozen=True)
+class SetupResource:
+    item: InstallationItem
+    section: Literal["models", "runtimes", "libraries"]
+    group: str
+    label: str
+    description: str
+    expected_version: str | None = None
+    download_size: int | None = None
+    source: str | None = None
+    installable: bool = True
+    _location: Path | Callable[[], Path | None] | None = field(default=None, repr=False)
+    _version: Callable[[], str | None] | None = field(default=None, repr=False)
+    _partial: Callable[[], int | None] | None = field(default=None, repr=False)
+    _local_files: Callable[[], tuple[Path, ...]] | None = field(default=None, repr=False)
+
+    @property
+    def path(self) -> Path | None:
+        try:
+            return self._location() if callable(self._location) else self._location
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def removable(self) -> bool:
+        return self._local_files is not None and bool(self._local_files())
+
+    def installed_version(self) -> str | None:
+        try:
+            return self._version() if self._version is not None else None
+        except (OSError, ValueError):
+            return None
+
+    def partial_size(self) -> int | None:
+        """Return resumable bytes present on disk, when known."""
+        try:
+            return self._partial() if self._partial is not None else None
+        except (OSError, ValueError):
+            return None
+
+    def remove(self) -> None:
+        files = self._local_files() if self._local_files is not None else ()
+        if not files:
+            raise PermissionError("Tài nguyên này không thể gỡ trong Setup Manager.")
+        for path in files:
+            path.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class SetupCatalog:
+    resources: tuple[SetupResource, ...]
+    required: tuple[InstallationItem, ...]
+    quick_items: tuple[InstallationItem, ...]
+    _marker: Path = field(repr=False)
+    _required_libraries: tuple[InstallationItem, ...] = field(repr=False)
+    _active_models: tuple[InstallationItem, ...] = field(repr=False)
+    _flash_models: tuple[InstallationItem, ...] = field(repr=False)
+
+    @property
+    def first_run(self) -> bool:
+        try:
+            if self._marker.is_file():
+                return False
+        except OSError:
+            pass
+        return self._needs_initialization
+
+    @cached_property
+    def _needs_initialization(self) -> bool:
+        # Evaluate legacy migration once, before this catalog starts installing resources.
+        if not all(map(_ready, self._required_libraries)):
+            return True
+        if all(map(_ready, self._active_models)):
+            return False
+        if tuple(item.key for item in self._active_models) == tuple(item.key for item in self._flash_models):
+            return True
+        return not all(map(_ready, self._flash_models))
+
+    def mark_initialized(self) -> None:
+        self._marker.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._marker.touch(exist_ok=False)
+        except FileExistsError:
+            if not self._marker.is_file():
+                raise
+
+
+def _ready(item: InstallationItem) -> bool:
+    try:
+        return item.is_ready()
+    except Exception:
+        return False
+
+
+def _recorded_version(item: InstallationItem, version: str) -> str | None:
+    return version if _ready(item) else None
+
+
+def _partial_bytes(paths) -> int | None:
+    total = 0
+    for path in paths:
+        try:
+            info = path.stat()
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+        except OSError:
+            continue
+    return total or None
+
+
+def _removable_files(root: Path, key: str, paths, *, protect_selection=True, blobs: Path | None = None) -> tuple[Path, ...]:
+    try:
+        if key in _FLASH_KEYS:
+            return ()
+        files = []
+        for path in paths:
+            if not path.is_relative_to(root) or path.parent.resolve() != path.parent:
+                return ()
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            attributes = getattr(info, "st_file_attributes", 0)
+            if stat.S_ISLNK(info.st_mode) and blobs is not None and path.resolve().parent == blobs:
+                files.append(path)
+                continue
+            if not stat.S_ISREG(info.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return ()
+            files.append(path)
+        if protect_selection and files and any(item.key == key for item in models.model_items(root)):
+            return ()
+        return tuple(files)
+    except (OSError, RuntimeError, ValueError):
+        return ()
+
+
+def _gguf_resource(
+    root: Path, item: InstallationItem, path: Path, asset: QwenAsset, group: str, description: str,
+) -> SetupResource:
+    version = asset.url.split("/resolve/", 1)[1].split("/", 1)[0]
+    part = models._download_partial_path(path, asset)
+    return SetupResource(
+        item, "models", group, item.label, description,
+        expected_version=version, download_size=asset.size, source=asset.url, _location=path,
+        _version=partial(_recorded_version, item, version), _partial=partial(_partial_bytes, (part,)),
+        _local_files=partial(_removable_files, root, item.key, (path, part)),
+    )
+
+
+def _hf_paths(directory: Path, files: models._Files) -> tuple[set[Path], dict[Path, list[Path]]]:
+    names = {*files.required, *files.optional}
+    names.update(name for alternatives in files.alternatives for choice in alternatives for name in choice)
+    for name in tuple(names):
+        if name.endswith(".index.json"):
+            names.update(models._index_shards(directory / name))
+    targets = {directory / name for name in names}
+    parts: dict[Path, list[Path]] = {}
+    for path in directory.glob("*.part"):
+        match = _PART_FILE.fullmatch(path.name)
+        if match is not None and match[1] in names:
+            parts.setdefault(directory / match[1], []).append(path)
+    return targets, parts
+
+
+def _hf_downloaded_bytes(directory: Path, files: models._Files) -> int:
+    targets, parts = _hf_paths(directory, files)
+    total = sum(max((_partial_bytes((part,)) or 0) for part in candidates) for candidates in parts.values())
+    if (directory / models._PENDING_NAME).is_file():
+        total += _partial_bytes(
+            target for target in targets - parts.keys() if models._file_present(target)
+        ) or 0
+    return total
+
+
+def _hf_resource(root: Path, item: InstallationItem, spec: models._Model) -> SetupResource:
+    def context():
+        env = read_setup_environment(root)
+        cache = models._hub_caches(root, env)[0]
+        return env, models._cache_repo(cache, spec.source), cache
+
+    def destination() -> Path:
+        env, repository, cache = context()
+        ready = models._ready_path(root, env, spec)
+        if ready is not None:
+            return ready
+        if spec.target is not None:
+            return spec.target
+        return next(models._snapshots(cache, spec.source), repository)
+
+    def installed_revision() -> str | None:
+        env, _, _ = context()
+        ready = models._ready_path(root, env, spec)
+        if ready is not None and ready.parent.name == "snapshots" and models._REVISION.fullmatch(ready.name):
+            return ready.name
+        return None
+
+    def downloaded_bytes() -> int | None:
+        if spec.target is not None:
+            directories = (spec.target,)
+        else:
+            _, _, cache = context()
+            directories = models._snapshots(cache, spec.source)
+        # The same checkpoint can have multiple cached revisions. Report one candidate.
+        return max((_hf_downloaded_bytes(directory, spec.files) for directory in directories), default=0) or None
+
+    def local_files() -> tuple[Path, ...]:
+        directories = {}
+        if spec.target is not None:
+            directories[spec.target] = None
+        env = read_setup_environment(root)
+        for cache in models._hub_caches(root, env):
+            if cache.is_relative_to(root):
+                blobs = models._cache_repo(cache, spec.source) / "blobs"
+                for snapshot in models._snapshots(cache, spec.source):
+                    directories.setdefault(snapshot, blobs)
+
+        files = []
+        try:
+            for directory, blobs in directories.items():
+                if directory.resolve() != directory:
+                    continue
+                targets, parts = _hf_paths(directory, spec.files)
+                files.extend(_removable_files(root, item.key, (
+                    *sorted(targets), *(path for candidates in parts.values() for path in candidates),
+                    directory / models._PENDING_NAME,
+                ), protect_selection=False, blobs=blobs))
+        except (OSError, ValueError):
+            return ()
+        return tuple(files)
+
+    if item.key in _OCR_LABELS:
+        label = _OCR_LABELS[item.key]
+        if spec.revision is not None:
+            label += " (ONNX)"
+        purpose = "Tìm vùng chữ trong ảnh chụp." if item.key.endswith("-det") else "Đọc chữ trong vùng đã tìm thấy."
+    else:
+        label = _TRANSLATION_LABELS[item.key]
+        purpose = "Dịch văn bản cho quy trình Live Trans."
+    if item.key == _TEXT_HOOK_DET_KEY:
+        group = _FLASH_GROUP
+        purpose = "Tìm vị trí đặt phụ đề khi dùng Text Hook."
+    elif item.key in _FLASH_KEYS:
+        group = _FLASH_GROUP
+    elif item.key in _OCR_LABELS:
+        group = _OCR_GROUP
+    else:
+        group = _NLLB_GROUP
+    return SetupResource(
+        item, "models", group, label, purpose,
+        expected_version=spec.revision, source=f"https://huggingface.co/{spec.source}", _location=destination,
+        _version=installed_revision, _partial=downloaded_bytes,
+        _local_files=local_files if item.key not in _FLASH_KEYS else None,
+    )
+
+
+def _runtime_resource(root: Path, item: InstallationItem) -> SetupResource:
+    version = models._QWEN_RUNTIME_RELEASE
+    path = models.qwen_server_path(root).parent
+    archive = models._qwen_runtime_archive(root)
+    asset = models._QWEN_RUNTIME_ASSET
+    partial_archive = models._download_partial_path(archive, asset)
+
+    def downloaded_bytes():
+        return asset.size if models._same_size(archive, asset.size) else _partial_bytes((partial_archive,))
+
+    def local_files():
+        if not _ready(item):
+            return ()
+        manifest = path / "installed.json"
+        try:
+            names = json.loads(manifest.read_text(encoding="utf-8"))
+            installed = [
+                path / name for name in names
+                if models._FILENAME.fullmatch(name) and (name.endswith(".dll") or name == "llama-server.exe")
+            ]
+        except (OSError, ValueError, TypeError):
+            return ()
+        return _removable_files(root, item.key, (manifest, *installed, archive, partial_archive))
+
+    return SetupResource(
+        item, "runtimes", "Bộ chạy Qwen", item.label, "Chạy Qwen qua llama.cpp Vulkan, hỗ trợ cả Vision.",
+        expected_version=version, download_size=asset.size,
+        source=models._QWEN_RUNTIME_URL, _location=path, _version=partial(_recorded_version, item, version),
+        _partial=downloaded_bytes, _local_files=local_files,
+    )
+
+
+def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
+    specs = models._model_specs(root)
+    projectors = {models.qwen_mmproj_key(variant): variant for variant in qwen_projector_variants()}
+    resources = []
+    for item in items:
+        if isinstance(item, models.QwenModelItem):
+            resource = _gguf_resource(
+                root, item, models.qwen_model_path(root, item.variant, item.quant),
+                qwen_asset(item.variant, item.quant), _QWEN_GROUPS[item.variant],
+                "Trọng số GGUF để dịch trực tiếp với Qwen.",
+            )
+        elif item.key in projectors:
+            variant = projectors[item.key]
+            resource = _gguf_resource(
+                root, item, models.qwen_mmproj_path(root, variant), qwen_projector(variant),
+                _QWEN_GROUPS[variant], "Bộ chiếu ảnh dùng cùng phiên bản Qwen tương ứng trên Vulkan.",
+            )
+        elif item.key in CT2_ASSETS:
+            asset = CT2_ASSETS[item.key]
+            try:
+                bundle_source = ct2_bundle_url(root, item.key)
+            except RuntimeError:
+                bundle_source = None  # The installer reports an invalid mirror when requested.
+            flash = item.key in _FLASH_KEYS
+            resource = SetupResource(
+                item, "models", _FLASH_GROUP if flash else _NLLB_GROUP, _TRANSLATION_LABELS[item.key],
+                "Bản model CTranslate2 dùng cho Live Trans.", expected_version=asset.revision,
+                download_size=ct2_download_size(item.key),
+                source=bundle_source or f"https://huggingface.co/{asset.repository}/tree/{asset.revision}",
+                _location=ct2_checkpoint_path(root, item.key),
+                _version=partial(_recorded_version, item, asset.revision),
+                _partial=partial(ct2_downloaded_bytes, root, item.key),
+                _local_files=None if flash else partial(ct2_checkpoint_files, root, item.key),
+            )
+        elif item.key in specs:
+            resource = _hf_resource(root, item, specs[item.key])
+        else:
+            resource = _runtime_resource(root, item)
+        resources.append(resource)
+    return tuple(sorted(resources, key=lambda resource: _MODEL_GROUP_ORDER.get(resource.group, len(_MODEL_GROUP_ORDER))))
+
+
+def _library_resources(root: Path, items) -> tuple[SetupResource, ...]:
+    runtime = root / "models" / "live-runtime"
+    main_pins = {
+        pin.name: pin for filename in ("requirements.txt", "requirements-nodeps.txt")
+        for pin in libraries._read_pins(root / filename)
+    }
+    live_pins = {pin.name: pin for pin in libraries._read_pins(root / "requirements-live.txt")}
+
+    @cache
+    def live_paths():
+        return libraries._live_paths(root, runtime)
+
+    def distribution(name, live):
+        return libraries._distribution(name, live_paths() if live else None)
+
+    def version_for(name, live):
+        wheel = distribution(name, live)
+        return wheel.version if wheel is not None else None
+
+    def path_for(name, live):
+        wheel = distribution(name, live)
+        if wheel is not None:
+            return Path(wheel.locate_file("")).resolve()
+        return runtime if live else Path(sysconfig.get_path("purelib"))
+
+    resources = []
+    for item in items:
+        environment, name = item.key.split(":", 1)
+        live = environment == "live"
+        pins = live_pins if live else main_pins
+        version = pins[name].version if name in pins else None
+        if not live:
+            group = "Python của app"
+        elif name in _LIVE_OCR_PACKAGES:
+            group = "Live Trans · OCR và xử lý ảnh"
+        else:
+            group = "Live Trans · Dịch và suy luận"
+        purpose = "Gói Python cho tiến trình dịch trực tiếp." if live else "Gói Python cho ứng dụng MangaLens."
+        resources.append(SetupResource(
+            item, "libraries", group, name, purpose, expected_version=version,
+            source=f"https://pypi.org/project/{name}/", _location=partial(path_for, name, live),
+            _version=partial(version_for, name, live),
+        ))
+    return tuple(resources)
+
+
+def _webview2_version() -> str | None:
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    key = r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            try:
+                with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as handle:
+                    version, _ = winreg.QueryValueEx(handle, "pv")
+                if isinstance(version, str) and version.strip() not in ("", "0.0.0.0"):
+                    return version.strip()
+            except OSError:
+                continue
+    return None
+
+
+def _vc_redist_x64_version() -> str | None:
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    key = r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as handle:
+            installed, _ = winreg.QueryValueEx(handle, "Installed")
+            version, _ = winreg.QueryValueEx(handle, "Version")
+    except OSError:
+        return None
+    if installed == 1 and isinstance(version, str):
+        return version.strip().removeprefix("v")
+    return None
+
+
+def _vc_redist_x64_ready() -> bool:
+    version = _vc_redist_x64_version()
+    if not version or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?", version):
+        return False
+    return tuple(map(int, version.split(".")[:3])) >= _VC_REDIST_X64_MINIMUM
+
+
+def _system_resources(root: Path) -> tuple[SetupResource, ...]:
+    def worker_path():
+        env = read_setup_environment(root)
+        executable = libraries._live_executable(root, env)
+        found = shutil.which(executable, path=env.get("PATH"))
+        return Path(found).absolute() if found is not None else None
+
+    def worker_version():
+        path = worker_path()
+        if path == Path(sys.executable).absolute():
+            return ".".join(map(str, sys.version_info[:3]))
+        return None
+
+    def read_only(progress):
+        raise PermissionError("Cài đặt thành phần hệ thống bên ngoài Setup Manager.")
+
+    webview = InstallationItem(
+        "system:webview2", "Microsoft Edge WebView2", "library",
+        lambda: _webview2_version() is not None, read_only, optional=True,
+    )
+    vc_redist = InstallationItem(
+        VC_REDIST_X64_KEY, "Microsoft Visual C++ v14 Redistributable (x64)", "library",
+        _vc_redist_x64_ready, read_only, optional=True,
+    )
+    worker = InstallationItem(
+        "system:live-python", "Python của Live Trans", "library",
+        lambda: worker_path() is not None, read_only, optional=True,
+    )
+    return (
+        SetupResource(
+            webview, "libraries", "Windows", webview.label,
+            "Bộ chạy của Windows cho cửa sổ cài đặt WebView.",
+            installable=False, _version=_webview2_version,
+            source="https://developer.microsoft.com/microsoft-edge/webview2/",
+        ),
+        SetupResource(
+            vc_redist, "libraries", "Windows", vc_redist.label,
+            "Runtime cho Text Hook. Tải và cài bằng bộ cài chính thức của Microsoft nếu máy chưa có.",
+            expected_version="≥ " + ".".join(map(str, _VC_REDIST_X64_MINIMUM)),
+            installable=False, _version=_vc_redist_x64_version, source=_VC_REDIST_X64_URL,
+        ),
+        SetupResource(
+            worker, "runtimes", "Môi trường Live Trans", worker.label,
+            "Trình thông dịch Python mà tiến trình Live Trans sử dụng.",
+            installable=False, _location=worker_path, _version=worker_version,
+        ),
+    )
+
+
+def build_setup_catalog(root: Path) -> SetupCatalog:
+    """Compose the existing installers with metadata without scanning for readiness."""
+    root = root.resolve()
+    settings = OCRSettings.load(root)
+    library_items = tuple(libraries.library_items(root))
+    required_libraries = tuple(item for item in library_items if not item.optional)
+    quick_libraries = tuple(item for item in library_items if item.key != f"live:{libraries._CT2_CUDA}")
+    active_models = tuple(models.model_items(root, settings))
+    flash_models = active_models if settings == PRESETS["Flash"] else tuple(models.model_items(root, PRESETS["Flash"]))
+    model_inventory = models.model_items(root, settings, include_optional=True)
+    active = {item.key: item for item in active_models}
+    hook_detector = next(item for item in model_inventory if item.key == _TEXT_HOOK_DET_KEY)
+    hook_detector = replace(hook_detector, optional=False)
+    active[hook_detector.key] = hook_detector
+    quick_models = {item.key: item for item in flash_models}
+    quick_models[hook_detector.key] = hook_detector
+    all_models = tuple(
+        active[item.key] if item.key in active else (item if item.optional else replace(item, optional=True))
+        for item in model_inventory
+    )
+    # The original preset lists still identify installs made before Tiny Det was required.
+    return SetupCatalog(
+        (*_model_resources(root, all_models), *_library_resources(root, library_items), *_system_resources(root)),
+        (*required_libraries, *active.values()), (*quick_libraries, *quick_models.values()),
+        root / "models" / ".setup-initialized", required_libraries, active_models, flash_models,
+    )

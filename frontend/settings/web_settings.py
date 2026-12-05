@@ -1,0 +1,288 @@
+"""Handle settings requests from the local WebView on the dashboard thread."""
+
+from dataclasses import replace
+
+from pywintypes import error as Win32Error
+
+from core.settings.ocr_settings import (
+    DEFAULT_QWEN_QUANT,
+    DEFAULT_TRANSLATION_COLOR,
+    FLOW_DIRECT,
+    HISTORY_TURNS_MAX,
+    OVERLAY_BG_OPACITY_MAX,
+    OVERLAY_BG_OPACITY_MIN,
+    OVERLAY_FONT_SCALE_MAX,
+    OVERLAY_FONT_SCALE_MIN,
+    POST_TRANSLATION_DELAY_MAX,
+    valid_post_translation_delay,
+    PRESETS,
+    QWEN_CONTEXT_MAX,
+    QWEN_CONTEXT_MIN,
+    supports_qwen_vision,
+    valid_history_turns,
+)
+from core.setup.setup_models import qwen_quant_options
+from frontend.live.game_dictionary_window import SCRIPT_LABELS, SPEAKER_BOX_LABELS
+from frontend.settings.ocr_settings_window import (
+    _LABELS, _PRESET_APPEARANCES, _QWEN_MODEL_NAMES, selection_status,
+)
+from frontend.settings.qwen_rules_window import QwenRulesWindow
+from frontend.windows_shell import place_window_beside, raise_settings_window
+
+
+def _preset_fields(settings):
+    return {
+        "det": settings.det, "rec": settings.rec, "ja_model": settings.ja_model,
+        "flow": settings.flow, "qwen_model": settings.qwen_model,
+    }
+
+
+class WebSettingsSession:
+    def __init__(self, parent, root, settings, language, on_save, *,
+                 on_update=None, on_dictionary=None, on_speaker_boxes=None, on_script=None):
+        self._parent = parent
+        self._root = root
+        self._original = settings
+        self._language = language
+        self._texts = _LABELS[language]
+        self._on_save = on_save
+        self._on_update = on_update
+        self._on_dictionary = on_dictionary
+        self._on_speaker_boxes = on_speaker_boxes
+        self._on_script = on_script
+        self._selected_rule = settings.qwen_rule
+        self._rules_window = None
+        self._game_editor = None
+
+    def request(self, method, draft, reply):
+        if method == "bootstrap":
+            reply(self._bootstrap())
+        elif method == "manage_rules":
+            self._manage_rules(draft, reply)
+        elif method == "manage_dictionary":
+            self._manage_game_editor(self._on_dictionary, draft, reply)
+        elif method == "manage_speaker_boxes":
+            self._manage_game_editor(self._on_speaker_boxes, draft, reply)
+        elif method == "manage_script":
+            self._manage_game_editor(self._on_script, draft, reply)
+        elif method == "updates" and self._on_update is not None:
+            reply(self._on_update(draft))
+        elif method in {"validate", "save"}:
+            reply(self._check(draft, save=(method == "save")))
+
+    def close(self):
+        if self._rules_window is not None:
+            self._rules_window.destroy()
+        if self._game_editor is not None:
+            self._game_editor.destroy()
+
+    def _rule_name(self):
+        return self._selected_rule.name if self._selected_rule else None
+
+    def _bootstrap(self):
+        return {
+            "language": self._language,
+            "updates": self._on_update("status") if self._on_update is not None else None,
+            "game_dictionary": self._on_dictionary is not None,
+            "speaker_boxes": self._on_speaker_boxes is not None,
+            "speaker_boxes_label": SPEAKER_BOX_LABELS[self._language]["title"],
+            "game_script": self._on_script is not None,
+            "game_script_labels": {
+                "enabled": SCRIPT_LABELS[self._language]["enabled"],
+                "title": SCRIPT_LABELS[self._language]["title"],
+            },
+            "settings": {
+                **_preset_fields(self._original),
+                "qwen_context": self._original.qwen_context,
+                "qwen_quant": self._original.qwen_quant,
+                "qwen_thinking": self._original.qwen_thinking,
+                "qwen_vision": self._original.qwen_vision,
+                "animation_enabled": self._original.animation_enabled,
+                "settings_interface": self._original.settings_interface,
+                "crop_count": self._original.crop_count,
+                "history_turns": self._original.history_turns,
+                "game_dictionary_enabled": self._original.game_dictionary_enabled,
+                "game_script_enabled": self._original.game_script_enabled,
+                "post_translation_delay_ms": self._original.post_translation_delay_ms,
+                "translation_color": self._original.translation_color,
+                "overlay_font_scale": self._original.overlay_font_scale,
+                "overlay_bg_opacity": self._original.overlay_bg_opacity,
+                "overlay_text_outline": self._original.overlay_text_outline,
+                "rule_name": self._rule_name(),
+            },
+            "presets": [{"name": name, **_preset_fields(preset)} for name, preset in PRESETS.items()],
+            "qwen_models": _QWEN_MODEL_NAMES,
+            "qwen_default_quant": DEFAULT_QWEN_QUANT,
+            "qwen_quants": {variant: list(qwen_quant_options(variant)) for variant in _QWEN_MODEL_NAMES},
+            "qwen_vision_models": [variant for variant in _QWEN_MODEL_NAMES if supports_qwen_vision(variant)],
+            "qwen_option_labels": {
+                key: self._texts[f"qwen_{key}"] for key in ("quant", "thinking", "vision", "vision_hint")
+            },
+            "crop_labels": {
+                "count": self._texts["crop_count"], "history": self._texts["history_turns"],
+            },
+            "history_turns_max": HISTORY_TURNS_MAX,
+            "delay_max": POST_TRANSLATION_DELAY_MAX,
+            "delay_label": self._texts["post_translation_delay"],
+            "delay_hint": self._texts["delay_hint"],
+            "translation_color_labels": {
+                "label": self._texts["translation_color"], "default": self._texts["default_color"],
+            },
+            "overlay_appearance_labels": {
+                "font_scale": self._texts["overlay_font_scale"],
+                "bg_opacity": self._texts["overlay_bg_opacity"],
+                "text_outline": self._texts["overlay_text_outline"],
+            },
+            "overlay_font_scale_min": OVERLAY_FONT_SCALE_MIN,
+            "overlay_font_scale_max": OVERLAY_FONT_SCALE_MAX,
+            "overlay_bg_opacity_min": OVERLAY_BG_OPACITY_MIN,
+            "overlay_bg_opacity_max": OVERLAY_BG_OPACITY_MAX,
+            "default_translation_color": DEFAULT_TRANSLATION_COLOR,
+            "context_min": QWEN_CONTEXT_MIN,
+            "context_max": QWEN_CONTEXT_MAX,
+        }
+
+    def _check(self, draft, *, save):
+        try:
+            flow = draft["flow"]
+            raw_delay = draft.get("post_translation_delay_ms", self._original.post_translation_delay_ms)
+            try:
+                delay = int(raw_delay) if type(raw_delay) in (int, str) else -1
+            except ValueError:
+                delay = -1
+            if not valid_post_translation_delay(delay):
+                return {"ok": False, "message": self._texts["invalid_delay"], "preset": None}
+            history = draft.get("history_turns", self._original.history_turns)
+            if not valid_history_turns(history):
+                if flow == FLOW_DIRECT:
+                    return {"ok": False, "message": self._texts["invalid_history"], "preset": None}
+                history = self._original.history_turns
+            raw_context = draft["qwen_context"]
+            try:
+                context = int(raw_context) if type(raw_context) in (int, str) else 0
+            except ValueError:
+                context = 0
+            if not QWEN_CONTEXT_MIN <= context <= QWEN_CONTEXT_MAX:
+                if flow == FLOW_DIRECT:
+                    return {"ok": False, "message": self._texts["invalid_context"], "preset": None}
+                context = self._original.qwen_context
+            variant = draft["qwen_model"]
+            quants = qwen_quant_options(variant)
+            default_quant = self._original.qwen_quant if self._original.qwen_quant in quants else DEFAULT_QWEN_QUANT
+            quant = draft.get("qwen_quant", default_quant)
+            thinking = draft.get("qwen_thinking", self._original.qwen_thinking)
+            vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(variant)
+            vision = draft.get("qwen_vision", vision_supported and self._original.qwen_vision)
+            game_script_enabled = draft.get("game_script_enabled", self._original.game_script_enabled)
+            if "game_dictionary_enabled" in draft:
+                game_dictionary_enabled = draft["game_dictionary_enabled"]
+            elif game_script_enabled is True:
+                game_dictionary_enabled = False
+            else:
+                game_dictionary_enabled = self._original.game_dictionary_enabled
+            if "game_script_enabled" not in draft and game_dictionary_enabled is True:
+                game_script_enabled = False
+            settings = replace(
+                self._original, det=draft["det"], rec=draft["rec"], ja_model=draft["ja_model"],
+                flow=flow, qwen_context=context, qwen_rule=self._selected_rule, qwen_model=variant,
+                qwen_quant=quant, qwen_thinking=thinking, qwen_vision=vision,
+                animation_enabled=draft.get("animation_enabled", self._original.animation_enabled),
+                settings_interface=draft.get("settings_interface", self._original.settings_interface),
+                crop_count=draft.get("crop_count", self._original.crop_count),
+                game_dictionary_enabled=game_dictionary_enabled,
+                game_script_enabled=game_script_enabled,
+                history_turns=history,
+                post_translation_delay_ms=delay,
+                translation_color=draft.get("translation_color", self._original.translation_color),
+                overlay_font_scale=draft.get("overlay_font_scale", self._original.overlay_font_scale),
+                overlay_bg_opacity=draft.get("overlay_bg_opacity", self._original.overlay_bg_opacity),
+                overlay_text_outline=draft.get("overlay_text_outline", self._original.overlay_text_outline),
+            )
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "message": self._texts["error"], "preset": None}
+
+        message, _ = selection_status(self._root, settings, self._texts, original=self._original)
+        if not message and save and settings != self._original:
+            try:
+                settings.save(self._root)
+            except OSError as error:
+                message = f"{self._texts['error']}\n{error}"
+            else:
+                self._original = settings
+                self._on_save(settings)
+        return {"ok": not message, "message": message, "preset": settings.preset}
+
+    def _manage_rules(self, draft, reply):
+        if self._rules_window is not None:
+            self._rules_window.focus_set()
+            reply({"rule_name": self._rule_name()})
+            return
+
+        options = draft if isinstance(draft, dict) else {}
+        settings_hwnd = options.get("settings_hwnd")
+        preset = options.get("theme_preset")
+        appearance = _PRESET_APPEARANCES.get(preset) if isinstance(preset, str) else None
+        if type(settings_hwnd) is not int or settings_hwnd <= 0:
+            settings_hwnd = None
+        window = QwenRulesWindow(
+            self._parent, self._root, self._language, self._selected_rule, self._select_rule,
+            on_delete=self._rule_deleted, restore_parent_grab=False, appearance=appearance,
+        )
+        self._rules_window = window
+
+        def closed(event):
+            if event.widget is window:
+                self._rules_window = None
+                if settings_hwnd:
+                    try:
+                        raise_settings_window(settings_hwnd)
+                    except (Win32Error, OverflowError):
+                        pass
+                reply({"rule_name": self._rule_name()})
+
+        window.bind("<Destroy>", closed, add="+")
+        window.attributes("-topmost", True)
+        window.lift()
+        window.focus_force()
+        if settings_hwnd:
+            try:
+                place_window_beside(window, settings_hwnd)
+            except (Win32Error, OverflowError):
+                # Settings can close while Tk is creating the rules dialog.
+                pass
+
+    def _rule_deleted(self, slot_id):
+        updated = self._original.without_qwen_rule(slot_id)
+        if updated != self._original:
+            self._original = updated
+            self._on_save(updated)
+
+    def _select_rule(self, rule):
+        self._selected_rule = rule
+
+    def _manage_game_editor(self, open_editor, draft, reply):
+        if open_editor is None or self._game_editor is not None:
+            reply({})
+            return
+        window = open_editor()
+        self._game_editor = window
+        settings_hwnd = draft.get("settings_hwnd") if isinstance(draft, dict) else None
+        if type(settings_hwnd) is not int or settings_hwnd <= 0:
+            settings_hwnd = None
+
+        def closed(event):
+            if event.widget is window:
+                self._game_editor = None
+                if settings_hwnd:
+                    try:
+                        raise_settings_window(settings_hwnd)
+                    except (Win32Error, OverflowError):
+                        pass
+                reply({})
+
+        window.bind("<Destroy>", closed, add="+")
+        if settings_hwnd:
+            try:
+                place_window_beside(window, settings_hwnd)
+            except (Win32Error, OverflowError):
+                pass

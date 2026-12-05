@@ -1,0 +1,3488 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+from time import monotonic, sleep
+
+import keyboard
+import pytest
+
+from frontend.ui import ControlPanel
+
+
+@pytest.fixture(scope="module")
+def gui():
+    # Keep one Tcl/Tk root per test process for these dashboard cases.
+    with pytest.MonkeyPatch.context() as patch:
+        from core.settings.ocr_settings import OCRSettings
+        from frontend import ui
+
+        def webview_unavailable(*_args):
+            raise OSError("WebView2 unavailable")
+
+        patch.setattr(ui, "WebSettingsWindow", webview_unavailable)
+        patch.setattr(ui, "available_model_settings", lambda _root: OCRSettings())
+        register_hotkey = Mock(return_value=None)
+        patch.setattr(keyboard, "add_hotkey", register_hotkey)
+        session = Mock()
+        overlay = Mock()
+        dashboard = ControlPanel(
+            live_session_factory=lambda: session,
+            live_overlay_factory=lambda parent: overlay,
+        )
+        try:
+            dashboard.update()
+            yield dashboard, session, overlay, register_hotkey
+        finally:
+            dashboard.quit_all()
+
+
+@pytest.fixture
+def panel(gui):
+    dashboard, session, overlay, _ = gui
+    active_context = dashboard._active_qwen_context
+    dashboard._stop_live()
+    dashboard._set_live_capture_mode("desktop")
+    dashboard._set_area(None)
+    session.reset_mock()
+    session.poll.return_value = None
+    session.inference_phase = None
+    overlay.reset_mock()
+    yield dashboard, session, overlay
+    dashboard._active_qwen_context = active_context
+
+
+def test_live_capture_fps_uses_the_environment_setting(monkeypatch):
+    from core.live import live_translation
+    from core.settings.ocr_settings import OCRSettings
+
+    create_session = Mock()
+    monkeypatch.setattr(live_translation, "LiveTranslationSession", create_session)
+    monkeypatch.setenv("LIVE_CAPTURE_FPS", "60")
+    dashboard = SimpleNamespace(
+        _ocr_settings=OCRSettings(qwen_context=8000, post_translation_delay_ms=300),
+        _active_qwen_context=3000, _live_session_crops=None, _session_crops=lambda: (),
+    )
+
+    ControlPanel._create_live_session(dashboard)
+
+    assert create_session.call_args.kwargs["capture_fps"] == 60
+    assert create_session.call_args.kwargs["post_translation_delay_ms"] == 300
+    assert create_session.call_args.args[0].keywords["ocr_settings"].qwen_context == 3000
+
+
+@pytest.mark.parametrize(("preset", "ocr_size", "qwen_pending"), [
+    ("Flash", None, False), ("Medium", None, False), ("High", None, True),
+    ("Ultra", None, True), ("Extreme", None, True), ("Ultimate", None, True),
+    ("High", "small", True), ("Flash", "medium", False), ("Medium", "small", False),
+])
+def test_live_model_preparation_depends_on_translation_flow(monkeypatch, preset, ocr_size, qwen_pending):
+    from dataclasses import replace
+
+    from core.live import live_translation
+    from core.settings.ocr_settings import PRESETS
+
+    create_session = Mock()
+    monkeypatch.setattr(live_translation, "LiveTranslationSession", create_session)
+    settings = PRESETS[preset]
+    if ocr_size is not None:
+        settings = replace(settings, det=ocr_size, rec=ocr_size)
+    dashboard = SimpleNamespace(
+        _ocr_settings=settings, _active_qwen_context=3000,
+        _live_session_crops=(),
+    )
+    ControlPanel._create_live_session(dashboard)
+    assert create_session.call_args.kwargs.get("prepare_models", False) is True
+    client = create_session.call_args.args[0]()
+    try:
+        assert client.qwen_startup_pending is qwen_pending
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("resize", [False, True])
+def test_cancel_releases_qwen_even_after_the_prepare_request_returns(panel, monkeypatch, resize):
+    dashboard, session, _ = panel
+    session.request_once.return_value = 42
+    monkeypatch.setattr(session, "model_startup_pending", True)
+    if resize:
+        target = Mock(title="Test window")
+        target.bounds.return_value = (10, 20, 200, 300)
+        target.is_foreground.return_value = True
+        monkeypatch.setattr(dashboard, "_live_window", target)
+        monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+        dashboard._set_live_capture_mode("window")
+    dashboard._set_live_capture_mode("once")
+    dashboard.btn_scan.invoke()
+    assert dashboard._once_request_id == 42
+
+    if resize:
+        target.bounds.return_value = (10, 20, 220, 300)
+        dashboard._poll_live()
+    else:
+        dashboard._cancel_live()
+
+    assert dashboard._once_request_id is None
+    session.close.assert_called_once_with()
+
+
+def test_dashboard_uses_live_trans_name_and_transparent_assets(panel):
+    dashboard, _, _ = panel
+    assert dashboard.title() == "Live Trans"
+    assert dashboard.logo_label.cget("text") == "Live Trans"
+    for widget in (dashboard.logo_label, dashboard.btn_pick_window, dashboard.btn_settings,
+                   dashboard.btn_setup, dashboard.btn_guide):
+        im = widget.cget("image").cget("light_image")
+        assert im.mode == "RGBA"
+        assert im.getchannel("A").getextrema() == (0, 255)
+
+
+def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
+    dashboard, _, _ = panel
+    sidebar = dashboard.sidebar_frame.pack_slaves()
+    assert sidebar[sidebar.index(dashboard.btn_setup) + 1] is dashboard.btn_guide
+    assert dashboard.btn_setup.cget("text") == "Quản lý mô hình"
+
+    try:
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        assert guide.title() == "Hướng dẫn Live Trans"
+        assert len(guide.chapter_bodies) == 9
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [0]
+        guide.chapter_buttons[2].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[2].winfo_ismapped()
+        assert not any(widget.grid_slaves() for widget in guide.chapter_bodies[2].winfo_children())
+        assert "Cấu hình tham khảo" in guide.chapter_buttons[3].cget("text")
+        guide.chapter_buttons[3].invoke()
+        dashboard.update()
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [3]
+        assert any(len(widget.grid_slaves()) == 28 for widget in guide.chapter_bodies[3].winfo_children())
+        assert "Lượng tử Qwen" in guide.chapter_buttons[4].cget("text")
+        guide.chapter_buttons[4].invoke()
+        dashboard.update()
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [4]
+        quantization = [widget.cget("text") for widget in guide.chapter_bodies[4].winfo_children()]
+        assert any("Q4_K_M" in text and "IQ3_XS" in text and "Q8_0" in text for text in quantization)
+        advanced = [widget.cget("text") for widget in guide.chapter_bodies[5].winfo_children()]
+        assert not any("Q4_K_M" in text for text in advanced)
+        assert "Từ điển game" in guide.chapter_buttons[6].cget("text")
+        guide.chapter_buttons[6].invoke()
+        dashboard.update()
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [6]
+        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
+        assert any("Cài đặt → Nâng cao" in text and "gạt Bật từ điển game" in text for text in dictionary)
+        assert any("Cài đặt → Nâng cao → Ô tên người nói" in text for text in dictionary)
+        assert any("Lượt thoại trong ngữ cảnh lớn hơn 0" in text for text in dictionary)
+        assert guide.grab_current() is guide
+        dashboard.btn_guide.invoke()
+        assert dashboard._guide_window is guide
+        guide.close_button.invoke()
+        assert not guide.winfo_exists()
+        assert dashboard.grab_current() is None
+
+        dashboard._change_language("EN")
+        assert dashboard.btn_setup.cget("text") == "Model Manager"
+        assert dashboard.btn_guide.cget("text") == "Guide"
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        assert guide.title() == "Live Trans Guide"
+        assert "Quick start" in guide.chapter_buttons[0].cget("text")
+        assert "Hardware estimates" in guide.chapter_buttons[3].cget("text")
+        assert "Qwen quantization" in guide.chapter_buttons[4].cget("text")
+        assert guide.chapter_bodies[0].winfo_ismapped()
+        assert "Game dictionary" in guide.chapter_buttons[6].cget("text")
+        guide.chapter_buttons[6].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[6].winfo_ismapped()
+        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
+        assert any("Settings → Advanced" in text and "turn on Enable game dictionary" in text for text in dictionary)
+        assert any("Settings → Advanced → Speaker-name boxes" in text for text in dictionary)
+        assert any("Dialogue turns in context is above 0" in text for text in dictionary)
+    finally:
+        guide = getattr(dashboard, "_guide_window", None)
+        if guide is not None and guide.winfo_exists():
+            guide.destroy()
+        dashboard._change_language("VI")
+
+
+def test_text_hook_switch_replaces_the_ocr_controls_without_losing_regions(panel):
+    dashboard, session, _ = panel
+    dashboard._set_area((10, 20, 100, 80))
+    controls = (dashboard.live_capture_picker, dashboard.btn_area, dashboard.area_card, dashboard.crop_panel)
+    assert all(control.winfo_manager() for control in controls)
+    assert not dashboard.btn_pick_game.winfo_manager()
+
+    try:
+        dashboard.hook_switch.toggle()
+        assert dashboard.hook_title.cget("text") == "Text Hook"
+        assert dashboard.btn_pick_game.winfo_manager() == "pack"
+        sidebar = dashboard.sidebar_frame.pack_slaves()
+        assert sidebar[sidebar.index(dashboard.btn_scan) + 1] is dashboard.btn_pick_game
+        assert not any(control.winfo_manager() for control in controls)
+        assert dashboard.hook_stream_card.winfo_manager() == "pack"
+        assert dashboard.hook_stream_card.master is dashboard.main_frame
+        cards = dashboard.main_frame.pack_slaves()
+        assert cards.index(dashboard.top_row) < cards.index(dashboard.hook_stream_card) < cards.index(dashboard.history_card)
+        assert dashboard.hook_stream_picker.cget("state") == "disabled"
+        session.start.assert_not_called()
+    finally:
+        dashboard.hook_switch.toggle()
+
+    assert not dashboard.btn_pick_game.winfo_manager()
+    assert not dashboard.hook_stream_card.winfo_manager()
+    assert all(control.winfo_manager() for control in controls)
+    assert dashboard.btn_preview_regions.cget("state") == "normal"
+    assert dashboard._desktop_area == (10, 20, 100, 80)
+
+
+def test_text_hook_starts_from_saved_exe_and_renders_subtitle_without_ocr(panel, monkeypatch, tmp_path):
+    from core.live import live_text_hook
+    from frontend import ui
+
+    dashboard, ocr_session, overlay = panel
+    game = tmp_path / "other_game.exe"
+    picker = Mock(return_value=str(game))
+    save = Mock()
+    target = Mock()
+    target.bounds.return_value = (50, 60, 800, 600)
+    target.is_foreground.return_value = True
+    find_window = Mock(return_value=target)
+    hook = Mock()
+    hook.streams.return_value = ()
+    hook.selected_stream = "dialogue"
+    hook.poll.return_value = live_text_hook.HookSubtitle("ありがとう", "Cảm ơn")
+    hook.token_count = 25
+    hook.source_revision = 1
+    make_session = Mock(return_value=hook)
+
+    monkeypatch.setattr(ui.filedialog, "askopenfilename", picker)
+    monkeypatch.setattr(live_text_hook, "save_game_path", save)
+    monkeypatch.setattr(live_text_hook, "find_game_window", find_window)
+    monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_session)
+    monkeypatch.setattr(dashboard, "_hook_game_path", None)
+    monkeypatch.setattr(ui, "model_items", Mock(side_effect=AssertionError("Requested OCR setup")))
+    ready = False
+    monkeypatch.setattr(ui, "ocr_model_ready", lambda _root, role, size: ready and (role, size) == ("det", "tiny"))
+    dashboard.hook_switch.toggle()
+    try:
+        dashboard.btn_scan.invoke()
+        assert dashboard._status[0] == "status_pick_game"
+        dashboard.btn_pick_game.invoke()
+        assert "tệp .exe" in picker.call_args.kwargs["title"]
+        save.assert_called_once_with(ui._ROOT, game)
+        assert dashboard.btn_pick_game.cget("text") == game.name
+
+        find_window.side_effect = live_text_hook.HookError("not_running", "Game has not started")
+        dashboard.btn_scan.invoke()
+        assert dashboard._status[0] == "status_hook_not_running"
+        ocr_session.start.assert_not_called()
+
+        find_window.side_effect = None
+        dashboard.btn_scan.invoke()
+        assert dashboard._status[0] == "status_missing_models"
+        assert "Tiny Det" in dashboard.status_label.cget("text")
+        make_session.assert_not_called()
+        overlay.prepare.assert_not_called()
+
+        ready = True
+        find_window.reset_mock()
+        dashboard.btn_scan.invoke()
+        find_window.assert_called_once_with(game)
+        assert make_session.call_args.args[:2] == (ui._ROOT, target)
+        assert make_session.call_args.kwargs["game_path"] == game
+        assert make_session.call_args.kwargs["detector_size"] == "tiny"
+        hook.start.assert_called_once()
+        ocr_session.start.assert_not_called()
+        assert dashboard._status[0] == "status_hook_waiting"
+        overlay.prepare.assert_called_with(target.bounds.return_value, exclude_from_capture=False)
+
+        dashboard._poll_live()
+        region, (line,) = overlay.render.call_args.args
+        assert region == (50, 60, 800, 600)
+        assert line.box == (50, 480, 750, 540)
+        assert (line.source, line.translation) == ("ありがとう", "Cảm ơn")
+        assert not line.cover_source
+        hook.poll.return_value = live_text_hook.HookSubtitle(
+            "ありがとう", "Cảm ơn", (800, 600), (120, 420, 550, 452),
+        )
+        dashboard._poll_live()
+        _, (line,) = overlay.render.call_args.args
+        assert line.box == (120, 420, 550, 452) and line.cover_source
+        hook.source_revision = 2
+        hook.poll.return_value = None
+        overlay.clear.reset_mock()
+        dashboard._poll_live()
+        overlay.clear.assert_called_once()
+        assert dashboard._hook_pair is None
+        dashboard.clear_screen()
+        hook.clear.assert_called_once()
+        dashboard.btn_scan.invoke()
+        hook.close.assert_called_once()
+        assert dashboard.hook_switch.get()
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_text_hook_reports_a_missing_executable(panel, monkeypatch, tmp_path):
+    dashboard, ocr_session, _ = panel
+    game = tmp_path / "missing_game.exe"
+    monkeypatch.setattr(dashboard, "_hook_game_path", game)
+    dashboard.hook_switch.toggle()
+    try:
+        dashboard.btn_scan.invoke()
+        assert dashboard._status[0] == "status_hook_unsupported"
+        assert game.name in dashboard.status_label.cget("text")
+        assert "ATRI" not in dashboard.status_label.cget("text")
+        assert dashboard.hook_stream_picker.cget("state") == "disabled"
+        ocr_session.start.assert_not_called()
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_text_hook_previews_and_selects_a_candidate_stream(panel, monkeypatch):
+    dashboard, _, overlay = panel
+    selected = SimpleNamespace(id="menu", label="Engine", preview="スタート")
+    dialogue = SimpleNamespace(id="dialogue", label="Engine", preview="Hello from the game")
+    hook = Mock(selected_stream=None)
+    hook.streams.return_value = (selected, dialogue)
+    hook.select_stream.side_effect = lambda stream_id: setattr(hook, "selected_stream", stream_id)
+    dashboard.hook_switch.toggle()
+    monkeypatch.setattr(dashboard, "_hook_session", hook)
+    dashboard._live_overlay = overlay
+    try:
+        dashboard._sync_hook_stream_controls()
+        menu_label, dialogue_label = dashboard.hook_stream_picker.cget("values")
+        assert menu_label != dialogue_label
+        assert dashboard.hook_stream_picker.cget("state") == "normal"
+        assert dashboard.btn_use_hook_stream.cget("state") == "disabled"
+
+        dashboard._preview_hook_stream(dialogue_label)
+        assert dashboard.hook_stream_preview.cget("text") == dialogue.preview
+        hook.select_stream.assert_not_called()
+        dashboard.btn_use_hook_stream.invoke()
+        hook.select_stream.assert_called_once_with(dialogue.id)
+        assert dashboard.hook_stream_picker.get() == dialogue_label
+        assert dashboard.btn_use_hook_stream.cget("state") == "disabled"
+        overlay.clear.assert_called_once()
+        dashboard._hook_stream_choice = None
+        dashboard._sync_hook_stream_controls()
+        assert dashboard.hook_stream_picker.get() == dialogue_label
+        assert dashboard.hook_stream_preview.cget("text") == dialogue.preview
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_text_hook_uses_the_selected_running_window_and_context_settings(panel, monkeypatch, tmp_path):
+    from core.live import live_text_hook
+    from core.settings.ocr_settings import OCRSettings
+    from core.settings.qwen_rules import QwenRule
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    game = tmp_path / "novel.exe"
+    target = Mock(pid=720)
+    target.bounds.return_value = (50, 60, 800, 600)
+    hook = Mock(selected_stream=None)
+    hook.streams.return_value = ()
+    make_session = Mock(return_value=hook)
+    save = Mock()
+    executable = Mock(return_value=game)
+    find = Mock(side_effect=AssertionError("Expected the chosen window to take priority"))
+    monkeypatch.setattr(live_text_hook, "_window_executable", executable)
+    monkeypatch.setattr(live_text_hook, "find_game_window", find)
+    monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_session)
+    monkeypatch.setattr(live_text_hook, "save_game_path", save)
+    monkeypatch.setattr(dashboard, "_hook_game_path", None)
+    monkeypatch.setattr(dashboard, "_hook_game_window", None)
+    speaker = QwenRule("a" * 32, "Name", "Role: speaker\nKeep the original name")
+    dialogue = QwenRule("b" * 32, "Dialogue", "Role: dialogue\nUse natural dialogue")
+    monkeypatch.setattr(ui, "load_rule_slots", lambda _: [speaker, dialogue])
+    monkeypatch.setattr(ui, "ocr_model_ready", lambda _root, role, size: (role, size) == ("det", "tiny"))
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(
+        flow="direct", history_turns=4, crop_count=2, crop_rule_slots=(speaker.id, dialogue.id, ""),
+    ))
+    dashboard.hook_switch.toggle()
+    try:
+        dashboard._select_hook_game_window(target)
+        assert save.call_args.args[1] == game
+        dashboard.btn_scan.invoke()
+        assert make_session.call_args.args[1] is target
+        assert make_session.call_args.kwargs["contextual"] is True
+        assert make_session.call_args.kwargs["history_turns"] == 4
+        assert make_session.call_args.kwargs["rules"] == "Use natural dialogue"
+        dashboard.btn_clear_context.invoke()
+        hook.clear_context.assert_called_once()
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_active_text_hook_updates_dialogue_settings_without_reconnecting(panel, monkeypatch):
+    from dataclasses import replace
+    from core.settings.ocr_settings import OCRSettings
+    from core.settings.qwen_rules import QwenRule
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    hook = Mock(selected_stream="dialogue")
+    hook.streams.return_value = ()
+    rule = QwenRule("a" * 32, "Dialogue", "Role: dialogue\nKeep honorifics")
+    previous = OCRSettings(flow="direct", history_turns=4)
+    monkeypatch.setattr(ui, "load_rule_slots", lambda _: [rule])
+    monkeypatch.setattr(dashboard, "_ocr_settings", previous)
+    dashboard.hook_switch.toggle()
+    monkeypatch.setattr(dashboard, "_hook_session", hook)
+    try:
+        dashboard._apply_ocr_settings(replace(previous, history_turns=2, crop_rule_slots=(rule.id, "", "")))
+        assert dashboard._hook_session is hook
+        hook.configure_context.assert_called_once_with(history_turns=2, rules="Keep honorifics")
+        hook.close.assert_not_called()
+    finally:
+        dashboard.hook_switch.toggle()
+
+
+def test_token_card_shows_latest_qwen_usage_to_the_right_of_text_hook(panel):
+    from core.live.live_translation import LiveUpdate
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, session, overlay = panel
+    previous_settings = dashboard._ocr_settings
+    try:
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", qwen_context=3000))
+        dashboard.update_idletasks()
+        assert dashboard.token_card.master is dashboard.hook_card.master
+        assert dashboard.token_card.winfo_x() >= dashboard.hook_card.winfo_x() + dashboard.hook_card.winfo_width()
+        assert dashboard.token_percent.cget("text") == "0%"
+        dashboard._live_session = session
+        dashboard._live_overlay = overlay
+        dashboard._live_region = region = (0, 0, 100, 100)
+        for count, text, color in [(2255, "75%", "#a6e3a1"), (2400, "80%", "#f38ba8")]:
+            session.poll.return_value = LiveUpdate(region, (), token_count=count)
+            dashboard._poll_live()
+            assert dashboard.token_percent.cget("text") == text
+            assert dashboard.token_bar.cget("progress_color") == color
+            assert dashboard.token_bar.get() == pytest.approx(count / 3000)
+        dashboard._show_token_tooltip()
+        assert dashboard.token_tooltip.cget("text") == "2400/3000 token"
+        assert dashboard.token_tooltip.winfo_manager() == "place"
+        dashboard._hide_token_tooltip()
+        assert not dashboard.token_tooltip.winfo_manager()
+        dashboard._stop_live()
+        assert dashboard.token_percent.cget("text") == "0%"
+    finally:
+        dashboard._apply_ocr_settings(previous_settings)
+
+
+def test_dashboard_groups_region_and_context_actions_in_their_cards(panel):
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, _, _ = panel
+    previous_settings = dashboard._ocr_settings
+    try:
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", history_turns=2))
+        dashboard.update_idletasks()
+        area_buttons = {
+            button.cget("text"): button
+            for button in dashboard.area_card.winfo_children()
+            if button is not dashboard.area_info
+        }
+        preview = next(
+            (area_buttons[label] for label in ("Xem vùng", "View regions") if label in area_buttons),
+            None,
+        )
+        assert preview is not None
+        assert preview.winfo_y() == dashboard.btn_fullscreen.winfo_y()
+        assert preview.winfo_x() + preview.winfo_width() <= dashboard.btn_fullscreen.winfo_x()
+        assert preview.cget("state") == "disabled"
+        dashboard._set_area((10, 20, 100, 80))
+        assert preview.cget("state") == "normal"
+
+        context = next(
+            child for child in dashboard.token_card.winfo_children()
+            if isinstance(child, type(dashboard.btn_fullscreen))
+        )
+        assert context.winfo_ismapped()
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", history_turns=0))
+        dashboard.update_idletasks()
+        assert not context.winfo_ismapped()
+        dashboard._apply_ocr_settings(OCRSettings())
+        dashboard.update_idletasks()
+        assert preview.winfo_ismapped()
+        assert not context.winfo_ismapped()
+    finally:
+        dashboard._apply_ocr_settings(previous_settings)
+
+
+def test_token_card_only_uses_dashboard_space_with_qwen_presets(panel):
+    from core.settings.ocr_settings import PRESETS
+
+    dashboard, _, _ = panel
+    previous_settings = dashboard._ocr_settings
+    try:
+        for qwen_preset, pivot_preset in [("High", "Flash"), ("Ultra", "Medium")]:
+            dashboard._apply_ocr_settings(PRESETS[qwen_preset])
+            dashboard.update_idletasks()
+            assert dashboard.token_card.winfo_manager() == "grid"
+            qwen_hook_width = dashboard.hook_card.winfo_width()
+            dashboard._show_token_tooltip()
+
+            dashboard._apply_ocr_settings(PRESETS[pivot_preset])
+            dashboard.update_idletasks()
+            assert not dashboard.token_card.winfo_manager()
+            assert not dashboard.token_tooltip.winfo_manager()
+            assert dashboard.hook_card.winfo_width() > qwen_hook_width
+    finally:
+        dashboard._apply_ocr_settings(previous_settings)
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_settings_ultra_saves_only_when_required_items_are_ready(panel, tmp_path, monkeypatch, ready):
+    from core.settings.ocr_settings import OCRSettings, PRESETS
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, session, _ = panel
+    item = SimpleNamespace(label="Qwen GGUF", is_ready=lambda: ready)
+    inventory = Mock(side_effect=lambda _root, settings: [item] if settings.flow == "direct" else [])
+    monkeypatch.setattr(ocr_settings_window, "model_items", inventory)
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+
+    dashboard.trigger_scan()
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    dialog._choose_preset(3)
+    assert dialog.preset_name.cget("text") == "Ultra"
+    assert dialog.det_menu.get() == dialog.rec_menu.get() == "PP-OCRv6 Medium"
+    dialog.save_button.invoke()
+
+    if not ready:
+        assert "Qwen GGUF" in dialog.status.cget("text")
+        assert "Quản lý mô hình" in dialog.status.cget("text")
+        assert dialog.winfo_exists()
+        assert OCRSettings.load(tmp_path) == dashboard._ocr_settings == OCRSettings()
+        session.close.assert_not_called()
+        dialog.destroy()
+        return
+
+    deadline = monotonic() + 3
+    while dialog.winfo_exists() and monotonic() < deadline:
+        dashboard.update()
+        sleep(0.01)
+    assert not dialog.winfo_exists()
+    inventory.assert_called_with(tmp_path, PRESETS["Ultra"])
+    assert OCRSettings.load(tmp_path) == dashboard._ocr_settings == PRESETS["Ultra"]
+    session.close.assert_called_once()
+    assert dashboard._live_session is None
+
+
+def test_native_advanced_settings_expose_tiny_det_and_rec(panel, monkeypatch):
+    from frontend.settings import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        assert not dialog.advanced_frame.winfo_manager()
+        for menu in (dialog.det_menu, dialog.rec_menu):
+            assert menu in dialog.advanced_scroll.pack_slaves()
+            assert "PP-OCRv6 Tiny" in menu.cget("values")
+        dialog._toggle_advanced()
+        assert dialog.advanced_frame.winfo_manager() == "pack"
+    finally:
+        dialog.destroy()
+
+
+def test_native_translation_color_updates_overlay_and_history(panel, tmp_path, monkeypatch):
+    import numpy as np
+
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, session, _ = panel
+    saved_settings = OCRSettings()
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", saved_settings)
+    pick_color = Mock(return_value=((255, 0, 255), "#ff00ff"))
+    monkeypatch.setattr(ocr_settings_window, "askcolor", pick_color)
+    overlay = LiveOverlay(dashboard)
+    monkeypatch.setattr(dashboard, "_live_overlay", overlay)
+    dashboard._live_session = session
+    overlay.region = region = (0, 0, 320, 150)
+    lines = (SimpleNamespace(box=(10, 15, 170, 37), translation="Bản dịch"),)
+    overlay.render(region, lines)
+    dashboard.add_history_log("Source", "Bản dịch đã có")
+
+    def rgb_present(frame, rgb):
+        pixels = np.asarray(frame)
+        return bool(np.any((pixels[:, :, 3] == 255) & np.all(pixels[:, :, :3] == rgb, axis=-1)))
+
+    def assert_history_color(color):
+        history = dashboard.history_box
+        assert history.tag_cget("translation", "foreground") == color
+        assert history.get(*history.tag_ranges("translation")[-2:]) == "Bản dịch đã có"
+
+    try:
+        assert overlay.last_frame is not None
+        assert rgb_present(overlay.last_frame, (248, 250, 252))
+
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        dialog.translation_color_button.invoke()
+        pick_color.assert_called_once()
+        dialog.save_button.invoke()
+        assert OCRSettings.load(tmp_path).translation_color == "#ff00ff"
+        assert overlay.last_frame is not None
+        assert rgb_present(overlay.last_frame, (255, 0, 255))
+        assert not rgb_present(overlay.last_frame, (0, 255, 0))
+        assert_history_color("#ff00ff")
+        session.close.assert_not_called()
+
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        dialog.translation_color_reset.invoke()
+        dialog.save_button.invoke()
+        assert OCRSettings.load(tmp_path).translation_color is None
+        assert overlay.last_frame is not None
+        assert rgb_present(overlay.last_frame, (248, 250, 252))
+        assert not rgb_present(overlay.last_frame, (255, 0, 255))
+        assert_history_color("")
+    finally:
+        if dashboard._settings_window is not None and dashboard._settings_window.winfo_exists():
+            dashboard._settings_window.destroy()
+        overlay.close()
+
+
+def test_native_overlay_appearance_controls_hot_apply_without_restarting_session(panel, tmp_path, monkeypatch):
+    import numpy as np
+
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, session, _ = panel
+    saved_settings = OCRSettings()
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", saved_settings)
+    overlay = LiveOverlay(dashboard)
+    monkeypatch.setattr(dashboard, "_live_overlay", overlay)
+    dashboard._live_session = session
+    region = (0, 0, 420, 180)
+    lines = (SimpleNamespace(box=(10, 20, 320, 46), translation="Phụ đề kiểm tra giao diện"),)
+
+    try:
+        overlay.prepare(region)
+        overlay.render(region, lines)
+        before_box = overlay.rendered_boxes[0]
+        before_pixels = np.asarray(overlay.last_frame)
+        assert np.any((before_pixels[:, :, 3] == 255) & np.all(before_pixels[:, :, :3] == (11, 13, 20), axis=-1))
+
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        assert dialog.font_scale_menu.get() == "100%"
+        assert round(dialog.bg_opacity_slider.get()) == 75
+        assert dialog.bg_opacity_value.cget("text") == "75%"
+        assert bool(dialog.text_outline_switch.get()) is True
+
+        dialog.font_scale_menu.set("130%")
+        dialog.bg_opacity_slider.set(40)
+        dialog._on_bg_opacity_change(40)
+        assert dialog.bg_opacity_value.cget("text") == "40%"
+        dialog.text_outline_switch.toggle()
+        assert bool(dialog.text_outline_switch.get()) is False
+
+        dialog.save_button.invoke()
+        assert not dialog.winfo_exists()
+
+        saved = OCRSettings.load(tmp_path)
+        assert saved.overlay_font_scale == 130
+        assert saved.overlay_bg_opacity == 40
+        assert saved.overlay_text_outline is False
+        assert dashboard._ocr_settings == saved
+        session.close.assert_not_called()
+
+        after_box = overlay.rendered_boxes[0]
+        after_pixels = np.asarray(overlay.last_frame)
+        assert (after_box[3] - after_box[1]) > (before_box[3] - before_box[1])
+        assert not np.any(np.all(after_pixels[:, :, :3] == (11, 13, 20), axis=-1))
+        assert np.any((after_pixels[:, :, 3] == round(255 * 0.40)) & np.all(after_pixels[:, :, :3] == (22, 25, 37), axis=-1))
+
+        dashboard.btn_settings.invoke()
+        reopened = dashboard._settings_window
+        assert reopened.font_scale_menu.get() == "130%"
+        assert round(reopened.bg_opacity_slider.get()) == 40
+        assert reopened.bg_opacity_value.cget("text") == "40%"
+        assert bool(reopened.text_outline_switch.get()) is False
+    finally:
+        if dashboard._settings_window is not None and dashboard._settings_window.winfo_exists():
+            dashboard._settings_window.destroy()
+        overlay.close()
+
+
+def test_native_settings_clamps_height_and_keeps_save_visible_on_1366x768(panel, tmp_path, monkeypatch):
+    import win32con
+    import win32gui
+
+    from core.settings.ocr_settings import PRESETS
+    from frontend.settings import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [
+        SimpleNamespace(label="Qwen3.5-4B GGUF", is_ready=lambda: False),
+        SimpleNamespace(label="PP-OCRv6 Medium Det", is_ready=lambda: False),
+    ])
+    monkeypatch.setattr(
+        ocr_settings_window.OCRSettingsWindow,
+        "_work_area",
+        lambda self, anchor=None: (0, 0, 1366, 720),
+    )
+    dashboard.geometry("+400+260")
+    dashboard.update_idletasks()
+    dialog = ocr_settings_window.OCRSettingsWindow(
+        dashboard,
+        tmp_path,
+        PRESETS["High"],
+        "VI",
+        Mock(),
+        on_update=lambda _action: {
+            "enabled": True,
+            "busy": False,
+            "ready": True,
+            "status": "Update ready",
+            "labels": {"automatic": "Auto update", "check": "Check", "install": "Install"},
+        },
+    )
+    try:
+        deadline = monotonic() + 2
+        while not dialog.save_button.winfo_ismapped() and monotonic() < deadline:
+            dialog.update()
+            sleep(0.01)
+        hwnd = win32gui.GetAncestor(dialog.winfo_id(), win32con.GA_ROOT)
+        assert dialog.save_button.winfo_ismapped()
+        assert dialog.winfo_rooty() >= 0
+        assert dialog.save_button.winfo_rooty() + dialog.save_button.winfo_height() <= 720
+        assert win32gui.GetWindowRect(hwnd)[3] <= 720
+
+        dialog._toggle_advanced()
+        dialog.update()
+        assert dialog.save_button.winfo_ismapped()
+        assert dialog.save_button.winfo_rooty() + dialog.save_button.winfo_height() <= 720
+        assert win32gui.GetWindowRect(hwnd)[3] <= 720
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
+def test_native_settings_accept_typed_history_turns(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(flow="direct", history_turns=3))
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        assert dialog.history_entry.get() == "3"
+        for invalid in ("", "51", "-1", "2.5"):
+            dialog.history_entry.delete(0, "end")
+            dialog.history_entry.insert(0, invalid)
+            dialog.save_button.invoke()
+            assert dialog.winfo_exists()
+            assert "0" in dialog.status.cget("text") and "50" in dialog.status.cget("text")
+        dialog.history_entry.delete(0, "end")
+        dialog.history_entry.insert(0, "50")
+        dialog.save_button.invoke()
+        assert not dialog.winfo_exists()
+        assert OCRSettings.load(tmp_path).history_turns == dashboard._ocr_settings.history_turns == 50
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
+def test_native_advanced_qwen_options_follow_preset(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import PRESETS, OCRSettings
+    from core.setup.setup_models import qwen_quant_options
+    from frontend.settings import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    dialog = ocr_settings_window.OCRSettingsWindow(dashboard, tmp_path, PRESETS["High"], "VI", Mock())
+    try:
+        dialog._toggle_advanced()
+        dialog.update_idletasks()
+        assert dialog.advanced_frame.winfo_reqheight() < dialog.advanced_scroll.winfo_reqheight()
+        assert dialog.quant_menu.get() == "Q4_K_M"
+        assert dialog.thinking_checkbox.get() == dialog.vision_checkbox.get() == 0
+        assert dialog.vision_checkbox.cget("state") == "normal"
+        unavailable_in_ultimate = next(quant for quant in qwen_quant_options("2b") if quant not in qwen_quant_options("27b"))
+        dialog.quant_menu.set(unavailable_in_ultimate)
+        dialog.thinking_checkbox.toggle()
+        dialog.vision_checkbox.toggle()
+        assert dialog._selection().qwen_vision is True
+        assert f"Qwen3.5-2B {unavailable_in_ultimate}" in dialog.summary.cget("text")
+
+        dialog._choose_preset(5)
+        assert dialog.quant_menu.get() == "Q4_K_M"
+        assert dialog.vision_checkbox.cget("state") == "normal"
+        assert dialog.vision_checkbox.get() == 1
+        dialog.save_button.invoke()
+        saved = OCRSettings.load(tmp_path)
+        assert saved.preset == "Ultimate"
+        assert saved.qwen_thinking is True and saved.qwen_vision is True
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
+def test_settings_interface_defaults_to_native_and_can_switch_to_web(panel, tmp_path, monkeypatch):
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    stop_live = Mock()
+    monkeypatch.setattr(dashboard, "_stop_live", stop_live)
+    host = Mock()
+    monkeypatch.setattr(ui, "WebSettingsWindow", host)
+    dashboard.btn_settings.invoke()
+    native = dashboard._settings_window
+    host.assert_not_called()
+    assert native.interface_menu.get() == "Tối giản"
+    native.interface_menu.set("Nâng cao")
+    native.save_button.invoke()
+    assert OCRSettings.load(tmp_path).settings_interface == "advanced"
+    stop_live.assert_not_called()
+    dashboard.btn_settings.invoke()
+    host.assert_called_once()
+    host.call_args.args[3]()
+
+
+def test_dashboard_uses_one_web_settings_window_and_falls_back_on_startup_failure(panel, tmp_path, monkeypatch):
+    from frontend import ui
+    from frontend.settings.ocr_settings_window import OCRSettingsWindow
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(settings_interface="advanced"))
+    window = Mock()
+    constructor = Mock(return_value=window)
+    monkeypatch.setattr(ui, "WebSettingsWindow", constructor)
+    dashboard.btn_settings.invoke()
+    dashboard.btn_settings.invoke()
+    constructor.assert_called_once()
+    window.focus_set.assert_called_once()
+
+    _, request, fallback, closed = constructor.call_args.args
+    reply = Mock()
+    request("bootstrap", None, reply)
+    assert len(reply.call_args.args[0]["presets"]) == 6
+    fallback()
+    closed()
+    assert isinstance(dashboard._settings_window, OCRSettingsWindow)
+    assert not dashboard.attributes("-disabled")
+    dashboard._settings_window.destroy()
+
+
+def test_web_rules_quick_close_replies_and_cancels_window_timers(panel, tmp_path):
+    from frontend.settings.web_settings import WebSettingsSession
+
+    dashboard, _, _ = panel
+    session = WebSettingsSession(dashboard, tmp_path, dashboard._ocr_settings, "VI", Mock())
+    reply = Mock()
+    session.request("manage_rules", None, reply)
+    editor = session._rules_window
+    timers = {
+        job for job in dashboard.tk.call("after", "info")
+        if dashboard.tk.call("after", "info", job)[0] in editor._tclCommands
+    }
+    editor.destroy()
+    reply.assert_called_once()
+    assert session._rules_window is None
+    assert dashboard.grab_current() is None
+    assert not timers.intersection(dashboard.tk.call("after", "info"))
+
+
+def test_web_rule_deletion_updates_the_settings_bridge(panel, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from tkinter import messagebox
+
+    from core.settings.ocr_settings import OCRSettings
+    from core.settings.qwen_rules import load_rule_slots, save_rule_slot
+    from frontend.settings import web_settings
+
+    dashboard, _, _ = panel
+    rule = save_rule_slot(tmp_path, name="Shared rule", text="Old text")
+    original = OCRSettings(flow="direct", qwen_rule=rule, crop_rule_slots=(rule.id, "", ""))
+    original.save(tmp_path)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(web_settings, "selection_status", lambda *_args, **_kwargs: ("", ""))
+    applied = Mock()
+    session = web_settings.WebSettingsSession(dashboard, tmp_path, original, "EN", applied)
+    reply = Mock()
+    session.request("manage_rules", None, reply)
+    try:
+        session._rules_window.delete_button.invoke()
+    finally:
+        session.close()
+
+    reply.assert_called_once_with({"rule_name": None})
+    applied.assert_called_once_with(OCRSettings(flow="direct"))
+    assert not load_rule_slots(tmp_path)
+    bootstrap = Mock()
+    session.request("bootstrap", None, bootstrap)
+    draft = bootstrap.call_args.args[0]["settings"] | {"history_turns": 3}
+    session.request("save", draft, Mock())
+    assert OCRSettings.load(tmp_path) == replace(OCRSettings(flow="direct"), history_turns=3)
+
+
+@pytest.mark.parametrize("preset", [None, "Ultra", "Extreme", "Ultimate"])
+def test_web_rule_editor_uses_the_draft_preset_colors(panel, tmp_path, preset):
+    from frontend.settings.ocr_settings_window import _PRESET_APPEARANCES
+    from frontend.settings.web_settings import WebSettingsSession
+
+    dashboard, _, _ = panel
+    session = WebSettingsSession(dashboard, tmp_path, dashboard._ocr_settings, "VI", Mock())
+    session.request("manage_rules", {"theme_preset": preset}, Mock())
+    try:
+        editor = session._rules_window
+        if preset:
+            theme = _PRESET_APPEARANCES[preset]
+            assert editor.heading.cget("text_color") == theme.ink
+            assert editor.slot_menu.cget("fg_color") == theme.control
+            assert editor.name_entry.cget("border_color") == theme.border
+            assert editor.save_button.cget("fg_color") == theme.control
+        else:
+            assert editor.save_button.cget("fg_color") == editor.slot_menu.cget("fg_color")
+    finally:
+        session.close()
+
+
+def test_dashboard_stays_blocked_after_closing_web_rules(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(settings_interface="advanced"))
+    mock_window = Mock()
+    host = Mock(return_value=mock_window)
+    monkeypatch.setattr(ui, "WebSettingsWindow", host)
+    start_live = Mock()
+    monkeypatch.setattr(dashboard, "_start_live", start_live)
+    dashboard.btn_settings.invoke()
+    _, request, _, closed = host.call_args.args
+    try:
+        reply = Mock()
+        request("manage_rules", None, reply)
+        rule_editor = dashboard.grab_current()
+        rule_editor.tk.call(rule_editor.protocol("WM_DELETE_WINDOW"))
+        reply.assert_called_once()
+        assert dashboard._settings_window is mock_window
+        assert dashboard.attributes("-disabled")
+        dashboard.trigger_scan()
+        start_live.assert_not_called()
+    finally:
+        closed()
+    assert not dashboard.attributes("-disabled")
+    dashboard.trigger_scan()
+    start_live.assert_called_once()
+
+
+def test_advanced_direct_flow_retains_context_and_marks_a_custom_preset(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    dialog.advanced_button.invoke()
+    dialog._choose_preset(3)
+    dialog.det_menu.set("PP-OCRv6 Small")
+    dialog._update_selection()
+    assert dialog.preset_name.cget("text") == "Tùy chỉnh"
+    assert dialog.context_entry.winfo_manager()
+    dialog.context_text.set("25001")
+    dialog.save_button.invoke()
+    assert dialog.winfo_exists()
+    assert OCRSettings.load(tmp_path).flow == "pivot"
+    dialog.context_text.set("5200")
+    dialog.save_button.invoke()
+    assert not dialog.winfo_exists()
+    assert OCRSettings.load(tmp_path) == OCRSettings(rec="medium", flow="direct", qwen_context=5200)
+
+
+def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        slider = dialog.slider
+        canvas = slider.canvas
+        deadline = monotonic() + 2
+        while not canvas.winfo_ismapped() and monotonic() < deadline:
+            dashboard.update()
+            sleep(0.01)
+        assert canvas.winfo_ismapped()
+        assert [button.cget("text") for button in dialog.preset_buttons] == [
+            "Flash", "Medium", "High", "Ultra", "Extreme", "Ultimate",
+        ]
+        assert len(canvas.find_withtag("preset-marker")) == 6
+
+        def track_bounds():
+            track_x = [
+                x for item in canvas.find_withtag("preset-track") for x in canvas.coords(item)[::2]
+            ]
+            return min(track_x), max(track_x)
+
+        def thumb_bounds():
+            left, _, right, _ = canvas.coords("preset-thumb")
+            return left, right
+
+        left, right = track_bounds()
+        assert thumb_bounds()[0] == pytest.approx(left, abs=1)
+
+        y = canvas.winfo_height() // 2
+        dialog.interface_menu.set("Nâng cao")
+        dialog.animation_switch.toggle()
+        _, _, start, travel = slider._geometry()
+
+        def drag_to(position):
+            canvas.event_generate("<B1-Motion>", x=round(start + travel * position / 5), y=y)
+
+        canvas.event_generate("<Button-1>", x=int(left), y=y)
+        drag_to(2.6)
+        assert slider.get() == 2
+        canvas.event_generate("<ButtonRelease-1>", x=round(start + travel * 2.6 / 5), y=y)
+        assert slider.get() == 2
+        canvas.event_generate("<Button-1>", x=round(start + travel * 2 / 5), y=y)
+        drag_to(2.8)
+        assert slider.get() == 3
+        drag_to(3.6)
+        assert slider.get() == 3
+        drag_to(3.8)
+        assert slider.get() == 4
+        drag_to(4.8)
+        assert slider.get() == 4
+        canvas.event_generate("<ButtonRelease-1>", x=round(start + travel * 4.8 / 5), y=y)
+
+        canvas.event_generate("<Button-1>", x=int(left), y=y)
+        canvas.event_generate("<B1-Motion>", x=int(right), y=y)
+        canvas.event_generate("<ButtonRelease-1>", x=int(right), y=y)
+        assert slider.get() == 5
+        assert dialog.preset_name.cget("text") == "Ultimate"
+        assert "Qwen3.8-27B" in dialog.summary.cget("text")
+        assert "Nhật → Việt · Anh → Việt" in dialog.summary.cget("text")
+
+        deadline = monotonic() + 1
+        while thumb_bounds()[1] < right - 1 and monotonic() < deadline:
+            dashboard.update()
+            sleep(0.01)
+        assert thumb_bounds()[1] == pytest.approx(right, abs=1)
+
+        dialog.preset_buttons[4].invoke()
+        assert slider.get() == 4
+        assert dialog.preset_name.cget("text") == "Extreme"
+    finally:
+        dialog.destroy()
+
+
+def test_settings_tier_text_colors_follow_preset_and_reset(panel, tmp_path, monkeypatch):
+    from colorsys import rgb_to_hsv
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        def text_hsv(widget):
+            color = widget.cget("text_color")
+            if isinstance(color, (tuple, list)):
+                color = color[1]  # Settings uses dark appearance.
+            rgb = tuple(component / 65535 for component in widget.winfo_rgb(color))
+            return rgb_to_hsv(*rgb)
+
+        def colors():
+            labels = (dialog.title_label, dialog.preset_name, dialog.summary,
+                      *dialog._field_labels.values(), dialog.context_label, dialog.active_rule_label)
+            return tuple(text_hsv(label) for label in labels)
+
+        dialog.interface_menu.set("Nâng cao")
+        dialog.animation_switch.toggle()
+        neutral = None
+        for index, family in [(0, None), (1, None), (2, None), (3, (0.70, 0.88)),
+                              (4, (0.24, 0.48)), (5, (0.04, 0.16)), (0, None)]:
+            dialog.preset_buttons[index].invoke()
+            assert dialog.preset_name.winfo_manager()
+            current = colors()
+            assert all(value >= 0.55 for _, _, value in current)
+            if family is None:
+                if neutral is None:
+                    neutral = current
+                assert current == neutral
+            else:
+                assert all(family[0] <= hue <= family[1] and saturation >= 0.1
+                           for hue, saturation, _ in current)
+
+        dialog.preset_buttons[3].invoke()
+        ultra = colors()
+        dialog.det_menu.set("PP-OCRv6 Small")
+        dialog._update_selection()
+        assert dialog.preset_name.cget("text") == "Tùy chỉnh"
+        assert colors() == ultra
+        dialog.flow_menu.set("Nhật → Anh → Việt")
+        dialog._update_selection()
+        assert colors() == neutral
+    finally:
+        dialog.destroy()
+
+
+def test_settings_cancels_tier_animation_when_closed(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        dialog.preset_buttons[3].invoke()
+        dialog.interface_menu.set("Nâng cao")
+        dialog.animation_switch.toggle()
+        deadline = monotonic() + 2
+        while not dialog._appearance_job and monotonic() < deadline:
+            dashboard.update()
+            sleep(0.01)
+        job = dialog._appearance_job
+        assert job
+        assert job in dashboard.tk.call("after", "info")
+        dialog.destroy()
+        assert job not in dashboard.tk.call("after", "info")
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
+@pytest.mark.parametrize("index, flow", [(0, "pivot"), (1, "nllb-vinai")])
+def test_flash_and_medium_lock_their_flow_while_allowing_ocr_edits(panel, tmp_path, monkeypatch, index, flow):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    dialog._choose_preset(index)
+    assert dialog.flow_menu.cget("state") == "disabled"
+    dialog.det_menu.set("PP-OCRv6 Medium" if index == 0 else "PP-OCRv6 Small")
+    if index == 0:
+        dialog.ja_menu.set("NLLB-200 Distilled 600M")
+    dialog._update_selection()
+    assert dialog.flow_menu.cget("state") == "disabled"
+    assert dialog._selection().flow == flow
+    dialog.save_button.invoke()
+    saved = OCRSettings.load(tmp_path)
+    assert saved.flow == flow
+    assert saved.det == ("medium" if index == 0 else "small")
+    assert saved.ja_model == ("nllb" if index == 0 else "mitsua")
+
+
+@pytest.mark.parametrize("index, model, label", [
+    (2, "2b", "Qwen3.5-2B Q4_K_M"),
+    (3, "4b", "Qwen3.5-4B Q4_K_M"),
+    (4, "9b", "Qwen3.5-9B Q4_K_M"),
+    (5, "27b", "Qwen3.8-27B Q4_K_M"),
+])
+def test_qwen_preset_preserves_variant_through_advanced_and_rule_changes(panel, tmp_path, monkeypatch, index, model, label):
+    from core.settings.ocr_settings import OCRSettings
+    from core.settings.qwen_rules import QwenRule
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    dialog._choose_preset(index)
+    assert label in dialog.summary.cget("text")
+    assert label in dialog.context_label.cget("text")
+    assert dialog.flow_menu.cget("state") == "normal"
+    dialog.flow_menu.set("Nhật → Anh → Việt")
+    dialog._update_selection()
+    dialog.flow_menu.set("Nhật → Việt · Anh → Việt")
+    dialog.det_menu.set("PP-OCRv6 Small")
+    dialog._select_rule(QwenRule("a" * 32, "Rule", "Text"))
+    dialog.context_text.set("5200")
+    dialog._update_selection()
+    dialog.save_button.invoke()
+    saved = OCRSettings.load(tmp_path)
+    assert saved.qwen_model == model
+    assert saved.qwen_context == 5200
+    assert saved.qwen_rule == QwenRule("a" * 32, "Rule", "Text")
+
+
+def test_matching_medium_by_advanced_edits_locks_the_flow(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import PRESETS
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", PRESETS["High"])
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        dialog.flow_menu.set("Nhật → Việt · Anh → Việt (NLLB + VinAI)")
+        dialog.rec_menu.set("PP-OCRv6 Small")
+        dialog._update_selection()
+        assert dialog.preset_name.cget("text") == "Medium"
+        assert dialog.flow_menu.cget("state") == "disabled"
+        assert "NLLB Custom ONNX · VinAI v2\nNhật → Việt · Anh → Việt" in dialog.summary.cget("text")
+        assert not dialog.pivot_frame.winfo_manager()
+        assert not dialog.context_frame.winfo_manager()
+    finally:
+        dialog.destroy()
+
+
+def test_high_missing_model_blocks_save_with_warning(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings())
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda _root, settings: [
+        SimpleNamespace(label="Qwen 2B", is_ready=lambda: False)
+    ] if settings.qwen_model == "2b" and settings.flow == "direct" else [])
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    dialog._choose_preset(2)
+    dialog.save_button.invoke()
+    assert dialog.winfo_exists()
+    assert "Qwen 2B" in dialog.status.cget("text")
+    assert OCRSettings.load(tmp_path) == OCRSettings()
+    dialog.destroy()
+
+
+def test_sidebar_setup_offers_missing_nllb_after_medium_save_is_blocked(panel, tmp_path, monkeypatch):
+    from core.setup import setup_models
+    from core.settings.ocr_settings import PRESETS
+    from frontend.setup import model_manager
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", PRESETS["Flash"])
+    for manifest in ("requirements.txt", "requirements-nodeps.txt", "requirements-live.txt"):
+        (tmp_path / manifest).touch()
+    monkeypatch.setattr(setup_models, "_ready_path", lambda root, env, model: (
+        None if model.key == "translate-ja-vi-nllb-custom" else tmp_path
+    ))
+
+    dashboard.btn_settings.invoke()
+    settings = dashboard._settings_window
+    try:
+        settings._choose_preset(1)
+        settings.save_button.invoke()
+        assert "NLLB" in settings.status.cget("text")
+        assert dashboard._ocr_settings == PRESETS["Flash"]
+    finally:
+        settings.destroy()
+
+    open_manager = Mock()
+    monkeypatch.setattr(model_manager, "run_model_manager", open_manager)
+    dashboard.btn_setup.invoke()
+    open_manager.assert_called_once()
+    call = open_manager.call_args
+    resource = next(resource for resource in call.args[0].resources
+                    if resource.item.key == setup_models.NLLB_CUSTOM_MODEL_KEY)
+    assert resource.section == "models" and not resource.item.is_ready()
+    assert call.kwargs["parent"] is dashboard
+    assert call.kwargs["lang"] == dashboard.current_lang
+
+
+def test_setup_changes_protect_active_capture_then_release_idle_worker(panel, monkeypatch):
+    from frontend.setup import model_manager
+
+    dashboard, session, _ = panel
+    close_worker = Mock()
+    monkeypatch.setattr(dashboard, "_close_live_session", close_worker)
+    monkeypatch.setattr(dashboard, "_live_region", (0, 0, 100, 100))
+
+    def open_manager(_catalog, *, parent, lang, prepare_change):
+        assert parent is dashboard and lang == parent.current_lang
+        assert prepare_change() is False
+        close_worker.assert_not_called()
+        parent._live_region = None
+        parent._once_request_id = 1
+        assert prepare_change() is False
+        parent._once_request_id = None
+        parent._start_live()
+        session.start.assert_not_called()
+        assert prepare_change() is True
+        close_worker.assert_called_once()
+
+    monkeypatch.setattr(model_manager, "run_model_manager", open_manager)
+    dashboard._open_model_setup()
+    assert not dashboard._setup_open
+
+
+def test_setup_changes_wait_for_retired_worker(panel, monkeypatch):
+    dashboard, _, _ = panel
+    worker = Mock(model_shutdown_complete=False)
+    monkeypatch.setattr(dashboard, "_live_session", worker)
+
+    assert dashboard._prepare_setup_change() is not True
+    worker.close.assert_called_once_with()
+    assert dashboard._live_session is None
+    worker.model_shutdown_complete = True
+    assert dashboard._prepare_setup_change() is True
+
+
+def test_dashboard_uses_live_trans_native_window_icons(panel):
+    import win32con
+    import win32gui
+    import win32ui
+
+    from core.config import APP_ICON_PATH
+
+    def bitmap_data(icon):
+        _, _, _, mask, color = win32gui.GetIconInfo(icon)
+        try:
+            bitmap = win32ui.CreateBitmapFromHandle(color)
+            return bitmap.GetInfo()["bmWidth"], bitmap.GetBitmapBits(True)
+        finally:
+            win32gui.DeleteObject(mask)
+            win32gui.DeleteObject(color)
+
+    dashboard, _, _ = panel
+    hwnd = win32gui.GetAncestor(dashboard.winfo_id(), win32con.GA_ROOT)
+    for kind in (0, 1):
+        icon = win32gui.SendMessage(hwnd, win32con.WM_GETICON, kind, 0)
+        assert icon
+        size, pixels = bitmap_data(icon)
+        expected = win32gui.LoadImage(
+            0, str(APP_ICON_PATH), win32con.IMAGE_ICON, size, size, win32con.LR_LOADFROMFILE
+        )
+        try:
+            assert (size, pixels) == bitmap_data(expected)
+        finally:
+            win32gui.DestroyIcon(expected)
+
+
+def test_taskbar_uses_live_trans_name_and_custom_icon(panel):
+    import ctypes
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import win32con
+    import win32gui
+    from win32com.propsys import propsys, pscon
+
+    from core.config import APP_ICON_PATH
+
+    dashboard, _, _ = panel
+    hwnd = win32gui.GetAncestor(dashboard.winfo_id(), win32con.GA_ROOT)
+    store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+    app_id = store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue()
+    assert app_id == "LiveTrans.Desktop"
+    assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchIconResource).GetValue() == f"{APP_ICON_PATH},0"
+    assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource).GetValue() == "Live Trans"
+    launcher = Path(__file__).resolve().parents[2] / "main.py"
+    assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchCommand).GetValue() == subprocess.list2cmdline([
+        sys.executable, str(launcher)
+    ])
+
+    current = ctypes.c_wchar_p()
+    assert ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(current)) == 0
+    try:
+        assert current.value == app_id
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(current)
+
+
+def test_minimizing_keeps_window_on_taskbar_and_restoring_hides_floating_controls(panel):
+    import win32con
+    import win32gui
+
+    dashboard, _, _ = panel
+    hwnd = win32gui.GetAncestor(dashboard.winfo_id(), win32con.GA_ROOT)
+    try:
+        dashboard.iconify()
+        dashboard.update()
+        assert win32gui.IsIconic(hwnd)
+        assert win32gui.IsWindowVisible(hwnd)
+        assert dashboard.floating_widget.winfo_viewable()
+
+        dashboard.deiconify()
+        dashboard.update()
+        assert dashboard.state() == "normal"
+        assert not dashboard.floating_widget.winfo_viewable()
+    finally:
+        dashboard.restore_dashboard()
+        dashboard.update()
+
+
+def test_only_translation_hotkey_is_registered(gui, panel):
+    dashboard, session, _ = panel
+    _, _, _, register_hotkey = gui
+
+    register_hotkey.assert_called_once()
+    key, callback = register_hotkey.call_args.args
+    assert key == "`"
+
+    callback()
+    dashboard._ui_actions.get_nowait()()
+    session.start.assert_called_once_with(dashboard.fullscreen_region())
+
+    callback()
+    dashboard._ui_actions.get_nowait()()
+    session.stop.assert_called_once()
+
+
+def test_region_picker_can_be_cancelled_with_a_button(gui):
+    from frontend.live.live_overlay import RegionPicker
+
+    dashboard, _, _, _ = gui
+    finished = Mock()
+    picker = RegionPicker(dashboard, finished, "Select a region", "Cancel", region=(40, 40, 320, 200))
+    try:
+        picker.window.nametowidget("cancel").invoke()
+        finished.assert_called_once_with(None)
+        assert not picker.window.winfo_exists()
+    finally:
+        if picker.window.winfo_exists():
+            picker.close()
+
+
+@pytest.mark.parametrize("preview", [None, []])
+def test_region_picker_escape_cancels_selection_and_preview(gui, preview):
+    from frontend.live.live_overlay import RegionPicker
+
+    dashboard, _, _, _ = gui
+    results = []
+    picker = RegionPicker(dashboard, results.append, "Select a region", "Cancel",
+                          region=(40, 40, 320, 200), preview=preview)
+    try:
+        picker.window.update()
+        picker.window.event_generate("<Escape>")
+        assert results == [None]
+        assert not picker.window.winfo_exists()
+    finally:
+        if picker.window.winfo_exists():
+            picker.close()
+
+
+def test_scan_button_starts_and_stops_ocr_while_text_hook_is_off(panel):
+    dashboard, session, overlay = panel
+    assert not hasattr(dashboard, "mode_picker")
+
+    dashboard.btn_scan.invoke()
+
+    session.start.assert_called_once_with(dashboard.fullscreen_region())
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
+    dashboard.btn_scan.invoke()
+
+    session.stop.assert_called_once()
+    overlay.hide.assert_called()
+    assert dashboard.btn_scan.cget("text").strip().startswith("Bắt đầu")
+
+
+def test_translate_once_is_a_mode_and_scan_ignores_unrelated_updates(panel, monkeypatch):
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, session, overlay = panel
+    previous_settings = dashboard._ocr_settings
+    monkeypatch.setattr("frontend.ui.model_items", lambda *_args: ())
+    dashboard._apply_ocr_settings(OCRSettings(flow="direct", qwen_context=3000))
+    session.close.reset_mock()
+    session.request_once.side_effect = (11, 12)
+    try:
+        picker = dashboard.live_capture_picker
+        desktop, _, once = picker.cget("values")
+        picker.cget("command")(once)
+        assert picker.get() == once
+        assert dashboard._picker is None
+        session.start.assert_not_called()
+        session.request_once.assert_not_called()
+
+        dashboard.btn_scan.invoke()
+        region = dashboard.fullscreen_region()
+        session.request_once.assert_called_once_with(region)
+        assert dashboard._status[0] == "status_once_busy"
+        assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
+        dashboard._start_live()
+        session.request_once.assert_called_once()
+        line = TranslatedLine((0, 0, 30, 10), "First", "VI First")
+
+        for unrelated_id in (None, 10):
+            session.poll.return_value = LiveUpdate(region, (line,), request_id=unrelated_id)
+            dashboard._poll_live()
+        overlay.render.assert_not_called()
+
+        session.poll.return_value = LiveUpdate(region, (line,), token_count=2255, request_id=11)
+        dashboard._poll_live()
+        overlay.render.assert_called_once_with(region, (line,))
+        assert dashboard.btn_scan.cget("state") == "normal"
+        assert dashboard.btn_scan.cget("text").strip().startswith("Bắt đầu")
+        assert dashboard.token_percent.cget("text") == "75%"
+        assert dashboard.token_tooltip.cget("text") == "2255/3000 token"
+        assert "VI First" in dashboard.history_box.get("1.0", "end")
+
+        dashboard.btn_scan.invoke()
+        assert session.request_once.call_count == 2
+        session.poll.return_value = LiveUpdate(region, (), request_id=12)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(region, ())
+        session.close.assert_not_called()
+        assert dashboard._status[0] == "status_once_empty"
+        assert dashboard.btn_scan.cget("state") == "normal"
+        assert picker.get() == once
+        picker.cget("command")(desktop)
+        dashboard.btn_scan.invoke()
+        session.start.assert_called_once_with(region)
+    finally:
+        session.request_once.side_effect = None
+        dashboard._apply_ocr_settings(previous_settings)
+
+
+def test_desktop_translate_once_makes_subtitles_capturable_after_capture(panel, monkeypatch):
+    import ctypes
+
+    import win32con
+    import win32gui
+
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, session, _ = panel
+    overlay = LiveOverlay(dashboard)
+    monkeypatch.setattr(dashboard, "_live_overlay", overlay)
+    get_affinity = ctypes.WinDLL("user32", use_last_error=True).GetWindowDisplayAffinity
+    get_affinity.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+
+    def overlay_affinity():
+        hwnd = win32gui.GetAncestor(overlay.window.winfo_id(), win32con.GA_ROOT)
+        affinity = ctypes.c_uint()
+        assert get_affinity(hwnd, ctypes.byref(affinity))
+        return affinity.value
+
+    try:
+        region = (20, 20, 320, 150)
+        dashboard._set_area(region)
+        dashboard._set_live_capture_mode("once")
+        session.request_once.return_value = 41
+        dashboard.btn_scan.invoke()
+        assert overlay_affinity() == 0x11
+        assert overlay.last_frame is None
+
+        line = TranslatedLine((10, 20, 140, 40), "Test text", "Chữ đã dịch")
+        session.poll.return_value = LiveUpdate(region, (line,), request_id=41)
+        dashboard._poll_live()
+        assert overlay_affinity() == 0
+        assert overlay.last_frame is not None and overlay.last_frame.size == (320, 150)
+
+        session.poll.return_value = None
+        session.request_once.return_value = 42
+        dashboard.btn_scan.invoke()
+        assert overlay_affinity() == 0x11
+        assert overlay.last_frame is None
+    finally:
+        dashboard._stop_live()
+        overlay.close()
+
+
+def test_translate_once_window_picker_and_retained_overlay(panel, monkeypatch):
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+
+    dashboard, session, overlay = panel
+    target = Mock(title="Once Game", pid=123)
+    target.bounds.return_value = region = (10, 20, 200, 300)
+    target.is_foreground.return_value = True
+    monkeypatch.setattr(dashboard, "_live_window", None)
+    monkeypatch.setattr("frontend.ui.list_windows", lambda _pid: [target])
+    monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+    dashboard._set_live_capture_mode("window")
+    session.request_once.return_value = 42
+
+    capture_picker = dashboard.live_capture_picker
+    capture_picker.cget("command")(capture_picker.cget("values")[2])
+    assert dashboard._picker is None
+    dashboard.btn_scan.invoke()
+    assert dashboard._status[0] == "status_pick_window"
+    assert dashboard._picker is None
+    dashboard.btn_pick_window.invoke()
+    picker = dashboard._picker
+    assert picker is not None
+    session.request_once.assert_not_called()
+    picker.tk.call(picker.protocol("WM_DELETE_WINDOW"))
+    assert dashboard._picker is None
+    dashboard.btn_pick_window.invoke()
+    picker = dashboard._picker
+
+    def descendants(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from descendants(child)
+
+    next(widget for widget in descendants(picker) if isinstance(widget, type(dashboard.btn_scan))
+         and widget.cget("text") == "Once Game  [123]").invoke()
+    session.request_once.assert_not_called()
+    dashboard.btn_scan.invoke()
+    session.request_once.assert_called_once_with(region)
+    line = TranslatedLine((0, 0, 20, 10), "Game text", "VI Game text")
+    session.poll.return_value = LiveUpdate(region, (line,), request_id=42)
+    dashboard._poll_live()
+    overlay.render.assert_called_once_with(region, (line,))
+
+    target.is_foreground.return_value = False
+    target.bounds.return_value = (30, 40, 200, 300)
+    dashboard._poll_live()
+    overlay.move.assert_called_once_with((30, 40, 200, 300))
+    overlay.set_visible.assert_called_with(False)
+    target.is_foreground.return_value = True
+    dashboard._poll_live()
+    overlay.set_visible.assert_called_with(True)
+    session.start.assert_not_called()
+    session.request_once.assert_called_once()
+
+    target.bounds.return_value = (30, 40, 300, 300)
+    dashboard._poll_live()
+    overlay.hide.assert_called()
+    assert dashboard._once_region is None
+
+
+def test_translate_once_waits_for_regions_and_drops_result_after_settings_change(panel, monkeypatch):
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, session, overlay = panel
+    previous = dashboard._ocr_settings
+    picker = Mock()
+    monkeypatch.setattr("frontend.ui.RegionPicker", picker)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"window": {}, "desktop": {}})
+    session.request_once.return_value = 21
+    try:
+        dashboard._apply_ocr_settings(OCRSettings(crop_count=2))
+        capture_picker = dashboard.live_capture_picker
+        capture_picker.cget("command")(capture_picker.cget("values")[2])
+        dashboard.btn_scan.invoke()
+        assert dashboard._picker is None
+        assert dashboard._status[0] == "status_live_error"
+        dashboard.btn_area.invoke()
+        picker.call_args.args[1](None)
+        session.request_once.assert_not_called()
+        dashboard.btn_area.invoke()
+        picker.call_args.args[1]((10, 20, 100, 100))
+        session.request_once.assert_not_called()
+        picker.call_args.args[1]((120, 20, 100, 100))
+        assert len(dashboard._crop_regions()) == 2
+        session.request_once.assert_not_called()
+        dashboard.btn_scan.invoke()
+        region = (10, 20, 210, 100)
+        session.request_once.assert_called_once_with(region)
+        assert len(dashboard._live_session_crops) == 2
+        dashboard._apply_ocr_settings(OCRSettings())
+        session.close.assert_not_called()
+        session.stop.assert_called_once()
+        line = TranslatedLine((0, 0, 25, 10), "Late text", "VI Late text")
+        session.poll.return_value = LiveUpdate(region, (line,), request_id=21)
+        dashboard._poll_live()
+        overlay.render.assert_not_called()
+        assert dashboard.btn_scan.cget("state") == "normal"
+    finally:
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_recording_translates_selected_window_and_tracks_its_bounds(panel, monkeypatch):
+    dashboard, session, overlay = panel
+    target = Mock(title="Test Game")
+    target.bounds.return_value = (10, 20, 200, 300)
+    target.is_foreground.return_value = True
+    monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+    dashboard.live_capture_picker.cget("command")(dashboard.live_capture_picker.cget("values")[1])
+    dashboard._select_live_window(target)
+
+    dashboard.btn_scan.invoke()
+
+    dashboard._create_window_live_session.assert_called_once_with(target)
+    overlay.prepare.assert_called_once_with((10, 20, 200, 300), exclude_from_capture=False)
+    session.start.assert_called_once_with((10, 20, 200, 300))
+    assert dashboard.btn_pick_window.cget("state") == "disabled"
+    assert dashboard.btn_area.cget("state") == "normal"
+
+    target.bounds.return_value = (-100, 20, 300, 400)
+    dashboard._poll_live()
+    session.start.assert_called_with((-100, 20, 300, 400))
+    overlay.prepare.assert_called_with((-100, 20, 300, 400), exclude_from_capture=False)
+
+    target.is_foreground.return_value = False
+    dashboard._poll_live()
+    overlay.set_visible.assert_called_with(False)
+    target.bounds.return_value = None
+    dashboard._poll_live()
+    session.stop.assert_called_once()
+
+    target.bounds.return_value = (-100, 20, 300, 400)
+    target.is_foreground.return_value = True
+    dashboard._poll_live()
+    assert session.start.call_count == 3
+    overlay.set_visible.assert_called_with(True)
+
+    dashboard.btn_scan.invoke()
+    dashboard._set_live_capture_mode("desktop")
+    dashboard.btn_scan.invoke()
+    session.start.assert_called_with(dashboard.fullscreen_region())
+    overlay.prepare.assert_called_with(dashboard.fullscreen_region())
+
+
+def test_fullscreen_reset_restarts_the_active_crop(panel):
+    dashboard, session, overlay = panel
+    crop = (105, 210, 325, 240)
+    dashboard._set_area(crop)
+    dashboard.btn_scan.invoke()
+    session.start.assert_called_once_with(crop)
+
+    dashboard.btn_fullscreen.invoke()
+
+    assert session.start.call_args.args == (dashboard.fullscreen_region(),)
+    assert overlay.prepare.call_args.args == (dashboard.fullscreen_region(),)
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
+
+
+def test_recording_can_select_or_clear_a_region_inside_the_window(panel, monkeypatch):
+    dashboard, session, _ = panel
+    dashboard._set_live_capture_mode("window")
+    target = Mock(title="Crop Game")
+    target.bounds.return_value = (-300, 100, 200, 100)
+    target.is_foreground.return_value = True
+    dashboard._select_live_window(target)
+    picker = Mock()
+    monkeypatch.setattr("frontend.ui.RegionPicker", picker)
+    monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+
+    dashboard.btn_scan.invoke()
+    dashboard.btn_area.invoke()
+
+    assert picker.call_args.kwargs["region"] == target.bounds.return_value
+    picker.call_args.args[1]((-250, 125, 100, 50))
+    assert dashboard._live_window_crop.box(400, 200) == (100, 50, 300, 150)
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
+    assert dashboard.btn_fullscreen.cget("state") == "normal"
+
+    dashboard.btn_fullscreen.invoke()
+    assert dashboard._live_window_crop is None
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
+
+
+def test_dictionary_settings_and_one_shot_speaker_edit(panel, monkeypatch, tmp_path):
+    from core.game.live_game_dictionary import GameDictionary, game_dictionary_path
+    from core.live.live_translation import LiveUpdate, TranslatedLine, WindowCrop
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, session, _ = panel
+    overlay = LiveOverlay(dashboard)
+    previous_settings = dashboard._ocr_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    monkeypatch.setattr(dashboard, "_desktop_dictionary_id", None)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"desktop": {}, "window": {}})
+    monkeypatch.setattr(dashboard, "_live_overlay", overlay)
+    monkeypatch.setattr("frontend.ui.model_items", lambda *_: [])
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr("frontend.live.game_dictionary_window.messagebox.askyesno", lambda *_a, **_kw: True)
+
+    try:
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct"))
+        dashboard.btn_settings.invoke()
+        settings_window = dashboard._settings_window
+        assert settings_window.game_dictionary_button.master is settings_window.advanced_scroll
+        assert not settings_window.advanced_frame.winfo_manager()
+        settings_window.advanced_button.invoke()
+        assert settings_window.advanced_frame.winfo_manager() == "pack"
+        assert not settings_window.game_dictionary_switch.get()
+        assert not settings_window.game_dictionary_button.winfo_manager()
+        settings_window.game_dictionary_switch.toggle()
+        assert settings_window.game_dictionary_button.winfo_manager() == "pack"
+        settings_window.game_dictionary_switch.toggle()
+        assert settings_window._selection().game_dictionary_enabled is False
+        assert not settings_window.game_dictionary_button.winfo_manager()
+        settings_window.game_dictionary_switch.toggle()
+        settings_window.game_dictionary_button.invoke()
+        editor = dashboard._dictionary_window
+        editor._create_profile("Test game")
+        editor._use_for_desktop()
+        game_id = dashboard._desktop_dictionary_id
+        editor.entries_box.insert("1.0", "ブエナ = Buena\nビスタ = Vista")
+        editor.save_button.invoke()
+        dictionary = GameDictionary(game_dictionary_path(game_id))
+        assert [(term.source, term.target, term.scope, term.variants) for term in dictionary.entries] == [
+            ("ブエナ", "Buena", "speaker", ()),
+            ("ビスタ", "Vista", "speaker", ()),
+        ]
+        editor.entries_box.delete("1.0", "end")
+        editor.entries_box.insert("1.0", "ブエナ = Buena Vista")
+        editor.save_button.invoke()
+        assert GameDictionary(game_dictionary_path(game_id)).entries[0].target == "Buena Vista"
+        editor.entries_box.delete("1.0", "end")
+        editor.save_button.invoke()
+        dictionary = GameDictionary(game_dictionary_path(game_id))
+        assert dictionary.entries == ()
+        editor.destroy()
+        dashboard._settings_window.destroy()
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_dictionary_enabled=True))
+
+        region = (20, 20, 320, 150)
+        dashboard._set_area(region)
+        dashboard.btn_settings.invoke()
+        settings_window = dashboard._settings_window
+        settings_window.advanced_button.invoke()
+        assert settings_window.speaker_boxes_button.master is settings_window.advanced_scroll
+        settings_window.speaker_boxes_button.invoke()
+        boxes = dashboard._speaker_boxes_window
+        with monkeypatch.context() as patch:
+            picker = Mock()
+            patch.setattr("frontend.ui.RegionPicker", picker)
+            boxes.mark_buttons[0].invoke()
+            assert picker.call_args.kwargs["region"] == region
+            assert boxes.state() == settings_window.state() == "withdrawn"
+            picker.call_args.args[1](None)
+            assert boxes.state() == settings_window.state() == "normal"
+            assert boxes.clear_buttons[0].cget("state") == "disabled"
+            boxes.mark_buttons[0].invoke()
+            picker.call_args.args[1]((20, 35, 80, 30))
+            assert boxes.state() == settings_window.state() == "normal"
+        assert boxes.clear_buttons[0].cget("state") == "normal"
+        boxes.destroy()
+        settings_window.destroy()
+        (crop, role, _rules), = dashboard._session_crops()
+        assert crop == WindowCrop(0, 0, 1, 1, speaker_box=WindowCrop(0, .1, .25, .3))
+        assert role == "dialogue"
+        dashboard._set_live_capture_mode("once")
+        session.request_once.return_value = 91
+        dashboard.btn_scan.invoke()
+        monkeypatch.setattr(dashboard, "_active_dictionary", dictionary)
+        monkeypatch.setattr(dashboard, "_active_dictionary_id", game_id)
+        label = TranslatedLine((10, 25, 110, 46), " ブエナ ", "Bue Na", role="speaker")
+        session.poll.return_value = LiveUpdate(region, (label,), request_id=91)
+        dashboard._poll_live()
+        window, action, _position = overlay._edit_buttons[0]
+        assert window.state() != "withdrawn"
+        action.invoke()
+        speaker = dashboard._speaker_editor
+        assert speaker.winfo_exists()
+        assert speaker.target.get() == "Bue Na"
+        assert not speaker.include_dialogue.get()
+        speaker.target.delete(0, "end")
+        speaker.target.insert(0, "Buena")
+        session.refresh_game_dictionary.return_value = 91
+        speaker.save_button.invoke()
+        assert dashboard._rendered_lines[0].translation == "Buena"
+        assert dashboard._once_request_id is None
+        assert dashboard._completed_once_id == 91
+        assert GameDictionary(game_dictionary_path(game_id)).entries[0].scope == "speaker"
+        session.poll.return_value = LiveUpdate(region, dashboard._rendered_lines, request_id=91)
+        dashboard._poll_live()
+        assert dashboard._completed_once_id is None
+        assert dashboard._rendered_lines[0].translation == "Buena"
+
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_dictionary_enabled=False))
+        assert not dashboard._session_crops()
+        assert dashboard._once_region is None
+        assert GameDictionary(game_dictionary_path(game_id)).speaker("ブエナ") == "Buena"
+        with monkeypatch.context() as patch:
+            factory = Mock()
+            patch.setattr("core.live.live_translation.LiveTranslationSession", factory)
+            dashboard._create_live_session()
+            assert factory.call_args.kwargs["game_dictionary"] is None
+            dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_dictionary_enabled=True))
+            dashboard._create_live_session()
+            assert factory.call_args.kwargs["game_dictionary"].speaker("ブエナ") == "Buena"
+    finally:
+        for window in (dashboard._speaker_editor, dashboard._dictionary_window, dashboard._settings_window):
+            if window is not None and window.winfo_exists():
+                window.destroy()
+        dashboard._stop_live()
+        dashboard._close_live_session()
+        dashboard._apply_ocr_settings(previous_settings)
+        overlay.close()
+
+
+def test_three_crops_are_selected_in_order_and_previewed_without_editing(panel, monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    from core.settings.qwen_rules import save_rule_slot
+
+    dashboard, _, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setattr(dashboard, "_ocr_settings", previous)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"desktop": {}, "window": {}})
+    monkeypatch.setattr(dashboard, "_desktop_area", None)
+    monkeypatch.setattr("frontend.ui._ROOT", tmp_path)
+    monkeypatch.setattr("frontend.ui.virtual_screen_region", lambda: (0, 0, 1000, 800))
+    monkeypatch.setattr("frontend.live.live_overlay.virtual_screen_region", lambda: (0, 0, 1000, 800))
+    try:
+        rule = save_rule_slot(tmp_path, name="Character names", text="Vai trò: Tên người nói\nKeep official names.")
+        dashboard._apply_ocr_settings(replace(
+            dashboard._ocr_settings, crop_count=3, flow="direct", game_dictionary_enabled=True,
+            crop_rule_slots=(rule.id, "", ""),
+        ))
+        heading, note, *rows = dashboard.crop_panel.winfo_children()
+        assert heading.cget("text") == "Quy tắc riêng từng vùng"
+        assert "ưu tiên" in note.cget("text")
+        assert len(rows) == 3
+        for row in rows:
+            assert len(row.winfo_children()) == 2
+        rule_menu = rows[1].winfo_children()[1]
+        assert rule_menu.get() == "Chỉ dùng quy tắc chung"
+        picker = Mock()
+        monkeypatch.setattr("frontend.ui.RegionPicker", picker)
+        regions = ((10, 20, 140, 35), (30, 100, 300, 60), (40, 200, 320, 50))
+
+        dashboard.start_area_selection()
+        for index, region in enumerate(regions, 1):
+            assert picker.call_args.args[2].startswith(f"Crop {index}")
+            picker.call_args.args[1](region)
+        capture_region = dashboard._desktop_capture_region()
+        assert capture_region == (10, 20, 350, 230)
+        crops = dashboard._session_crops()
+        assert [crop.box(350, 230) for crop, _, _ in crops] == [
+            (x - 10, y - 20, x + width - 10, y + height - 20) for x, y, width, height in regions
+        ]
+        assert crops[0][1:] == ("speaker", "Keep official names.")
+        assert crops[1][1:] == ("dialogue", "")
+        dashboard.start_area_selection(preview=True)
+        assert picker.call_args.kwargs["preview"] == tuple(
+            (index + 1, crop) for index, crop in dashboard._crop_regions()
+        )
+        assert picker.call_args.kwargs["preview"][0][1].box(1000, 800) == (10, 20, 150, 55)
+        picker.call_args.args[1](None)
+        assert dashboard._session_crops() == crops
+    finally:
+        dashboard._picker = None
+        dashboard._apply_ocr_settings(previous)
+
+
+@pytest.mark.parametrize("focus_allowed", [True, False])
+def test_recording_shows_cropped_subtitles_after_restarting_from_dashboard(panel, monkeypatch, focus_allowed):
+    dashboard, session, overlay = panel
+    dashboard._set_live_capture_mode("window")
+    region = (10, 20, 200, 300)
+    target = Mock(title="Test Game")
+    target.bounds.return_value = region
+    target.is_foreground.return_value = True
+    if focus_allowed:
+        target.activate.side_effect = lambda: setattr(target.is_foreground, "return_value", True)
+    else:
+        target.activate.side_effect = OSError("Windows blocked foreground activation")
+    monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+    dashboard._select_live_window(target)
+    picker = Mock()
+    monkeypatch.setattr("frontend.ui.RegionPicker", picker)
+    dashboard.btn_area.invoke()
+    picker.call_args.args[1]((30, 40, 100, 80))
+
+    dashboard.btn_scan.invoke()
+    dashboard.btn_scan.invoke()
+    target.is_foreground.return_value = False  # Dashboard is foreground for the next Start click.
+    dashboard.btn_scan.invoke()
+    lines = (SimpleNamespace(source="source", translation="bản dịch"),)
+    session.poll.return_value = SimpleNamespace(region=region, lines=lines, error=None)
+    dashboard._poll_live()
+
+    assert dashboard._live_window_crop.box(*region[2:]) == (20, 20, 120, 100)
+    overlay.render.assert_called_once_with(region, lines)
+    dashboard._create_window_live_session.assert_called_once_with(target)
+    session.close.assert_not_called()
+    target.activate.assert_called_once()
+    if not focus_allowed:
+        assert dashboard._status[0] == "status_live_focus_window"
+        overlay.set_visible.assert_called_with(False)
+        target.is_foreground.return_value = True
+        session.poll.return_value = None
+        dashboard._poll_live()
+    overlay.set_visible.assert_called_with(True)
+    assert dashboard._status[0] == "status_live_running"
+
+
+def test_stop_hides_live_and_ignores_late_update(panel):
+    dashboard, session, overlay = panel
+    dashboard.btn_scan.invoke()
+    session.poll.return_value = SimpleNamespace(
+        region=dashboard.fullscreen_region(), lines=(object(),), error=None
+    )
+
+    dashboard.btn_scan.invoke()
+    dashboard._poll_live()
+
+    session.stop.assert_called_once()
+    overlay.hide.assert_called()
+    overlay.render.assert_not_called()
+    assert dashboard.btn_scan.cget("text").strip().startswith("Bắt đầu")
+
+
+def test_overlay_coordinates_are_crop_local_and_scaled_to_canvas():
+    from frontend.live.live_overlay import canvas_box
+
+    assert canvas_box((10, 30, 60, 110), (450, 300, 200, 300), (100, 150)) == (
+        5, 15, 30, 55
+    )
+
+
+def test_dense_subtitles_keep_opaque_text_above_translucent_backgrounds(panel):
+    import numpy as np
+    import win32con
+    import win32gui
+
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (25, 60, 320, 150)
+    lines = (
+        SimpleNamespace(box=(10, 15, 170, 37), translation="Dòng dịch dài cần xuống hàng để đọc hết."),
+        SimpleNamespace(box=(10, 36, 170, 58), translation="Dòng kế tiếp"),
+    )
+    try:
+        overlay.prepare(region)
+        overlay.render(region, lines)
+
+        frame = overlay.last_frame
+        assert frame is not None and frame.mode == "RGBA" and frame.size == (320, 150)
+        assert len(overlay.rendered_boxes) == 2
+        first_box, second_box = overlay.rendered_boxes
+        assert first_box[1] > 0 and second_box[1] >= first_box[3]
+
+        pixels = np.asarray(frame)
+        # Translucent rounded-rect background pixels (~191 alpha at default 75%) and opaque text pixels (255).
+        assert np.any((pixels[:, :, 3] > 0) & (pixels[:, :, 3] < 255))
+        assert np.any(pixels[:, :, 3] == 255)
+        assert not np.any(np.all(pixels[:, :, :3] == (255, 0, 255), axis=-1))
+        assert not np.any(np.all(pixels[:, :, :3] == (0, 255, 0), axis=-1))
+
+        overlay.set_translation_color("#ff00ff")
+        magenta_pixels = np.asarray(overlay.last_frame)
+        assert np.any((magenta_pixels[:, :, 3] == 255) & np.all(magenta_pixels[:, :, :3] == (255, 0, 255), axis=-1))
+        assert not np.any(np.all(magenta_pixels[:, :, :3] == (0, 255, 0), axis=-1))
+
+        hwnd = win32gui.GetAncestor(overlay.window.winfo_id(), win32con.GA_ROOT)
+        exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        assert exstyle & win32con.WS_EX_LAYERED
+        assert exstyle & win32con.WS_EX_TRANSPARENT
+        assert exstyle & win32con.WS_EX_NOACTIVATE
+        assert win32gui.GetWindowRect(hwnd) == (25, 60, 345, 210)
+
+        overlay.hide()
+        assert overlay.window.state() == "withdrawn"
+        assert overlay.last_frame is None
+        assert overlay.rendered_boxes == ()
+    finally:
+        overlay.close()
+
+
+def test_live_does_not_start_if_visible_controls_cannot_be_excluded(panel, monkeypatch):
+    dashboard, session, overlay = panel
+    dashboard.update()
+
+    def cannot_exclude(window, enabled=True):
+        if enabled:
+            raise OSError("capture exclusion unavailable")
+
+    monkeypatch.setattr("frontend.ui.set_capture_exclusion", cannot_exclude)
+    dashboard.trigger_scan()
+
+    session.start.assert_not_called()
+    overlay.hide.assert_called()
+    assert dashboard.btn_scan.cget("text").strip().startswith("Bắt đầu")
+    assert "capture exclusion unavailable" in dashboard.status_label.cget("text")
+
+def test_qwen_rule_manager_saves_slots_and_applies_selected_snapshot(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from core.settings.qwen_rules import load_rule_slots
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, session, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(flow="direct"))
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    dialog.advanced_button.invoke()
+    dialog.manage_rules_button.invoke()
+    manager = dialog._rules_window
+    manager.name_text.set("My rule")
+    manager.rule_text.insert("1.0", "Use concise wording")
+    manager.save_button.invoke()
+    assert load_rule_slots(tmp_path)[0].text == "Use concise wording"
+    assert OCRSettings.load(tmp_path).qwen_rule is None
+    manager.name_text.set("Renamed")
+    manager.save_button.invoke()
+    assert load_rule_slots(tmp_path)[0].name == "Renamed"
+    assert "Renamed" in manager.heading.cget("text")
+    assert "Đã lưu" in manager.status.cget("text")
+    manager._select_slot(manager.no_rule_label)
+    assert dialog._selection().qwen_rule is None
+    manager._select_slot(manager.slot_labels[0])
+    manager.destroy()
+    assert dialog.grab_current() == dialog
+    dialog.save_button.invoke()
+    assert OCRSettings.load(tmp_path).qwen_rule == load_rule_slots(tmp_path)[0]
+    assert dashboard._ocr_settings.qwen_rule == load_rule_slots(tmp_path)[0]
+
+
+
+def test_deleting_rule_clears_shared_and_crop_references(panel, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from core.settings.ocr_settings import PRESETS, OCRSettings
+    from core.settings.qwen_rules import load_rule_slots, save_rule_slot
+    from tkinter import messagebox
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    rule = save_rule_slot(tmp_path, name="Delete me", text="Old text")
+    other = save_rule_slot(tmp_path, name="Keep me", text="New text")
+    settings = replace(PRESETS["High"], qwen_rule=rule, crop_rule_slots=(rule.id, other.id, ""))
+    settings.save(tmp_path)
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", settings)
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    confirm = Mock(side_effect=(False, True))
+    monkeypatch.setattr(messagebox, "askyesno", confirm)
+
+    dashboard._open_ocr_settings()
+    dialog = dashboard._settings_window
+    dialog._manage_rules()
+    manager = dialog._rules_window
+    try:
+        manager.delete_button.invoke()
+        assert load_rule_slots(tmp_path) == [rule, other]
+        assert OCRSettings.load(tmp_path) == settings
+        manager.delete_button.invoke()
+        assert load_rule_slots(tmp_path) == [other]
+        expected = replace(settings, qwen_rule=None, crop_rule_slots=("", other.id, ""))
+        assert OCRSettings.load(tmp_path) == dashboard._ocr_settings == dialog._selection() == expected
+        assert manager.delete_button.cget("state") == "disabled"
+    finally:
+        manager.destroy()
+        dialog.destroy()
+
+
+def test_dictionary_editor_keeps_save_visible_and_guides_first_use(panel, tmp_path, monkeypatch):
+    from frontend.live.game_dictionary_window import GameDictionaryWindow
+
+    dashboard, _, _ = panel
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    editor = GameDictionaryWindow(
+        dashboard, "VI", {}, None, None, dashboard._load_game_dictionary,
+        dashboard._create_game_dictionary, Mock(), Mock(), delete_profile=Mock(),
+    )
+    try:
+        editor.geometry("540x500")
+        editor.show()
+        editor.update()
+        assert editor.save_button.winfo_ismapped()
+        assert editor.save_button.winfo_rooty() + editor.save_button.winfo_height() <= (
+            editor.winfo_rooty() + editor.winfo_height()
+        )
+        editor.entries_box.insert("1.0", "ignored")
+        assert editor.entries_box.get("1.0", "end-1c") == ""
+        assert editor.profile_status.cget("text") == editor.texts["no_profile"]
+        assert not editor.desktop_button.winfo_manager()
+        editor.create_button.invoke()
+        editor._create_dialog.name_entry.insert(0, "Test game")
+        editor._create_dialog.create_button.invoke()
+        editor.update()
+        assert editor.save_button.cget("state") == "normal"
+        assert editor.entries_box.get("1.0", "end-1c") == ""
+        assert not editor.status.winfo_manager()
+        editor.entries_box.insert("1.0", "ブーケ = Bouquet\ninvalid")
+        editor.save_button.invoke()
+        assert "Dòng 2" in editor.status.cget("text")
+        assert editor.entries_box.get("1.0", "end-1c") == "ブーケ = Bouquet\ninvalid"
+        assert dashboard._load_game_dictionary(editor._game_id).entries == ()
+        editor.entries_box.delete("2.0", "end")
+        editor.save_button.invoke()
+        editor._choose_profile(editor.texts["none"])
+        editor._choose_profile("Test game")
+        assert editor.entries_box.get("1.0", "end-1c") == "ブーケ = Bouquet"
+    finally:
+        editor.destroy()
+
+
+def test_deleting_active_dictionary_keeps_the_current_capture_area(panel, tmp_path, monkeypatch):
+    from core.game.live_game_dictionary import GameDictionary, GameTerm, game_dictionary_path, list_game_dictionaries
+    from frontend.live import game_dictionary_window
+    from frontend.live.live_game_layout import load_desktop_selection, save_desktop_selection
+
+    dashboard, session, _ = panel
+    game_id, other_id = "delete-test", "keep-test"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    dictionary = GameDictionary(game_dictionary_path(game_id), label="Delete me")
+    term = GameTerm("Old", "New")
+    dictionary.replace((term,))
+    GameDictionary(game_dictionary_path(other_id), label="Keep me").replace(())
+    save_desktop_selection(dashboard._layout_root, game_id)
+    monkeypatch.setattr(dashboard, "_desktop_dictionary_id", game_id)
+    monkeypatch.setattr(dashboard, "_active_dictionary_id", game_id)
+    monkeypatch.setattr(dashboard, "_active_dictionary", dictionary)
+    monkeypatch.setattr(dashboard, "_live_session", session)
+    area = (20, 30, 200, 100)
+    dashboard._desktop_area = area
+    confirm = Mock(side_effect=(False, True))
+    monkeypatch.setattr(game_dictionary_window.messagebox, "askyesno", confirm)
+    window = dashboard._open_game_dictionary()
+    try:
+        window.delete_profile_button.invoke()
+        assert dictionary.entries == (term,)
+        assert load_desktop_selection(dashboard._layout_root) == game_id
+        window.delete_profile_button.invoke()
+        assert list_game_dictionaries() == ((other_id, "Keep me"),)
+        assert dictionary.entries == ()
+        assert dashboard._desktop_dictionary_id is dashboard._active_dictionary_id is None
+        assert load_desktop_selection(dashboard._layout_root) is None
+        assert dashboard._desktop_area == area
+        assert window.delete_profile_button.cget("state") == "disabled"
+        session.refresh_game_dictionary.assert_called_once()
+    finally:
+        window.destroy()
+
+
+def test_window_move_repositions_subtitles_without_restarting(panel, monkeypatch):
+    dashboard, session, overlay = panel
+    dashboard._set_live_capture_mode("window")
+    target = Mock(title="Test Game")
+    target.bounds.return_value = (10, 20, 200, 300)
+    target.is_foreground.return_value = True
+    monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+    dashboard._select_live_window(target)
+    dashboard._start_live()
+
+    target.bounds.return_value = (-100, 20, 200, 300)
+    dashboard._poll_live()
+
+    session.start.assert_called_once_with((10, 20, 200, 300))
+    session.move.assert_called_once_with((-100, 20, 200, 300))
+    overlay.move.assert_called_once_with((-100, 20, 200, 300))
+
+
+def test_restarting_with_an_edited_crop_rule_recreates_session(panel, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from core.settings.ocr_settings import PRESETS
+    from core.settings.qwen_rules import save_rule_slot
+
+    dashboard, original_session, _ = panel
+    monkeypatch.setattr("frontend.ui._ROOT", tmp_path)
+    monkeypatch.setattr("frontend.ui.model_items", lambda *_: [])
+    monkeypatch.setattr(dashboard, "_ocr_settings", dashboard._ocr_settings)
+    slot = save_rule_slot(tmp_path, name="Crop rule", text="Role: Dialogue")
+    dashboard._apply_ocr_settings(replace(PRESETS["High"], crop_rule_slots=(slot.id, "", "")))
+    sessions = iter((original_session, Mock()))
+    original_session.poll.return_value = None
+
+    def create_session():
+        session = next(sessions)
+        session.poll.return_value = None
+        session.role = dashboard._session_crops()[0][1]
+        return session
+
+    monkeypatch.setattr(dashboard, "_live_session_factory", Mock(side_effect=create_session))
+    try:
+        dashboard._start_live()
+        assert dashboard._live_session.role == "dialogue"
+        dashboard._stop_live()
+        dashboard._start_live()
+        assert dashboard._live_session is original_session
+        dashboard._stop_live()
+
+        save_rule_slot(tmp_path, name=slot.name, text="Role: Speaker", slot_id=slot.id)
+        dashboard._start_live()
+
+        assert dashboard._live_session.role == "speaker"
+        original_session.close.assert_called_once()
+    finally:
+        dashboard._stop_live()
+        dashboard._close_live_session()
+
+
+def test_context_limit_stays_fixed_while_history_applies_to_active_worker(panel, monkeypatch):
+    from dataclasses import replace
+
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, session, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setattr("frontend.ui.model_items", lambda *_: [])
+    try:
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", qwen_context=3000))
+        dashboard._start_live()
+        session.reset_mock()
+        dashboard._update_token_meter(1500)
+
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, qwen_context=8000, history_turns=4))
+
+        assert dashboard._ocr_settings.qwen_context == 8000
+        assert dashboard.token_tooltip.cget("text") == "1500/3000 token"
+        assert dashboard._live_session is session
+        assert dashboard._live_region is not None
+        assert session.configure_live.call_args.kwargs["history_turns"] == 4
+        session.close.assert_not_called()
+        session.stop.assert_not_called()
+    finally:
+        dashboard._stop_live()
+        dashboard._apply_ocr_settings(previous)
+
+
+@pytest.mark.parametrize("change_model", [False, True], ids=["context-only", "ultra-to-high"])
+def test_qwen_context_after_saving_settings_with_worker_stopped(panel, tmp_path, monkeypatch, change_model):
+    from dataclasses import replace
+
+    from core.live import live_translation
+    from core.settings.ocr_settings import OCRSettings, PRESETS
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, session, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ui, "model_items", lambda *_: [])
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(dashboard, "_active_qwen_context", 1500)
+    try:
+        dashboard._apply_ocr_settings(replace(PRESETS["Ultra"], qwen_context=1500))
+        dashboard._start_live()
+        assert dashboard._live_session is session
+        dashboard._update_token_meter(240)
+        dashboard._stop_live()
+        assert dashboard.token_tooltip.cget("text") == "0/1500 token"
+        session.close.reset_mock()
+
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        dialog.context_text.set("1000")
+        if change_model:
+            dialog.preset_buttons[tuple(PRESETS).index("High")].invoke()
+        dialog.save_button.invoke()
+
+        saved = OCRSettings.load(tmp_path)
+        assert saved.qwen_context == 1000
+        assert saved.qwen_model == PRESETS["High" if change_model else "Ultra"].qwen_model
+        assert dashboard.token_tooltip.cget("text") == f"0/{1000 if change_model else 1500} token"
+
+        new_session = Mock(poll=Mock(return_value=None), inference_phase=None)
+        create_session = Mock(return_value=new_session)
+        monkeypatch.setattr(live_translation, "LiveTranslationSession", create_session)
+        monkeypatch.setattr(dashboard, "_live_session_factory", dashboard._create_live_session)
+        dashboard._start_live()
+
+        if change_model:
+            session.close.assert_called_once()
+            assert dashboard._live_session is new_session
+            worker_settings = create_session.call_args.args[0].keywords["ocr_settings"]
+            assert (worker_settings.qwen_model, worker_settings.qwen_context) == (saved.qwen_model, 1000)
+        else:
+            session.close.assert_not_called()
+            create_session.assert_not_called()
+            assert dashboard._live_session is session
+    finally:
+        dashboard._stop_live()
+        dashboard._close_live_session()
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_clear_overlay_after_once_keeps_dialogue_context(panel):
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+
+    dashboard, session, overlay = panel
+    dashboard._set_live_capture_mode("once")
+    session.request_once.return_value = 42
+    try:
+        dashboard._start_live()
+        region = dashboard._once_region
+        line = TranslatedLine((0, 0, 20, 10), "First line", "VI First line")
+        session.poll.return_value = LiveUpdate(region, (line,), request_id=42)
+        dashboard._poll_live()
+
+        dashboard.btn_clear.invoke()
+
+        session.stop.assert_not_called()
+        session.clear_context.assert_not_called()
+        overlay.clear.assert_called()
+        assert dashboard._once_region is None
+    finally:
+        dashboard._stop_live()
+        dashboard._set_live_capture_mode("desktop")
+
+
+def test_crop_cancel_keeps_old_regions_and_committed_crop_reuses_session(panel, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, session, _ = panel
+    picker = Mock()
+    monkeypatch.setattr("frontend.ui.RegionPicker", picker)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"window": {}, "desktop": {}})
+    previous = dashboard._ocr_settings
+    try:
+        old = (20, 40, 100, 100)
+        new = (60, 90, 100, 100)
+        dashboard._set_area(old)
+        dashboard._apply_ocr_settings(OCRSettings(crop_count=2))
+        dashboard._start_live()
+        session.reset_mock()
+
+        dashboard.start_area_selection()
+        picker.call_args.args[1](new)
+        picker.call_args.args[1](None)
+
+        assert dashboard._desktop_area == old
+        assert dashboard._live_session is session
+        session.close.assert_not_called()
+
+        dashboard.start_area_selection()
+        picker.call_args.args[1](new)
+        picker.call_args.args[1]((200, 200, 100, 100))
+
+        assert dashboard._desktop_area == new
+        assert dashboard._live_session is session
+        assert len(session.configure_live.call_args.kwargs["frame_crops"]) == 2
+        session.close.assert_not_called()
+    finally:
+        dashboard._stop_live()
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_live_acknowledges_delay_after_overlay_render(panel):
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+
+    dashboard, session, overlay = panel
+    dashboard._start_live()
+    region = dashboard._live_region
+    line = TranslatedLine((0, 0, 20, 10), "Test line", "VI Test line")
+    session.poll.return_value = LiveUpdate(region, (line,), render_id=5)
+
+    session.acknowledge_render.side_effect = lambda _: overlay.render.assert_called_once_with(region, (line,))
+    try:
+        dashboard._poll_live()
+
+        session.acknowledge_render.assert_called_once_with(5)
+    finally:
+        session.acknowledge_render.side_effect = None
+        dashboard._stop_live()
+
+
+def test_native_settings_save_delay_without_restarting_live(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, session, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    try:
+        dashboard._apply_ocr_settings(OCRSettings())
+        dashboard._start_live()
+        session.reset_mock()
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        assert dialog.delay_entry.get() == "0"
+
+        dialog.delay_entry.delete(0, "end")
+        dialog.delay_entry.insert(0, "5001")
+        dialog.save_button.invoke()
+        assert dialog.winfo_exists()
+        assert dialog.status.cget("text") == dialog._texts["invalid_delay"]
+
+        dialog.delay_entry.delete(0, "end")
+        dialog.delay_entry.insert(0, "300")
+        dialog.save_button.invoke()
+
+        assert not dialog.winfo_exists()
+        assert OCRSettings.load(tmp_path).post_translation_delay_ms == 300
+        assert session.configure_live.call_args.kwargs["post_translation_delay_ms"] == 300
+        session.close.assert_not_called()
+        session.stop.assert_not_called()
+    finally:
+        if dashboard._settings_window is not None and dashboard._settings_window.winfo_exists():
+            dashboard._settings_window.destroy()
+        dashboard._stop_live()
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_resetting_window_crop_discards_retained_once_overlay_and_keeps_models(panel, monkeypatch):
+    from core.live.live_translation import LiveUpdate, TranslatedLine, WindowCrop
+
+    dashboard, session, overlay = panel
+    target = Mock(title="Crop target")
+    target.bounds.return_value = region = (10, 20, 200, 300)
+    target.is_foreground.return_value = True
+    monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+    dashboard._set_live_capture_mode("window")
+    dashboard._select_live_window(target)
+    dashboard._live_window_crop = WindowCrop(0, .5, 1, 1)
+    dashboard._set_live_capture_mode("once")
+    session.request_once.return_value = 42
+    try:
+        dashboard._start_live()
+        line = TranslatedLine((0, 200, 20, 210), "First line", "VI First line")
+        session.poll.return_value = LiveUpdate(region, (line,), request_id=42)
+        dashboard._poll_live()
+
+        session.reset_mock()
+        overlay.reset_mock()
+        dashboard._reset_area()
+
+        assert dashboard._once_region is None
+        overlay.hide.assert_called()
+        assert session.configure_live.call_args.kwargs["frame_crop"] is None
+        session.close.assert_not_called()
+    finally:
+        dashboard._stop_live()
+        dashboard._set_live_capture_mode("desktop")
+
+
+def test_live_start_displays_worker_progress_until_stopped(panel):
+    dashboard, session, _ = panel
+    session.poll.return_value = None
+    session.inference_phase = None
+    dashboard.trigger_scan()
+    assert dashboard._status[0] == 'status_live_starting'
+    assert dashboard.btn_scan.cget("text").strip().startswith("Dừng")
+
+    for phase in ('loading_ocr', 'recognizing', 'loading_qwen', 'translating'):
+        session.inference_phase = phase
+        dashboard._poll_live()
+        assert dashboard._status[0] == f'status_live_{phase}'
+
+    dashboard.trigger_scan()
+    dashboard._poll_live()
+    assert dashboard._status[0] == 'status_ready'
+    assert not dashboard.hook_switch.get()
+
+
+def test_stop_during_cold_start_releases_worker_before_restart(panel):
+    dashboard, session, _ = panel
+    dashboard.trigger_scan()
+    session.inference_phase = 'loading_qwen'
+    dashboard.btn_scan.invoke()
+    session.close.assert_called_once()
+    assert dashboard._live_session is None
+    assert dashboard._status[0] == 'status_ready'
+    session.inference_phase = None
+    dashboard.btn_scan.invoke()
+    assert session.start.call_count == 2
+
+
+def test_translate_once_can_be_stopped_during_startup(panel):
+    dashboard, session, _ = panel
+    session.request_once.return_value = 12
+    picker = dashboard.live_capture_picker
+    picker.cget("command")(picker.cget("values")[2])
+    dashboard.btn_scan.invoke()
+    session.inference_phase = 'loading_ocr'
+    dashboard._poll_live()
+    assert dashboard._status[0] == 'status_live_loading_ocr'
+    dashboard.btn_scan.invoke()
+    session.close.assert_called_once()
+    assert dashboard._once_request_id is None
+    assert dashboard._status[0] == 'status_ready'
+
+
+def test_overlay_zero_opacity_draws_outlined_text_without_background_and_cover_source_stays_opaque(panel):
+    import numpy as np
+
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 360, 180)
+    lines = (
+        SimpleNamespace(box=(10, 15, 220, 40), translation="Phụ đề không nền", cover_source=False),
+        SimpleNamespace(box=(10, 80, 220, 110), translation="Che chữ gốc", cover_source=True),
+    )
+    try:
+        overlay.prepare(region)
+        overlay.set_appearance(bg_opacity=0, text_outline=True)
+        overlay.render(region, lines)
+
+        pixels = np.asarray(overlay.last_frame)
+        box0, box1 = overlay.rendered_boxes
+        top_region = pixels[box0[1]:box0[3], box0[0]:box0[2]]
+        # No translucent #161925 fill when bg_opacity=0 and cover_source=False; transparent pixels remain alpha=0.
+        assert np.any(top_region[:, :, 3] == 0)
+        assert not np.any(np.all(top_region[:, :, :3] == (22, 25, 37), axis=-1))
+        # Dark outline (#0b0d14) + opaque text present.
+        assert np.any((top_region[:, :, 3] == 255) & np.all(top_region[:, :, :3] == (11, 13, 20), axis=-1))
+        assert np.any((top_region[:, :, 3] == 255) & np.all(top_region[:, :, :3] == (248, 250, 252), axis=-1))
+
+        # cover_source=True keeps an opaque #161925 background even when bg_opacity=0.
+        bottom_region = pixels[box1[1] + 4:box1[3] - 4, box1[0] + 4:box1[2] - 4]
+        assert np.all(bottom_region[:, :, 3] == 255)
+        assert np.any(np.all(bottom_region[:, :, :3] == (22, 25, 37), axis=-1))
+
+        # Toggling outline OFF removes dark outline pixels.
+        overlay.set_appearance(text_outline=False)
+        no_outline_top = np.asarray(overlay.last_frame)[box0[1]:box0[3], box0[0]:box0[2]]
+        assert not np.any(np.all(no_outline_top[:, :, :3] == (11, 13, 20), axis=-1))
+    finally:
+        overlay.close()
+
+
+def test_overlay_font_scale_increases_rendered_text_height(panel):
+    import numpy as np
+
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 420, 200)
+    lines = (SimpleNamespace(box=(10, 20, 320, 44), translation="Dòng phụ đề kiểm tra cỡ chữ"),)
+    try:
+        overlay.prepare(region)
+        heights = []
+        pixel_heights = []
+        for scale in (80, 100, 160):
+            overlay.set_appearance(font_scale=scale)
+            overlay.render(region, lines)
+            box = overlay.rendered_boxes[0]
+            heights.append(box[3] - box[1])
+            opaque_rows = np.where(np.any(np.asarray(overlay.last_frame)[:, :, 3] == 255, axis=1))[0]
+            pixel_heights.append(int(opaque_rows[-1] - opaque_rows[0] + 1))
+        assert heights[0] < heights[1] < heights[2]
+        assert pixel_heights[0] < pixel_heights[1] < pixel_heights[2]
+    finally:
+        overlay.close()
+
+
+def test_multimonitor_negative_coordinates_selection_and_bounding_capture_region(panel, monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    import win32con
+    import win32gui
+
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.live import live_overlay
+    from frontend.live.live_overlay import RegionPicker
+
+    dashboard, _, _ = panel
+    virtual = (-1920, 0, 3840, 1080)
+    primary = (0, 0, 1920, 1080)
+    monkeypatch.setattr(live_overlay, "virtual_screen_region", lambda: virtual)
+    monkeypatch.setattr("frontend.ui.virtual_screen_region", lambda: virtual)
+    monkeypatch.setattr(live_overlay, "primary_screen_region", lambda: primary)
+    monkeypatch.setattr("frontend.ui.primary_screen_region", lambda: primary)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"desktop": {}, "window": {}})
+    monkeypatch.setattr(dashboard, "_desktop_area", None)
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    previous = dashboard._ocr_settings
+
+    results = []
+    picker = RegionPicker(dashboard, results.append, "Pick", "Cancel")
+    try:
+        assert picker.region == virtual
+        hwnd = win32gui.GetAncestor(picker.window.winfo_id(), win32con.GA_ROOT)
+        assert win32gui.GetWindowRect(hwnd) == (-1920, 0, 1920, 1080)
+        picker.window.update()
+        # Minimum drag filter rejects 3x3 accidental click/drag.
+        picker._press(SimpleNamespace(x=120, y=50))
+        picker._release(SimpleNamespace(x=123, y=53))
+        assert results == [None]
+    finally:
+        if picker.window.winfo_exists():
+            picker.close()
+
+    try:
+        # Default full screen stays on primary monitor.
+        assert dashboard._desktop_capture_region() == primary
+
+        # Multi-crop selection on left negative-X monitor computes tight bounding box.
+        dashboard._apply_ocr_settings(replace(previous, crop_count=2))
+        mock_picker = Mock()
+        monkeypatch.setattr("frontend.ui.RegionPicker", mock_picker)
+        dashboard.start_area_selection()
+        assert mock_picker.call_args.kwargs["region"] == virtual
+        mock_picker.call_args.args[1]((-1800, 100, 300, 80))
+        mock_picker.call_args.args[1]((-1600, 220, 400, 120))
+
+        assert dashboard._desktop_capture_region() == (-1800, 100, 600, 240)
+        crops = dashboard._session_crops()
+        assert crops[0][0].box(600, 240) == (0, 0, 300, 80)
+        assert crops[1][0].box(600, 240) == (200, 120, 600, 240)
+
+        # Saved negative-coordinate desktop layout round-trips cleanly.
+        dashboard._desktop_dictionary_id = "left-monitor-game"
+        dashboard._persist_game_layout()
+        dashboard._desktop_area = None
+        dashboard._extra_crops["desktop"] = {}
+        assert dashboard._restore_game_layout("desktop", "left-monitor-game")
+        assert dashboard._desktop_area == (-1800, 100, 300, 80)
+        assert dashboard._desktop_capture_region() == (-1800, 100, 600, 240)
+    finally:
+        dashboard._picker = None
+        dashboard._desktop_dictionary_id = None
+        dashboard._extra_crops["desktop"] = {}
+        dashboard._set_area(None)
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_ocr_settings_load_recovers_from_invalid_det_or_rec_without_wiping_other_fields(tmp_path):
+    import json
+
+    from core.settings.ocr_settings import OCRSettings
+
+    path = OCRSettings._path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "det": "invalid",
+        "rec": 999,
+        "flow": "direct",
+        "qwen_model": "2b",
+        "qwen_context": 8000,
+        "translation_color": "#66ccff",
+        "overlay_font_scale": 130,
+        "overlay_bg_opacity": 40,
+        "overlay_text_outline": False,
+    }), encoding="utf-8")
+
+    loaded = OCRSettings.load(tmp_path)
+    assert loaded.det == "small"
+    assert loaded.rec == "small"
+    assert loaded.flow == "direct"
+    assert loaded.qwen_model == "2b"
+    assert loaded.qwen_context == 8000
+    assert loaded.translation_color == "#66ccff"
+    assert loaded.overlay_font_scale == 130
+    assert loaded.overlay_bg_opacity == 40
+    assert loaded.overlay_text_outline is False
+    assert loaded.same_pipeline_as(OCRSettings(
+        flow="direct", qwen_model="2b", qwen_context=8000, translation_color="#66ccff",
+    ))
+
+    path.write_text(json.dumps({
+        "det": "medium",
+        "overlay_font_scale": True,
+        "overlay_bg_opacity": 101,
+        "overlay_text_outline": "false",
+    }), encoding="utf-8")
+    recovered = OCRSettings.load(tmp_path)
+    assert recovered.det == "medium"
+    assert recovered.overlay_font_scale == 100
+    assert recovered.overlay_bg_opacity == 75
+    assert recovered.overlay_text_outline is True
+
+    for kwargs in (
+        {"overlay_font_scale": 79},
+        {"overlay_font_scale": 161},
+        {"overlay_font_scale": True},
+        {"overlay_bg_opacity": -1},
+        {"overlay_bg_opacity": 101},
+        {"overlay_bg_opacity": False},
+        {"overlay_text_outline": "true"},
+    ):
+        with pytest.raises(ValueError):
+            OCRSettings(**kwargs)
+
+
+def test_overlay_move_cache_wrapping_and_dynamic_edit_button(panel):
+    import win32con
+    import win32gui
+
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (-400, 50, 260, 140)
+    token_line = SimpleNamespace(
+        box=(10, 10, 140, 32),
+        translation="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        role="speaker",
+    )
+    try:
+        overlay.set_speaker_editor(Mock(), "Sửa tên")
+        overlay.prepare(region)
+        overlay.render(region, (token_line,))
+        first_frame = overlay.last_frame
+        assert first_frame is not None
+        assert overlay.rendered_boxes[0][2] <= 260
+        short_width = overlay._edit_buttons[0][0].winfo_width()
+
+        # Identical render skips redraw via cache.
+        overlay.render(region, (token_line,))
+        assert overlay.last_frame is first_frame
+
+        # In-place move to another negative X coordinate updates HWND without withdrawing.
+        moved = (-300, 80, 260, 140)
+        overlay.move(moved)
+        hwnd = win32gui.GetAncestor(overlay.window.winfo_id(), win32con.GA_ROOT)
+        assert overlay.window.state() != "withdrawn"
+        assert win32gui.GetWindowRect(hwnd) == (-300, 80, -40, 220)
+        overlay.render(moved, (token_line,))
+        assert overlay.last_frame is first_frame
+
+        # Longer edit label expands edit button width dynamically.
+        overlay.set_speaker_editor(Mock(), "Edit character speaker name")
+        overlay.render(moved, (token_line,))
+        long_width = overlay._edit_buttons[0][0].winfo_width()
+        assert long_width > short_width
+    finally:
+        overlay.close()
+
+
+def test_overlay_reuses_layered_surface_reallocates_on_resize_and_cleans_on_close(panel, monkeypatch):
+    import numpy as np
+
+    from frontend.live import live_overlay
+    from frontend.live.live_overlay import LiveOverlay, _premultiply_bgra
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    allocations = []
+    original_create_dib = live_overlay._GDI32.CreateDIBSection
+
+    def counting_create_dib(*args, **kwargs):
+        allocations.append(True)
+        return original_create_dib(*args, **kwargs)
+
+    monkeypatch.setattr(live_overlay._GDI32, "CreateDIBSection", counting_create_dib)
+    region = (0, 0, 320, 180)
+    try:
+        overlay.prepare(region)
+        surface1 = overlay._surface
+        assert surface1 is not None
+        assert len(allocations) == 1
+
+        # Top subtitle then bottom subtitle reuse the same DIB surface and zero stale pixels.
+        overlay.render(region, (SimpleNamespace(box=(10, 10, 180, 34), translation="Dòng trên"),))
+        assert overlay._surface is surface1
+        assert len(allocations) == 1
+        assert np.array_equal(surface1.dib_view, _premultiply_bgra(overlay.last_frame))
+
+        overlay.render(region, (SimpleNamespace(box=(10, 130, 180, 154), translation="Dòng dưới"),))
+        assert overlay._surface is surface1
+        assert len(allocations) == 1
+        assert np.all(surface1.dib_view[:100, :, :] == 0)
+        assert np.array_equal(surface1.dib_view, _premultiply_bgra(overlay.last_frame))
+
+        overlay.clear()
+        assert overlay._surface is surface1
+        assert surface1.dirty_bbox is None
+        assert np.all(surface1.dib_view == 0)
+
+        # Resize reallocates a new surface and releases the old one.
+        resized = (0, 0, 400, 220)
+        overlay.move(resized)
+        overlay.render(resized, (SimpleNamespace(box=(10, 20, 220, 44), translation="Sau đổi cỡ"),))
+        surface2 = overlay._surface
+        assert surface2 is not None and surface2 is not surface1
+        assert surface2.size == (400, 220)
+        assert surface1.mem_dc is None and surface1.hbmp is None
+        assert len(allocations) == 2
+    finally:
+        overlay.close()
+    assert overlay._surface is None
+    assert surface2.mem_dc is None and surface2.hbmp is None
+
+
+def test_overlay_withdrawn_move_invalidates_size_and_empty_render_updates_rendered_pos(panel, monkeypatch):
+    from frontend.live import live_overlay
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    move_calls = []
+    original_move = live_overlay._move_layered
+    monkeypatch.setattr(live_overlay, "_move_layered", lambda *args: move_calls.append(args) or original_move(*args))
+
+    try:
+        overlay.prepare((0, 0, 300, 140))
+        overlay.render((0, 0, 300, 140), (SimpleNamespace(box=(10, 10, 200, 40), translation="Xin chào"),))
+        assert overlay.last_frame is not None
+
+        overlay.set_visible(False)
+        overlay.move((20, 30, 420, 200))
+        assert overlay._render_key is None
+        assert overlay.last_frame is None
+
+        overlay.set_visible(True)
+        assert overlay.last_frame is not None and overlay.last_frame.size == (420, 200)
+        assert overlay._surface is not None and overlay._surface.size == (420, 200)
+
+        move_calls.clear()
+        empty_region = (20, 30, 420, 200)
+        overlay.render(empty_region, (SimpleNamespace(box=(10, 10, 100, 30), translation="   "),))
+        assert overlay._rendered_pos == (20, 30)
+        overlay.render(empty_region, (SimpleNamespace(box=(10, 10, 100, 30), translation=""),))
+        assert move_calls == []
+    finally:
+        overlay.close()
+
+
+def test_overlay_default_vn_two_line_subtitle_fits_without_wrapping_or_double_padding(panel):
+    from frontend.live.live_overlay import LiveOverlay, _PAD_X, _PAD_Y
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    subtitle = (
+        "Mong muốn được nhìn kỹ hơn từ gần đấy một chút......!\n"
+        "Thì có vẻ như nó sẽ rơi xuống từ trên cao, mềm mại như bông vậy phải không?"
+    )
+    try:
+        region = (0, 0, 1198, 672)
+        overlay.prepare(region)
+        overlay.render(region, (SimpleNamespace(box=(220, 425, 1020, 490), translation=subtitle),))
+        box = overlay.rendered_boxes[0]
+        assert box[2] - box[0] <= 800 + 2 * _PAD_X
+        assert box[3] - box[1] <= 75
+
+        # Tight single-line height must not shrink due to double-subtracted _PAD_Y.
+        tight_region = (0, 0, 300, 30)
+        overlay.prepare(tight_region)
+        overlay.render(tight_region, (SimpleNamespace(box=(10, 0, 290, 30), translation="Hello world"),))
+        tight_box = overlay.rendered_boxes[0]
+        assert tight_box[3] - tight_box[1] == 21 + 2 * _PAD_Y
+    finally:
+        overlay.close()
+
+
+def test_native_settings_mousewheel_handles_precision_touchpad_deltas(panel, monkeypatch):
+    from frontend.settings import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    scrolls = []
+    try:
+        monkeypatch.setattr(dialog._body_scrollbar, "winfo_manager", lambda: "pack")
+        monkeypatch.setattr(dialog._body_canvas, "yview_scroll", lambda units, what: scrolls.append((units, what)))
+        monkeypatch.setattr(dialog, "winfo_containing", lambda _x, _y: None)
+
+        # Precision touchpad deltas (< 120) must scroll by +1 / -1 rather than truncating to 0.
+        for delta in (-30, 30, -120, 120):
+            dialog._on_mousewheel(SimpleNamespace(delta=delta, x_root=0, y_root=0, widget=dialog.advanced_scroll))
+        assert scrolls == [(1, "units"), (-1, "units"), (1, "units"), (-1, "units")]
+
+        # Once advanced_frame is expanded, wheel events targeting advanced_scroll delegate to it instead.
+        scrolls.clear()
+        dialog._toggle_advanced()
+        dialog._on_mousewheel(SimpleNamespace(delta=-30, x_root=0, y_root=0, widget=dialog.det_menu))
+        assert scrolls == []
+
+        monkeypatch.setattr(dialog, "winfo_containing", lambda _x, _y: dialog._body)
+        dialog._on_mousewheel(SimpleNamespace(delta=-30, x_root=0, y_root=0, widget=dialog.det_menu))
+        assert scrolls == [(1, "units")]
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
+def test_game_script_window_inherits_dictionary_ui_with_script_labels_and_saves(panel, tmp_path, monkeypatch):
+    import customtkinter as ctk
+    from core.game.live_game_dictionary import GameDictionary, GameTerm, game_dictionary_path
+    from core.game.live_game_script import GameScript, list_game_scripts, script_path
+    from frontend.live import game_dictionary_window
+    from frontend.live.game_dictionary_window import GameDictionaryWindow, GameScriptWindow, SCRIPT_LABELS
+
+    dashboard, _, _ = panel
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    monkeypatch.setattr(dashboard, "_desktop_script_id", None)
+    monkeypatch.setattr(game_dictionary_window.messagebox, "askyesno", lambda *_a, **_kw: True)
+    assert issubclass(GameScriptWindow, GameDictionaryWindow)
+
+    dict_profile = GameDictionary(game_dictionary_path("dict-keep"), label="Keep Dict")
+    dict_profile.replace((GameTerm("アトリ", "ATRI"),))
+
+    changed = Mock()
+    editor = GameScriptWindow(
+        dashboard, "VI", {}, None, None,
+        dashboard._load_game_script, dashboard._create_game_script,
+        dashboard._select_desktop_script, changed,
+        delete_profile=dashboard._delete_game_script,
+    )
+    try:
+        assert isinstance(editor, GameDictionaryWindow)
+        assert editor.title() == SCRIPT_LABELS["VI"]["title"]
+        assert editor.save_button.cget("text") == SCRIPT_LABELS["VI"]["save_list"]
+        assert editor.create_button.cget("text") == SCRIPT_LABELS["VI"]["new"]
+        assert editor.delete_profile_button.cget("text") == SCRIPT_LABELS["VI"]["delete_profile"]
+        format_label = next(
+            child for child in editor._content.winfo_children()
+            if isinstance(child, ctk.CTkLabel) and child.cget("text") == SCRIPT_LABELS["VI"]["format"]
+        )
+        assert format_label.cget("wraplength") == 400
+        assert format_label.cget("justify") == "left"
+
+        editor.create_button.invoke()
+        editor._create_dialog.name_entry.insert(0, "VN Script")
+        editor._create_dialog.create_button.invoke()
+        game_id = editor._game_id
+        assert game_id is not None
+
+        editor.entries_box.insert("1.0", "おはよう = Chào buổi sáng\nbad line")
+        editor.save_button.invoke()
+        assert editor.status.cget("text") == SCRIPT_LABELS["VI"]["separator"].format(line=2)
+
+        editor.entries_box.delete("1.0", "end")
+        editor.entries_box.insert("1.0", "おはよう = Chào buổi sáng\n" + r"もっと近くで 見てみたい = Tôi muốn\nnhìn gần hơn")
+        editor.save_button.invoke()
+        changed.assert_called_once()
+        saved_script = changed.call_args.args[0]
+        assert isinstance(saved_script, GameScript)
+        assert saved_script.lookup("もっと近くで\n見てみたい") == "Tôi muốn\nnhìn gần hơn"
+        assert script_path(game_id).is_file()
+        assert not (tmp_path / "Live Trans" / "speaker-names" / f"{game_id}.json").exists()
+        assert GameScript(script_path(game_id)).lookup("おはよう") == "Chào buổi sáng"
+        assert list_game_scripts() == ((game_id, "VN Script"),)
+
+        editor.delete_profile_button.invoke()
+        assert list_game_scripts() == ()
+        assert GameDictionary(game_dictionary_path("dict-keep")).entries == (GameTerm("アトリ", "ATRI"),)
+    finally:
+        if editor.winfo_exists():
+            editor.destroy()
+
+    en_editor = GameScriptWindow(
+        dashboard, "EN", {}, None, None,
+        dashboard._load_game_script, dashboard._create_game_script,
+        Mock(), Mock(), delete_profile=Mock(),
+    )
+    try:
+        assert en_editor.title() == SCRIPT_LABELS["EN"]["title"]
+        assert en_editor.save_button.cget("text") == SCRIPT_LABELS["EN"]["save_list"]
+    finally:
+        en_editor.destroy()
+
+
+def test_native_settings_script_and_dictionary_switches_are_mutually_exclusive(panel, tmp_path, monkeypatch):
+    import win32con
+    import win32gui
+
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+    from frontend.live.game_dictionary_window import SCRIPT_LABELS
+
+    dashboard, _, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(
+        ocr_settings_window.OCRSettingsWindow,
+        "_work_area",
+        lambda self, anchor=None: (0, 0, 1366, 720),
+    )
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(flow="direct"))
+    try:
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        dialog.advanced_button.invoke()
+        slaves = dialog.advanced_scroll.pack_slaves()
+        assert dialog.game_script_switch.master is dialog.advanced_scroll
+        assert slaves.index(dialog.game_script_switch) > slaves.index(dialog.game_dictionary_switch)
+        assert dialog.game_script_switch.cget("text") == SCRIPT_LABELS["VI"]["enabled"]
+        assert dialog.game_script_button.cget("text") == SCRIPT_LABELS["VI"]["title"]
+        assert not dialog.game_script_switch.get()
+        assert not dialog.game_script_button.winfo_manager()
+
+        # Enable Dictionary -> buttons visible, Script stays OFF.
+        dialog.game_dictionary_switch.toggle()
+        assert dialog.game_dictionary_switch.get()
+        assert dialog.game_dictionary_button.winfo_manager() == "pack"
+        assert dialog.speaker_boxes_button.winfo_manager() == "pack"
+        assert not dialog.game_script_switch.get()
+        assert not dialog.game_script_button.winfo_manager()
+        assert dialog._selection().game_dictionary_enabled is True
+        assert dialog._selection().game_script_enabled is False
+
+        # Enable Script -> immediately turns Dictionary OFF and hides dictionary & speaker-box buttons.
+        dialog.game_script_switch.toggle()
+        assert dialog.game_script_switch.get()
+        assert dialog.game_script_button.winfo_manager() == "pack"
+        assert not dialog.game_dictionary_switch.get()
+        assert not dialog.game_dictionary_button.winfo_manager()
+        assert not dialog.speaker_boxes_button.winfo_manager()
+        assert dialog._selection().game_script_enabled is True
+        assert dialog._selection().game_dictionary_enabled is False
+
+        # Enable Dictionary again -> immediately turns Script OFF and hides script button.
+        dialog.game_dictionary_switch.toggle()
+        assert dialog.game_dictionary_switch.get()
+        assert dialog.game_dictionary_button.winfo_manager() == "pack"
+        assert not dialog.game_script_switch.get()
+        assert not dialog.game_script_button.winfo_manager()
+
+        # Switch back to Script, open Script editor from Settings, then verify 1366x768 fit & save.
+        dialog.game_script_switch.toggle()
+        deadline = monotonic() + 2
+        while not dialog.save_button.winfo_ismapped() and monotonic() < deadline:
+            dialog.update()
+            sleep(0.01)
+        hwnd = win32gui.GetAncestor(dialog.winfo_id(), win32con.GA_ROOT)
+        assert dialog.save_button.winfo_ismapped()
+        assert dialog.save_button.winfo_rooty() + dialog.save_button.winfo_height() <= 720
+        assert win32gui.GetWindowRect(hwnd)[3] <= 720
+
+        dialog.game_script_button.invoke()
+        assert dashboard._script_window is not None and dashboard._script_window.winfo_exists()
+        dashboard._script_window.destroy()
+
+        dialog.save_button.invoke()
+        saved = OCRSettings.load(tmp_path)
+        assert saved.game_script_enabled is True
+        assert saved.game_dictionary_enabled is False
+    finally:
+        for win in (dashboard._script_window, dashboard._settings_window):
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_control_panel_wires_script_across_desktop_window_and_text_hook_and_hot_swaps(panel, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from core.live import live_text_hook, live_translation
+    from core.game.live_game_dictionary import window_game_id
+    from core.game.live_game_script import GameScript, path_game_id, script_path
+    from core.settings.ocr_settings import OCRSettings, PRESETS
+    from frontend.live import live_game_layout
+    from frontend import ui
+
+    dashboard, session, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ui, "model_items", lambda *_: [])
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    monkeypatch.setattr(dashboard, "_desktop_dictionary_id", None)
+    monkeypatch.setattr(dashboard, "_desktop_script_id", None)
+    monkeypatch.setattr(dashboard, "_window_dictionary_id", None)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"desktop": {}, "window": {}})
+    monkeypatch.setattr("frontend.live.game_dictionary_window.messagebox.askyesno", lambda *_a, **_kw: True)
+
+    try:
+        # 1. Desktop Script profile selection, layout persistence, and trigger_scan guard.
+        dashboard._apply_ocr_settings(replace(PRESETS["Flash"], game_script_enabled=True))
+        script_win = dashboard._open_game_script()
+        assert not script_win._window_capture
+        script_win._create_profile("Desktop VN")
+        script_win._use_for_desktop()
+        desktop_id = dashboard._desktop_script_id
+        assert desktop_id is not None
+        assert live_game_layout.load_desktop_script_selection(dashboard._layout_root) == desktop_id
+        assert live_game_layout.load_desktop_selection(dashboard._layout_root) is None
+
+        script_win.entries_box.insert("1.0", "おはよう = Chào buổi sáng")
+        script_win.save_button.invoke()
+
+        # Pressing ` / trigger_scan while _script_window is open must not start live capture.
+        session.start.reset_mock()
+        dashboard.trigger_scan()
+        session.start.assert_not_called()
+        script_win.destroy()
+
+        area = (15, 25, 220, 120)
+        dashboard._set_area(area)
+        dashboard._persist_game_layout()
+        dashboard._desktop_area = None
+        assert dashboard._restore_game_layout("desktop", dashboard._active_layout_profile_id())
+        assert dashboard._desktop_area == area
+
+        with monkeypatch.context() as patch:
+            make_live = Mock()
+            patch.setattr(live_translation, "LiveTranslationSession", make_live)
+            dashboard._create_live_session()
+            assert make_live.call_args.kwargs["game_script"].lookup("おはよう") == "Chào buổi sáng"
+
+        # Editing active script refreshes running _live_session.
+        dashboard._live_session = session
+        dashboard._active_script = GameScript(script_path(desktop_id))
+        dashboard._active_script_id = desktop_id
+        script_win = dashboard._open_game_script()
+        script_win.entries_box.insert("end", "\nはい = Vâng")
+        script_win.save_button.invoke()
+        session.refresh_game_script.assert_called_once()
+        script_win.destroy()
+
+        # 2. Window mode shares window_game_id and populates catalog title.
+        dashboard._set_live_capture_mode("window")
+        target = Mock(title="Window VN", pid=4242)
+        target.bounds.return_value = (0, 0, 800, 600)
+        monkeypatch.setattr("core.window_capture.window_executable", lambda pid: (
+            tmp_path / "window_vn.exe" if pid == 4242 else None
+        ))
+        dashboard._select_live_window(target)
+        win_id = window_game_id(4242)
+        assert dashboard._current_script_id() == win_id
+        GameScript(script_path(win_id), label="Window VN").replace_entries_text("開始 = Bắt đầu")
+        script_win = dashboard._open_game_script()
+        assert script_win._window_capture is True
+        assert script_win._game_id == win_id
+        assert script_win._catalog[win_id] == "Window VN"
+        script_win.destroy()
+        with monkeypatch.context() as patch:
+            make_live = Mock()
+            patch.setattr(live_translation, "LiveTranslationSession", make_live)
+            dashboard._create_live_session()
+            assert make_live.call_args.kwargs["game_script"].lookup("開始") == "Bắt đầu"
+        dashboard._set_live_capture_mode("desktop")
+
+        # 3. Review Focus #5: Active Text Hook hot-swaps via configure_script WITHOUT closing LunaHook.
+        game_exe = tmp_path / "novel_hook.exe"
+        game_exe.touch()
+        hook_id = path_game_id(game_exe)
+        GameScript(script_path(hook_id), label="Novel Hook").replace_entries_text("セリフ = Lời thoại kịch bản")
+
+        hook_target = Mock(pid=5150, title="Novel Hook Window")
+        hook_target.bounds.return_value = (10, 20, 800, 600)
+        hook_target.is_foreground.return_value = True
+        hook_session = Mock(selected_stream="dialogue", source_revision=1, token_count=0)
+        hook_session.streams.return_value = ()
+        hook_session.poll.return_value = None
+        make_hook = Mock(return_value=hook_session)
+
+        monkeypatch.setattr(live_text_hook, "find_game_window", lambda _p: hook_target)
+        monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_hook)
+        monkeypatch.setattr(ui, "ocr_model_ready", lambda *_a: True)
+        monkeypatch.setattr(dashboard, "_hook_game_path", game_exe)
+        monkeypatch.setattr(dashboard, "_hook_game_window", hook_target)
+
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_script_enabled=False))
+        dashboard.hook_switch.toggle()
+        dashboard.btn_scan.invoke()
+        assert dashboard._hook_session is hook_session
+        assert make_hook.call_args.kwargs["game_script"] is None
+
+        # Enable Script while Text Hook is active -> configure_script called, close NOT called.
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_script_enabled=True))
+        assert dashboard._hook_session is hook_session
+        hook_session.close.assert_not_called()
+        hook_session.configure_script.assert_called_once()
+        configured = hook_session.configure_script.call_args.args[0]
+        assert configured.lookup("セリフ") == "Lời thoại kịch bản"
+
+        # Opening Script editor under Text Hook binds to path_game_id and refreshes hook_session on save.
+        script_win = dashboard._open_game_script()
+        assert script_win._window_capture is True
+        assert script_win._game_id == hook_id
+        assert script_win.profile_status.cget("text") == script_win.texts["window_active"]
+        script_win.entries_box.insert("end", "\n次 = Tiếp theo")
+        script_win.save_button.invoke()
+        hook_session.refresh_game_script.assert_called_once()
+        script_win.destroy()
+
+        # Disable Script while Text Hook is active -> configure_script(None), still no close.
+        hook_session.configure_script.reset_mock()
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_script_enabled=False))
+        hook_session.configure_script.assert_called_once_with(None)
+        hook_session.close.assert_not_called()
+
+        # Starting Text Hook fresh with Script enabled passes GameScript directly.
+        dashboard._stop_live()
+        make_hook.reset_mock()
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_script_enabled=True))
+        dashboard.btn_scan.invoke()
+        assert make_hook.call_args.kwargs["game_script"].lookup("次") == "Tiếp theo"
+    finally:
+        for win in (dashboard._script_window, dashboard._settings_window):
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+        dashboard._stop_live()
+        dashboard._close_live_session()
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_control_panel_streams_partial_updates_to_overlay_without_polluting_history_box(panel, monkeypatch):
+    from core.live import live_text_hook
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+
+    dashboard, session, overlay = panel
+    before_history = dashboard.history_box.get("1.0", "end")
+
+    # 1. Live OCR continuous mode: partials render on overlay, never log to history_box or ack render_id.
+    dashboard._start_live()
+    region = dashboard._live_region
+    partial_1 = TranslatedLine((10, 10, 200, 40), "原文パート", "Đang ")
+    partial_2 = TranslatedLine((10, 10, 200, 40), "原文パート", "Đang dịch ")
+    final_line = TranslatedLine((10, 10, 200, 40), "原文パート", "Đang dịch xong")
+
+    try:
+        session.poll.return_value = LiveUpdate(region, (partial_1,), render_id=7, is_partial=True)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(region, (partial_1,))
+        assert dashboard.history_box.get("1.0", "end") == before_history
+        assert dashboard._last_live_pairs == set()
+        session.acknowledge_render.assert_not_called()
+
+        session.poll.return_value = LiveUpdate(region, (partial_2,), render_id=8, is_partial=True)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(region, (partial_2,))
+        assert dashboard.history_box.get("1.0", "end") == before_history
+        session.acknowledge_render.assert_not_called()
+
+        session.poll.return_value = LiveUpdate(region, (final_line,), render_id=9, is_partial=False)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(region, (final_line,))
+        session.acknowledge_render.assert_called_once_with(9)
+        history_after_live = dashboard.history_box.get("1.0", "end")
+        assert "Đang dịch xong" in history_after_live
+        assert history_after_live.count("原文パート") == before_history.count("原文パート") + 1
+    finally:
+        dashboard._stop_live()
+
+    # 2. Translate-once mode: partial keeps _once_request_id active and doesn't touch history_box.
+    dashboard._set_live_capture_mode("once")
+    session.request_once.return_value = 42
+    try:
+        dashboard._start_live()
+        once_region = dashboard._once_region
+        once_partial = TranslatedLine((10, 10, 200, 40), "一度だけ原文", "Một phần ")
+        once_final = TranslatedLine((10, 10, 200, 40), "一度だけ原文", "Một lần hoàn chỉnh")
+
+        session.poll.return_value = LiveUpdate(once_region, (once_partial,), request_id=42, is_partial=True)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(once_region, (once_partial,))
+        assert dashboard._once_request_id == 42
+        assert dashboard.history_box.get("1.0", "end") == history_after_live
+
+        session.poll.return_value = LiveUpdate(once_region, (once_final,), request_id=42, is_partial=False)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(once_region, (once_final,))
+        assert dashboard._once_request_id is None
+        history_after_once = dashboard.history_box.get("1.0", "end")
+        assert "Một lần hoàn chỉnh" in history_after_once
+        assert "Một phần \n" not in history_after_once
+    finally:
+        dashboard._stop_live()
+        dashboard._set_live_capture_mode("desktop")
+
+    # 3. Text Hook mode: partial HookSubtitle renders on overlay, doesn't pollute history_box or _hook_pair.
+    hook = Mock(selected_stream="dialogue", source_revision=1, token_count=12)
+    hook.streams.return_value = ()
+    hook_target = Mock()
+    hook_target.bounds.return_value = (50, 60, 800, 600)
+    hook_target.is_foreground.return_value = True
+    dashboard._hook_session = hook
+    dashboard._hook_target = hook_target
+    dashboard._hook_region = (50, 60, 800, 600)
+    dashboard._hook_revision = 1
+    dashboard._hook_pair = None
+    dashboard._live_overlay = overlay
+    try:
+        hook.poll.return_value = live_text_hook.HookSubtitle("フック原文", "Bản hook ", is_partial=True)
+        dashboard._poll_live()
+        rendered = overlay.render.call_args.args[1][0]
+        assert rendered.translation == "Bản hook "
+        assert dashboard._hook_pair is None
+        assert dashboard.history_box.get("1.0", "end") == history_after_once
+
+        final_sub = live_text_hook.HookSubtitle("フック原文", "Bản hook đầy đủ", is_partial=False)
+        hook.poll.return_value = final_sub
+        dashboard._poll_live()
+        rendered = overlay.render.call_args.args[1][0]
+        assert rendered.translation == "Bản hook đầy đủ"
+        assert dashboard._hook_pair == final_sub
+        history_after_hook = dashboard.history_box.get("1.0", "end")
+        assert "Bản hook đầy đủ" in history_after_hook
+        assert history_after_hook.count("フック原文") == history_after_once.count("フック原文") + 1
+    finally:
+        dashboard._hook_session = None
+        dashboard._hook_target = None
+        dashboard._hook_region = None
+        dashboard._hook_pair = None
+        dashboard._last_live_pairs.clear()
+
+
+def test_guide_content_includes_concise_script_chapter_in_vi_and_en(panel):
+    from frontend.guide.guide_content import GUIDE_TEXT
+
+    dashboard, _, _ = panel
+    vi_titles = [title for title, _ in GUIDE_TEXT["VI"]["chapters"]]
+    en_titles = [title for title, _ in GUIDE_TEXT["EN"]["chapters"]]
+    assert vi_titles.index("Kịch bản") == vi_titles.index("Từ điển game") + 1
+    assert en_titles.index("Script") == en_titles.index("Game dictionary") + 1
+
+    vi_blocks = dict(GUIDE_TEXT["VI"]["chapters"])["Kịch bản"]
+    en_blocks = dict(GUIDE_TEXT["EN"]["chapters"])["Script"]
+    assert len(vi_blocks) == 4
+    assert len(en_blocks) == 4
+    vi_text = "\n".join(f"{h}: {p}" for h, p in vi_blocks)
+    en_text = "\n".join(f"{h}: {p}" for h, p in en_blocks)
+    for token in ("Cài đặt → Nâng cao", "Bật kịch bản", "Flash", "Ultimate", "Text Hook", "=", "\\n"):
+        assert token in vi_text
+    for token in ("Settings → Advanced", "Enable script", "Flash", "Ultimate", "Text Hook", "=", "\\n"):
+        assert token in en_text
+
+    try:
+        dashboard._change_language("VI")
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        idx = vi_titles.index("Kịch bản")
+        assert "Kịch bản" in guide.chapter_buttons[idx].cget("text")
+        guide.chapter_buttons[idx].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[idx].winfo_ismapped()
+        guide.destroy()
+
+        dashboard._change_language("EN")
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        idx_en = en_titles.index("Script")
+        assert "Script" in guide.chapter_buttons[idx_en].cget("text")
+        guide.chapter_buttons[idx_en].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[idx_en].winfo_ismapped()
+    finally:
+        guide = getattr(dashboard, "_guide_window", None)
+        if guide is not None and guide.winfo_exists():
+            guide.destroy()
+        dashboard._change_language("VI")

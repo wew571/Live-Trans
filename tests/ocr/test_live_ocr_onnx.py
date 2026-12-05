@@ -1,0 +1,269 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def live_dependencies(monkeypatch):
+    runtime = Path(__file__).resolve().parents[2] / "models" / "live-runtime"
+    if runtime.is_dir():
+        monkeypatch.syspath_prepend(str(runtime))
+    pytest.importorskip("pyclipper", exc_type=ImportError)
+    pytest.importorskip("onnxruntime", exc_type=ImportError)
+
+
+def test_ctc_decoder_suppresses_blank_and_adjacent_repeats():
+    from core.ocr.live_ocr_onnx import _decode_ctc
+
+    symbols = ('', 'あ', 'い')
+    scores = np.eye(len(symbols), dtype=np.float32)[[0, 1, 1, 0, 1, 2, 2]]
+    assert _decode_ctc(scores, symbols) == 'ああい'
+
+
+def test_detector_maps_boxes_to_the_original_frame():
+    from core.ocr.live_ocr_onnx import _text_polygons
+
+    scores = np.zeros((32, 64), dtype=np.float32)
+    scores[8:17, 16:47] = 0.95
+    polygons = _text_polygons(scores, 128, 64, threshold=.2, box_threshold=.45, expansion=1.4, max_candidates=100)
+    ((points, confidence),) = polygons
+    assert points.shape == (4, 2)
+    assert points[:, 0].min() < 32 < 94 < points[:, 0].max()
+    assert points[:, 1].min() < 16 < 34 < points[:, 1].max()
+    assert confidence > 0.9
+
+
+def test_bucket_crop_indices_groups_similar_widths_and_isolates_wide_outliers():
+    from core.ocr.live_ocr_onnx import _bucket_crop_indices
+
+    widths = [1200, 120, 130, 110, 125, 140, 115, 135]
+    buckets = _bucket_crop_indices(widths)
+    assert buckets == [[3, 6, 1, 4, 2, 7, 5], [0]]
+    flat = [index for bucket in buckets for index in bucket]
+    assert sorted(flat) == list(range(len(widths)))
+    assert all(len(bucket) <= 8 for bucket in buckets)
+    assert all(max(widths[i] for i in bucket) <= min(widths[i] for i in bucket) * 1.6 for bucket in buckets)
+
+
+def test_bucket_crop_indices_respects_max_batch_and_empty_input():
+    from core.ocr.live_ocr_onnx import _bucket_crop_indices
+
+    assert _bucket_crop_indices([]) == []
+    buckets = _bucket_crop_indices([100] * 10, max_batch=8, max_ratio=1.6)
+    assert [len(bucket) for bucket in buckets] == [8, 2]
+    assert sorted(i for bucket in buckets for i in bucket) == list(range(10))
+
+
+def test_onnx_ocr_predict_restores_original_box_order_after_width_bucketing():
+    from core.ocr.live_ocr_onnx import _REC_MIN_WIDTH, OnnxOCR
+
+    image = np.zeros((260, 700, 3), dtype=np.uint8)
+    wide1 = np.array([[10, 10], [610, 10], [610, 58], [10, 58]], dtype=np.float32)
+    short = np.array([[10, 90], [90, 90], [90, 138], [10, 138]], dtype=np.float32)
+    wide2 = np.array([[10, 170], [650, 170], [650, 218], [10, 218]], dtype=np.float32)
+    image[10:58, 10:610] = (10, 10, 10)
+    image[90:138, 10:90] = (20, 20, 20)
+    image[170:218, 10:650] = (30, 30, 30)
+
+    recorded_batches = []
+    symbols = ("", "W", "S", "L", " ")
+
+    class FakeDetector:
+        def predict(self, img, *, limit_side_len=960, limit_type="max"):
+            yield {"dt_polys": [wide1, short, wide2], "dt_scores": [0.99, 0.99, 0.99]}
+
+    class FakeRecognizer:
+        def run(self, _outputs, feed):
+            batch = feed["x"]
+            assert batch.dtype == np.float32
+            assert batch.flags["C_CONTIGUOUS"]
+            recorded_batches.append((batch.shape[0], batch.shape[3]))
+            logits = np.full((batch.shape[0], 3, len(symbols)), -10.0, dtype=np.float32)
+            logits[:, :, 0] = 10.0
+            for row in range(batch.shape[0]):
+                code = round((float(batch[row, 0, 24, 10]) + 1.0) * 127.5)
+                symbol_index = {10: 1, 20: 2, 30: 3}[code]
+                logits[row, 1, symbol_index] = 20.0
+            return [logits]
+
+    ocr = object.__new__(OnnxOCR)
+    ocr.detector = FakeDetector()
+    ocr.recognizer = FakeRecognizer()
+    ocr.symbols = symbols
+    ocr.input = "x"
+
+    result = next(ocr.predict(image))
+    assert result["rec_texts"] == ["W", "S", "L"]
+    assert [float(box[0, 1]) for box in result["rec_polys"]] == [10.0, 90.0, 170.0]
+    assert recorded_batches == [(1, _REC_MIN_WIDTH), (2, 640)]
+
+
+def test_axis_aligned_crop_fast_path_matches_expected_slice(monkeypatch):
+    import cv2
+
+    from core.ocr.live_ocr_onnx import _crop
+
+    image = (np.arange(120 * 200 * 3, dtype=np.int32).reshape(120, 200, 3) % 251).astype(np.uint8)
+    box = np.array([[15, 20], [115, 21], [115, 50], [15, 49]], dtype=np.float32)
+
+    monkeypatch.setattr(
+        cv2,
+        "warpPerspective",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("warpPerspective should not be called")),
+    )
+    cropped = _crop(image, box)
+    assert np.array_equal(cropped, image[20:50, 15:115])
+
+
+def test_crop_uses_perspective_warp_for_skewed_and_vertical_boxes(monkeypatch):
+    import cv2
+
+    from core.ocr.live_ocr_onnx import _crop
+
+    image = np.zeros((160, 200, 3), dtype=np.uint8)
+    calls = []
+    real_warp = cv2.warpPerspective
+
+    def spy_warp(*args, **kwargs):
+        calls.append(args[2])
+        return real_warp(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "warpPerspective", spy_warp)
+    skewed = np.array([[10, 20], [110, 25], [110, 55], [10, 50]], dtype=np.float32)
+    vertical = np.array([[20, 10], [40, 10], [40, 90], [20, 90]], dtype=np.float32)
+
+    skewed_crop = _crop(image, skewed)
+    vertical_crop = _crop(image, vertical)
+    assert len(calls) == 2
+    assert skewed_crop.shape[0] < skewed_crop.shape[1]
+    assert vertical_crop.shape == (20, 80, 3)
+
+
+def test_cpu_threads_clamps_between_two_and_six(monkeypatch):
+    import os
+
+    from core.ocr.live_ocr_onnx import _cpu_threads
+
+    for reported, expected in [(None, 2), (2, 2), (4, 2), (8, 4), (12, 6), (32, 6)]:
+        monkeypatch.setattr(os, "cpu_count", lambda val=reported: val)
+        assert _cpu_threads() == expected
+
+
+def test_text_detector_uses_lut_and_contiguous_nchw():
+    from core.ocr.live_ocr_onnx import _DET_LUT, _MEAN, _STD, OnnxTextDetector
+
+    assert _DET_LUT.shape == (256, 3)
+    assert _DET_LUT.dtype == np.float32
+
+    recorded = []
+    scores = np.zeros((1, 1, 64, 128), dtype=np.float32)
+    scores[0, 0, 16:34, 32:94] = 0.95
+
+    class FakeInput:
+        name = "x"
+
+    class FakeSession:
+        def get_inputs(self):
+            return [FakeInput()]
+
+        def run(self, _outputs, feed):
+            tensor = feed["x"]
+            recorded.append(tensor)
+            return [scores]
+
+    detector = object.__new__(OnnxTextDetector)
+    detector.options = dict(threshold=0.2, box_threshold=0.45, expansion=1.4, max_candidates=100)
+    detector.session = FakeSession()
+    detector.input = "x"
+
+    full = (np.arange(64 * 256 * 3, dtype=np.int32).reshape(64, 256, 3) % 256).astype(np.uint8)
+    noncontiguous = full[:, ::2]
+    result = next(detector.predict(noncontiguous))
+
+    assert len(recorded) == 1
+    tensor = recorded[0]
+    assert tensor.shape == (1, 3, 64, 128)
+    assert tensor.dtype == np.float32
+    assert tensor.flags["C_CONTIGUOUS"]
+    expected = ((noncontiguous.astype(np.float32) / 255.0 - _MEAN) / _STD).transpose(2, 0, 1)[None]
+    np.testing.assert_allclose(tensor, expected, atol=1e-6)
+    assert len(result["dt_polys"]) == 1
+
+
+def test_onnx_text_recognizer_buckets_and_matches_onnx_ocr(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from core.ocr import live_ocr_onnx
+    from core.ocr.live_ocr_onnx import _REC_MIN_WIDTH, OnnxOCR, OnnxTextRecognizer
+
+    image = np.zeros((260, 700, 3), dtype=np.uint8)
+    wide1 = np.array([[10, 10], [610, 10], [610, 58], [10, 58]], dtype=np.float32)
+    short = np.array([[10, 90], [90, 90], [90, 138], [10, 138]], dtype=np.float32)
+    wide2 = np.array([[10, 170], [650, 170], [650, 218], [10, 218]], dtype=np.float32)
+    image[10:58, 10:610] = (10, 10, 10)
+    image[90:138, 10:90] = (20, 20, 20)
+    image[170:218, 10:650] = (30, 30, 30)
+
+    det_dir = tmp_path / "det"
+    rec_dir = tmp_path / "rec"
+    det_dir.mkdir()
+    rec_dir.mkdir()
+
+    symbols = ("", "W", "S", "L", " ")
+    recorded_batches = []
+
+    class FakeDetSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="det_in")]
+
+    class FakeRecSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="rec_in")]
+
+        def run(self, _outputs, feed):
+            batch = feed["rec_in"]
+            assert batch.dtype == np.float32
+            assert batch.flags["C_CONTIGUOUS"]
+            recorded_batches.append((batch.shape[0], batch.shape[3]))
+            logits = np.full((batch.shape[0], 3, len(symbols)), -10.0, dtype=np.float32)
+            logits[:, :, 0] = 10.0
+            for row in range(batch.shape[0]):
+                code = round((float(batch[row, 0, 24, 10]) + 1.0) * 127.5)
+                symbol_index = {10: 1, 20: 2, 30: 3}[code]
+                logits[row, 1, symbol_index] = 20.0
+            return [logits]
+
+    def fake_config(directory):
+        if directory == det_dir:
+            return {"PostProcess": {"thresh": 0.2, "box_thresh": 0.45, "unclip_ratio": 1.4, "max_candidates": 100}}
+        return {"PostProcess": {"character_dict": ["W", "S", "L"]}}
+
+    monkeypatch.setattr(live_ocr_onnx, "_model_config", fake_config)
+    monkeypatch.setattr(live_ocr_onnx, "_session", lambda directory: FakeDetSession() if directory == det_dir else FakeRecSession())
+
+    recognizer = OnnxTextRecognizer(rec_dir)
+    assert recognizer.symbols == symbols
+    assert recognizer.input == "rec_in"
+    assert isinstance(recognizer.recognizer, FakeRecSession)
+    assert recognizer.recognize_crops([]) == []
+    assert recorded_batches == []
+
+    crops = [image[10:58, 10:610], image[90:138, 10:90], image[170:218, 10:650]]
+    rec_texts = recognizer.recognize_crops(crops)
+    assert rec_texts == ["W", "S", "L"]
+    assert recorded_batches == [(1, _REC_MIN_WIDTH), (2, 640)]
+
+    recorded_batches.clear()
+    ocr = OnnxOCR(det_dir, rec_dir)
+    assert isinstance(ocr._recognizer_model, OnnxTextRecognizer)
+    assert ocr.symbols == symbols
+    assert ocr.input == "rec_in"
+    assert ocr.recognizer is ocr._recognizer_model.recognizer
+    ocr.detector = SimpleNamespace(
+        predict=lambda img, **kwargs: iter([{"dt_polys": [wide1, short, wide2], "dt_scores": [0.99, 0.99, 0.99]}]),
+    )
+    ocr_result = next(ocr.predict(image))
+    assert ocr_result["rec_texts"] == rec_texts
+    assert recorded_batches == [(1, _REC_MIN_WIDTH), (2, 640)]
+    assert ocr._recognize_batch(crops[:1]) == ["W"]

@@ -12,32 +12,32 @@ from win32gui import error as Win32Error
 from core import configure_runtime
 from core import app_update
 from core.config import APP_ICON_PATH, APP_NAME, ASSETS_DIR
-from core.live_game_dictionary import (
+from core.game.live_game_dictionary import (
     GameDictionary, desktop_game_id, game_dictionary_path, list_game_dictionaries, window_game_id,
 )
-from core.live_game_script import GameScript, list_game_scripts, path_game_id, script_path
-from core.live_translation import LiveUpdate, TranslatedLine, WindowCrop
-from core.ocr_settings import (
+from core.game.live_game_script import GameScript, list_game_scripts, path_game_id, script_path
+from core.live.live_translation import LiveUpdate, TranslatedLine, WindowCrop
+from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL, TEXT_HOOK_DET_SIZE,
 )
-from core.qwen_rules import load_rule_slots, parse_crop_rule
-from core.setup_models import available_model_settings, model_items, ocr_model_ready
+from core.settings.qwen_rules import load_rule_slots, parse_crop_rule
+from core.setup.setup_models import available_model_settings, model_items, ocr_model_ready
 from core.window_capture import list_windows, open_window_capture
 from frontend.app_update import AppUpdates, LABELS as UPDATE_LABELS
-from frontend.game_dictionary_window import (
+from frontend.live.game_dictionary_window import (
     GameDictionaryWindow, GameScriptWindow, SpeakerBoxesWindow, SpeakerLabelWindow, LABELS as DICTIONARY_LABELS,
 )
-from frontend.guide_window import GuideWindow
-from frontend.live_game_layout import (
+from frontend.guide.guide_window import GuideWindow
+from frontend.live.live_game_layout import (
     load_desktop_script_selection, load_desktop_selection, load_layout,
     save_desktop_script_selection, save_desktop_selection, save_layout,
 )
-from frontend.live_overlay import (
+from frontend.live.live_overlay import (
     LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion, virtual_screen_region,
 )
-from frontend.ocr_settings_window import OCRSettingsWindow
-from frontend.web_settings import WebSettingsSession
-from frontend.web_settings_host import WebSettingsWindow
+from frontend.settings.ocr_settings_window import OCRSettingsWindow
+from frontend.settings.web_settings import WebSettingsSession
+from frontend.settings.web_settings_host import WebSettingsWindow
 from frontend.windows_shell import set_process_app_id, set_taskbar_window
 
 ctk.set_appearance_mode("dark")
@@ -360,7 +360,7 @@ class ControlPanel(ctk.CTk):
         self._hook_game_window = None
         self._hook_stream_choice = None
         self._hook_stream_ids = {}
-        from core.live_text_hook import load_game_path
+        from core.live.live_text_hook import load_game_path
 
         self._hook_game_path = load_game_path(_ROOT)
         initial_desktop_id = self._desktop_script_id if self._ocr_settings.uses_game_script else self._desktop_dictionary_id
@@ -380,8 +380,8 @@ class ControlPanel(ctk.CTk):
         self.after_idle(self._app_updates.check_automatically)
 
     def _create_live_session(self, *, capture_factory=None, frame_crop=None):
-        from core.live_models import LiveModelClient
-        from core.live_translation import LiveTranslationSession
+        from core.translation.live_models import LiveModelClient
+        from core.live.live_translation import LiveTranslationSession
 
         fps = os.getenv("LIVE_CAPTURE_FPS", "30").strip()
         if fps not in {"30", "60"}:
@@ -925,8 +925,8 @@ class ControlPanel(ctk.CTk):
     def _open_model_setup(self):
         if self._setup_open:
             return
-        from core.setup_catalog import build_setup_catalog
-        from frontend.model_manager import run_model_manager
+        from core.setup.setup_catalog import build_setup_catalog
+        from frontend.setup.model_manager import run_model_manager
 
         self._setup_open = True
         try:
@@ -1887,7 +1887,7 @@ class ControlPanel(ctk.CTk):
         self._open_window_picker("hook_pick_running_game", self._select_hook_game_window)
 
     def _select_hook_game_window(self, target):
-        from core.live_text_hook import _window_executable
+        from core.live.live_text_hook import _window_executable
 
         path = _window_executable(target.pid)
         if path is None:
@@ -1896,7 +1896,7 @@ class ControlPanel(ctk.CTk):
         self._save_hook_game(path, target)
 
     def _save_hook_game(self, path, target=None):
-        from core.live_text_hook import save_game_path
+        from core.live.live_text_hook import save_game_path
 
         try:
             save_game_path(_ROOT, path)
@@ -1979,8 +1979,8 @@ class ControlPanel(ctk.CTk):
         return ""
 
     def _start_text_hook(self):
-        from core.live_models import LiveModelClient
-        from core.live_text_hook import HookError, LiveTextHookSession, _window_executable, find_game_window
+        from core.translation.live_models import LiveModelClient
+        from core.live.live_text_hook import HookError, LiveTextHookSession, _window_executable, find_game_window
 
         if self._hook_session is not None:
             return

@@ -1,0 +1,928 @@
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import sys
+import tkinter as tk
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+import win32api
+import win32con
+import win32gui
+from win32api import GetSystemMetrics
+
+from core.settings.ocr_settings import (
+    DEFAULT_OVERLAY_BG_OPACITY,
+    DEFAULT_OVERLAY_FONT_SCALE,
+    DEFAULT_OVERLAY_TEXT_OUTLINE,
+    DEFAULT_TRANSLATION_COLOR,
+)
+
+
+_PICKER_TRANSPARENT_COLOR = "#ff00ff"
+_WDA_EXCLUDEFROMCAPTURE = 0x11
+_ULW_ALPHA = 0x00000002
+_DIB_RGB_COLORS = 0
+_AC_SRC_OVER = 0
+_AC_SRC_ALPHA = 1
+
+_PAD_X = 6
+_PAD_Y = 4
+_BOX_GAP = 4
+_BOX_RADIUS = 6
+_BG_RGB = (22, 25, 37)
+_OUTLINE_RGBA = (11, 13, 20, 255)
+_STROKE_WIDTH = 2
+_MIN_FONT_SIZE = 8
+_MIN_SELECTION_WIDTH = 16
+_MIN_SELECTION_HEIGHT = 12
+_UNSET = object()
+
+_FONT_PATH = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "segoeui.ttf"
+_FONT_CACHE: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_ubyte),
+        ("BlendFlags", ctypes.c_ubyte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+    ]
+
+
+if sys.platform == "win32":
+    _USER32 = ctypes.WinDLL("user32", use_last_error=True)
+    _GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    _USER32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
+    _USER32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    _USER32.GetWindowDisplayAffinity.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    _USER32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+    _USER32.GetDC.argtypes = (wintypes.HWND,)
+    _USER32.GetDC.restype = wintypes.HDC
+    _USER32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
+    _USER32.ReleaseDC.restype = ctypes.c_int
+    _USER32.UpdateLayeredWindow.argtypes = (
+        wintypes.HWND,
+        wintypes.HDC,
+        ctypes.POINTER(wintypes.POINT),
+        ctypes.POINTER(wintypes.SIZE),
+        wintypes.HDC,
+        ctypes.POINTER(wintypes.POINT),
+        wintypes.COLORREF,
+        ctypes.POINTER(_BLENDFUNCTION),
+        wintypes.DWORD,
+    )
+    _USER32.UpdateLayeredWindow.restype = wintypes.BOOL
+
+    _GDI32.CreateCompatibleDC.argtypes = (wintypes.HDC,)
+    _GDI32.CreateCompatibleDC.restype = wintypes.HDC
+    _GDI32.DeleteDC.argtypes = (wintypes.HDC,)
+    _GDI32.DeleteDC.restype = wintypes.BOOL
+    _GDI32.CreateDIBSection.argtypes = (
+        wintypes.HDC,
+        ctypes.POINTER(_BITMAPINFO),
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    )
+    _GDI32.CreateDIBSection.restype = wintypes.HBITMAP
+    _GDI32.SelectObject.argtypes = (wintypes.HDC, wintypes.HGDIOBJ)
+    _GDI32.SelectObject.restype = wintypes.HGDIOBJ
+    _GDI32.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
+    _GDI32.DeleteObject.restype = wintypes.BOOL
+else:
+    _USER32 = None
+    _GDI32 = None
+
+
+def primary_screen_region():
+    """Return the primary display's bounds in the DPI-aware UI's screen pixels."""
+    return 0, 0, GetSystemMetrics(0), GetSystemMetrics(1)
+
+
+def virtual_screen_region():
+    """Return the virtual multi-monitor desktop bounds in screen pixels."""
+    x = GetSystemMetrics(win32con.SM_XVIRTUALSCREEN)
+    y = GetSystemMetrics(win32con.SM_YVIRTUALSCREEN)
+    width = GetSystemMetrics(win32con.SM_CXVIRTUALSCREEN)
+    height = GetSystemMetrics(win32con.SM_CYVIRTUALSCREEN)
+    if width <= 0 or height <= 0:
+        return primary_screen_region()
+    return x, y, width, height
+
+
+def canvas_box(box, region, canvas_size):
+    """Project a capture-relative box onto the canvas covering its capture region."""
+    _, _, region_width, region_height = region
+    canvas_width, canvas_height = canvas_size
+    left, top, right, bottom = box
+    scale_x = canvas_width / region_width
+    scale_y = canvas_height / region_height
+    return left * scale_x, top * scale_y, right * scale_x, bottom * scale_y
+
+
+def set_capture_exclusion(window, enabled=True):
+    if enabled and sys.getwindowsversion().build < 19041:
+        raise RuntimeError("Capture exclusion requires Windows 10 version 2004 or newer.")
+
+    hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
+    affinity = wintypes.DWORD()
+    requested = _WDA_EXCLUDEFROMCAPTURE if enabled else 0
+    if not _USER32.SetWindowDisplayAffinity(hwnd, requested):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not _USER32.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if affinity.value != requested:
+        raise RuntimeError("Windows did not apply the requested capture exclusion.")
+
+
+def _premultiply_bgra(image: Image.Image) -> np.ndarray:
+    rgba_image = image if image.mode == "RGBA" else image.convert("RGBA")
+    rgba = np.asarray(rgba_image, dtype=np.uint8)
+    height, width = rgba.shape[:2]
+    alpha = rgba[:, :, 3:4].astype(np.uint16)
+    bgra = np.empty((height, width, 4), dtype=np.uint8)
+    bgra[:, :, :3] = (rgba[:, :, 2::-1].astype(np.uint16) * alpha + 127) // 255
+    bgra[:, :, 3] = rgba[:, :, 3]
+    return bgra
+
+
+def _premultiply_crop_bgra(image: Image.Image, dirty: tuple[int, int, int, int]) -> np.ndarray:
+    left, top, right, bottom = dirty
+    crop = image.crop(dirty)
+    return np.frombuffer(
+        crop.convert("RGBa").tobytes("raw", "BGRa"), dtype=np.uint8,
+    ).reshape((bottom - top, right - left, 4))
+
+
+class _LayeredSurface:
+    """Reusable GDI DIB surface backing a layered window across renders."""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.size = (max(1, int(width)), max(1, int(height)))
+        self.dirty_bbox: tuple[int, int, int, int] | None = None
+        self.mem_dc = None
+        self.hbmp = None
+        self.old_bmp = None
+        self.bits_ptr = None
+        self.dib_view: np.ndarray | None = None
+        if _USER32 is None or _GDI32 is None:
+            return
+
+        w, h = self.size
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # Top-down DIB matches row-major NumPy order.
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+
+        screen_dc = _USER32.GetDC(0)
+        if not screen_dc:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            mem_dc = _GDI32.CreateCompatibleDC(screen_dc)
+            if not mem_dc:
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.mem_dc = mem_dc
+            bits = ctypes.c_void_p()
+            hbmp = _GDI32.CreateDIBSection(
+                screen_dc, ctypes.byref(bmi), _DIB_RGB_COLORS, ctypes.byref(bits), None, 0,
+            )
+            if not hbmp or not bits.value:
+                if hbmp:
+                    _GDI32.DeleteObject(hbmp)
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.hbmp = hbmp
+            self.bits_ptr = bits.value
+            ctypes.memset(self.bits_ptr, 0, w * h * 4)
+            self.old_bmp = _GDI32.SelectObject(self.mem_dc, self.hbmp)
+            raw_buf = (ctypes.c_uint8 * (w * h * 4)).from_address(self.bits_ptr)
+            self.dib_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h, w, 4))
+        except Exception:
+            self.close()
+            raise
+        finally:
+            _USER32.ReleaseDC(0, screen_dc)
+
+    def clear_dirty(self) -> None:
+        if self.dirty_bbox is not None and self.dib_view is not None:
+            left, top, right, bottom = self.dirty_bbox
+            self.dib_view[top:bottom, left:right] = 0
+            self.dirty_bbox = None
+
+    def update(self, hwnd: int, x: int, y: int, image: Image.Image | None) -> None:
+        if _USER32 is None or self.mem_dc is None or self.dib_view is None:
+            return
+        self.clear_dirty()
+        if image is not None:
+            rgba_image = image if image.mode == "RGBA" else image.convert("RGBA")
+            dirty = rgba_image.getbbox()
+            if dirty is not None:
+                left, top, right, bottom = dirty
+                self.dib_view[top:bottom, left:right] = _premultiply_crop_bgra(rgba_image, dirty)
+                self.dirty_bbox = dirty
+        width, height = self.size
+        pt_dst = wintypes.POINT(int(x), int(y))
+        pt_src = wintypes.POINT(0, 0)
+        size = wintypes.SIZE(width, height)
+        blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, 255, _AC_SRC_ALPHA)
+        if not _USER32.UpdateLayeredWindow(
+            hwnd, 0, ctypes.byref(pt_dst), ctypes.byref(size), self.mem_dc, ctypes.byref(pt_src),
+            0, ctypes.byref(blend), _ULW_ALPHA,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self) -> None:
+        self.dib_view = None
+        self.bits_ptr = None
+        self.dirty_bbox = None
+        if _GDI32 is None:
+            self.old_bmp = None
+            self.hbmp = None
+            self.mem_dc = None
+            return
+        if self.old_bmp and self.mem_dc:
+            _GDI32.SelectObject(self.mem_dc, self.old_bmp)
+        self.old_bmp = None
+        if self.hbmp:
+            _GDI32.DeleteObject(self.hbmp)
+            self.hbmp = None
+        if self.mem_dc:
+            _GDI32.DeleteDC(self.mem_dc)
+            self.mem_dc = None
+
+
+def _move_layered(hwnd: int, x: int, y: int) -> None:
+    if _USER32 is None:
+        return
+    pt_dst = wintypes.POINT(int(x), int(y))
+    if not _USER32.UpdateLayeredWindow(hwnd, 0, ctypes.byref(pt_dst), None, 0, None, 0, None, 0):
+        win32gui.SetWindowPos(
+            hwnd, 0, int(x), int(y), 0, 0,
+            win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
+        )
+
+
+def _get_font(size: int):
+    cached = _FONT_CACHE.get(size)
+    if cached is not None:
+        return cached
+    font = None
+    for candidate in (_FONT_PATH, "segoeui.ttf"):
+        try:
+            font = ImageFont.truetype(str(candidate), size)
+            break
+        except OSError:
+            continue
+    if font is None:
+        font = ImageFont.load_default(size=size)
+    _FONT_CACHE[size] = font
+    return font
+
+
+def _parse_hex_rgb(color: str) -> tuple[int, int, int]:
+    cleaned = color.lstrip("#")
+    return int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16)
+
+
+def _text_width(draw: ImageDraw.ImageDraw, text: str, font, stroke_width: int) -> int:
+    if not text:
+        return 0
+    if hasattr(font, "getbbox"):
+        bbox = font.getbbox(text, stroke_width=stroke_width)
+        return bbox[2] - bbox[0]
+    bbox = draw.textbbox((0, 0), text, font=font, stroke_width=stroke_width)
+    return bbox[2] - bbox[0]
+
+
+def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, stroke_width: int) -> str:
+    wrapped_lines = []
+    for paragraph in text.splitlines() or [""]:
+        words = paragraph.split()
+        if not words:
+            wrapped_lines.append("")
+            continue
+        joined = " ".join(words)
+        if _text_width(draw, joined, font, stroke_width) <= max_width:
+            wrapped_lines.append(joined)
+            continue
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}" if current else word
+            if _text_width(draw, candidate, font, stroke_width) <= max_width:
+                current = candidate
+                continue
+            if current:
+                wrapped_lines.append(current)
+                current = ""
+            if _text_width(draw, word, font, stroke_width) <= max_width:
+                current = word
+                continue
+            chunk = ""
+            for ch in word:
+                next_chunk = chunk + ch
+                if chunk and _text_width(draw, next_chunk, font, stroke_width) > max_width:
+                    wrapped_lines.append(chunk)
+                    chunk = ch
+                else:
+                    chunk = next_chunk
+            current = chunk
+        if current:
+            wrapped_lines.append(current)
+    return "\n".join(wrapped_lines)
+
+
+class LiveOverlay:
+    """Single per-pixel alpha layered overlay rendered via Pillow and UpdateLayeredWindow."""
+
+    def __init__(self, parent):
+        self.window = tk.Toplevel(parent)
+        self.window.withdraw()
+        self.window.overrideredirect(True)
+        self.window.attributes("-topmost", True)
+        self.region = None
+        self.last_frame = None
+        self.rendered_boxes = ()
+        self._translation_color = DEFAULT_TRANSLATION_COLOR
+        self._font_scale = DEFAULT_OVERLAY_FONT_SCALE
+        self._bg_opacity = DEFAULT_OVERLAY_BG_OPACITY
+        self._text_outline = DEFAULT_OVERLAY_TEXT_OUTLINE
+        self._rendered_lines = ()
+        self._render_key = None
+        self._rendered_pos = None
+        self._prepared = False
+        self._surface: _LayeredSurface | None = None
+        self._edit_speaker = None
+        self._edit_buttons = []
+        self._edit_label = ""
+        self._exclude_edit_buttons = False
+
+    def _close_surface(self) -> None:
+        if self._surface is not None:
+            self._surface.close()
+            self._surface = None
+
+    def _ensure_surface(self, width: int, height: int) -> _LayeredSurface | None:
+        size = (max(1, int(width)), max(1, int(height)))
+        if self._surface is not None and self._surface.size == size:
+            return self._surface
+        self._close_surface()
+        self._surface = _LayeredSurface(*size)
+        return self._surface
+
+    def _blit_layered(self, hwnd: int, x: int, y: int, image: Image.Image) -> None:
+        width, height = image.size
+        surface = self._ensure_surface(width, height)
+        if surface is not None:
+            surface.update(hwnd, x, y, image)
+
+    def _blit_empty(self, hwnd: int, x: int, y: int, width: int, height: int) -> None:
+        surface = self._ensure_surface(width, height)
+        if surface is not None:
+            surface.update(hwnd, x, y, None)
+
+    def _hwnd(self) -> int:
+        return win32gui.GetAncestor(self.window.winfo_id(), win32con.GA_ROOT)
+
+    def _ensure_layered_style(self) -> int:
+        self.window.update_idletasks()
+        hwnd = self._hwnd()
+        styles = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        required = win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT | win32con.WS_EX_NOACTIVATE
+        if (styles & required) != required:
+            win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, styles | required)
+        return hwnd
+
+    def set_speaker_editor(self, callback, label):
+        self._edit_speaker = callback
+        self._edit_label = label
+
+    def set_appearance(self, *, color=_UNSET, font_scale=_UNSET, bg_opacity=_UNSET, text_outline=_UNSET):
+        changed = False
+        if color is not _UNSET:
+            normalized = (color or DEFAULT_TRANSLATION_COLOR).lower()
+            if normalized != self._translation_color:
+                self._translation_color = normalized
+                changed = True
+        if font_scale is not _UNSET:
+            new_scale = int(font_scale)
+            if new_scale != self._font_scale:
+                self._font_scale = new_scale
+                changed = True
+        if bg_opacity is not _UNSET:
+            new_opacity = int(bg_opacity)
+            if new_opacity != self._bg_opacity:
+                self._bg_opacity = new_opacity
+                changed = True
+        if text_outline is not _UNSET:
+            new_outline = bool(text_outline)
+            if new_outline != self._text_outline:
+                self._text_outline = new_outline
+                changed = True
+        if not changed:
+            return
+        self._render_key = None
+        if self.region is not None and self._rendered_lines:
+            self.render(self.region, self._rendered_lines)
+
+    def set_translation_color(self, color):
+        self.set_appearance(color=color)
+
+    def prepare(self, region, *, exclude_from_capture=True):
+        if exclude_from_capture != self._exclude_edit_buttons:
+            for window, _button, _position in self._edit_buttons:
+                window.destroy()
+            self._edit_buttons.clear()
+        self._exclude_edit_buttons = bool(exclude_from_capture)
+        self._rendered_lines = ()
+        self._render_key = None
+        self._rendered_pos = None
+        self.last_frame = None
+        self.rendered_boxes = ()
+        self._hide_edit_buttons()
+
+        x, y, width, height = region
+        width = max(1, int(width))
+        height = max(1, int(height))
+        was_withdrawn = self.window.state() == "withdrawn"
+        try:
+            hwnd = self._ensure_layered_style()
+            self.set_capture_exclusion(exclude_from_capture)
+            self._blit_empty(hwnd, x, y, width, height)
+            if was_withdrawn or not self._prepared:
+                self.window.deiconify()
+                win32gui.SetWindowPos(
+                    hwnd, win32con.HWND_TOPMOST, x, y, 0, 0,
+                    win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
+                )
+        except (OSError, RuntimeError, win32gui.error):
+            self.hide()
+            raise
+        self.region = region
+        self._prepared = True
+
+    def set_capture_exclusion(self, enabled):
+        self._exclude_edit_buttons = bool(enabled)
+        set_capture_exclusion(self.window, enabled)
+        for window, _button, _position in self._edit_buttons:
+            if window.winfo_exists():
+                set_capture_exclusion(window, enabled)
+
+    def move(self, region):
+        previous = self.region
+        self.region = region
+        x, y, width, height = region
+        width = max(1, int(width))
+        height = max(1, int(height))
+        size_changed = previous is None or previous[2:] != region[2:]
+        if size_changed:
+            self._render_key = None
+            if self.last_frame is not None and self.last_frame.size != (width, height):
+                self.last_frame = None
+        if self.window.state() != "withdrawn":
+            hwnd = self._ensure_layered_style()
+            if not size_changed:
+                _move_layered(hwnd, x, y)
+                self._rendered_pos = (x, y)
+            elif self._rendered_lines:
+                self.render(region, self._rendered_lines)
+                return
+            else:
+                self._blit_empty(hwnd, x, y, width, height)
+                self._rendered_pos = (x, y)
+        for window, _button, position in self._edit_buttons:
+            if position is not None:
+                self._position_edit_button(window, position)
+
+    def set_visible(self, visible):
+        if visible and self.window.state() == "withdrawn":
+            self.window.deiconify()
+            if self.region is not None:
+                hwnd = self._ensure_layered_style()
+                x, y, width, height = self.region
+                if self._render_key is None and self._rendered_lines:
+                    self.render(self.region, self._rendered_lines)
+                elif self.last_frame is not None and self.last_frame.size == (max(1, int(width)), max(1, int(height))):
+                    self._blit_layered(hwnd, x, y, self.last_frame)
+                    self._rendered_pos = (x, y)
+                else:
+                    self._blit_empty(hwnd, x, y, max(1, width), max(1, height))
+                    self._rendered_pos = (x, y)
+                win32gui.SetWindowPos(
+                    hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
+                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
+                )
+        elif not visible and self.window.state() != "withdrawn":
+            self.window.withdraw()
+        for window, _button, position in self._edit_buttons:
+            if visible and position is not None:
+                if window.state() == "withdrawn":
+                    window.deiconify()
+                self._position_edit_button(window, position)
+            elif window.state() != "withdrawn":
+                window.withdraw()
+
+    def render(self, region, lines):
+        if region != self.region:
+            return
+        line_key = tuple(
+            (
+                tuple(line.box),
+                line.translation,
+                getattr(line, "compact_background", False),
+                getattr(line, "cover_source", False),
+                getattr(line, "role", ""),
+                getattr(line, "source", ""),
+            )
+            for line in lines
+        )
+        render_key = (
+            region[2:],
+            line_key,
+            self._translation_color,
+            self._font_scale,
+            self._bg_opacity,
+            self._text_outline,
+            self._edit_speaker is not None,
+            self._edit_label,
+        )
+        if render_key == self._render_key:
+            if self.window.state() != "withdrawn" and self._rendered_pos != region[:2]:
+                _move_layered(self._ensure_layered_style(), region[0], region[1])
+                self._rendered_pos = region[:2]
+            return
+
+        active_lines = [line for line in lines if line.translation.strip()]
+        if not active_lines:
+            self._rendered_lines = ()
+            self.last_frame = None
+            self.rendered_boxes = ()
+            self._render_key = render_key
+            self._hide_edit_buttons()
+            if self.window.state() != "withdrawn":
+                hwnd = self._ensure_layered_style()
+                self._blit_empty(hwnd, region[0], region[1], max(1, region[2]), max(1, region[3]))
+                self._rendered_pos = region[:2]
+            return
+
+        canvas_width = max(1, int(region[2]))
+        canvas_height = max(1, int(region[3]))
+        size = (canvas_width, canvas_height)
+        image = Image.new("RGBA", size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        text_rgba = (*_parse_hex_rgb(self._translation_color), 255)
+        stroke_width = _STROKE_WIDTH if self._text_outline else 0
+        stroke_fill = _OUTLINE_RGBA if self._text_outline else None
+
+        projected = sorted(
+            (
+                (canvas_box(line.box, region, size), index, line)
+                for index, line in enumerate(active_lines)
+            ),
+            key=lambda item: (item[0][1], item[0][0], item[1]),
+        )
+
+        boxes = []
+        edit_count = 0
+        min_box_top = 0
+        for box, _order, line in projected:
+            tile_box = self._draw_label(
+                draw, line.translation, box, size,
+                min_box_top=min_box_top,
+                text_rgba=text_rgba,
+                stroke_width=stroke_width,
+                stroke_fill=stroke_fill,
+                compact_background=getattr(line, "compact_background", False),
+                cover_source=getattr(line, "cover_source", False),
+            )
+            boxes.append(tile_box)
+            min_box_top = tile_box[3] + _BOX_GAP
+            if self._edit_speaker is not None and getattr(line, "role", "") == "speaker":
+                if self._draw_edit_button(edit_count, line, tile_box, size):
+                    edit_count += 1
+
+        self._hide_edit_buttons(edit_count)
+        self._rendered_lines = tuple(lines)
+        self.last_frame = image
+        self.rendered_boxes = tuple(boxes)
+        self._render_key = render_key
+        self._rendered_pos = region[:2]
+        if self.window.state() != "withdrawn":
+            hwnd = self._ensure_layered_style()
+            self._blit_layered(hwnd, region[0], region[1], image)
+
+    def _draw_label(
+        self, draw: ImageDraw.ImageDraw, translation: str, box, size, *,
+        min_box_top: int, text_rgba, stroke_width: int, stroke_fill,
+        compact_background: bool = False, cover_source: bool = False,
+    ) -> tuple[int, int, int, int]:
+        left, top, right, bottom = box
+        canvas_width, canvas_height = size
+        base_size = max(11, min(22, round((bottom - top) * 0.72)))
+        font_size = max(_MIN_FONT_SIZE, min(48, round(base_size * self._font_scale / 100)))
+        target_width = max(1, min(canvas_width - 2 * _PAD_X, max(60, round(right - left))))
+        spacing = 2
+        max_region_h = max(1, canvas_height - max(_PAD_Y, min_box_top + _PAD_Y) - _PAD_Y)
+
+        chosen = None
+        for candidate_size in range(font_size, _MIN_FONT_SIZE - 1, -1):
+            font = _get_font(candidate_size)
+            wrapped = _wrap_text(draw, translation, font, target_width, stroke_width)
+            text_bbox = draw.multiline_textbbox(
+                (0, 0), wrapped, font=font, spacing=spacing, stroke_width=stroke_width,
+            )
+            text_w = text_bbox[2] - text_bbox[0]
+            text_h = text_bbox[3] - text_bbox[1]
+            chosen = (font, wrapped, text_bbox, text_w, text_h)
+            if text_h <= max_region_h:
+                break
+
+        font, wrapped, text_bbox, text_w, text_h = chosen
+        ink_x = max(_PAD_X, min(round(left) + _PAD_X, canvas_width - text_w - _PAD_X))
+        if cover_source:
+            tile_left = max(0, min(round(left), ink_x - _PAD_X))
+            tile_right = min(canvas_width, max(round(right), ink_x + text_w + _PAD_X))
+            tile_h = max(round(bottom - top), text_h + 2 * _PAD_Y)
+        else:
+            tile_left = max(0, ink_x - _PAD_X)
+            tile_right = min(canvas_width, ink_x + text_w + _PAD_X)
+            tile_h = text_h + 2 * _PAD_Y
+
+        limit_bottom = (
+            min(canvas_height, round(bottom))
+            if (compact_background and round(bottom) > min_box_top + tile_h)
+            else canvas_height
+        )
+        desired_top = max(0, round(top))
+        max_top = max(0, limit_bottom - tile_h)
+        if min_box_top + tile_h <= canvas_height:
+            tile_top = max(min_box_top, min(desired_top, max_top))
+        else:
+            tile_top = min(min_box_top, max(0, canvas_height - tile_h))
+        tile_bottom = min(canvas_height, tile_top + tile_h)
+        ink_y = max(_PAD_Y, tile_top + _PAD_Y)
+
+        if cover_source or self._bg_opacity > 0:
+            bg_alpha = 255 if cover_source else round(255 * self._bg_opacity / 100)
+            draw.rounded_rectangle(
+                (tile_left, tile_top, max(tile_left + 1, tile_right), max(tile_top + 1, tile_bottom)),
+                radius=_BOX_RADIUS,
+                fill=(*_BG_RGB, bg_alpha),
+            )
+
+        draw_kwargs = {
+            "font": font,
+            "fill": text_rgba,
+            "spacing": spacing,
+            "stroke_width": stroke_width,
+        }
+        if stroke_width > 0 and stroke_fill is not None:
+            draw_kwargs["stroke_fill"] = stroke_fill
+        draw.multiline_text((ink_x - text_bbox[0], ink_y - text_bbox[1]), wrapped, **draw_kwargs)
+        return (int(tile_left), int(tile_top), int(max(tile_left + 1, tile_right)), int(max(tile_top + 1, tile_bottom)))
+
+    def _draw_edit_button(self, index, line, box, size):
+        if index == len(self._edit_buttons):
+            window = tk.Toplevel(self.window.master)
+            window.withdraw()
+            window.overrideredirect(True)
+            window.attributes("-topmost", True)
+            button = tk.Button(
+                window, bg="#313244", fg="#f8fafc", activebackground="#45475a", activeforeground="#fff",
+                relief="flat", bd=0, padx=8, pady=2, font=("Segoe UI", 9), cursor="hand2", takefocus=False,
+            )
+            button.pack(fill="both", expand=True)
+            window.update_idletasks()
+            hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
+            # Only this small control receives input. Subtitle layers remain click-through.
+            styles = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, styles | win32con.WS_EX_NOACTIVATE)
+            if self._exclude_edit_buttons:
+                try:
+                    set_capture_exclusion(window)
+                except (OSError, RuntimeError, win32gui.error):
+                    window.destroy()
+                    return False
+            self._edit_buttons.append((window, button, None))
+        window, button, _position = self._edit_buttons[index]
+        button.configure(text=self._edit_label, command=lambda selected=line: self._edit_speaker(selected))
+        window.update_idletasks()
+        dpi_scale = window.winfo_fpixels("1i") / 96.0
+        button_width = max(round(56 * dpi_scale), button.winfo_reqwidth())
+        button_height = max(round(22 * dpi_scale), button.winfo_reqheight())
+        window.geometry(f"{button_width}x{button_height}")
+        scale_x, scale_y = self.region[2] / size[0], self.region[3] / size[1]
+        x = round(box[2] * scale_x) + 7
+        y = round(box[1] * scale_y)
+        if x + button_width > self.region[2]:
+            x = max(0, round(box[0] * scale_x) - button_width - 7)
+        position = x, max(0, min(y, self.region[3] - button_height))
+        self._edit_buttons[index] = window, button, position
+        if self.window.state() != "withdrawn":
+            if window.state() == "withdrawn":
+                window.deiconify()
+            self._position_edit_button(window, position)
+        return True
+
+    def _position_edit_button(self, window, position):
+        hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
+        x, y = position
+        win32gui.SetWindowPos(
+            hwnd, win32con.HWND_TOPMOST, self.region[0] + x, self.region[1] + y, 0, 0,
+            win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
+        )
+
+    def _hide_edit_buttons(self, start=0):
+        for index in range(start, len(self._edit_buttons)):
+            window, button, position = self._edit_buttons[index]
+            if position is not None:
+                window.withdraw()
+                self._edit_buttons[index] = window, button, None
+
+    def clear(self):
+        self._rendered_lines = ()
+        self._render_key = None
+        self._rendered_pos = None
+        self.last_frame = None
+        self.rendered_boxes = ()
+        self._hide_edit_buttons()
+        if self.region is not None and self.window.state() != "withdrawn":
+            hwnd = self._ensure_layered_style()
+            self._blit_empty(hwnd, self.region[0], self.region[1], max(1, self.region[2]), max(1, self.region[3]))
+
+    def hide(self):
+        self.clear()
+        self.window.withdraw()
+        self.region = None
+        self._prepared = False
+        self._close_surface()
+
+    def close(self):
+        self._close_surface()
+        for window, _button, _position in self._edit_buttons:
+            window.destroy()
+        self.window.destroy()
+
+
+class RegionPicker:
+    """Asynchronous drag selection within screen bounds."""
+
+    def __init__(self, parent, callback, prompt, cancel_label, *, region=None, preview=None,
+                 exclude_from_capture=False):
+        self.callback = callback
+        self.region = region if region is not None else virtual_screen_region()
+        self.start = None
+        self.rect = None
+        self.window = tk.Toplevel(parent)
+        if exclude_from_capture:
+            self.window.withdraw()
+        self.window.overrideredirect(True)
+        self.window.attributes("-topmost", True)
+        self.window.attributes("-alpha", 0.5)
+        self.window.attributes("-transparentcolor", _PICKER_TRANSPARENT_COLOR)
+        x, y, width, height = self.region
+        self.window.geometry(f"{width}x{height}")
+        self.canvas = tk.Canvas(
+            self.window, bg="#11111b", cursor="crosshair", bd=0, highlightthickness=0
+        )
+        self.canvas.pack(fill="both", expand=True)
+        if preview is None:
+            self.canvas.bind("<Button-1>", self._press)
+            self.canvas.bind("<B1-Motion>", self._drag)
+            self.canvas.bind("<ButtonRelease-1>", self._release)
+        else:
+            self.canvas.bind("<Configure>", lambda event: self._draw_preview(event, preview))
+
+        bar = tk.Frame(self.window, bg="#181825", highlightbackground="#45475a", highlightthickness=1, padx=12, pady=5)
+        prompt_label = tk.Label(
+            bar, text=prompt, font=("Segoe UI", 11, "bold"),
+            bg="#181825", fg="#f8fafc", wraplength=max(160, min(560, width - 140)),
+        )
+        prompt_label.pack(side="left", padx=(0, 10))
+        cancel = tk.Button(
+            self.window, name="cancel", text=cancel_label, command=lambda: self._finish(None),
+            bg="#313244", fg="#ffffff", activebackground="#45475a", activeforeground="#ffffff",
+            relief="flat", padx=10, pady=3, cursor="arrow",
+        )
+        cancel.pack(in_=bar, side="right")
+        bar_x, bar_y = self._top_bar_position(self.region)
+        bar.place(x=bar_x, y=bar_y, anchor="n")
+        bar.lift()
+
+        self.window.protocol("WM_DELETE_WINDOW", lambda: self._finish(None))
+        self.window.bind("<Escape>", lambda _event: self._finish(None))
+        self.window.update_idletasks()
+        hwnd = win32gui.GetAncestor(self.window.winfo_id(), win32con.GA_ROOT)
+        win32gui.SetWindowPos(hwnd, 0, x, y, 0, 0,
+                              win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
+        if exclude_from_capture:
+            try:
+                set_capture_exclusion(self.window)
+            except (OSError, RuntimeError):
+                self.close()
+                raise
+            self.window.deiconify()
+        self.window.grab_set()
+        self.window.focus_force()
+
+    @staticmethod
+    def _top_bar_position(region):
+        x, y, width, height = region
+        px, py, pw, ph = primary_screen_region()
+        overlap_left = max(x, px)
+        overlap_right = min(x + width, px + pw)
+        overlap_top = max(y, py)
+        if width > pw and overlap_right - overlap_left >= pw // 2:
+            bar_x = (overlap_left + overlap_right) // 2 - x
+            anchor_x, anchor_y = (overlap_left + overlap_right) // 2, max(overlap_top, py + 1)
+        else:
+            bar_x = width // 2
+            anchor_x, anchor_y = x + width // 2, y + height // 2
+        bar_y = min(14, max(2, height // 8))
+        try:
+            monitor = win32api.MonitorFromPoint((int(anchor_x), int(anchor_y)), win32con.MONITOR_DEFAULTTONEAREST)
+            work_top = win32api.GetMonitorInfo(monitor)["Work"][1]
+            if work_top > y:
+                bar_y = max(bar_y, min(height - 40, work_top - y + 12))
+        except (OSError, win32gui.error):
+            pass
+        return bar_x, bar_y
+
+    def _draw_preview(self, event, preview):
+        self.canvas.delete("crop-preview")
+        for index, crop in preview:
+            left, top, right, bottom = crop.box(event.width, event.height)
+            self.canvas.create_rectangle(
+                left, top, right, bottom, outline="#89b4fa", width=4,
+                fill=_PICKER_TRANSPARENT_COLOR, tags="crop-preview",
+            )
+            self.canvas.create_text(
+                left + 8, top + 5, text=f"Crop {index}", anchor="nw",
+                fill="#89b4fa", font=("Segoe UI", 16, "bold"), tags="crop-preview",
+            )
+            if crop.speaker_box is not None:
+                name_left, name_top, name_right, name_bottom = crop.speaker_box.box(right - left, bottom - top)
+                self.canvas.create_rectangle(
+                    left + name_left, top + name_top, left + name_right, top + name_bottom,
+                    outline="#f9e2af", width=3, tags="crop-preview",
+                )
+
+    def _press(self, event):
+        self.start = (event.x, event.y)
+        self.rect = self.canvas.create_rectangle(
+            event.x, event.y, event.x, event.y,
+            outline="#89b4fa", width=2, fill=_PICKER_TRANSPARENT_COLOR,
+        )
+
+    def _drag(self, event):
+        if self.start is not None:
+            self.canvas.coords(self.rect, *self.start, event.x, event.y)
+
+    def _release(self, event):
+        if self.start is None:
+            return
+        x, y, width, height = self.region
+        canvas_w = self.canvas.winfo_width()
+        canvas_h = self.canvas.winfo_height()
+        scale_x = width / (canvas_w if canvas_w > 1 else width)
+        scale_y = height / (canvas_h if canvas_h > 1 else height)
+        left, right = sorted(round(min(width, max(0, v * scale_x))) for v in (self.start[0], event.x))
+        top, bottom = sorted(round(min(height, max(0, v * scale_y))) for v in (self.start[1], event.y))
+        sel_w, sel_h = right - left, bottom - top
+        result = (x + left, y + top, sel_w, sel_h)
+        self._finish(result if sel_w >= _MIN_SELECTION_WIDTH and sel_h >= _MIN_SELECTION_HEIGHT else None)
+
+    def _finish(self, region):
+        self.close()
+        self.callback(region)
+
+    def close(self):
+        self.window.destroy()

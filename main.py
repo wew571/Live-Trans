@@ -57,14 +57,14 @@ def _launch_application(root: Path) -> int:
 
 
 def main() -> int:
-    from core.setup_libraries import opencv_install_conflicts
+    from core.setup.setup_libraries import opencv_install_conflicts
 
     root = Path(__file__).resolve().parent
     if opencv_install_conflicts() and (python := _project_setup_python(root)) is not None:
         return _run_child([str(python), *_python_isolation_flags(), str(root / "main.py")], root)
 
-    from core.setup_catalog import build_setup_catalog
-    from frontend.model_manager import run_model_manager
+    from core.setup.setup_catalog import build_setup_catalog
+    from frontend.setup.model_manager import run_model_manager
 
     if not run_model_manager(build_setup_catalog(root), startup=True):
         return 0
