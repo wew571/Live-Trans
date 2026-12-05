@@ -29,6 +29,10 @@ WizardStyle=modern
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\core"
+Type: filesandordirs; Name: "{app}\frontend"
+
 [Files]
 Source: "app-version.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\main.py"; DestDir: "{app}"; Flags: ignoreversion
