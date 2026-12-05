@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 /model/
 /models/
+/config/
 
 # Local Graphify tools and generated output
 /Graphify/

@@ -16,6 +16,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+from core.config import config_dir
+
 REPOSITORY = "wew571/Live-Trans"
 LATEST_RELEASE = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 LAUNCHER_PIDS = "LIVE_TRANS_LAUNCHER_PIDS"
@@ -57,7 +59,18 @@ def installed_version(root):
 
 
 def _directory(root):
+    return config_dir(root) / "app-update"
+
+
+def _legacy_directory(root):
     return root / "models" / "app-update"
+
+
+def _read_setting(root, name):
+    primary = _directory(root) / name
+    if primary.is_file():
+        return _read_text(primary)
+    return _read_text(_legacy_directory(root) / name)
 
 
 def _write_text(path, value):
@@ -73,7 +86,7 @@ def _write_text(path, value):
 
 
 def automatic_enabled(root):
-    return _read_text(_directory(root) / "automatic.txt") != "off"
+    return _read_setting(root, "automatic.txt") != "off"
 
 
 def set_automatic_enabled(root, enabled):
@@ -83,7 +96,7 @@ def set_automatic_enabled(root, enabled):
 def automatic_check_due(root):
     if not automatic_enabled(root):
         return False
-    last = _read_text(_directory(root) / "last-check.txt")
+    last = _read_setting(root, "last-check.txt")
     if len(last) > 16 or not last.isascii() or not last.isdecimal():
         return True
     return not 0 <= time.time() - int(last) < _CHECK_INTERVAL
@@ -120,8 +133,7 @@ def _installer_name(version):
     return f"Live-Trans-Setup-v{version}-win-x64.exe"
 
 
-def cached_update(root, current_version):
-    folder = _directory(root)
+def _cached_update_in(folder, current_version):
     try:
         version, digest = _read_text(folder / "ready.txt").split()
     except ValueError:
@@ -132,6 +144,13 @@ def cached_update(root, current_version):
         return None
     path = folder / _installer_name(version)
     return StagedUpdate(version, path, digest) if path.is_file() else None
+
+
+def cached_update(root, current_version):
+    primary = _directory(root)
+    if (primary / "ready.txt").is_file():
+        return _cached_update_in(primary, current_version)
+    return _cached_update_in(_legacy_directory(root), current_version)
 
 
 def _download_installer(url, path, size, expected_hash):
@@ -162,6 +181,7 @@ def fetch_update(root, current_version):
         raise UpdateError("Unknown installed version")
     folder = _directory(root)
     ready_path = folder / "ready.txt"
+    legacy_ready_path = _legacy_directory(root) / "ready.txt"
     try:
         with _open_url(LATEST_RELEASE) as response:
             limit = 1024 * 1024
@@ -173,6 +193,7 @@ def fetch_update(root, current_version):
         if error.code == 404:
             error.close()
             ready_path.unlink(missing_ok=True)
+            legacy_ready_path.unlink(missing_ok=True)
             return None
         raise
     if not isinstance(release, dict):
@@ -182,6 +203,7 @@ def fetch_update(root, current_version):
     parsed = _version(version)
     if parsed is None or parsed <= current or release.get("draft") or release.get("prerelease"):
         ready_path.unlink(missing_ok=True)
+        legacy_ready_path.unlink(missing_ok=True)
         return None
 
     name = _installer_name(version)

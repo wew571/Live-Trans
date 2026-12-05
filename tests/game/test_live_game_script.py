@@ -241,7 +241,7 @@ def test_ocr_settings_game_script_mutual_exclusion_and_corrupted_load_recovery(t
 
     # Corrupted JSON with both flags true resolves to game_script_enabled=True, game_dictionary_enabled=False
     # while preserving all other saved fields.
-    settings_path = tmp_path / "models" / "live-ocr" / "settings.json"
+    settings_path = OCRSettings._path(tmp_path)
     settings_path.parent.mkdir(parents=True)
     settings_path.write_text(json.dumps({
         "det": "medium",

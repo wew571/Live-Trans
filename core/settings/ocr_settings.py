@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
+from core.config import config_dir
 from core.translation.qwen_assets import DEFAULT_QWEN_QUANT, qwen_projector_variants, qwen_quant_options
 from core.settings.qwen_rules import QwenRule, delete_rule_slot
 
@@ -172,12 +173,21 @@ class OCRSettings:
 
     @staticmethod
     def _path(root: Path) -> Path:
+        return config_dir(root) / "settings.json"
+
+    @staticmethod
+    def _legacy_path(root: Path) -> Path:
         return root / "models" / "live-ocr" / "settings.json"
 
     @classmethod
     def load(cls, root: Path) -> "OCRSettings":
+        path = cls._path(root)
+        if not path.is_file():
+            legacy = cls._legacy_path(root)
+            if legacy.is_file():
+                path = legacy
         try:
-            values = json.loads(cls._path(root).read_text(encoding="utf-8"))
+            values = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(values, dict):
                 det = values.get("det")
                 if not isinstance(det, str) or det not in OCR_SIZES:

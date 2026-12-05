@@ -20,6 +20,7 @@ from time import monotonic
 import numpy as np
 from pywintypes import error as Win32Error
 
+from core.config import config_dir
 from core.game.live_game_script import GameScript
 from core.translation.live_models import (
     LiveRequestCancelled,
@@ -59,16 +60,29 @@ class HookError(RuntimeError):
         self.code = code
 
 
+def _game_path(root: Path) -> Path:
+    return config_dir(root) / "text-hook" / "game.txt"
+
+
+def _legacy_game_path(root: Path) -> Path:
+    return root / "models/text-hook/game.txt"
+
+
 def load_game_path(root: Path) -> Path | None:
+    path = _game_path(root)
+    if not path.is_file():
+        legacy = _legacy_game_path(root)
+        if legacy.is_file():
+            path = legacy
     try:
-        value = (root / "models/text-hook/game.txt").read_text(encoding="utf-8").strip()
+        value = path.read_text(encoding="utf-8").strip()
         return Path(value) if value else None
     except (OSError, UnicodeError, ValueError):
         return None
 
 
 def save_game_path(root: Path, path: Path) -> None:
-    _write_setting(root / "models/text-hook/game.txt", str(path))
+    _write_setting(_game_path(root), str(path))
 
 
 def _write_setting(path: Path, value: str) -> None:
@@ -85,6 +99,12 @@ def _write_setting(path: Path, value: str) -> None:
 
 
 def _stream_setting(root: Path, game: Path) -> Path:
+    canonical_path = os.path.normcase(str(game))
+    key = hashlib.sha256(canonical_path.encode("utf-8")).hexdigest()
+    return config_dir(root) / "text-hook" / "streams" / f"{key}.json"
+
+
+def _legacy_stream_setting(root: Path, game: Path) -> Path:
     canonical_path = os.path.normcase(str(game))
     key = hashlib.sha256(canonical_path.encode("utf-8")).hexdigest()
     return root / "models/text-hook/streams" / f"{key}.json"
@@ -262,6 +282,8 @@ class LiveTextHookSession:
                 raise RuntimeError("The process no longer matches the selected game executable.")
             stream_path = _stream_setting(self._root, game)
             saved_stream = _load_stream_setting(stream_path)
+            if saved_stream is None and not stream_path.is_file():
+                saved_stream = _load_stream_setting(_legacy_stream_setting(self._root, game))
             with self._condition:
                 if self._closed:
                     return

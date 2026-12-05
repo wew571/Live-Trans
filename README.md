@@ -217,9 +217,10 @@ py -3.12 main.py
 ## Cấu trúc dự án
 
 - [`main.py`](main.py) kiểm tra thiết lập và mở ứng dụng.
-- [`frontend/`](frontend/) chứa giao diện, công cụ chọn vùng và lớp phụ đề.
-- [`core/`](core/) xử lý chụp cửa sổ, OCR, dịch và tải mô hình.
-- [`tests/`](tests/) chứa các bài kiểm thử cho luồng thiết lập và dịch trực tiếp.
+- [`frontend/`](frontend/) chứa giao diện (`ui.py`, `settings/`, `live/`, `setup/`, `guide/`), công cụ chọn vùng và lớp phụ đề.
+- [`core/`](core/) xử lý chụp cửa sổ, OCR (`ocr/`), dịch (`translation/`), phiên trực tiếp (`live/`), cài đặt (`settings/`), từ điển/kịch bản (`game/`) và tải mô hình (`setup/`).
+- [`tests/`](tests/) chứa các bài kiểm thử phân theo từng nhóm chức năng.
+- `config/` *(tự tạo khi chạy)* lưu cài đặt ứng dụng, quy tắc Qwen, cấu hình Text Hook và trạng thái cập nhật (tách riêng khỏi `models/`).
 
 ## Ghi nhận nguồn
 
