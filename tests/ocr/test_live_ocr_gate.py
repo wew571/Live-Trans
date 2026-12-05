@@ -1,6 +1,7 @@
 import numpy as np
 
-from core.ocr.live_ocr_gate import CropOcrGate
+from core.ocr import live_ocr_gate
+from core.ocr.live_ocr_gate import CropOcrGate, TextStrokeSignature
 
 
 def frame(value=0, shape=(8, 8, 3)):
@@ -130,3 +131,91 @@ def test_cancel_candidate_discards_pending_change_and_keeps_recognized():
     assert not gate.observe(frame(30), 0.03)
     assert gate.waiting_for_sample
     assert gate.observe(frame(30), 0.04)
+
+
+def _render_dialogue_strip(
+    *,
+    phase: int = 0,
+    dx: int = 0,
+    dy: int = 0,
+    draw_glyphs: bool = True,
+    shape: tuple[int, int, int] = (96, 320, 3),
+) -> np.ndarray:
+    """Render high-motion diagonal background stripes with optional outlined glyphs."""
+    yy, xx = np.ogrid[:shape[0], :shape[1]]
+    wave = np.sin((xx + yy + phase) * (2.0 * np.pi / 24.0))
+    base = (120.0 + 90.0 * wave).astype(np.uint8)
+    img = np.stack((base, np.clip(base.astype(np.int16) + 12, 0, 255).astype(np.uint8), base), axis=2)
+
+    if draw_glyphs:
+        for idx in range(8):
+            gx = 26 + idx * 32 + dx
+            gy = 30 + dy
+            # 1px dark outline around stems and bars
+            img[gy - 1:gy + 25, gx - 1:gx + 4] = 10
+            img[gy - 1:gy + 25, gx + 15:gx + 20] = 10
+            img[gy - 1:gy + 4, gx - 1:gx + 20] = 10
+            img[gy + 10:gy + 15, gx - 1:gx + 20] = 10
+            # Crisp bright glyph strokes
+            img[gy:gy + 24, gx:gx + 3] = 250
+            img[gy:gy + 24, gx + 16:gx + 19] = 250
+            img[gy:gy + 3, gx:gx + 19] = 250
+            img[gy + 11:gy + 14, gx:gx + 19] = 250
+    return img
+
+
+def test_text_stroke_signature_ignores_moving_background_and_camera_shake():
+    assert "cv2" not in vars(live_ocr_gate)
+
+    box = (25, 29, 278, 56)  # Tight around glyphs so ±2 px shake crosses box borders.
+    reference = _render_dialogue_strip(phase=0, dx=0, dy=0, draw_glyphs=True)
+    sig = TextStrokeSignature.from_boxes(reference, [box])
+    assert sig is not None
+
+    shakes = [(-2, -2), (2, -1), (-1, 2), (2, 2), (0, -2), (-2, 1)]
+    for step, (dx, dy) in enumerate(shakes, start=1):
+        animated = _render_dialogue_strip(phase=step * 9, dx=dx, dy=dy, draw_glyphs=True)
+        mean_diff = float(np.abs(reference.astype(np.int16) - animated.astype(np.int16)).mean())
+        assert mean_diff > 40.0
+        assert sig.recall(animated) >= 0.80
+        assert sig.should_cancel(animated, step * 0.10) is False
+
+
+def test_single_flash_frame_does_not_cancel_inflight_translation():
+    box = (25, 29, 278, 56)
+    normal = _render_dialogue_strip(phase=0, draw_glyphs=True)
+    flash = np.full_like(normal, 255)
+    absent = _render_dialogue_strip(phase=11, draw_glyphs=False)
+
+    sig = TextStrokeSignature.from_boxes(normal, [box])
+    assert sig is not None
+
+    # 1 all-white flash frame at t = 0.10 does not cancel.
+    assert sig.should_cancel(flash, 0.10) is False
+    # Normal glyph frame at t = 0.20 resets miss counter.
+    assert sig.should_cancel(normal, 0.20) is False
+    # Another single flash at t = 0.30 still returns False.
+    assert sig.should_cancel(flash, 0.30) is False
+    # Sub-interval check (< 0.08s) is throttled without incrementing misses.
+    assert sig.should_cancel(absent, 0.34) is False
+
+    # Normal frame resets counter; two consecutive glyph-absent checks return True.
+    sig_pair = TextStrokeSignature.from_boxes(normal, [box])
+    assert sig_pair is not None
+    assert sig_pair.should_cancel(absent, 0.40) is False
+    assert sig_pair.should_cancel(absent, 0.50) is True
+
+
+def test_text_stroke_signature_edge_cases_and_shape_mismatch():
+    normal = _render_dialogue_strip(phase=0, draw_glyphs=True)
+    assert TextStrokeSignature.from_boxes(normal, []) is None
+    assert TextStrokeSignature.from_boxes(normal[:, :, 0], [(25, 29, 278, 56)]) is None
+    assert TextStrokeSignature.from_boxes(normal[:, :, :2], [(25, 29, 278, 56)]) is None
+    assert TextStrokeSignature.from_boxes(np.full_like(normal, 80), [(25, 29, 278, 56)]) is None
+    assert TextStrokeSignature.from_boxes(normal, [(10, 10, 11, 50)]) is None
+
+    sig = TextStrokeSignature.from_boxes(normal, [(25, 29, 278, 56)])
+    assert sig is not None
+    resized = np.zeros((80, 300, 3), dtype=np.uint8)
+    assert sig.recall(resized) == 0.0
+    assert sig.should_cancel(resized, 0.10) is True

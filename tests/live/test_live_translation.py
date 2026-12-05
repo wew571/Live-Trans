@@ -1231,28 +1231,76 @@ def test_context_clear_keeps_a_completed_unpolled_one_shot():
         session.close()
 
 
+def _paint_outlined_glyphs(frame: np.ndarray, left: int, top: int, count: int = 4) -> None:
+    """Paint crisp bright glyph strokes with a 1px dark outline starting at (left, top)."""
+    for idx in range(count):
+        gx = left + idx * 18
+        gy = top
+        frame[gy - 1:gy + 15, gx - 1:gx + 4] = 10
+        frame[gy - 1:gy + 15, gx + 9:gx + 14] = 10
+        frame[gy - 1:gy + 4, gx - 1:gx + 14] = 10
+        frame[gy:gy + 14, gx:gx + 3] = 245
+        frame[gy:gy + 14, gx + 10:gx + 13] = 245
+        frame[gy:gy + 3, gx:gx + 13] = 245
+
+
+def _animated_bg_frame(height: int, width: int, phase: int) -> np.ndarray:
+    yy, xx = np.ogrid[:height, :width]
+    wave = np.sin((xx + yy + phase) * (2.0 * np.pi / 24.0))
+    base = (120.0 + 85.0 * wave).astype(np.uint8)
+    return np.stack((base, base, base), axis=2)
+
+
 def test_frame_changed_significantly_and_control_actions_cancel_inflight_outside_lock():
     from core.translation.live_models import LiveRequestCancelled
     from core.live.live_translation import LiveUpdate, WindowCrop
 
     assert LiveUpdate(REGION, ()).is_partial is False
+    assert not hasattr(LiveTranslationSession, "_frame_changed_significantly")
 
-    base = np.full((64, 128, 3), 30, dtype=np.uint8)
-    blink = base.copy()
-    blink[20:24, 20:24] = 230  # 16/8192 * 200 ~= 0.39 < 2.0
-    assert not LiveTranslationSession._frame_changed_significantly(base, blink, ())
-
-    big = base.copy()
-    big[0:10, 0:128] = 80  # 10/64 * 50 ~= 7.81 >= 2.0
-    assert LiveTranslationSession._frame_changed_significantly(base, big, ())
-    # Inside lower crop only (y >= 32), top change is ignored.
-    assert not LiveTranslationSession._frame_changed_significantly(base, big, ((0, 32, 128, 64),))
-    big_lower = base.copy()
-    big_lower[32:40, 0:64] = 100  # 8*64/(32*128) * 70 = 8.75 >= 2.0
-    assert LiveTranslationSession._frame_changed_significantly(base, big_lower, ((0, 32, 128, 64),))
-
-    # Control actions (clear_context / configure_live / stop) must cancel inflight outside _state and keep models warm.
+    region = (0, 0, 128, 64)
+    box_a = (16, 18, 92, 36)
+    box_b = (16, 40, 92, 58)
     session_holder = []
+
+    class AnimatedDialogScreen:
+        def __init__(self):
+            self.lock = threading.Condition()
+            self.mode = "line_a"
+            self.animate_bg = False
+            self.captures = 0
+
+        @contextmanager
+        def open(self):
+            yield self
+
+        def grab(self, _region):
+            with self.lock:
+                self.captures += 1
+                phase = self.captures * 9 if self.animate_bg else 0
+                mode = self.mode
+                self.lock.notify_all()
+            img = _animated_bg_frame(64, 128, phase)
+            if mode == "line_a":
+                img[0, 0] = 1
+                _paint_outlined_glyphs(img, 20, 20, count=4)
+            elif mode == "line_b":
+                img[0, 0] = 2
+                _paint_outlined_glyphs(img, 20, 42, count=4)
+            elif mode == "line_c":
+                img[0, 0] = 3
+                _paint_outlined_glyphs(img, 20, 20, count=4)
+            return img
+
+        def set_state(self, mode: str, *, animate_bg: bool = False) -> int:
+            with self.lock:
+                self.mode = mode
+                self.animate_bg = animate_bg
+                return self.captures
+
+        def wait_captures(self, target: int) -> None:
+            with self.lock:
+                assert self.lock.wait_for(lambda: self.captures >= target, timeout=3)
 
     class CancellableModels(Models):
         supports_streaming = True
@@ -1261,12 +1309,23 @@ def test_frame_changed_significantly_and_control_actions_cancel_inflight_outside
             super().__init__()
             self.entered_translate = threading.Event()
             self.cancel_event = threading.Event()
+            self.block_text = "First line"
             self.cancel_calls = 0
             self.lock_held = False
             self.closed_count = 0
 
+        def ocr(self, frame):
+            marker = int(frame[0, 0, 0])
+            if marker == 1:
+                return [(box_a, "First line")]
+            if marker == 2:
+                return [(box_b, "Second line")]
+            if marker == 3:
+                return [(box_a, "Third line")]
+            return []
+
         def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
-            if not self.cancel_event.is_set() and self.cancel_calls == 0:
+            if text == self.block_text and not self.cancel_event.is_set():
                 self.entered_translate.set()
                 assert self.cancel_event.wait(3)
                 raise LiveRequestCancelled("cancelled")
@@ -1282,25 +1341,171 @@ def test_frame_changed_significantly_and_control_actions_cancel_inflight_outside
             self.closed_count += 1
             super().close()
 
-    screen, models = Screen(), CancellableModels()
+    screen, models = AnimatedDialogScreen(), CancellableModels()
     session = LiveTranslationSession(
-        lambda: models, capture_factory=screen.open,
+        lambda: models, capture_factory=screen.open, capture_fps=60,
         frame_crop=WindowCrop(0, 0, 1, 1), group_dialogue=True, history_turns=2,
     )
     session_holder.append(session)
     try:
-        session.start((0, 0, 4, 3))
+        session.start(region)
+        assert models.entered_translate.wait(3)
+
+        # (a) Animated background changes inside the crop while text strokes stay in place do NOT cancel.
+        start_caps = screen.set_state("line_a", animate_bg=True)
+        screen.wait_captures(start_caps + 10)
+        time.sleep(0.18)
+        assert models.cancel_calls == 0
+
+        # (b) Replacing/clearing text strokes across >= 2 checks >= 80 ms apart warm-cancels outside _state.
+        screen.set_state("line_b", animate_bg=False)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None and not update.is_partial and update.lines:
+                assert update.lines[0].translation == "VI Second line (0)"
+                break
+            time.sleep(0.005)
+        else:
+            pytest.fail("Expected warm-cancel and Second line update after text strokes cleared")
+        assert models.cancel_calls == 1
+        assert not models.lock_held
+        assert models.closed_count == 0
+
+        # (c) clear_context() still cancels in-flight translation outside _state without closing warm models.
+        models.entered_translate.clear()
+        models.cancel_event.clear()
+        models.block_text = "Third line"
+        screen.set_state("line_c", animate_bg=False)
         assert models.entered_translate.wait(3)
         session.clear_context()
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             update = session.poll()
             if update is not None and not update.is_partial and update.lines:
-                assert update.lines[0].translation == "VI First line (0)"
+                assert update.lines[0].translation == "VI Third line (0)"
                 break
             time.sleep(0.005)
         else:
             pytest.fail("Expected post-cancel update after clear_context")
+        assert models.cancel_calls == 2
+        assert not models.lock_held
+        assert models.closed_count == 0
+    finally:
+        models.cancel_event.set()
+        session.close()
+
+
+def test_non_contextual_single_crop_stroke_signature_uses_crop_local_coordinates():
+    from core.translation.live_models import LiveRequestCancelled
+    from core.live.live_translation import WindowCrop
+
+    # Region is 128x96; crop is (32, 48, 128, 96) of size 96x48.
+    # Crop-local box (8, 14, 84, 32) shifts to window-relative (40, 62, 116, 80), where y=62..80 > 48!
+    # If signature mistakenly used shifted coordinates on the 96x48 cropped frame, signature would be None.
+    region = (0, 0, 128, 96)
+    crop = WindowCrop(0.25, 0.5, 1.0, 1.0)
+    crop_local_box = (8, 14, 84, 32)
+    session_holder = []
+
+    class CroppedDialogScreen:
+        def __init__(self):
+            self.lock = threading.Condition()
+            self.mode = "first"
+            self.animate_bg = False
+            self.captures = 0
+
+        @contextmanager
+        def open(self):
+            yield self
+
+        def grab(self, _region):
+            with self.lock:
+                self.captures += 1
+                phase = self.captures * 9 if self.animate_bg else 0
+                mode = self.mode
+                self.lock.notify_all()
+            img = _animated_bg_frame(96, 128, phase)
+            if mode == "first":
+                img[48, 32] = 1
+                _paint_outlined_glyphs(img, 32 + 12, 48 + 16, count=4)
+            elif mode == "second":
+                img[48, 32] = 2
+            return img
+
+        def set_state(self, mode: str, *, animate_bg: bool = False) -> int:
+            with self.lock:
+                self.mode = mode
+                self.animate_bg = animate_bg
+                return self.captures
+
+        def wait_captures(self, target: int) -> None:
+            with self.lock:
+                assert self.lock.wait_for(lambda: self.captures >= target, timeout=3)
+
+    class NonContextualCancelModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self.entered_translate = threading.Event()
+            self.cancel_event = threading.Event()
+            self.cancel_calls = 0
+            self.lock_held = False
+            self.closed_count = 0
+
+        def ocr(self, frame):
+            assert frame.shape == (48, 96, 3)
+            marker = int(frame[0, 0, 0])
+            if marker == 1:
+                return [(crop_local_box, "First line")]
+            return [((8, 4, 60, 12), "Second line")]
+
+        def translate(self, texts, *, on_partial=None):
+            if texts == ["First line"] and not self.cancel_event.is_set():
+                self.entered_translate.set()
+                assert self.cancel_event.wait(3)
+                raise LiveRequestCancelled("cancelled")
+            return [f"VI {t}" for t in texts]
+
+        def cancel(self):
+            s = session_holder[0]
+            self.lock_held = s._state._is_owned()
+            self.cancel_calls += 1
+            self.cancel_event.set()
+
+        def close(self):
+            self.closed_count += 1
+            super().close()
+
+    screen, models = CroppedDialogScreen(), NonContextualCancelModels()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open, capture_fps=60,
+        frame_crop=crop, group_dialogue=False, history_turns=0,
+    )
+    session_holder.append(session)
+    try:
+        session.start(region)
+        assert models.entered_translate.wait(3)
+
+        # Animated background inside crop while glyphs stay at crop-local box does NOT cancel.
+        start_caps = screen.set_state("first", animate_bg=True)
+        screen.wait_captures(start_caps + 10)
+        time.sleep(0.18)
+        assert models.cancel_calls == 0
+
+        # Clearing strokes at crop-local box across >= 80 ms warm-cancels outside _state.
+        screen.set_state("second", animate_bg=False)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None and not update.is_partial and update.lines:
+                assert update.lines[0].translation == "VI Second line"
+                assert update.lines[0].box == (40, 52, 92, 60)
+                break
+            time.sleep(0.005)
+        else:
+            pytest.fail("Expected warm-cancel in non-contextual cropped mode")
         assert models.cancel_calls == 1
         assert not models.lock_held
         assert models.closed_count == 0

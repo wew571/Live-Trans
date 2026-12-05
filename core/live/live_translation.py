@@ -24,7 +24,7 @@ from core.translation.live_models import (
     cancel_inflight_request,
     capture_inflight_request,
 )
-from core.ocr.live_ocr_gate import CropOcrGate
+from core.ocr.live_ocr_gate import CropOcrGate, TextStrokeSignature
 from core.live.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
 
 
@@ -33,7 +33,6 @@ Box = tuple[int, int, int, int]  # left, top, right, bottom, relative to region
 Frame = NDArray[np.uint8]
 _DIALOGUE_EXTENSION_SECONDS = 3
 _SPEAKER_CACHE_SIZE = 128
-_SIGNIFICANT_FRAME_DIFF_MEAN = 2.0
 _AMBIGUOUS_SPEAKERS = frozenset({
     "???", "？？？", "?", "？", "不明", "誰か", "少女", "少年", "男", "女", "声",
 })
@@ -398,6 +397,7 @@ class LiveTranslationSession:
         self._update: LiveUpdate | None = None
         self._models: _Models | None = None
         self._inflight_models: _Models | None = None
+        self._inflight_signature: TextStrokeSignature | None = None
         self._preparing_models = False
         self._model_close_thread: Thread | None = None
 
@@ -414,17 +414,25 @@ class LiveTranslationSession:
         )
 
     @contextmanager
-    def _track_inflight(self, models: _Models, analysis: tuple[int, int | None] | None = None):
+    def _track_inflight(
+        self,
+        models: _Models,
+        analysis: tuple[int, int | None] | None = None,
+        *,
+        stroke_signature: TextStrokeSignature | None = None,
+    ):
         with self._state:
             if analysis is not None and not self._analysis_is_current(analysis):
                 raise LiveRequestCancelled("Stale live inference request cancelled")
             self._inflight_models = models
+            self._inflight_signature = stroke_signature
         try:
             yield
         finally:
             with self._state:
                 if self._inflight_models is models:
                     self._inflight_models = None
+                    self._inflight_signature = None
 
     def start(self, region: Region, *, reset_context=True) -> None:
         if region[2] <= 0 or region[3] <= 0:
@@ -766,24 +774,6 @@ class LiveTranslationSession:
         )
 
     @staticmethod
-    def _frame_changed_significantly(previous: Frame | None, frame: Frame, diff_boxes: tuple[Box, ...]) -> bool:
-        """Return True if any active crop slice changed enough to cancel an active stream."""
-        if previous is None:
-            return False
-        if previous.shape != frame.shape:
-            return True
-        slices = diff_boxes or ((0, 0, frame.shape[1], frame.shape[0]),)
-        for left, top, right, bottom in slices:
-            prev_slice = previous[top:bottom, left:right]
-            curr_slice = frame[top:bottom, left:right]
-            if prev_slice.size == 0:
-                continue
-            mean_abs_diff = float(np.abs(prev_slice.astype(np.int16) - curr_slice.astype(np.int16)).mean())
-            if mean_abs_diff >= _SIGNIFICANT_FRAME_DIFF_MEAN:
-                return True
-        return False
-
-    @staticmethod
     def _supports_crop_box(capture: object) -> bool:
         grab = getattr(capture, "grab", None)
         if grab is None:
@@ -849,12 +839,6 @@ class LiveTranslationSession:
                 if generation == self._generation:
                     if frame is not None:
                         if changed:
-                            if (
-                                self._inflight_models is not None
-                                and self._once_id is None
-                                and self._frame_changed_significantly(previous, frame, diff_boxes)
-                            ):
-                                inflight_to_cancel = self._capture_inflight(self._inflight_models)
                             self._last_captured = frame
                         if changed or self._waiting_for_ocr_sample:
                             # Another capture can confirm stability even with identical pixels.
@@ -864,6 +848,17 @@ class LiveTranslationSession:
                         # Static WGC windows stop delivering frames once pixels settle.
                         self._pending_frame = self._last_captured
                         self._state.notify_all()
+                    sample = frame if frame is not None else self._last_captured
+                    if (
+                        sample is not None
+                        and self._inflight_models is not None
+                        and self._once_id is None
+                        and self._inflight_signature is not None
+                        and self._inflight_signature.should_cancel(sample, perf_counter())
+                    ):
+                        inflight_to_cancel = self._capture_inflight(self._inflight_models)
+                        if getattr(inflight_to_cancel[0], "active_request_id", 0) is not None:
+                            self._inflight_signature = None
             if inflight_to_cancel[0] is not None:
                 self._invoke_cancel(*inflight_to_cancel)
 
@@ -1155,6 +1150,7 @@ class LiveTranslationSession:
                                 models, tile, index, role, rules, incoming_speaker, round_history,
                                 region_lines[index] if same_speaker else (), (left, top), cache, analysis,
                                 speaker_box=speaker_box, publish_partial=publish_crop_partial,
+                                capture_frame=frame if request_id is None else None,
                             )
                             if request_id is None:
                                 gate.mark_recognized(tile)
@@ -1222,6 +1218,19 @@ class LiveTranslationSession:
                             continue
                         active_gate = gate
                     detected = models.ocr(ocr_frame)
+                    if request_id is None:
+                        if ocr_frame.shape == frame.shape:
+                            raw_boxes = [b for b, _ in detected]
+                            sig = TextStrokeSignature.from_boxes(ocr_frame, raw_boxes)
+                        elif crop_box:
+                            left, top, _, _ = crop_box
+                            sig = TextStrokeSignature.from_boxes(
+                                frame, [(x1 + left, y1 + top, x2 + left, y2 + top) for (x1, y1, x2, y2), _ in detected],
+                            )
+                        else:
+                            sig = TextStrokeSignature.from_boxes(frame, [b for b, _ in detected])
+                    else:
+                        sig = None
                     if crop_box:
                         left, top, _, _ = crop_box
                         detected = [
@@ -1240,6 +1249,7 @@ class LiveTranslationSession:
                         publish_partial=lambda partial_lines, tokens: self._publish_partial(
                             analysis, request_id, partial_lines, tokens,
                         ),
+                        stroke_signature=sig,
                     )
                     if request_id is None:
                         gate.mark_recognized(ocr_frame)
@@ -1313,11 +1323,11 @@ class LiveTranslationSession:
                         self._update = update
 
     def _translate_crop(self, models, tile, crop_index, role, rules, speaker, history, previous, offset, cache, analysis,
-                        *, speaker_box=None, publish_partial=None):
+                        *, speaker_box=None, publish_partial=None, capture_frame: Frame | None = None):
         if self._use_vision:
             return self._translate_vision_crop(
                 models, tile, crop_index, role, rules, speaker, history, previous, offset,
-                analysis=analysis, publish_partial=publish_partial,
+                analysis=analysis, publish_partial=publish_partial, capture_frame=capture_frame,
             )
         detected = models.ocr(np.ascontiguousarray(tile))
         name_lines, name_tokens = (), None
@@ -1330,7 +1340,8 @@ class LiveTranslationSession:
                 names, dialogue = split
                 name_lines, name_tokens = self._translate_ocr_lines(
                     models, names, crop_index, "speaker", rules, "", history,
-                    previous_names, offset, cache, analysis, publish_partial=publish_partial,
+                    previous_names, offset, cache, analysis,
+                    publish_partial=publish_partial, tile=tile, capture_frame=capture_frame,
                 )
                 if name_lines:
                     speaker = " ".join(line.translation for line in name_lines)
@@ -1350,18 +1361,28 @@ class LiveTranslationSession:
         )
         lines, dialogue_tokens = self._translate_ocr_lines(
             models, detected, crop_index, role, rules, speaker, history, previous, offset, cache, analysis,
-            publish_partial=dialogue_partial,
+            publish_partial=dialogue_partial, tile=tile, capture_frame=capture_frame,
         )
         return name_lines + lines, name_tokens if dialogue_tokens is None else dialogue_tokens
 
     def _translate_ocr_lines(self, models, detected, crop_index, role, rules, speaker, history,
-                             previous, offset, cache, analysis, *, publish_partial=None):
+                             previous, offset, cache, analysis, *, publish_partial=None,
+                             tile: Frame | None = None, capture_frame: Frame | None = None):
         left, top = offset
         detected = [((x1 + left, y1 + top, x2 + left, y2 + top), source)
                     for (x1, y1, x2, y2), source in detected]
         if not self._group_dialogue and role == "dialogue":
+            if capture_frame is not None:
+                sig = TextStrokeSignature.from_boxes(capture_frame, [box for box, _ in detected])
+            elif tile is not None:
+                sig = TextStrokeSignature.from_boxes(
+                    tile, [(b[0] - left, b[1] - top, b[2] - left, b[3] - top) for b, _ in detected],
+                )
+            else:
+                sig = None
             return self._translate_non_contextual(
                 models, detected, cache, analysis=analysis, publish_partial=publish_partial,
+                stroke_signature=sig,
             )
 
         dictionary = self._game_dictionary
@@ -1459,7 +1480,15 @@ class LiveTranslationSession:
                             publish_partial((*lines, partial_line), getattr(models, "last_token_count", None))
 
                         call_kwargs = _supported_kwargs(models.translate_contextual, on_partial=handle_partial)
-                    with self._track_inflight(models, analysis):
+                    if capture_frame is not None:
+                        sig = TextStrokeSignature.from_boxes(capture_frame, [box])
+                    elif tile is not None:
+                        sig = TextStrokeSignature.from_boxes(
+                            tile, [(box[0] - left, box[1] - top, box[2] - left, box[3] - top)],
+                        )
+                    else:
+                        sig = None
+                    with self._track_inflight(models, analysis, stroke_signature=sig):
                         translation = models.translate_contextual(
                             source if dictionary is not None and role == "dialogue" else (text or source.strip()),
                             role=role, rules=rules, speaker=speaker,
@@ -1492,7 +1521,7 @@ class LiveTranslationSession:
         return tuple(lines), token_count
 
     def _translate_vision_crop(self, models, tile, crop_index, role, rules, speaker, history, previous, offset,
-                               *, analysis=None, publish_partial=None):
+                               *, analysis=None, publish_partial=None, capture_frame: Frame | None = None):
         left, top = offset
         height, width = tile.shape[:2]
         detections = models.detect_text(np.ascontiguousarray(tile))
@@ -1590,8 +1619,12 @@ class LiveTranslationSession:
                     on_vision_source=handle_vision_source,
                 )
 
+            sig = (
+                TextStrokeSignature.from_boxes(capture_frame, [out_box])
+                if (not fallback and capture_frame is not None) else None
+            )
             try:
-                with self._track_inflight(models, analysis):
+                with self._track_inflight(models, analysis, stroke_signature=sig):
                     source, translation = models.translate_image(
                         np.ascontiguousarray(image), role=role, rules=rules, speaker=speaker,
                         history=tuple(turn.context for turn in history),
@@ -1642,9 +1675,13 @@ class LiveTranslationSession:
         preserve_line_breaks: bool = False,
         analysis: tuple[int, int | None] | None = None,
         publish_partial: Callable[[tuple[TranslatedLine, ...], int | None], None] | None = None,
+        stroke_signature: TextStrokeSignature | None = None,
     ):
         script = self._game_script if (self._game_script is not None and self._game_script.entries) else None
-        track = (lambda: self._track_inflight(models, analysis)) if analysis is not None else None
+        track = (
+            (lambda: self._track_inflight(models, analysis, stroke_signature=stroke_signature))
+            if analysis is not None else None
+        )
         if script is not None and not self._group_dialogue:
             script_lines: list[TranslatedLine] = []
             missed_detected: list[tuple[Box, str]] = []

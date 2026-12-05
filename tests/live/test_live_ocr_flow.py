@@ -748,6 +748,7 @@ def test_mid_generation_cancel_ignores_tiny_blink_and_cancels_on_dialogue_change
             self.closed += 1
 
     screen, models = Screen(), CancelModels()
+    screen.frame[4:16, 6:36:4] = 240
     session = LiveTranslationSession(
         lambda: models, capture_factory=screen.open,
         group_dialogue=True, history_turns=2,
@@ -757,14 +758,14 @@ def test_mid_generation_cancel_ignores_tiny_blink_and_cancels_on_dialogue_change
         session.start(REGION)
         assert models.first_entered.wait(3)
 
-        # Tiny 4x4 blinking cursor inside 64x128 frame: mean_abs_diff = (16*3*200)/(64*128*3) ~= 0.39 < 2.0
+        # Tiny 4x4 blinking cursor inside 64x128 frame leaves glyph strokes intact -> does not cancel.
         blink = screen.frame.copy()
         blink[20:24, 20:24] = 230
         count = screen.show(blink)
         screen.wait_captures(count + 5)
         assert models.cancel_calls == 0
 
-        # Genuine dialogue change: mean_abs_diff = 60.0 >= 2.0 -> cancels immediately, keeps models warm.
+        # Genuine dialogue change clears prior text strokes -> warm-cancels and keeps models warm.
         dialogue_change = np.full_like(screen.frame, 90)
         screen.show(dialogue_change)
         update = wait_update(
@@ -839,6 +840,7 @@ def test_multicrop_speaker_script_hit_skips_speaker_cache_and_cancel_rolls_back_
         frame2 = screen.frame.copy()
         frame2[:, :64] = 20
         frame2[:, 64:] = 40
+        frame2[4:16, 68:82:3] = 240
         screen.show(frame2)
         assert models.dialogue_entered.wait(3)
 
