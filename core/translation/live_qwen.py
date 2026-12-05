@@ -280,6 +280,8 @@ class QwenTranslator:
                 + rules
             )
         self._conn: http.client.HTTPConnection | None = None
+        self._conn_expires_at: float | None = None
+        self._conn_remaining: int | None = None
         self._active_conn_lock = Lock()
         self._active_conn: http.client.HTTPConnection | None = None
         self._active_sock = None
@@ -684,6 +686,8 @@ class QwenTranslator:
 
     def _close_connection(self):
         conn, self._conn = self._conn, None
+        self._conn_expires_at = None
+        self._conn_remaining = None
         if conn is not None:
             with self._active_conn_lock:
                 if self._active_conn is conn:
@@ -691,6 +695,30 @@ class QwenTranslator:
                     self._active_sock = None
             with suppress(OSError, http.client.HTTPException):
                 conn.close()
+
+    def _record_keep_alive(self, response) -> None:
+        getheader = getattr(response, "getheader", None)
+        header = getheader("Keep-Alive") if callable(getheader) else None
+        if not isinstance(header, str) or not header:
+            self._conn_expires_at = None
+            self._conn_remaining = None
+            return
+        timeout_s = None
+        max_reqs = None
+        for part in header.split(","):
+            key, sep, value = part.strip().partition("=")
+            if not sep:
+                continue
+            key = key.strip().casefold()
+            raw = value.strip()
+            if not raw.isascii() or not raw.isdecimal():
+                continue
+            if key == "timeout":
+                timeout_s = int(raw)
+            elif key == "max":
+                max_reqs = int(raw)
+        self._conn_expires_at = (monotonic() + max(0.0, timeout_s - 0.5)) if timeout_s is not None else None
+        self._conn_remaining = max(0, max_reqs - 1) if max_reqs is not None else None
 
     def _abort_http_attempt(self, conn, response=None) -> None:
         if response is not None and callable(getattr(response, "close", None)):
@@ -703,6 +731,11 @@ class QwenTranslator:
                 conn.close()
 
     def _open_connection(self, timeout):
+        if self._conn is not None and (
+            (self._conn_expires_at is not None and monotonic() >= self._conn_expires_at)
+            or (self._conn_remaining is not None and self._conn_remaining <= 0)
+        ):
+            self._close_connection()
         conn = self._conn
         if conn is None:
             parsed = urlsplit(self._base_url)
@@ -828,19 +861,31 @@ class QwenTranslator:
                         raise QwenCancelledError("Qwen translation cancelled.")
                     if getattr(response, "will_close", False):
                         self._close_connection()
+                    else:
+                        self._record_keep_alive(response)
                     return json.loads(raw)
                 chunks_received = self._read_sse_stream(response, active_cancel, on_chunk)
                 if active_cancel.is_set():
                     raise QwenCancelledError("Qwen translation cancelled.")
                 if getattr(response, "will_close", False):
                     self._close_connection()
+                else:
+                    self._record_keep_alive(response)
                 return None
             except QwenCancelledError:
                 self._abort_http_attempt(conn, response)
                 raise
             except HTTPError:
                 raise
-            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                http.client.ResponseNotReady,
+                ConnectionAbortedError,
+                ConnectionResetError,
+                BrokenPipeError,
+            ):
                 self._abort_http_attempt(conn, response)
                 if active_cancel.is_set():
                     raise QwenCancelledError("Qwen translation cancelled.")

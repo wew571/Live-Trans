@@ -1523,3 +1523,144 @@ def test_qwen_sse_truncated_stream_without_done_raises_and_discards_socket(monke
     finally:
         translator.close()
         server.close()
+
+
+def test_qwen_retries_connection_aborted_on_stale_keepalive_socket(monkeypatch):
+    from core.translation import live_qwen
+
+    created = []
+
+    class FakeResponse:
+        def __init__(self, body: bytes, keep_alive: str | None = None):
+            self.status = 200
+            self.reason = "OK"
+            self.headers = {}
+            self.will_close = False
+            self.chunked = False
+            self.length = len(body)
+            self._body = body
+            self._keep_alive = keep_alive
+
+        def getheader(self, name, default=None):
+            if name.casefold() == "keep-alive":
+                return self._keep_alive
+            return default
+
+        def read(self):
+            return self._body
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def __init__(self, host, port, timeout=None):
+            self.host, self.port, self.timeout = host, port, timeout
+            self.sock = Mock()
+            self.closed = False
+            self.calls = 0
+            self.index = len(created)
+            created.append(self)
+
+        def request(self, method, endpoint, body=None, headers=None):
+            self.calls += 1
+            # Simulate Windows WinError 10053 when writing to a server-closed keep-alive socket.
+            if self.index == 0 and self.calls == 2:
+                raise ConnectionAbortedError(10053, "An established connection was aborted by the software in your host machine")
+
+        def getresponse(self):
+            return FakeResponse(b'{"choices":[{"message":{"content":"Xin chao"}}]}')
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(live_qwen.http.client, "HTTPConnection", FakeConnection)
+    translator = live_qwen.QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    translator._base_url = "http://127.0.0.1:4321"
+    monkeypatch.setattr(translator, "_start", Mock())
+    try:
+        assert translator(["Hello"]) == ["Xin chao"]
+        assert len(created) == 1
+        # Second call hits WinError 10053 on stale conn[0] -> reconnects once on conn[1] -> succeeds!
+        assert translator(["World"]) == ["Xin chao"]
+        assert len(created) == 2
+        assert created[0].closed is True
+        assert created[1].closed is False
+    finally:
+        translator.close()
+
+
+def test_qwen_proactively_rotates_connection_before_keepalive_timeout_or_max(monkeypatch):
+    from core.translation import live_qwen
+
+    clock = [100.0]
+    monkeypatch.setattr(live_qwen, "monotonic", lambda: clock[0])
+    created = []
+    keep_alive_header = ["timeout=5, max=100"]
+
+    class FakeResponse:
+        def __init__(self, body: bytes):
+            self.status = 200
+            self.reason = "OK"
+            self.headers = {}
+            self.will_close = False
+            self.chunked = False
+            self.length = len(body)
+            self._body = body
+            self._ka = keep_alive_header[0]
+
+        def getheader(self, name, default=None):
+            if name.casefold() == "keep-alive":
+                return self._ka
+            return default
+
+        def read(self):
+            return self._body
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def __init__(self, host, port, timeout=None):
+            self.sock = Mock()
+            self.closed = False
+            created.append(self)
+
+        def request(self, method, endpoint, body=None, headers=None):
+            pass
+
+        def getresponse(self):
+            return FakeResponse(b'{"choices":[{"message":{"content":"OK"}}]}')
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(live_qwen.http.client, "HTTPConnection", FakeConnection)
+    translator = live_qwen.QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    translator._base_url = "http://127.0.0.1:4321"
+    monkeypatch.setattr(translator, "_start", Mock())
+    try:
+        assert translator(["Line 1"]) == ["OK"]
+        assert len(created) == 1
+
+        # Within keep-alive window (2s < 4.5s) -> reuses conn[0].
+        clock[0] += 2.0
+        assert translator(["Line 2"]) == ["OK"]
+        assert len(created) == 1
+
+        # Idle past safety margin (4.6s >= 4.5s) -> closes conn[0] proactively and opens conn[1].
+        clock[0] += 4.6
+        assert translator(["Line 3"]) == ["OK"]
+        assert len(created) == 2
+        assert created[0].closed is True
+
+        # Server signals max=1 (last allowed request on this connection) -> closes conn[1] before next call.
+        keep_alive_header[0] = "timeout=5, max=1"
+        clock[0] += 0.5
+        assert translator(["Line 4"]) == ["OK"]
+        assert len(created) == 2
+        clock[0] += 0.5
+        assert translator(["Line 5"]) == ["OK"]
+        assert len(created) == 3
+        assert created[1].closed is True
+    finally:
+        translator.close()
