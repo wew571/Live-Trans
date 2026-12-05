@@ -1422,3 +1422,61 @@ def test_continuing_turn_streaming_holds_previous_translation_until_partial_exce
         session.close()
 
 
+def test_translate_crop_groups_tight_multiline_dialogue_with_and_without_speaker_box_match():
+    from core.game.live_game_dictionary import GameDictionary
+
+    class TightDialogueModels(Models):
+        def __init__(self):
+            super().__init__()
+            self.detections_by_value = {}
+            self.context_calls = []
+
+        def ocr(self, frame):
+            return list(self.detections_by_value[int(frame[0, 0, 0])])
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, glossary=()):
+            self.context_calls.append((role, text, speaker))
+            return f"VI {text}"
+
+    screen, models = Screen(), TightDialogueModels()
+    screen.frame = np.full((260, 700, 3), 30, dtype=np.uint8)
+    region = (0, 0, 700, 260)
+    # Speaker box covers (56, 91, 315, 127); speaker polygon extends 2 px below bottom=127 (93.3% inside).
+    speaker_box = WindowCrop(0.08, 0.35, 0.45, 0.49)
+    dialogue_fragments = [
+        ((267, 156, 340, 183), "だって――"),
+        ((266, 175, 420, 202), "一緒の風を、"),
+        ((430, 175, 592, 213), "感じた方だから。"),
+    ]
+    models.detections_by_value = {
+        30: [((75, 99, 294, 129), "デアリングタクト"), *dialogue_fragments],
+        90: list(dialogue_fragments),
+    }
+    session = LiveTranslationSession(
+        lambda: models,
+        capture_factory=screen.open,
+        group_dialogue=True,
+        history_turns=2,
+        game_dictionary=GameDictionary(),
+        frame_crops=((WindowCrop(0, 0, 1, 1, speaker_box=speaker_box), "dialogue", ""),),
+    )
+    try:
+        req1 = session.request_once(region)
+        update1 = wait_update(session, lambda u: u.request_id == req1)
+        assert [line.source for line in update1.lines] == [
+            "デアリングタクト",
+            "だって――\n一緒の風を、\u3000感じた方だから。",
+        ]
+        assert models.context_calls == [
+            ("speaker", "デアリングタクト", ""),
+            ("dialogue", "だって――\n一緒の風を、\u3000感じた方だから。", "VI デアリングタクト"),
+        ]
+
+        # Narration frame with the same speaker_box configured but no speaker present still groups dialogue.
+        screen.show(np.full((260, 700, 3), 90, dtype=np.uint8))
+        req2 = session.request_once(region)
+        update2 = wait_update(session, lambda u: u.request_id == req2)
+        assert [line.source for line in update2.lines] == ["だって――\n一緒の風を、\u3000感じた方だから。"]
+        assert models.context_calls[-1] == ("dialogue", "だって――\n一緒の風を、\u3000感じた方だから。", "")
+    finally:
+        session.close()

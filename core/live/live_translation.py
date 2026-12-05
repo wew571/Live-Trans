@@ -171,8 +171,8 @@ def _join_line_fragments_with_members(
             row_height = row_bottom - row_top
             smaller = min(height, row_height)
             if (
-                min(bottom, row_bottom) - max(top, row_top) >= 0.6 * smaller
-                and max(height, row_height) <= 1.3 * smaller
+                min(bottom, row_bottom) - max(top, row_top) >= 0.5 * smaller
+                and max(height, row_height) <= 1.5 * smaller
                 and left - row_right <= 3 * smaller
             ):
                 members.append((box, text))
@@ -215,12 +215,17 @@ def _group_dialogue_lines_with_members(
             previous, _, _ = group[-1]
             other_left, other_top, other_right, other_bottom = previous
             other_height = other_bottom - other_top
+            smaller = min(height, other_height)
             overlap = min(right, other_right) - max(left, other_left)
             if (
                 len(group) < 3
-                and -0.2 * height <= top - other_bottom <= 0.75 * min(height, other_height)
-                and max(height, other_height) <= 1.5 * min(height, other_height)
-                and overlap >= 0.5 * min(right - left, other_right - other_left)
+                and -0.35 * smaller <= top - other_bottom <= 0.75 * smaller
+                and top > other_top + 0.45 * other_height
+                and max(height, other_height) <= 1.5 * smaller
+                and (
+                    overlap >= 0.5 * min(right - left, other_right - other_left)
+                    or (right > other_left and other_right > left and abs(left - other_left) <= 1.5 * smaller)
+                )
             ):
                 group.append((box, text, members))
                 break
@@ -250,12 +255,14 @@ def _split_speaker_box(detected, speaker_box):
         x1, y1, x2, y2 = box
         if not text.strip():
             continue
-        if x1 >= left and y1 >= top and x2 <= right and y2 <= bottom:
-            name.append((box, text))
-        elif min(x2, right) > max(x1, left) and min(y2, bottom) > max(y1, top):
-            return None
-        else:
+        box_area = max(1, (x2 - x1) * (y2 - y1))
+        inter_area = max(0, min(x2, right) - max(x1, left)) * max(0, min(y2, bottom) - max(y1, top))
+        if inter_area == 0:
             dialogue.append((box, text))
+        elif inter_area >= 0.85 * box_area:
+            name.append((box, text))
+        else:
+            return None
     name = _join_line_fragments(name)
     return (name, dialogue) if len(name) == 1 else None
 
@@ -1386,7 +1393,7 @@ class LiveTranslationSession:
                     detected = dialogue
             previous_speaker = " ".join(line.translation for line in previous_names)
             previous = tuple(line for line in previous if line.role == "dialogue") if speaker == previous_speaker else ()
-        if self._group_dialogue and role == "dialogue" and (speaker_box is None or name_lines):
+        if self._group_dialogue and role == "dialogue":
             dictionary = self._game_dictionary
             detected = _group_dialogue_lines(
                 detected, lookup_name=dictionary.speaker if dictionary is not None else None,

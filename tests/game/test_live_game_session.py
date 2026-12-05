@@ -195,6 +195,61 @@ def test_combined_region_ocr_is_single_pass_and_ambiguous_lines_keep_original_te
         session.close()
 
 
+def test_speaker_box_still_groups_multiline_narration_and_tolerates_minor_edge_expansion():
+    from core.live.live_translation import _split_speaker_box
+
+    region = (50, 60, 100, 60)
+    speaker_crop = WindowCrop(0, 0, .5, .35)
+    speaker_box_px = speaker_crop.box(100, 60)
+    assert speaker_box_px == (0, 0, 50, 21)
+
+    expanded_speaker = ((0, 1, 45, 22), "アリス")
+    ambiguous_line = ((2, 2, 70, 11), "アリス… Words joined by OCR")
+    assert _split_speaker_box([expanded_speaker, ((10, 26, 80, 38), "Line one")], speaker_box_px) == (
+        [expanded_speaker],
+        [((10, 26, 80, 38), "Line one")],
+    )
+    assert _split_speaker_box([ambiguous_line], speaker_box_px) is None
+
+    scene = Scene()
+    scene.detections = {
+        20: [((10, 26, 80, 38), "Line one"), ((10, 40, 80, 52), "Line two")],
+        40: [expanded_speaker, ((10, 26, 80, 38), "Hello"), ((10, 40, 80, 52), "World")],
+        60: [ambiguous_line],
+        80: [ambiguous_line, ((10, 26, 80, 38), "First"), ((10, 40, 80, 52), "Second")],
+    }
+    crops = ((WindowCrop(0, 0, 1, 1, speaker_box=speaker_crop), "dialogue", ""),)
+    session = new_session(scene, GameDictionary(), crops=crops)
+    try:
+        scene.values = (20, 0)
+        narration = wait_result(session, request=session.request_once(region))
+        assert [(line.role, line.source, line.translation) for line in narration.lines] == [
+            ("dialogue", "Line one\nLine two", "? · Line one\nLine two"),
+        ]
+
+        scene.values = (40, 0)
+        with_expanded = wait_result(session, request=session.request_once(region))
+        assert [(line.role, line.source, line.translation) for line in with_expanded.lines] == [
+            ("speaker", "アリス", "Alice"),
+            ("dialogue", "Hello\nWorld", "Alice · Hello\nWorld"),
+        ]
+
+        scene.values = (60, 0)
+        ambiguous = wait_result(session, request=session.request_once(region))
+        assert [(line.role, line.source, line.translation) for line in ambiguous.lines] == [
+            ("dialogue", "アリス… Words joined by OCR", "? · アリス… Words joined by OCR"),
+        ]
+
+        scene.values = (80, 0)
+        fallback = wait_result(session, request=session.request_once(region))
+        assert [(line.role, line.source, line.translation) for line in fallback.lines] == [
+            ("dialogue", "アリス… Words joined by OCR", "? · アリス… Words joined by OCR"),
+            ("dialogue", "First\nSecond", "? · First\nSecond"),
+        ]
+    finally:
+        session.close()
+
+
 def test_dictionary_edit_replays_last_one_shot_and_refreshes_dialogue_context():
     scene = Scene()
     names = GameDictionary()

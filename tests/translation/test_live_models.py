@@ -520,6 +520,40 @@ def test_dialogue_grouping_keeps_a_distant_hud_button_apart():
     ]
 
 
+def test_dialogue_grouping_merges_tight_overlapping_short_first_line_and_split_second_line():
+    from core.live.live_translation import _group_dialogue_lines
+
+    detected = [
+        ((75, 99, 294, 129), "デアリングタクト"),
+        ((267, 156, 340, 183), "だって――"),
+        ((266, 175, 420, 202), "一緒の風を、"),
+        ((430, 175, 592, 213), "感じた方だから。"),
+    ]
+    assert _group_dialogue_lines(detected) == [
+        ((75, 99, 294, 129), "デアリングタクト"),
+        ((266, 156, 592, 213), "だって――\n一緒の風を、\u3000感じた方だから。"),
+    ]
+
+
+def test_dialogue_grouping_merges_short_indented_first_line_without_merging_side_column():
+    from core.live.live_translation import _group_dialogue_lines
+
+    detected = [
+        ((240, 156, 285, 183), "「だって"),
+        ((266, 185, 592, 213), "一緒の風を、感じた方だから。」"),
+        ((700, 185, 840, 213), "Side column"),
+    ]
+    assert _group_dialogue_lines(detected) == [
+        ((240, 156, 592, 213), "「だって\n一緒の風を、感じた方だから。」"),
+        ((700, 185, 840, 213), "Side column"),
+    ]
+    non_overlapping_columns = [
+        ((240, 156, 265, 183), "左"),
+        ((270, 185, 420, 213), "右列"),
+    ]
+    assert _group_dialogue_lines(non_overlapping_columns) == non_overlapping_columns
+
+
 def test_worker_routes_vision_frames_without_loading_ocr(monkeypatch, tmp_path, client_type, child_modules):
     from core.translation import live_models
     from core.settings.ocr_settings import OCRSettings
