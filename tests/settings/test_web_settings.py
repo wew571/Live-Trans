@@ -429,8 +429,10 @@ def test_web_settings_script_and_dictionary_mutual_exclusion_and_manage_script(t
     assert OCRSettings.load(tmp_path).game_dictionary_enabled is False
 
     # 3. HTML structure + real JS execution check in Node
+    from core.config import APP_VERSION
+    assert boot["app_version"] == APP_VERSION
     html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
-    for needle in ('id="script-row"', 'id="game-script-enabled"', 'id="manage-script"', 'manage_script'):
+    for needle in ('id="app-version"', 'id="script-row"', 'id="game-script-enabled"', 'id="manage-script"', 'manage_script'):
         assert needle in html
 
     node_bin = shutil.which("node")
@@ -509,6 +511,8 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener()
   const manageScript = getEl('#manage-script');
   const saveBtn = getEl('#save');
 
+  assert.strictEqual(getEl('#app-version').textContent, 'v{APP_VERSION}');
+  assert.strictEqual(getEl('#app-version').hidden, false);
   assert.strictEqual(getEl('#script-row').hidden, false);
   assert.strictEqual(scriptToggle.checked, false);
   assert.strictEqual(manageScript.hidden, true);

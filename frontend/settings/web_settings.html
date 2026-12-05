@@ -95,7 +95,9 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .xm-win[data-tier="u"] { --ink: #d9ddff; --control: #31376a; --edge: #6269ab; }
 .xm-win[data-tier="x"] { --ink: #c5f9ca; --control: #24523e; --edge: #448960; }
 .xm-win[data-tier="max"] { --ink: #ffdcaa; --control: #653822; --edge: #a65f36; }
-.xm-title { margin: 0 0 14px; }
+.xm-title { margin: 0 0 14px; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.xm-version { font-size: 12px; font-weight: 500; color: #9399b2; background: #242438; border: 1px solid #37374d; border-radius: 999px; padding: 1px 8px; letter-spacing: .01em; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.xm-version[hidden] { display: none; }
 .xm-panel { padding: 0 0 7px; }
 .xm-slider { width: 100%; height: 42px; }
 .xm-fx { width: var(--fx-width, 372px); }
@@ -343,7 +345,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
   function createDialog(host) {
     host.innerHTML = `
       <div class="xm-win" data-tier="base" data-animation="off" inert>
-        <h1 class="xm-title"><span class="tier-text">Cài đặt Live Trans</span></h1>
+        <h1 class="xm-title"><span class="tier-text">Cài đặt Live Trans</span><span class="xm-version" id="app-version" hidden></span></h1>
         <div class="xm-box">
           <div class="xm-sky"></div><svg class="xm-bolts" viewBox="0 0 400 100" preserveAspectRatio="none" aria-hidden="true"></svg><div class="xm-box-glow"><i></i></div>
         <div class="xm-panel">
@@ -703,7 +705,12 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
         $('#manage-script span').textContent = data.game_script_labels.title;
       }
       document.documentElement.lang = data.language.toLowerCase(); document.title = T.title;
-      $('.xm-title span').textContent = T.title; $('.advanced summary span').textContent = T.advanced;
+      $('.xm-title .tier-text').textContent = T.title; $('.advanced summary span').textContent = T.advanced;
+      const versionEl = $('#app-version');
+      if (versionEl) {
+        versionEl.textContent = data.app_version ? `v${data.app_version}` : '';
+        versionEl.hidden = !data.app_version;
+      }
       $('#det-label').textContent = T.det; $('#rec-label').textContent = T.rec; $('#flow-label').textContent = T.flow;
       $('#pivot-fields .field span').textContent = T.ja; flow.options[0].textContent = T.pivot; flow.options[1].textContent = T.direct;
       flow.options[2].textContent = `${T.direct} (NLLB + VinAI)`;

@@ -13,6 +13,7 @@ import win32api
 import win32con
 import win32gui
 
+from core.app_update import display_version
 from core.config import ASSETS_DIR
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL,
@@ -204,8 +205,21 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
         self._content = content = ctk.CTkFrame(self, fg_color="transparent", width=394)
         content.pack(padx=18, pady=10, fill="both", expand=True)
-        self.title_label = ctk.CTkLabel(content, text=self._texts["title"], font=ctk.CTkFont(size=18, weight="bold"))
-        self.title_label.pack(anchor="w", pady=(0, 6))
+        self._header = ctk.CTkFrame(content, fg_color="transparent")
+        self._header.pack(fill="x", pady=(0, 6))
+        self.title_label = ctk.CTkLabel(self._header, text=self._texts["title"], font=ctk.CTkFont(size=18, weight="bold"))
+        self.title_label.pack(side="left")
+        self.version_label = ctk.CTkLabel(
+            self._header,
+            text=f"v{display_version(root)}",
+            font=ctk.CTkFont(size=11),
+            text_color="#9399b2",
+            fg_color="#242438",
+            corner_radius=6,
+            padx=7,
+            pady=1,
+        )
+        self.version_label.pack(side="right", pady=(2, 0))
 
         self._footer = ctk.CTkFrame(content, fg_color="transparent")
         self._footer.pack(side="bottom", fill="x", pady=(6, 0))
@@ -560,7 +574,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._body_canvas.configure(scrollregion=(0, 0, body_w, body_req_h))
 
         fixed_client_h = (
-            self.title_label.winfo_reqheight()
+            self._header.winfo_reqheight()
             + self._footer.winfo_reqheight()
             + round(self._content._apply_widget_scaling(32))
         )
@@ -722,7 +736,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             _, chrome_h = self._chrome_size()
             self.update_idletasks()
             collapsed_h = (
-                self.title_label.winfo_reqheight()
+                self._header.winfo_reqheight()
                 + self._body.winfo_reqheight()
                 + self._footer.winfo_reqheight()
                 + round(self._content._apply_widget_scaling(32))

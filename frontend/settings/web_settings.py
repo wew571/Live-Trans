@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from pywintypes import error as Win32Error
 
+from core.app_update import display_version
 from core.settings.ocr_settings import (
     DEFAULT_QWEN_QUANT,
     DEFAULT_TRANSLATION_COLOR,
@@ -82,6 +83,7 @@ class WebSettingsSession:
     def _bootstrap(self):
         return {
             "language": self._language,
+            "app_version": display_version(self._root),
             "updates": self._on_update("status") if self._on_update is not None else None,
             "game_dictionary": self._on_dictionary is not None,
             "speaker_boxes": self._on_speaker_boxes is not None,

@@ -125,9 +125,16 @@ def test_cancel_releases_qwen_even_after_the_prepare_request_returns(panel, monk
 
 
 def test_dashboard_uses_live_trans_name_and_transparent_assets(panel):
+    from core.config import APP_VERSION
+
     dashboard, _, _ = panel
-    assert dashboard.title() == "Live Trans"
+    assert dashboard.title() == f"Live Trans v{APP_VERSION}"
     assert dashboard.logo_label.cget("text") == "Live Trans"
+    assert dashboard.sub_logo.cget("text") == f"Trình dịch Desktop · v{APP_VERSION}"
+    dashboard._change_language("EN")
+    assert dashboard.sub_logo.cget("text") == f"Desktop Translator · v{APP_VERSION}"
+    dashboard._change_language("VI")
+    assert dashboard.sub_logo.cget("text") == f"Trình dịch Desktop · v{APP_VERSION}"
     for widget in (dashboard.logo_label, dashboard.btn_pick_window, dashboard.btn_settings,
                    dashboard.btn_setup, dashboard.btn_guide):
         im = widget.cget("image").cget("light_image")
@@ -3486,3 +3493,24 @@ def test_guide_content_includes_concise_script_chapter_in_vi_and_en(panel):
         if guide is not None and guide.winfo_exists():
             guide.destroy()
         dashboard._change_language("VI")
+
+
+def test_settings_window_displays_current_version_badge(panel, tmp_path, monkeypatch):
+    from core.config import APP_VERSION
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    dialog = ocr_settings_window.OCRSettingsWindow(dashboard, tmp_path, OCRSettings(), "VI", lambda _s: None)
+    try:
+        assert dialog.version_label.cget("text") == f"v{APP_VERSION}"
+    finally:
+        dialog.destroy()
+
+    (tmp_path / "app-version.txt").write_text("0.1.9", encoding="ascii")
+    installed_dialog = ocr_settings_window.OCRSettingsWindow(dashboard, tmp_path, OCRSettings(), "EN", lambda _s: None)
+    try:
+        assert installed_dialog.version_label.cget("text") == "v0.1.9"
+    finally:
+        installed_dialog.destroy()

@@ -105,6 +105,21 @@ def test_ui_waits_for_install_click_even_after_a_manual_check(tmp_path, monkeypa
     assert installs == [ui.update]
 
 
+def test_display_version_prefers_installed_file_and_falls_back_to_app_version(tmp_path):
+    from core.config import APP_VERSION
+
+    assert app_update.installed_version(tmp_path) is None
+    assert app_update.display_version(tmp_path) == APP_VERSION
+
+    (tmp_path / "app-version.txt").write_text("not-a-version", encoding="ascii")
+    assert app_update.installed_version(tmp_path) is None
+    assert app_update.display_version(tmp_path) == APP_VERSION
+
+    (tmp_path / "app-version.txt").write_text("0.1.9\n", encoding="ascii")
+    assert app_update.installed_version(tmp_path) == "0.1.9"
+    assert app_update.display_version(tmp_path) == "0.1.9"
+
+
 def test_installed_launcher_propagates_ancestor_pids(tmp_path, monkeypatch):
     import main
 

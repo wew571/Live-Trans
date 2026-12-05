@@ -290,7 +290,8 @@ class ControlPanel(ctk.CTk):
         set_process_app_id()
         super().__init__()
 
-        self.title(APP_NAME)
+        self._app_version = app_update.display_version(_ROOT)
+        self.title(f"{APP_NAME} v{self._app_version}")
         self.geometry("700x520")
         self.resizable(False, False)
         self.attributes("-topmost", True)
@@ -987,11 +988,11 @@ class ControlPanel(ctk.CTk):
         )
         self.logo_label.pack(padx=20, pady=(25, 2), anchor="w")
         
-        # Nhãn dịch vụ phụ trợ
+        # Nhãn dịch vụ phụ trợ kèm phiên bản hiện tại
         self.sub_logo = ctk.CTkLabel(
-            self.sidebar_frame, text=LANG_TEXTS[self.current_lang]["sub_logo"], 
+            self.sidebar_frame, text=self._sub_logo_text(),
             font=ctk.CTkFont(family="Segoe UI", size=10),
-            text_color="#585b70"
+            text_color="#9399b2"
         )
         self.sub_logo.pack(padx=20, pady=(0, 10), anchor="w")
 
@@ -1505,12 +1506,16 @@ class ControlPanel(ctk.CTk):
         self._update_area_label()
         self._set_status("status_ready", "#a6e3a1")
 
+    def _sub_logo_text(self, lang_code=None):
+        lang = lang_code or self.current_lang
+        return f"{LANG_TEXTS[lang]['sub_logo']} · v{self._app_version}"
+
     def _change_language(self, lang_code):
         """Hàm thay đổi ngôn ngữ giao diện chính và đồng bộ hóa các nhãn."""
         self.current_lang = lang_code
         texts = LANG_TEXTS[lang_code]
 
-        self.sub_logo.configure(text=texts["sub_logo"])
+        self.sub_logo.configure(text=self._sub_logo_text(lang_code))
         self.btn_area.configure(text=texts["btn_area"])
         self.btn_clear.configure(text=texts["btn_clear"])
         self.btn_settings.configure(text=texts["btn_settings"])

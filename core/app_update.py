@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-from core.config import config_dir
+from core.config import APP_VERSION, config_dir
 
 REPOSITORY = "wew571/Live-Trans"
 LATEST_RELEASE = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
@@ -56,6 +56,10 @@ def installed_version(root):
         return None
     version = _read_text(root / "app-version.txt")
     return version if _version(version) is not None else None
+
+
+def display_version(root):
+    return installed_version(root) or APP_VERSION
 
 
 def _directory(root):
