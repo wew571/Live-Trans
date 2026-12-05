@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import json
+import logging
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -155,20 +156,28 @@ class LiveModelClient:
             result.append(((left, top, right, bottom), text))
         return result
 
-    def cancel(self) -> None:
+    @property
+    def active_request_id(self) -> int | None:
+        """Return the ID of the active worker request, or None when idle."""
+        with self._lock:
+            return self._active_request_id
+
+    def cancel(self, request_id: int | None = None) -> None:
         """Cancel the active worker request without closing the worker process."""
         with self._lock:
             process = self._process
-            request_id = self._active_request_id
+            active_id = self._active_request_id
             closed = self._closed
-        if closed or process is None or request_id is None:
-            return
+            if closed or process is None or active_id is None:
+                return
+            if request_id is not None and active_id != request_id:
+                return
         stdin = process.stdin
         if stdin is None:
             return
         with self._write_lock:
             with suppress(OSError, ValueError):
-                write_packet(stdin, {"op": "cancel", "request_id": request_id})
+                write_packet(stdin, {"op": "cancel", "request_id": active_id})
 
     def prepare(self) -> None:
         """Initialize the OCR and translation models for the active flow."""
@@ -480,6 +489,49 @@ class LiveModelClient:
         for stream in (process.stdin, process.stdout):
             with suppress(OSError):
                 stream.close()
+
+
+_MISSING_ATTR = object()
+
+
+def _is_valid_request_id(value) -> bool:
+    return value is None or type(value) is int
+
+
+def capture_inflight_request(models) -> tuple[object | None, int | None]:
+    """Capture an in-flight model client and its active request ID when supported."""
+    if models is None:
+        return None, None
+    rid = getattr(models, "active_request_id", _MISSING_ATTR)
+    if rid is not _MISSING_ATTR and _is_valid_request_id(rid):
+        return models, rid
+    return models, None
+
+
+def cancel_inflight_request(
+    models,
+    request_id: int | None = None,
+    *,
+    log: logging.Logger | None = None,
+    message: str = "Error cancelling live model request",
+) -> None:
+    """Cancel an in-flight model request, passing request_id when keyed cancel is supported."""
+    if models is None:
+        return
+    cancel_fn = getattr(models, "cancel", None)
+    if not callable(cancel_fn):
+        return
+    try:
+        rid = getattr(models, "active_request_id", _MISSING_ATTR)
+        if rid is not _MISSING_ATTR and _is_valid_request_id(rid):
+            if request_id is None:
+                return
+            cancel_fn(request_id=request_id)
+        else:
+            cancel_fn()
+    except Exception:
+        if log is not None:
+            log.exception(message)
 
 
 def _is_translation_batch(result, size):

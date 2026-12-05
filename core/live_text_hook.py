@@ -21,7 +21,12 @@ import numpy as np
 from pywintypes import error as Win32Error
 
 from core.live_game_script import GameScript
-from core.live_models import LiveRequestCancelled, RecoverableLiveModelError
+from core.live_models import (
+    LiveRequestCancelled,
+    RecoverableLiveModelError,
+    cancel_inflight_request,
+    capture_inflight_request,
+)
 from core.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
 from core.live_translation import Box, _supported_kwargs, _vision_text_regions
 from core.ocr_settings import valid_history_turns
@@ -281,13 +286,13 @@ class LiveTextHookSession:
                         raise ValueError("Invalid Text Hook response.")
                     if event.get("error"):
                         raise RuntimeError(event["error"])
-                    inflight = None
+                    inflight = (None, None)
                     with self._condition:
                         if self._closed:
                             return
                         if self._read_event(event):
-                            inflight = self._inflight_models
-                    self._invoke_cancel(inflight)
+                            inflight = self._capture_inflight(self._inflight_models)
+                    self._invoke_cancel(*inflight)
             raise RuntimeError("Text Hook disconnected from the selected game.")
         except (OSError, RuntimeError, ValueError) as error:
             self._fail(error)
@@ -357,7 +362,7 @@ class LiveTextHookSession:
             return self._selected_stream
 
     def select_stream(self, stream_id: str) -> None:
-        inflight = None
+        inflight = (None, None)
         with self._condition:
             if self._closed or stream_id not in self._streams:
                 raise ValueError("The selected text stream is unavailable.")
@@ -367,8 +372,8 @@ class LiveTextHookSession:
                 self._selected_stream = stream_id
                 self._clear_context()
                 self._queue_event(self._stream_events[stream_id])
-                inflight = self._inflight_models
-        self._invoke_cancel(inflight)
+                inflight = self._capture_inflight(self._inflight_models)
+        self._invoke_cancel(*inflight)
 
     def _save_stream(self, stream_id):
         _write_setting(self._stream_path, json.dumps(stream_id))
@@ -377,7 +382,7 @@ class LiveTextHookSession:
     def configure_context(self, *, history_turns, rules):
         if not valid_history_turns(history_turns) or not isinstance(rules, str):
             raise ValueError("Invalid live translation context settings.")
-        inflight = None
+        inflight = (None, None)
         with self._condition:
             if self._closed or not self._contextual:
                 return
@@ -398,20 +403,19 @@ class LiveTextHookSession:
             self._history = deque(self._history, maxlen=history_turns)
             if latest is not None:
                 self._queue_text(latest)
-            inflight = self._inflight_models
-        self._invoke_cancel(inflight)
+            inflight = self._capture_inflight(self._inflight_models)
+        self._invoke_cancel(*inflight)
 
     def _has_script_entries(self) -> bool:
         return self._game_script is not None and bool(self._game_script.entries)
 
+    _capture_inflight = staticmethod(capture_inflight_request)
+
     @staticmethod
-    def _invoke_cancel(models) -> None:
-        cancel_fn = getattr(models, "cancel", None) if models is not None else None
-        if callable(cancel_fn):
-            try:
-                cancel_fn()
-            except Exception:
-                _LOG.exception("Error cancelling text hook translation request")
+    def _invoke_cancel(models, request_id: int | None = None) -> None:
+        cancel_inflight_request(
+            models, request_id, log=_LOG, message="Error cancelling text hook translation request",
+        )
 
     @contextmanager
     def _track_inflight(self, models, revision: int):
@@ -436,26 +440,26 @@ class LiveTextHookSession:
         self._clear_subtitle()
         if latest is not None:
             self._queue_text(latest)
-        inflight = self._inflight_models
+        inflight = self._capture_inflight(self._inflight_models)
         self._condition.notify_all()
         return inflight
 
     def refresh_game_script(self) -> None:
-        inflight = None
+        inflight = (None, None)
         with self._condition:
             if self._closed or self._game_script is None:
                 return
             inflight = self._requeue_for_script_change_locked()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
 
     def configure_script(self, game_script: GameScript | None) -> None:
-        inflight = None
+        inflight = (None, None)
         with self._condition:
             if self._closed or game_script is self._game_script:
                 return
             self._game_script = game_script
             inflight = self._requeue_for_script_change_locked()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
 
     def _should_locate(self):
         return self._dialogue is not None and self._detector_factory is not None
@@ -616,7 +620,7 @@ class LiveTextHookSession:
                                 partial_size, partial_box = locate_future.result()
                             except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
                                 partial_size, partial_box = None, None
-                        if partial_box is None:
+                        if partial_size is None:
                             partial_size, partial_box = self._cached_dialogue_box()
                         with self._condition:
                             if self._closed or revision != self._revision:
@@ -681,6 +685,8 @@ class LiveTextHookSession:
                             if self._contextual:
                                 self._history.append(("", text, translated))
                                 self._published_revision = revision
+                        elif self._result is not None and self._result.is_partial:
+                            self._result = None
                         self.token_count = token_count
         except (OSError, RuntimeError, ValueError) as error:
             self._fail(error)
@@ -832,11 +838,11 @@ class LiveTextHookSession:
             return self._revision
 
     def clear(self):
-        inflight = None
+        inflight = (None, None)
         with self._condition:
             self._clear_subtitle()
-            inflight = self._inflight_models
-        self._invoke_cancel(inflight)
+            inflight = self._capture_inflight(self._inflight_models)
+        self._invoke_cancel(*inflight)
 
     def _clear_subtitle(self):
         self._revision += 1
@@ -846,11 +852,11 @@ class LiveTextHookSession:
         self._result = self._pending = None
 
     def clear_context(self):
-        inflight = None
+        inflight = (None, None)
         with self._condition:
             self._clear_context()
-            inflight = self._inflight_models
-        self._invoke_cancel(inflight)
+            inflight = self._capture_inflight(self._inflight_models)
+        self._invoke_cancel(*inflight)
 
     def _clear_context(self):
         self._clear_subtitle()
@@ -864,7 +870,8 @@ class LiveTextHookSession:
                 return
             self._closed = True
             self._stop.set()
-            inflight, self._inflight_models = self._inflight_models, None
+            inflight = self._capture_inflight(self._inflight_models)
+            self._inflight_models = None
             helper, models, detector = self._helper, self._models, self._detector
             self._models = self._detector = None
             capture_stack, self._capture_stack = self._capture_stack, None
@@ -876,7 +883,7 @@ class LiveTextHookSession:
                 with _SHUTDOWNS_LOCK:
                     _HELPER_SHUTDOWNS.setdefault(pid, set()).add(detached)
             self._condition.notify_all()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
         # Finish reaping children before Python exits. Setup can replace its runtime after that.
         if helper is not None:
             Thread(target=self._stop_helper, args=(pid, helper, detached), daemon=False).start()

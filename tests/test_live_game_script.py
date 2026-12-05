@@ -274,3 +274,17 @@ def test_ocr_settings_game_script_mutual_exclusion_and_corrupted_load_recovery(t
     # same_pipeline_as treats game_script_enabled as non-pipeline (session-reconfigurable)
     assert flash_script.same_pipeline_as(PRESETS["Flash"])
     assert qwen_script.same_pipeline_as(OCRSettings(flow=FLOW_DIRECT))
+
+
+def test_game_script_replace_entries_text_strips_target_edge_newlines_without_spurious_rewrite(tmp_path):
+    from core.live_game_script import GameScript, ScriptEntry
+
+    path = tmp_path / "edge_nl.json"
+    script = GameScript(path, label="Edge")
+    assert script.replace_entries_text(r"A = \nHello\n") == 1
+    assert script.entries == (ScriptEntry("A", "Hello"),)
+    rev1 = script.revision
+
+    # Re-saving identical text with escaped edge newlines must not see updated != self.entries.
+    assert script.replace_entries_text(r"A = \nHello\n") == 1
+    assert script.revision == rev1

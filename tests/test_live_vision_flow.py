@@ -595,3 +595,143 @@ def test_vision_approach_a_fallback_aborts_mid_stream_on_vision_source_hit():
     finally:
         model.release_no_text.set()
         session.close()
+
+
+def test_vision_text_regions_merges_two_line_dialogue_at_0_59x_gap_and_hits_script():
+    from core.live_game_script import GameScript, ScriptEntry
+    from core.live_translation import _vision_text_regions, _vision_text_regions_with_members
+
+    detections = [
+        ((24, 19, 369, 41), 0.95),   # height = 22
+        ((750, 29, 795, 67), 0.90),  # separate column on right
+        ((22, 54, 658, 79), 0.96),   # top=54, gap=13 -> 13 / 22 = 0.59x
+    ]
+    regions_with_members = _vision_text_regions_with_members(detections, "dialogue")
+    assert regions_with_members == [
+        ((22, 19, 658, 79), [(24, 19, 369, 41), (22, 54, 658, 79)]),
+        ((750, 29, 795, 67), [(750, 29, 795, 67)]),
+    ]
+    assert _vision_text_regions(detections, "dialogue") == [(22, 19, 658, 79), (750, 29, 795, 67)]
+
+    # End-to-end Approach A with the 2-line dialogue detections hits combined Script with 0 VLM calls.
+    two_line_detections = [
+        ((24, 19, 369, 41), 0.95),
+        ((22, 54, 658, 79), 0.96),
+    ]
+    tile = np.zeros((101, 839, 3), dtype=np.uint8)
+    script = GameScript()
+    script.replace((
+        ScriptEntry(
+            "もっと近くで見てみたいんだ……!\nそしたら、上からふわーって落ちてくるみたいに見えるでしょ？",
+            "Tôi muốn nhìn gần hơn nữa...!",
+        ),
+    ))
+
+    class Model:
+        def __init__(self):
+            self.rec_calls = []
+
+        def detect_text(self, image):
+            return two_line_detections
+
+        def recognize_boxes(self, image, boxes):
+            self.rec_calls.append(list(boxes))
+            return [
+                "もっと近くで見てみたいんだ……!",
+                "そしたら、上からふわーって落ちてくるみたいに見えるでしょ？",
+            ]
+
+        def translate_image(self, *args, **kwargs):
+            pytest.fail("translate_image must NOT be called when 2-line Approach A hits Script")
+
+    model = Model()
+    session = LiveTranslationSession(lambda: model, use_vision=True, game_script=script)
+    try:
+        lines, _ = session._translate_vision_crop(
+            model, tile, 0, "dialogue", "", "", deque(maxlen=4), (), (0, 0),
+        )
+        assert model.rec_calls == [[(24, 19, 369, 41), (22, 54, 658, 79)]]
+        assert [(line.box, line.translation) for line in lines] == [
+            ((22, 19, 658, 79), "Tôi muốn nhìn gần hơn nữa...!"),
+        ]
+    finally:
+        session.close()
+
+
+def test_vision_approach_a_uses_member_tracked_boxes_excluding_unmerged_concave_detection():
+    from core.live_game_script import GameScript, ScriptEntry
+
+    # Line 1 + Line 2 form a concave region (20, 20, 400, 66); noise box (30, 42, 90, 74)
+    # has center (60, 58) inside that bounding rect but did NOT merge (height 32 > 1.5*20).
+    detections = [
+        ((20, 20, 400, 40), 0.95),
+        ((30, 42, 90, 74), 0.88),
+        ((200, 46, 400, 66), 0.96),
+    ]
+    tile = np.zeros((100, 420, 3), dtype=np.uint8)
+    script = GameScript()
+    script.replace((ScriptEntry("Line 1\nLine 2", "Dòng 1\nDòng 2"),))
+
+    class Model:
+        def __init__(self):
+            self.rec_calls = []
+            self.image_calls = []
+
+        def detect_text(self, image):
+            return detections
+
+        def recognize_boxes(self, image, boxes):
+            self.rec_calls.append(list(boxes))
+            mapping = {
+                (20, 20, 400, 40): "Line 1",
+                (200, 46, 400, 66): "Line 2",
+                (30, 42, 90, 74): "SPARK",
+            }
+            return [mapping[box] for box in boxes]
+
+        def translate_image(self, image, *, role, rules, speaker, history):
+            self.image_calls.append(image.shape)
+            return "", ""
+
+    model = Model()
+    session = LiveTranslationSession(lambda: model, use_vision=True, game_script=script)
+    try:
+        lines, _ = session._translate_vision_crop(
+            model, tile, 0, "dialogue", "", "", deque(maxlen=4), (), (0, 0),
+        )
+        # Group 0 must ONLY contain the two dialogue boxes (excluding (30, 42, 90, 74)).
+        assert model.rec_calls == [[(20, 20, 400, 40), (200, 46, 400, 66), (30, 42, 90, 74)]]
+        assert [(line.box, line.source, line.translation) for line in lines] == [
+            ((20, 20, 400, 66), "Line 1\nLine 2", "Dòng 1\nDòng 2"),
+        ]
+    finally:
+        session.close()
+
+
+def test_vision_single_char_source_is_deduped_in_history_on_reanalysis():
+    from core.live_game_script import GameScript, ScriptEntry
+
+    tile = np.zeros((40, 80, 3), dtype=np.uint8)
+    history = deque(maxlen=4)
+    script = GameScript()
+    script.replace((ScriptEntry("あ", "Á!"),))
+
+    class Model:
+        def detect_text(self, image):
+            return [((10, 10, 40, 30), 0.95)]
+
+        def recognize_boxes(self, image, boxes):
+            return ["あ"]
+
+        def translate_image(self, *args, **kwargs):
+            pytest.fail("Script hit should skip translate_image")
+
+    model = Model()
+    session = LiveTranslationSession(lambda: model, use_vision=True, game_script=script)
+    try:
+        lines1, _ = session._translate_vision_crop(model, tile, 0, "dialogue", "", "", history, (), (0, 0))
+        lines2, _ = session._translate_vision_crop(model, tile, 0, "dialogue", "", "", history, lines1, (0, 0))
+        assert len(lines1) == len(lines2) == 1
+        assert [turn.context for turn in history] == [("", "あ", "Á!")]
+    finally:
+        session.close()

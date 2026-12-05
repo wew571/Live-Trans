@@ -1522,3 +1522,55 @@ def test_worker_handles_truncated_stdin_packet_and_write_lock_serialization(
         assert live_models.read_packet(proc.stdout) is None
     finally:
         client.close()
+
+
+def test_live_model_client_cancel_checks_active_request_id(client_type):
+    import io
+    from core import live_models
+
+    written = io.BytesIO()
+
+    class FakeStdin:
+        def write(self, data):
+            return written.write(data)
+
+        def flush(self):
+            pass
+
+    def read_packets():
+        written.seek(0)
+        packets = []
+        while (pkt := live_models.read_packet(written)) is not None:
+            packets.append(pkt[0])
+        return packets
+
+    client = client_type()
+    client._process = SimpleNamespace(stdin=FakeStdin())
+    assert client.active_request_id is None
+
+    # No active request -> cancel is a no-op.
+    client.cancel()
+    client.cancel(request_id=1)
+    assert written.tell() == 0
+
+    client._active_request_id = 2
+    assert client.active_request_id == 2
+
+    # Stale request_id=1 does NOT send a cancel packet when request 2 is active.
+    client.cancel(request_id=1)
+    assert written.tell() == 0
+
+    # Matching request_id=2 sends cancel for 2.
+    client.cancel(request_id=2)
+    # Unkeyed cancel() still cancels active request 2.
+    client.cancel()
+    assert read_packets() == [
+        {"op": "cancel", "request_id": 2},
+        {"op": "cancel", "request_id": 2},
+    ]
+
+    # Closed client does not send cancel.
+    size_before = written.tell()
+    client._closed = True
+    client.cancel(request_id=2)
+    assert written.tell() == size_before

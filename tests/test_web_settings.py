@@ -533,8 +533,32 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener()
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(calls.manage_script, 1);
 
+  let busyStatesDuringSave = null;
+  const origSave = api.save;
+  api.save = async d => {{
+    busyStatesDuringSave = {{
+      dictToggle: dictToggle.disabled,
+      scriptToggle: scriptToggle.disabled,
+      manageDict: manageDict.disabled,
+      manageBoxes: manageBoxes.disabled,
+      manageScript: manageScript.disabled,
+    }};
+    return origSave(d);
+  }};
   saveBtn.dispatch('click');
   await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(busyStatesDuringSave, {{
+    dictToggle: true,
+    scriptToggle: true,
+    manageDict: true,
+    manageBoxes: true,
+    manageScript: true,
+  }});
+  assert.strictEqual(dictToggle.disabled, false);
+  assert.strictEqual(scriptToggle.disabled, false);
+  assert.strictEqual(manageDict.disabled, false);
+  assert.strictEqual(manageBoxes.disabled, false);
+  assert.strictEqual(manageScript.disabled, false);
   assert.strictEqual(calls.save.length, 1);
   assert.strictEqual(calls.save[0].game_script_enabled, true);
   assert.strictEqual(calls.save[0].game_dictionary_enabled, false);

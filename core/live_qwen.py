@@ -767,6 +767,8 @@ class QwenTranslator:
                     else:
                         flush()
                 event_lines.append(item)
+        if not done and not active_cancel.is_set():
+            raise http.client.IncompleteRead(b"")
         if done and not active_cancel.is_set():
             if getattr(response, "chunked", False) or getattr(response, "length", None) is not None:
                 response.read()

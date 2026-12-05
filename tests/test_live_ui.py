@@ -3003,6 +3003,7 @@ def test_native_settings_mousewheel_handles_precision_touchpad_deltas(panel, mon
 
 
 def test_game_script_window_inherits_dictionary_ui_with_script_labels_and_saves(panel, tmp_path, monkeypatch):
+    import customtkinter as ctk
     from core.live_game_dictionary import GameDictionary, GameTerm, game_dictionary_path
     from core.live_game_script import GameScript, list_game_scripts, script_path
     from frontend import game_dictionary_window
@@ -3031,6 +3032,12 @@ def test_game_script_window_inherits_dictionary_ui_with_script_labels_and_saves(
         assert editor.save_button.cget("text") == SCRIPT_LABELS["VI"]["save_list"]
         assert editor.create_button.cget("text") == SCRIPT_LABELS["VI"]["new"]
         assert editor.delete_profile_button.cget("text") == SCRIPT_LABELS["VI"]["delete_profile"]
+        format_label = next(
+            child for child in editor._content.winfo_children()
+            if isinstance(child, ctk.CTkLabel) and child.cget("text") == SCRIPT_LABELS["VI"]["format"]
+        )
+        assert format_label.cget("wraplength") == 400
+        assert format_label.cget("justify") == "left"
 
         editor.create_button.invoke()
         editor._create_dialog.name_entry.insert(0, "VN Script")

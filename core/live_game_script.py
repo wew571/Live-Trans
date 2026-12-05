@@ -115,7 +115,7 @@ def _parse_script_list(text: str) -> dict[str, tuple[int, ScriptEntry]]:
             raise ScriptListError(line, "separator")
         raw_source, raw_target = match.groups()
         source = _ESCAPED_SOURCE_CHAR.sub(r"\1", raw_source.strip())
-        target = _unescape_target(raw_target.strip())
+        target = _unescape_target(raw_target.strip()).strip()
         key = normalize_script_text(source)
         if not key or not target.strip():
             raise ScriptListError(line, "empty")

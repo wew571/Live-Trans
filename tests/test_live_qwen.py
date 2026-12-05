@@ -1445,3 +1445,81 @@ def test_qwen_cancel_during_connect_closes_local_socket_without_leaking(monkeypa
     assert created[0].closed is True
     assert created[0].sock is None
     assert translator._conn is None
+
+
+def test_qwen_sse_truncated_stream_without_done_raises_and_discards_socket(monkeypatch):
+    import http.client
+    import socket
+    from threading import Thread
+
+    from core.live_qwen import QwenTranslator
+
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+
+    def serve():
+        try:
+            # Connection 1: send partial SSE chunk without [DONE] and close TCP connection abruptly.
+            c1, _ = server.accept()
+            with c1:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    buf += c1.recv(4096)
+                head, body = buf.split(b"\r\n\r\n", 1)
+                length = int(next(l.split(":", 1)[1] for l in head.decode().split("\r\n") if l.lower().startswith("content-length:")))
+                while len(body) < length:
+                    body += c1.recv(4096)
+                c1.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                )
+                c1.sendall(_sse_response_bytes([
+                    {"choices": [{"delta": {"content": "Xin "}, "finish_reason": None}]},
+                ]))
+
+            # Connection 2: clean completion with [DONE].
+            c2, _ = server.accept()
+            with c2:
+                buf2 = b""
+                while b"\r\n\r\n" not in buf2:
+                    buf2 += c2.recv(4096)
+                head2, body2 = buf2.split(b"\r\n\r\n", 1)
+                length2 = int(next(l.split(":", 1)[1] for l in head2.decode().split("\r\n") if l.lower().startswith("content-length:")))
+                while len(body2) < length2:
+                    body2 += c2.recv(4096)
+                c2.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                )
+                c2.sendall(_sse_response_bytes([
+                    {"choices": [{"delta": {"content": "Ổn định."}, "finish_reason": "stop"}]},
+                    "[DONE]",
+                ]))
+        except OSError:
+            return
+
+    server.settimeout(3)
+    thread = Thread(target=serve, daemon=True)
+    thread.start()
+
+    translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
+    translator._base_url = f"http://127.0.0.1:{port}"
+    monkeypatch.setattr(translator, "_start", Mock())
+    deltas = []
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            translator.translate_contextual(
+                "Hello", role="dialogue", rules="", speaker="", history=(), on_delta=deltas.append,
+            )
+        assert isinstance(exc_info.value.__cause__, http.client.IncompleteRead)
+        assert deltas == ["Xin"]
+        assert translator._conn is None
+
+        # Next request opens a fresh connection and completes normally.
+        assert translator.translate_contextual(
+            "Next", role="dialogue", rules="", speaker="", history=(), on_delta=lambda _: None,
+        ) == "Ổn định."
+        thread.join(timeout=2)
+    finally:
+        translator.close()
+        server.close()

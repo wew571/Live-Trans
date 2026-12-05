@@ -17,7 +17,13 @@ from numpy.typing import NDArray
 
 from core.live_game_dictionary import GameDictionary, normalize_name
 from core.live_game_script import GameScript
-from core.live_models import LiveRequestCancelled, LiveWorkerDisconnected, RecoverableLiveModelError
+from core.live_models import (
+    LiveRequestCancelled,
+    LiveWorkerDisconnected,
+    RecoverableLiveModelError,
+    cancel_inflight_request,
+    capture_inflight_request,
+)
 from core.live_ocr_gate import CropOcrGate
 from core.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
 
@@ -205,7 +211,7 @@ def _group_dialogue_lines_with_members(
             overlap = min(right, other_right) - max(left, other_left)
             if (
                 len(group) < 3
-                and -0.2 * height <= top - other_bottom <= 0.55 * min(height, other_height)
+                and -0.2 * height <= top - other_bottom <= 0.75 * min(height, other_height)
                 and max(height, other_height) <= 1.5 * min(height, other_height)
                 and overlap >= 0.5 * min(right - left, other_right - other_left)
             ):
@@ -247,23 +253,52 @@ def _split_speaker_box(detected, speaker_box):
     return (name, dialogue) if len(name) == 1 else None
 
 
-def _vision_text_regions(detections, role):
-    """Join nearby fragments before asking Vision to read a dialogue block."""
-    rows = []
-    for (left, top, right, bottom), _ in sorted(detections, key=lambda item: (item[0][1], item[0][0])):
+def _vision_text_regions_with_members(
+    detections, role,
+) -> list[tuple[Box, list[Box]]]:
+    """Join nearby fragments before Vision while tracking constituent detection boxes."""
+    rows: list[tuple[Box, list[Box]]] = []
+    for box, _ in sorted(detections, key=lambda item: (item[0][1], item[0][0])):
+        left, top, right, bottom = box
         height = bottom - top
-        for index, (x1, y1, x2, y2) in enumerate(rows):
+        for index, ((x1, y1, x2, y2), members) in enumerate(rows):
             gap = max(left - x2, x1 - right, 0)
             overlap = min(bottom, y2) - max(top, y1)
             smaller = min(height, y2 - y1)
             if overlap >= smaller * .6 and gap <= smaller * .8 and max(height, y2 - y1) <= smaller * 1.5:
-                rows[index] = (min(left, x1), min(top, y1), max(right, x2), max(bottom, y2))
+                members.append(box)
+                rows[index] = (
+                    (min(left, x1), min(top, y1), max(right, x2), max(bottom, y2)),
+                    members,
+                )
                 break
         else:
-            rows.append((left, top, right, bottom))
+            rows.append((box, [box]))
     if role == "dialogue":
-        rows = [box for box, _ in _group_dialogue_lines([(box, "") for box in rows])]
-    return sorted(rows, key=lambda box: (box[1], box[0]))
+        grouped = _group_dialogue_lines_with_members(
+            [(row_box, str(idx)) for idx, (row_box, _) in enumerate(rows)],
+        )
+        regions = [
+            (
+                group_box,
+                sorted(
+                    (det_box for _, raw_idx in raw_members for det_box in rows[int(raw_idx)][1]),
+                    key=lambda b: (b[1], b[0]),
+                ),
+            )
+            for group_box, _, raw_members in grouped
+        ]
+    else:
+        regions = [
+            (row_box, sorted(members, key=lambda b: (b[1], b[0])))
+            for row_box, members in rows
+        ]
+    return sorted(regions, key=lambda item: (item[0][1], item[0][0]))
+
+
+def _vision_text_regions(detections, role):
+    """Join nearby fragments before asking Vision to read a dialogue block."""
+    return [box for box, _ in _vision_text_regions_with_members(detections, role)]
 
 
 @dataclass(frozen=True)
@@ -370,14 +405,13 @@ class LiveTranslationSession:
         self._inference_thread = Thread(target=self._analyse, name='live-inference', daemon=True)
         self._inference_thread.start()
 
+    _capture_inflight = staticmethod(capture_inflight_request)
+
     @staticmethod
-    def _invoke_cancel(models: _Models | None) -> None:
-        cancel_fn = getattr(models, "cancel", None) if models is not None else None
-        if callable(cancel_fn):
-            try:
-                cancel_fn()
-            except Exception:
-                _LOG.exception("Error cancelling live translation models")
+    def _invoke_cancel(models: _Models | None, request_id: int | None = None) -> None:
+        cancel_inflight_request(
+            models, request_id, log=_LOG, message="Error cancelling live translation models",
+        )
 
     @contextmanager
     def _track_inflight(self, models: _Models, analysis: tuple[int, int | None] | None = None):
@@ -395,12 +429,12 @@ class LiveTranslationSession:
     def start(self, region: Region, *, reset_context=True) -> None:
         if region[2] <= 0 or region[3] <= 0:
             raise ValueError('Live translation needs a positive region width and height')
-        inflight = None
+        inflight = (None, None)
         with self._state:
             if not self._closed:
                 self._set_region(region, reset_context=reset_context)
-                inflight = self._inflight_models
-        self._invoke_cancel(inflight)
+                inflight = self._capture_inflight(self._inflight_models)
+        self._invoke_cancel(*inflight)
 
     def request_once(self, region: Region) -> int | None:
         """Queue one frame and return its completion ID, or None if busy."""
@@ -412,9 +446,9 @@ class LiveTranslationSession:
             self._set_region(region, reset_context=False)
             self._once_id = self._generation
             self._once_needs_frame = True
-            inflight = self._inflight_models
+            inflight = self._capture_inflight(self._inflight_models)
             request_id = self._once_id
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
         return request_id
 
     def move(self, region: Region) -> None:
@@ -429,11 +463,11 @@ class LiveTranslationSession:
     def stop(self, *, reset_context=True) -> None:
         with self._state:
             self._set_region(None, reset_context=reset_context)
-            inflight = self._inflight_models
-        self._invoke_cancel(inflight)
+            inflight = self._capture_inflight(self._inflight_models)
+        self._invoke_cancel(*inflight)
 
     def configure_live(self, *, frame_crop, frame_crops, history_turns, post_translation_delay_ms) -> None:
-        inflight = None
+        inflight = (None, None)
         with self._state:
             frame_crops = tuple(frame_crops)
             delay = max(0, post_translation_delay_ms)
@@ -464,9 +498,9 @@ class LiveTranslationSession:
             if not preserve_once:
                 self._update = None
             self._render_gate = None
-            inflight = self._inflight_models
+            inflight = self._capture_inflight(self._inflight_models)
             self._state.notify_all()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
 
     def acknowledge_render(self, render_id: int) -> None:
         with self._state:
@@ -484,7 +518,7 @@ class LiveTranslationSession:
         self._update = LiveUpdate(self._region, lines, token_count=token_count, render_id=render_id)
 
     def clear(self) -> None:
-        inflight = None
+        inflight = (None, None)
         with self._state:
             if self._region is not None and self._once_id is None:
                 self._generation += 1
@@ -493,12 +527,12 @@ class LiveTranslationSession:
                 self._pending_frame = None
                 self._waiting_for_ocr_sample = False
                 self._update = LiveUpdate(self._region, ())
-                inflight = self._inflight_models
+                inflight = self._capture_inflight(self._inflight_models)
                 self._state.notify_all()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
 
     def clear_context(self) -> None:
-        inflight = None
+        inflight = (None, None)
         with self._state:
             self._context_revision += 1
             self._speaker_cache.clear()
@@ -518,13 +552,13 @@ class LiveTranslationSession:
                 # back to history. Replay only a frame with unfinished work.
                 if self._last_captured is not self._completed_context_frame:
                     self._pending_frame = self._last_captured
-            inflight = self._inflight_models
+            inflight = self._capture_inflight(self._inflight_models)
             self._state.notify_all()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
 
     def refresh_game_dictionary(self) -> int | None:
         """Apply saved entries to the current frame. Return the one-shot ID if replaying one."""
-        inflight = None
+        inflight = (None, None)
         with self._state:
             dictionary = self._game_dictionary
             if self._closed or dictionary is None:
@@ -551,15 +585,15 @@ class LiveTranslationSession:
             if self._region is None and self._completed_once is not None:
                 self._region, self._once_id, self._last_captured = self._completed_once
             self._pending_frame = self._last_captured
-            inflight = self._inflight_models
+            inflight = self._capture_inflight(self._inflight_models)
             request_id = self._once_id
             self._state.notify_all()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
         return request_id
 
     def refresh_game_script(self) -> int | None:
         """Apply saved script entries to the current frame. Return the one-shot ID if replaying one."""
-        inflight = None
+        inflight = (None, None)
         with self._state:
             script = self._game_script
             if self._closed or script is None:
@@ -585,10 +619,10 @@ class LiveTranslationSession:
             elif self._once_id is not None:
                 self._pending_frame = self._last_captured
                 self._script_refresh = True
-            inflight = self._inflight_models
+            inflight = self._capture_inflight(self._inflight_models)
             request_id = self._once_id
             self._state.notify_all()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
         return request_id
 
     def poll(self) -> LiveUpdate | None:
@@ -611,18 +645,18 @@ class LiveTranslationSession:
             )
 
     def close(self) -> None:
-        inflight = None
+        inflight = (None, None)
         with self._state:
             self._closed = True
             self._set_region(None)
-            inflight = self._inflight_models
+            inflight = self._capture_inflight(self._inflight_models)
             models, self._models = self._models, None
             if models is not None:
                 # Close can interrupt a model subprocess while it is serving an inference request.
                 self._model_close_thread = Thread(target=self._close_models, args=(models,),
                                                   name='live-model-close', daemon=False)
                 self._model_close_thread.start()
-        self._invoke_cancel(inflight)
+        self._invoke_cancel(*inflight)
 
     @property
     def model_shutdown_complete(self) -> bool:
@@ -810,7 +844,7 @@ class LiveTranslationSession:
                 self._fail(generation, 'Screen capture failed', error)
                 return
 
-            inflight_to_cancel = None
+            inflight_to_cancel = (None, None)
             with self._state:
                 if generation == self._generation:
                     if frame is not None:
@@ -820,7 +854,7 @@ class LiveTranslationSession:
                                 and self._once_id is None
                                 and self._frame_changed_significantly(previous, frame, diff_boxes)
                             ):
-                                inflight_to_cancel = self._inflight_models
+                                inflight_to_cancel = self._capture_inflight(self._inflight_models)
                             self._last_captured = frame
                         if changed or self._waiting_for_ocr_sample:
                             # Another capture can confirm stability even with identical pixels.
@@ -830,8 +864,8 @@ class LiveTranslationSession:
                         # Static WGC windows stop delivering frames once pixels settle.
                         self._pending_frame = self._last_captured
                         self._state.notify_all()
-            if inflight_to_cancel is not None:
-                self._invoke_cancel(inflight_to_cancel)
+            if inflight_to_cancel[0] is not None:
+                self._invoke_cancel(*inflight_to_cancel)
 
             # On Windows, sleep uses a high-resolution timer. A condition timeout
             # rounds up to a system clock tick and can miss the 60 FPS interval.
@@ -1035,7 +1069,7 @@ class LiveTranslationSession:
                 if contextual:
                     crops = frame_crops or ((frame_crop, "dialogue", ""),)
                     cache_history = history_turns if self._game_dictionary is not None else None
-                    once_key = revision, region[2:], cache_history
+                    once_key = revision, region[2:], cache_history, self._script_revision
                     live_key = live_cache_revision, region[2:], crops, cache_history
                     generation_changed = last_analysis is None or generation != last_analysis[0]
                     refreshing_dict = (
@@ -1462,26 +1496,17 @@ class LiveTranslationSession:
         left, top = offset
         height, width = tile.shape[:2]
         detections = models.detect_text(np.ascontiguousarray(tile))
-        regions = _vision_text_regions(detections, role)
+        region_entries = _vision_text_regions_with_members(detections, role)
+        regions = [region for region, _ in region_entries]
         script = self._game_script if (self._game_script is not None and self._game_script.entries) else None
         rec_hits: dict[int, tuple[str, str]] = {}
-        if script is not None and regions:
+        if script is not None and region_entries:
             rec_fn = getattr(models, "recognize_boxes", None)
             if callable(rec_fn):
                 flat_boxes: list[Box] = []
                 slices: list[tuple[int, int]] = []
-                for rx1, ry1, rx2, ry2 in regions:
-                    rboxes = sorted(
-                        [
-                            det_box
-                            for det_box, _ in detections
-                            if rx1 <= (det_box[0] + det_box[2]) / 2 <= rx2
-                            and ry1 <= (det_box[1] + det_box[3]) / 2 <= ry2
-                        ],
-                        key=lambda b: (b[1], b[0]),
-                    )
-                    if not rboxes:
-                        rboxes = [(rx1, ry1, rx2, ry2)]
+                for region, members in region_entries:
+                    rboxes = members or [region]
                     start_idx = len(flat_boxes)
                     flat_boxes.extend(rboxes)
                     slices.append((start_idx, len(flat_boxes)))
@@ -1494,7 +1519,7 @@ class LiveTranslationSession:
                             if hit is not None:
                                 rec_hits[idx] = (ocr_text, hit)
 
-        recent = {self._normalize(line.source, True): line.translation for line in previous}
+        recent = {(self._normalize(line.source, True) or line.source.strip()): line.translation for line in previous}
         lines = []
         tokens = None
         supports_streaming = bool(getattr(models, "supports_streaming", False))
@@ -1557,7 +1582,7 @@ class LiveTranslationSession:
                     hit = script.lookup(src)
                     if hit is not None:
                         script_override = (src, hit)
-                        self._invoke_cancel(models)
+                        self._invoke_cancel(*self._capture_inflight(models))
 
                 call_kwargs = _supported_kwargs(
                     models.translate_image,

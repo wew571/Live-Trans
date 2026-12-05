@@ -173,7 +173,9 @@ class GameDictionaryWindow(_DictionaryDialog):
         )
 
         ctk.CTkLabel(content, text=texts["entries"], font=ctk.CTkFont(weight="bold")).pack(anchor="w")
-        ctk.CTkLabel(content, text=texts["format"], text_color="#bac2de").pack(anchor="w", pady=(0, 4))
+        ctk.CTkLabel(
+            content, text=texts["format"], text_color="#bac2de", wraplength=400, justify="left",
+        ).pack(anchor="w", pady=(0, 4))
         self.entries_box = ctk.CTkTextbox(
             content, height=200, wrap="none", border_width=1, undo=True,
             padx=6, pady=6, spacing1=2, spacing3=3,

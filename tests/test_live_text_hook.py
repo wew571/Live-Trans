@@ -1479,3 +1479,157 @@ def test_text_hook_control_actions_cancel_inflight_outside_lock(monkeypatch, tmp
     finally:
         cancelled.set()
         session.close()
+
+
+def test_text_hook_clears_stale_partial_when_final_translation_is_empty_or_whitespace(monkeypatch, tmp_path):
+    class PartialThenEmptyModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 1
+            self.replies = iter(["", "   ", "Final valid"])
+            self.calls = 0
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            if on_partial is not None:
+                on_partial("tmp")
+            self.calls += 1
+            return next(self.replies)
+
+        def close(self):
+            pass
+
+    models = PartialThenEmptyModels()
+    session, send = _game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        # Line 1: emits partial "tmp", final is "" -> poll() must NOT return stale partial.
+        send("s1", "Line 1")
+        _wait_for(session.streams)
+        session.select_stream("s1")
+        _wait_for(lambda: models.calls >= 1)
+        sleep(0.05)
+        assert session.poll() is None
+        assert list(session._history) == []
+
+        # Line 2: emits partial "tmp", final is "   " -> poll() must NOT return stale partial.
+        send("s1", "Line 2")
+        _wait_for(lambda: models.calls >= 2)
+        sleep(0.05)
+        assert session.poll() is None
+        assert list(session._history) == []
+
+        # Line 3: normal final translation still publishes cleanly.
+        send("s1", "Line 3")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("Line 3", "Final valid", is_partial=False)
+        assert list(session._history) == [("", "Line 3", "Final valid")]
+    finally:
+        session.close()
+
+
+def test_text_hook_emit_partial_keeps_located_size_none_without_stale_cached_box(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    partial_emitted = Event()
+    release_translate = Event()
+
+    class LocateAwareModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 4
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            assert on_partial is not None
+            on_partial("Đang dịch...")
+            partial_emitted.set()
+            assert release_translate.wait(3)
+            return "Xong."
+
+        def close(self):
+            pass
+
+    game = tmp_path / "Novel.exe"
+    game.touch()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game)
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    models = LocateAwareModels()
+    target = Mock(pid=7, bounds=lambda: (0, 0, 1280, 720))
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path, target, lambda: models, game_path=game, contextual=True,
+        detector_factory=lambda: Mock(close=lambda: None),
+    )
+    locate_future = Future()
+    locate_future.set_result(((1280, 720), None))
+    monkeypatch.setattr(session, "_submit_locate", lambda: locate_future)
+    session._last_box = ((1280, 720), (100, 500, 1180, 680))
+    session.start()
+    try:
+        messages.put({"pid": 7, "hook": "Generic", "stream": "s1", "label": "S1", "text": "Text 1"})
+        _wait_for(session.streams)
+        session.select_stream("s1")
+        assert partial_emitted.wait(3)
+        partial = _wait_for(session.poll)
+        assert partial == live_text_hook.HookSubtitle(
+            "Text 1", "Đang dịch...", (1280, 720), None, is_partial=True,
+        )
+        release_translate.set()
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "Text 1", "Xong.", (1280, 720), None, is_partial=False,
+        )
+    finally:
+        release_translate.set()
+        session.close()
+
+
+def test_text_hook_keyed_cancel_passes_active_request_id_and_skips_idle_client(monkeypatch, tmp_path):
+    entered = Event()
+    release = Event()
+
+    class KeyedHookModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.active_request_id = None
+            self.cancel_args = []
+            self.last_token_count = 1
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            if text == "Line 1" and not release.is_set():
+                self.active_request_id = 77
+                entered.set()
+                assert release.wait(3)
+                self.active_request_id = None
+                raise LiveRequestCancelled("cancelled")
+            return f"Vi: {text}"
+
+        def cancel(self, request_id=None):
+            self.cancel_args.append(request_id)
+            release.set()
+
+        def close(self):
+            pass
+
+    models = KeyedHookModels()
+    session, send = _game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        # Idle client (active_request_id=None) skips cancel().
+        session._invoke_cancel(*session._capture_inflight(models))
+        assert models.cancel_args == []
+
+        send("s1", "Line 1")
+        _wait_for(session.streams)
+        session.select_stream("s1")
+        assert entered.wait(3)
+        session.clear()
+        assert models.cancel_args == [77]
+    finally:
+        release.set()
+        session.close()

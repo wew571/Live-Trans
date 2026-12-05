@@ -887,3 +887,86 @@ def test_flash_and_medium_frame_crops_support_multiline_script():
         assert models.batches == []
     finally:
         session.close()
+
+
+def test_contextual_one_shot_once_key_includes_script_revision():
+    from core.live_game_script import GameScript, ScriptEntry
+
+    class ContextModels(Models):
+        def ocr(self, frame):
+            return [((10, 10, 100, 30), "おはよう")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, glossary=()):
+            return f"VI {text}"
+
+    script = GameScript()
+    script.replace((ScriptEntry("おはよう", "Chào 1"),))
+    screen, models = Screen(), ContextModels()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        group_dialogue=True, history_turns=2, game_script=script,
+    )
+    try:
+        req1 = session.request_once(REGION)
+        u1 = wait_update(session, lambda u: u.request_id == req1)
+        assert u1.lines[0].translation == "Chào 1"
+
+        # Transition through start/stop without changing _context_revision, then edit & refresh script while stopped.
+        session.start(REGION, reset_context=False)
+        session.stop(reset_context=False)
+        script.replace((ScriptEntry("おはよう", "Chào 2"),))
+        assert session.refresh_game_script() is None
+
+        req2 = session.request_once(REGION)
+        u2 = wait_update(session, lambda u: u.request_id == req2)
+        assert u2.lines[0].translation == "Chào 2"
+    finally:
+        session.close()
+
+
+def test_session_keyed_cancel_passes_active_request_id_and_skips_idle_client():
+    from core.live_models import LiveRequestCancelled
+
+    class KeyedModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self.active_request_id = None
+            self.cancel_args = []
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def ocr(self, frame):
+            return [((10, 10, 100, 30), "Line")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            if text == "Line" and not self.release.is_set():
+                self.active_request_id = 42
+                self.entered.set()
+                assert self.release.wait(3)
+                self.active_request_id = None
+                raise LiveRequestCancelled("cancelled")
+            return f"VI {text}"
+
+        def cancel(self, request_id=None):
+            self.cancel_args.append(request_id)
+            self.release.set()
+
+    screen, models = Screen(), KeyedModels()
+    session = LiveTranslationSession(
+        lambda: models, capture_factory=screen.open,
+        group_dialogue=True, history_turns=2,
+    )
+    try:
+        # Idle client (active_request_id=None) skips cancel().
+        session._invoke_cancel(*session._capture_inflight(models))
+        assert models.cancel_args == []
+
+        session.start(REGION)
+        assert models.entered.wait(3)
+        session.clear_context()
+        assert models.cancel_args == [42]
+    finally:
+        models.release.set()
+        session.close()
