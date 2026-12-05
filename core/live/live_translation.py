@@ -1566,15 +1566,28 @@ class LiveTranslationSession:
                 if self._group_dialogue:
                     if role == "dialogue" and recent:
                         draft_index = self._continuing_turn(history, crop_index, box, speaker, text, recent)
+                    min_partial_len = (
+                        len(history[draft_index].context[2].strip())
+                        if draft_index is not None
+                        else 0
+                    )
                     options = {"glossary": glossary} if glossary else {}
                     call_kwargs: dict[str, object] = {}
                     if publish_partial is not None and getattr(models, "supports_streaming", False):
                         line_role = "speaker" if is_name else "dialogue"
 
                         def handle_partial(
-                            partial_text: str, *, _box=box, _source=source, _role=line_role, _glossary=glossary,
+                            partial_text: str,
+                            *,
+                            _box=box,
+                            _source=source,
+                            _role=line_role,
+                            _glossary=glossary,
+                            _min_partial_len=min_partial_len,
                         ) -> None:
                             if not isinstance(partial_text, str) or not partial_text.strip():
+                                return
+                            if _min_partial_len > 0 and len(partial_text.strip()) <= _min_partial_len:
                                 return
                             partial_line = TranslatedLine(
                                 _box, _source, partial_text, role=_role, _glossary=_glossary,

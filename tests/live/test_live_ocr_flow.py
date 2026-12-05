@@ -1246,3 +1246,102 @@ def test_fuzzy_noise_gate_checks_spatial_overlap_and_short_utterances_respect_hi
     finally:
         session.close()
 
+
+def test_continuing_turn_streaming_holds_previous_translation_until_partial_exceeds_it():
+    class TypewriterStreamingModels(Models):
+        supports_streaming = True
+
+        def __init__(self):
+            super().__init__()
+            self.context_calls = []
+            self.partial_step_ready = threading.Event()
+            self.partial_step_ack = threading.Event()
+
+        def ocr(self, frame):
+            value = int(frame[0, 0, 0])
+            with self.condition:
+                self.calls.append(value)
+                self.condition.notify_all()
+            return [((10, 10, 200, 34), self.texts[value])]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.context_calls.append((text, history))
+            if text == "愛する故郷の素晴らしさ":
+                return "Em đã hiểu được vẻ đẹp"
+            if text == "愛する故郷の素晴らしさを、わかってくれた。":
+                if on_partial is not None:
+                    for chunk in (
+                        "Em ",
+                        "Em đã hiểu",
+                        "Em đã hiểu được vẻ đẹp",
+                        "Em đã hiểu được vẻ đẹp tuyệt vời",
+                    ):
+                        on_partial(chunk)
+                        self.partial_step_ready.set()
+                        assert self.partial_step_ack.wait(3)
+                        self.partial_step_ack.clear()
+                return "Em đã hiểu được vẻ đẹp tuyệt vời của quê hương."
+            if text == "次の目的地へ向かおう。":
+                if on_partial is not None:
+                    on_partial("Hãy ")
+                    self.partial_step_ready.set()
+                    assert self.partial_step_ack.wait(3)
+                    self.partial_step_ack.clear()
+                return "Hãy tiến tới điểm đến tiếp theo."
+            raise AssertionError(f"Unexpected text: {text!r}")
+
+    turn1_source = "愛する故郷の素晴らしさ"
+    turn2_source = "愛する故郷の素晴らしさを、わかってくれた。"
+    turn3_source = "次の目的地へ向かおう。"
+
+    screen, models = Screen(), TypewriterStreamingModels()
+    models.texts = {30: turn1_source, 90: turn2_source, 150: turn3_source}
+    session = LiveTranslationSession(
+        lambda: models,
+        capture_factory=screen.open,
+        group_dialogue=True,
+        history_turns=3,
+    )
+    try:
+        session.start(REGION)
+        first = wait_update(
+            session, lambda u: not u.is_partial and bool(u.lines) and u.lines[0].source == turn1_source,
+        )
+        assert first.lines[0].translation == "Em đã hiểu được vẻ đẹp"
+        assert len(first.lines[0].translation) == 22
+
+        # Turn 2 (< 3s later, same box, typewriter extension): hold previous subtitle until partial > 22 chars.
+        screen.show(np.full_like(screen.frame, 90))
+        published_partials = []
+        for _ in range(4):
+            assert models.partial_step_ready.wait(3)
+            models.partial_step_ready.clear()
+            polled = session.poll()
+            if polled is not None:
+                assert polled.is_partial is True
+                published_partials.append(polled.lines[0].translation)
+            models.partial_step_ack.set()
+
+        final = wait_update(
+            session, lambda u: not u.is_partial and bool(u.lines) and u.lines[0].source == turn2_source,
+        )
+        assert published_partials == ["Em đã hiểu được vẻ đẹp tuyệt vời"]
+        assert final.lines[0].translation == "Em đã hiểu được vẻ đẹp tuyệt vời của quê hương."
+
+        # Turn 3 (distinct new sentence, not a continuation): short partial streams immediately again.
+        screen.show(np.full_like(screen.frame, 150))
+        assert models.partial_step_ready.wait(3)
+        models.partial_step_ready.clear()
+        turn3_partial = session.poll()
+        models.partial_step_ack.set()
+        assert turn3_partial is not None and turn3_partial.is_partial is True
+        assert turn3_partial.lines[0].translation == "Hãy "
+        turn3_final = wait_update(
+            session, lambda u: not u.is_partial and bool(u.lines) and u.lines[0].source == turn3_source,
+        )
+        assert turn3_final.lines[0].translation == "Hãy tiến tới điểm đến tiếp theo."
+    finally:
+        models.partial_step_ack.set()
+        session.close()
+
+

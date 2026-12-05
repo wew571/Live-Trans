@@ -3714,3 +3714,60 @@ def test_native_settings_hides_dictionary_and_ocr_selectors_when_vision_enabled(
         assert "Medium det · Medium rec" in dialog.summary.cget("text")
     finally:
         dialog.destroy()
+
+
+def test_history_log_suppresses_punctuation_jitter_but_logs_updated_translation(panel):
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+
+    dashboard, session, overlay = panel
+    steady_translation = "Em đã hiểu được vẻ đẹp tuyệt vời của quê hương mình..."
+    interspersed_translation = "Hãy tiến tới điểm đến tiếp theo."
+    updated_translation = "Em đã thấu hiểu vẻ đẹp quê hương..."
+
+    jitter_sources = (
+        "愛する故郷の素晴らしさを、わかってくれた….。",
+        "愛する故郷の素晴らしさを、わかってくれた……….。",
+        "愛する故郷の素晴らしさを、わかってくれた…….。",
+        "愛する故郷の素晴らしさを、わかってくれた……。▼",
+        "愛する故郷の素晴らしさを、わかってくれた…..…。",
+    )
+
+    assert steady_translation not in dashboard.history_box.get("1.0", "end")
+
+    dashboard._start_live()
+    region = dashboard._live_region
+    try:
+        sequence = (
+            (jitter_sources[0], steady_translation),
+            (jitter_sources[1], steady_translation),
+            ("次の目的地へ向かおう。", interspersed_translation),
+            (jitter_sources[2], steady_translation),
+            (jitter_sources[3], steady_translation),
+            (jitter_sources[4], steady_translation),
+        )
+        for src, trans in sequence:
+            line = TranslatedLine((10, 10, 300, 44), src, trans)
+            session.poll.return_value = LiveUpdate(region, (line,))
+            dashboard._poll_live()
+            overlay.render.assert_called_with(region, (line,))
+
+        logged = dashboard.history_box.get("1.0", "end")
+        assert logged.count(steady_translation) == 1
+        assert logged.count(interspersed_translation) == 1
+        assert bool(dashboard._last_live_pairs) is True
+
+        # Updated translation for the same canonical source (e.g., after dictionary/script edit) IS logged.
+        updated_line = TranslatedLine(
+            (10, 10, 300, 44),
+            "愛する故郷の素晴らしさを、わかってくれた……。",
+            updated_translation,
+        )
+        session.poll.return_value = LiveUpdate(region, (updated_line,))
+        dashboard._poll_live()
+
+        logged_after_update = dashboard.history_box.get("1.0", "end")
+        assert logged_after_update.count(steady_translation) == 1
+        assert logged_after_update.count(updated_translation) == 1
+    finally:
+        dashboard._stop_live()
+

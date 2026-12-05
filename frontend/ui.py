@@ -1,4 +1,5 @@
 import os
+from collections import deque
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -16,6 +17,7 @@ from core.game.live_game_dictionary import (
     GameDictionary, desktop_game_id, game_dictionary_path, list_game_dictionaries, window_game_id,
 )
 from core.game.live_game_script import GameScript, list_game_scripts, path_game_id, script_path
+from core.live.live_text_processing import canonical_live_key
 from core.live.live_translation import LiveUpdate, TranslatedLine, WindowCrop
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL, TEXT_HOOK_DET_SIZE,
@@ -352,6 +354,7 @@ class ControlPanel(ctk.CTk):
         self._extra_crops = {"desktop": {}, "window": {}}
         self._live_window_paused = False
         self._last_live_pairs = set()
+        self._recent_live_history: deque[tuple[str, str]] = deque(maxlen=32)
         self._excluded_controls = []
         self._hook_session = None
         self._hook_target = None
@@ -921,7 +924,7 @@ class ControlPanel(ctk.CTk):
             self._stop_live()
         elif regions_changed and self._live_region is not None and crops != self._live_session_crops:
             self._live_overlay.clear()
-            self._last_live_pairs.clear()
+            self._reset_live_history_dedup()
         self._configure_live_session(crops)
         if restart_capture:
             self._start_live()
@@ -1501,10 +1504,14 @@ class ControlPanel(ctk.CTk):
             return
         if mode != "once" and self._once_mode and self._once_region is not None:
             self._stop_live()
+        once_changed = (mode == "once") != self._once_mode
         self._once_mode = mode == "once"
-        if not self._once_mode and mode != self._live_capture_mode:
+        mode_changed = not self._once_mode and mode != self._live_capture_mode
+        if mode_changed:
             self._close_live_session()
             self._live_capture_mode = mode
+        if once_changed or mode_changed:
+            self._reset_live_history_dedup()
         self._sync_capture_widgets()
         self._update_area_label()
         self._set_status("status_ready", "#a6e3a1")
@@ -1718,6 +1725,7 @@ class ControlPanel(ctk.CTk):
             self._reset_hook_subtitle()
         elif self._live_session is not None:
             self._live_session.clear_context()
+            self._recent_live_history.clear()
 
     def _reset_area(self):
         window_mode = self._live_capture_mode == "window"
@@ -1870,9 +1878,13 @@ class ControlPanel(ctk.CTk):
         self._sync_hook_stream_controls()
         self._set_status("status_hook_waiting", "#f9e2af")
 
+    def _reset_live_history_dedup(self):
+        self._last_live_pairs.clear()
+        self._recent_live_history.clear()
+
     def _reset_hook_subtitle(self):
         self._hook_pair = None
-        self._last_live_pairs.clear()
+        self._reset_live_history_dedup()
         if self._live_overlay is not None:
             self._live_overlay.clear()
 
@@ -1942,12 +1954,13 @@ class ControlPanel(ctk.CTk):
         elif self._live_region is not None:
             self._live_session.clear()
             self._live_overlay.clear()
+            self._reset_live_history_dedup()
         elif self._once_region is not None and self._once_request_id is None:
             self._live_overlay.clear()
             self._live_overlay.hide()
             self._once_region = None
             self._completed_once_id = None
-            self._last_live_pairs.clear()
+            self._reset_live_history_dedup()
 
     def _desktop_crop_rects(self, regions):
         source = self.desktop_region()
@@ -2211,7 +2224,7 @@ class ControlPanel(ctk.CTk):
         if close_pending_models and startup_pending:
             self._close_live_session()
         self._live_window_paused = False
-        self._last_live_pairs.clear()
+        self._reset_live_history_dedup()
         self._hide_token_tooltip()
         self._update_token_meter(0)
         if self._live_overlay is not None:
@@ -2345,7 +2358,7 @@ class ControlPanel(ctk.CTk):
         self._sync_capture_widgets()
         if update.error:
             self._once_region = None
-            self._last_live_pairs.clear()
+            self._reset_live_history_dedup()
             self._live_overlay.hide()
             if getattr(self._live_session, "model_startup_pending", False) is True:
                 self._close_live_session()
@@ -2375,11 +2388,20 @@ class ControlPanel(ctk.CTk):
         if getattr(update, "is_partial", False) is True:
             return
         pairs = set()
+        seen_in_update = set()
         for line in update.lines:
             pair = (line.source, line.translation)
-            if pair not in pairs and pair not in self._last_live_pairs:
-                self.add_history_log(*pair)
             pairs.add(pair)
+            canon_source = canonical_live_key(line.source) or line.source.strip()
+            dedup_key = (canon_source, line.translation.strip())
+            if dedup_key not in seen_in_update:
+                seen_in_update.add(dedup_key)
+                if dedup_key in self._recent_live_history:
+                    self._recent_live_history.remove(dedup_key)
+                else:
+                    self.add_history_log(line.source, line.translation)
+                if line.source.strip():
+                    self._recent_live_history.append(dedup_key)
         self._last_live_pairs = pairs
 
     def _track_live_window(self):
