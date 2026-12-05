@@ -3815,3 +3815,116 @@ def test_history_log_suppresses_punctuation_jitter_but_logs_updated_translation(
     dashboard._close_live_session()
     assert not dashboard._recent_live_history
 
+
+def test_overlay_renders_japanese_brackets_and_symbols_via_fallback_font_without_tofu(panel, tmp_path):
+    from pathlib import Path
+
+    import numpy as np
+
+    from frontend.live.live_overlay import (
+        LiveOverlay,
+        _FONT_PATH,
+        _get_font,
+        _read_font_codepoints,
+        _split_font_runs,
+    )
+
+    # Corrupt or missing font files must safely return an empty codepoint set.
+    missing = tmp_path / "does_not_exist.ttf"
+    corrupt = tmp_path / "corrupt.ttf"
+    corrupt.write_bytes(b"not-a-valid-font")
+    assert _read_font_codepoints(missing) == frozenset()
+    assert _read_font_codepoints(corrupt) == frozenset()
+
+    sample = '("『Nếu cứ thế này thì khó lắm』… ♪")'
+    primary_font = _get_font(16)
+    primary_cps = _read_font_codepoints(_FONT_PATH)
+    assert ord("『") not in primary_cps
+    assert ord("』") not in primary_cps
+    assert ord("♪") not in primary_cps
+
+    # Pure Vietnamese/Latin fast path stays on the single primary font.
+    plain_runs = _split_font_runs("Nếu cứ thế này thì khó lắm…", 16)
+    assert len(plain_runs) == 1 and plain_runs[0][1] is primary_font
+
+    runs = _split_font_runs(sample, 16)
+    assert "".join(seg for seg, _font in runs) == sample
+    char_fonts = {ch: font for seg, font in runs for ch in seg}
+    for special in ("『", "』", "♪"):
+        assigned = char_fonts[special]
+        assert assigned is not primary_font
+        assigned_cps = _read_font_codepoints(Path(assigned.path))
+        assert ord(special) in assigned_cps
+    for latin_vn in ("N", "ế", "ứ", "ắ"):
+        assert char_fonts[latin_vn] is primary_font
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 520, 180)
+    try:
+        overlay.prepare(region)
+        overlay.render(region, (SimpleNamespace(box=(20, 40, 480, 90), translation=sample),))
+        assert overlay.last_frame is not None
+        assert len(overlay.rendered_boxes) == 1
+        rendered_box = overlay.rendered_boxes[0]
+        assert rendered_box[2] <= 520 and rendered_box[3] <= 180
+        assert np.any(np.asarray(overlay.last_frame)[:, :, 3] == 255)
+
+        # Narrow target box wraps mixed Vietnamese + Japanese brackets cleanly within bounds.
+        overlay.render(region, (SimpleNamespace(box=(20, 20, 180, 70), translation=sample),))
+        wrapped_box = overlay.rendered_boxes[0]
+        assert wrapped_box[2] - wrapped_box[0] <= 172
+        arr = np.asarray(overlay.last_frame)
+        ys, xs = np.where(arr[:, :, 3] == 255)
+        assert int(xs.min()) >= wrapped_box[0] and int(xs.max()) < wrapped_box[2]
+        assert int(ys.min()) >= wrapped_box[1] and int(ys.max()) < wrapped_box[3]
+
+        overlay.render(region, (SimpleNamespace(box=(20, 40, 180, 84), translation="『』"),))
+        brackets_frame = np.asarray(overlay.last_frame).copy()
+
+        overlay.render(region, (SimpleNamespace(box=(20, 40, 180, 84), translation="\ufffe\ufffe"),))
+        tofu_frame = np.asarray(overlay.last_frame).copy()
+
+        assert not np.array_equal(brackets_frame, tofu_frame)
+    finally:
+        overlay.close()
+
+
+def test_overlay_2d_collision_keeps_horizontally_separate_boxes_unshifted(panel):
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 1000, 700)
+    try:
+        overlay.prepare(region)
+
+        # 1) Tall right-side box must not push unrelated left speaker/dialogue boxes down.
+        lines = (
+            SimpleNamespace(box=(580, 480, 920, 640), translation="JN"),
+            SimpleNamespace(box=(220, 500, 460, 530), translation="Daring Tact"),
+            SimpleNamespace(box=(220, 560, 550, 600), translation="Câu thoại chính"),
+        )
+        overlay.render(region, lines)
+        assert len(overlay.rendered_boxes) == 3
+        box_right, box_speaker, box_dialogue = overlay.rendered_boxes
+        assert box_right[1] <= 482
+        assert box_speaker[1] <= 510
+        assert box_dialogue[1] >= box_speaker[3]
+        assert box_dialogue[1] <= 570
+        assert (box_dialogue[3] - box_dialogue[1]) >= 24
+
+        # 2) Two side-by-side fragments on the same row must stay aligned without stair-stepping,
+        # while a full-width box overlapping both horizontally stacks below them.
+        row_lines = (
+            SimpleNamespace(box=(200, 600, 380, 630), translation="Em và chị"),
+            SimpleNamespace(box=(400, 600, 580, 630), translation="cảm nhận cơn gió"),
+            SimpleNamespace(box=(200, 620, 580, 650), translation="Dòng phía dưới"),
+        )
+        overlay.render(region, row_lines)
+        assert len(overlay.rendered_boxes) == 3
+        b1, b2, b3 = overlay.rendered_boxes
+        assert abs(b1[1] - b2[1]) <= 2
+        assert b3[1] >= max(b1[3], b2[3])
+    finally:
+        overlay.close()

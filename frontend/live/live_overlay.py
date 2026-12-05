@@ -1,9 +1,13 @@
 import ctypes
 from ctypes import wintypes
+import functools
+import math
 import os
 from pathlib import Path
+import struct
 import sys
 import tkinter as tk
+from typing import NamedTuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -39,8 +43,21 @@ _MIN_SELECTION_WIDTH = 16
 _MIN_SELECTION_HEIGHT = 12
 _UNSET = object()
 
-_FONT_PATH = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "segoeui.ttf"
+_FONTS_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+_FONT_PATH = _FONTS_DIR / "segoeui.ttf"
+_FALLBACK_FONT_CANDIDATES: tuple[Path, ...] = (
+    _FONTS_DIR / "seguisym.ttf",
+    _FONTS_DIR / "YuGothM.ttc",
+    _FONTS_DIR / "YuGothR.ttc",
+    _FONTS_DIR / "meiryo.ttc",
+    _FONTS_DIR / "msgothic.ttc",
+    _FONTS_DIR / "malgun.ttf",
+)
 _FONT_CACHE: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+_FALLBACK_FONT_CACHE: dict[
+    tuple[int, tuple[Path, ...]],
+    tuple[tuple[frozenset[int], ImageFont.FreeTypeFont], ...],
+] = {}
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -291,6 +308,170 @@ def _move_layered(hwnd: int, x: int, y: int) -> None:
         )
 
 
+@functools.lru_cache(maxsize=None)
+def _read_font_codepoints(path: Path, face_index: int = 0) -> frozenset[int]:
+    """Read supported Unicode codepoints from a TTF/OTF or TTC font's cmap table."""
+    if face_index < 0:
+        return frozenset()
+    try:
+        with open(path, "rb") as fh:
+            tag = fh.read(4)
+            if tag == b"ttcf":
+                header = fh.read(8)
+                if len(header) < 8:
+                    return frozenset()
+                _major, _minor, num_fonts = struct.unpack(">HHI", header)
+                if face_index >= num_fonts:
+                    return frozenset()
+                fh.seek(12 + 4 * face_index)
+                offset_raw = fh.read(4)
+                if len(offset_raw) < 4:
+                    return frozenset()
+                offset_table_pos = struct.unpack(">I", offset_raw)[0]
+                fh.seek(offset_table_pos)
+                sfnt_hdr = fh.read(12)
+                if len(sfnt_hdr) < 12:
+                    return frozenset()
+                sfnt_tag, num_tables = struct.unpack_from(">4sH", sfnt_hdr, 0)
+                if sfnt_tag not in (b"\x00\x01\x00\x00", b"OTTO"):
+                    return frozenset()
+            elif tag in (b"\x00\x01\x00\x00", b"OTTO"):
+                if face_index != 0:
+                    return frozenset()
+                rest = fh.read(8)
+                if len(rest) < 8:
+                    return frozenset()
+                num_tables = struct.unpack_from(">H", rest, 0)[0]
+            else:
+                return frozenset()
+
+            cmap_offset = 0
+            cmap_length = 0
+            table_dir = fh.read(num_tables * 16)
+            actual_tables = len(table_dir) // 16
+            for idx in range(actual_tables):
+                rec_tag, _checksum, rec_offset, rec_length = struct.unpack_from(">4sIII", table_dir, idx * 16)
+                if rec_tag == b"cmap":
+                    cmap_offset = rec_offset
+                    cmap_length = rec_length
+                    break
+            if cmap_length < 4:
+                return frozenset()
+            fh.seek(cmap_offset)
+            cmap_data = fh.read(cmap_length)
+    except (OSError, struct.error, ValueError):
+        return frozenset()
+
+    if len(cmap_data) < 4:
+        return frozenset()
+    try:
+        _version, num_subtables = struct.unpack_from(">HH", cmap_data, 0)
+        best: tuple[int, int, int] | None = None
+        for idx in range(num_subtables):
+            rec_pos = 4 + idx * 8
+            if rec_pos + 8 > len(cmap_data):
+                break
+            platform_id, encoding_id, subtable_offset = struct.unpack_from(">HHI", cmap_data, rec_pos)
+            if subtable_offset + 2 > len(cmap_data):
+                continue
+            fmt = struct.unpack_from(">H", cmap_data, subtable_offset)[0]
+            priority: int | None = None
+            if fmt == 12 and (platform_id, encoding_id) == (3, 10):
+                priority = 0
+            elif fmt == 12 and (platform_id, encoding_id) == (0, 4):
+                priority = 1
+            elif fmt == 4 and (platform_id, encoding_id) == (3, 1):
+                priority = 2
+            elif fmt == 4 and (platform_id, encoding_id) == (0, 3):
+                priority = 3
+            if priority is not None and (best is None or priority < best[0]):
+                best = (priority, fmt, subtable_offset)
+        if best is None:
+            return frozenset()
+
+        _priority, fmt, subtable_offset = best
+        codepoints: set[int] = set()
+        if fmt == 12:
+            if subtable_offset + 16 > len(cmap_data):
+                return frozenset()
+            _f, _reserved, _length, _lang, num_groups = struct.unpack_from(">HHIII", cmap_data, subtable_offset)
+            max_groups = (len(cmap_data) - (subtable_offset + 16)) // 12
+            pos = subtable_offset + 16
+            for _ in range(min(num_groups, max_groups)):
+                start_code, end_code, start_glyph = struct.unpack_from(">III", cmap_data, pos)
+                pos += 12
+                if start_code > end_code:
+                    continue
+                end_code = min(end_code, 0x10FFFF)
+                first_code = start_code + (1 if start_glyph == 0 else 0)
+                if first_code <= end_code:
+                    codepoints.update(range(first_code, end_code + 1))
+        else:
+            if subtable_offset + 14 > len(cmap_data):
+                return frozenset()
+            _f, _length, _lang, seg_count_x2, _sr, _es, _rs = struct.unpack_from(">HHHHHHH", cmap_data, subtable_offset)
+            if seg_count_x2 == 0 or seg_count_x2 % 2 != 0:
+                return frozenset()
+            seg_count = seg_count_x2 // 2
+            end_off = subtable_offset + 14
+            start_off = end_off + seg_count_x2 + 2
+            delta_off = start_off + seg_count_x2
+            range_off = delta_off + seg_count_x2
+            if range_off + seg_count_x2 > len(cmap_data):
+                return frozenset()
+            end_codes = struct.unpack_from(f">{seg_count}H", cmap_data, end_off)
+            start_codes = struct.unpack_from(f">{seg_count}H", cmap_data, start_off)
+            id_deltas = struct.unpack_from(f">{seg_count}h", cmap_data, delta_off)
+            id_range_offsets = struct.unpack_from(f">{seg_count}H", cmap_data, range_off)
+            for idx in range(seg_count):
+                start = start_codes[idx]
+                end = end_codes[idx]
+                if start == 0xFFFF and end == 0xFFFF:
+                    break
+                if start > end:
+                    continue
+                delta = id_deltas[idx]
+                range_offset = id_range_offsets[idx]
+                if range_offset == 0:
+                    zero_cp = (-delta) & 0xFFFF
+                    if start <= zero_cp <= end:
+                        if start < zero_cp:
+                            codepoints.update(range(start, zero_cp))
+                        if zero_cp < end:
+                            codepoints.update(range(zero_cp + 1, end + 1))
+                    else:
+                        codepoints.update(range(start, end + 1))
+                else:
+                    entry_pos = range_off + 2 * idx
+                    for cp in range(start, end + 1):
+                        glyph_pos = entry_pos + range_offset + 2 * (cp - start)
+                        if glyph_pos + 2 > len(cmap_data):
+                            break
+                        glyph_index = struct.unpack_from(">H", cmap_data, glyph_pos)[0]
+                        if glyph_index != 0 and ((glyph_index + delta) & 0xFFFF) != 0:
+                            codepoints.add(cp)
+    except (struct.error, ValueError):
+        return frozenset()
+
+    return frozenset(codepoints)
+
+
+@functools.lru_cache(maxsize=4)
+def _available_fallback_specs(candidates: tuple[Path, ...]) -> tuple[tuple[Path, frozenset[int]], ...]:
+    specs: list[tuple[Path, frozenset[int]]] = []
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        codepoints = _read_font_codepoints(candidate)
+        if codepoints:
+            specs.append((candidate, codepoints))
+    return tuple(specs)
+
+
+def _primary_codepoints() -> frozenset[int]:
+    return _read_font_codepoints(_FONT_PATH)
+
+
 def _get_font(size: int):
     cached = _FONT_CACHE.get(size)
     if cached is not None:
@@ -308,14 +489,266 @@ def _get_font(size: int):
     return font
 
 
+def _get_fallback_fonts(size: int) -> tuple[tuple[frozenset[int], ImageFont.FreeTypeFont], ...]:
+    candidates = tuple(_FALLBACK_FONT_CANDIDATES)
+    cache_key = (size, candidates)
+    cached = _FALLBACK_FONT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    loaded: list[tuple[frozenset[int], ImageFont.FreeTypeFont]] = []
+    for path, codepoints in _available_fallback_specs(candidates):
+        try:
+            font = ImageFont.truetype(str(path), size)
+        except OSError:
+            continue
+        loaded.append((codepoints, font))
+    result = tuple(loaded)
+    _FALLBACK_FONT_CACHE[cache_key] = result
+    return result
+
+
+def _split_font_runs(line: str, size: int) -> list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]:
+    primary_font = _get_font(size)
+    if not line:
+        return [(line, primary_font)]
+    primary_cps = _primary_codepoints()
+    if not primary_cps or all(ord(ch) in primary_cps for ch in line):
+        return [(line, primary_font)]
+    fallbacks = _get_fallback_fonts(size)
+    if not fallbacks:
+        return [(line, primary_font)]
+    runs: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]] = []
+    current_font = None
+    current_chars: list[str] = []
+    for ch in line:
+        cp = ord(ch)
+        if cp in primary_cps:
+            chosen_font = primary_font
+        else:
+            chosen_font = primary_font
+            for fb_cps, fb_font in fallbacks:
+                if cp in fb_cps:
+                    chosen_font = fb_font
+                    break
+        if chosen_font is current_font:
+            current_chars.append(ch)
+        else:
+            if current_chars:
+                runs.append(("".join(current_chars), current_font))
+            current_font = chosen_font
+            current_chars = [ch]
+    if current_chars:
+        runs.append(("".join(current_chars), current_font))
+    return runs
+
+
+def _font_metrics(font) -> tuple[int, int]:
+    if hasattr(font, "getmetrics"):
+        ascent, descent = font.getmetrics()
+        return int(ascent), int(descent)
+    bbox = font.getbbox("Ag") if hasattr(font, "getbbox") else (0, 0, 8, 12)
+    return max(1, int(bbox[3])), 0
+
+
+def _single_font_bbox(draw: ImageDraw.ImageDraw, text: str, font, stroke_width: int) -> tuple[int, int, int, int]:
+    if hasattr(font, "getbbox"):
+        return font.getbbox(text, stroke_width=stroke_width)
+    return draw.textbbox((0, 0), text, font=font, stroke_width=stroke_width)
+
+
+def _run_advance(draw: ImageDraw.ImageDraw, text: str, font) -> float:
+    if not text:
+        return 0.0
+    if hasattr(font, "getlength"):
+        return float(font.getlength(text))
+    bbox = _single_font_bbox(draw, text, font, 0)
+    return float(bbox[2] - bbox[0])
+
+
+class _LineLayout(NamedTuple):
+    runs: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]
+    width: int
+    left_offset: int
+    top_offset: int
+    bottom_offset: int
+    max_ascent: int
+    max_descent: int
+
+
+class _MultilineLayout(NamedTuple):
+    size: int
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont
+    use_single_primary: bool
+    text_bbox: tuple[int, int, int, int]
+    text_w: int
+    text_h: int
+    lines: tuple[_LineLayout, ...]
+    line_y_offsets: tuple[int, ...]
+
+
+def _layout_line_runs(draw: ImageDraw.ImageDraw, line: str, size: int, stroke_width: int) -> _LineLayout:
+    primary_font = _get_font(size)
+    runs = _split_font_runs(line, size)
+    if not line:
+        ascent, descent = _font_metrics(primary_font)
+        return _LineLayout(runs, 0, 0, 0, ascent + descent, ascent, descent)
+    if len(runs) == 1:
+        seg, run_font = runs[0]
+        bbox = _single_font_bbox(draw, seg, run_font, stroke_width)
+        ascent, descent = _font_metrics(run_font)
+        width = max(0, int(math.ceil(bbox[2] - bbox[0])))
+        return _LineLayout(runs, width, int(bbox[0]), int(bbox[1]), int(bbox[3]), ascent, descent)
+
+    metrics = [_font_metrics(run_font) for _, run_font in runs]
+    max_ascent = max(ascent for ascent, _ in metrics)
+    max_descent = max(descent for _, descent in metrics)
+    cur_x = 0.0
+    min_left: float | None = None
+    max_right: float | None = None
+    min_top: int | None = None
+    max_bottom: int | None = None
+    for (seg, run_font), (run_ascent, _run_descent) in zip(runs, metrics):
+        if not seg:
+            continue
+        y_off = max_ascent - run_ascent
+        bbox = _single_font_bbox(draw, seg, run_font, stroke_width)
+        r_left = cur_x + bbox[0]
+        r_right = cur_x + bbox[2]
+        r_top = y_off + bbox[1]
+        r_bottom = y_off + bbox[3]
+        min_left = r_left if min_left is None else min(min_left, r_left)
+        max_right = r_right if max_right is None else max(max_right, r_right)
+        min_top = r_top if min_top is None else min(min_top, r_top)
+        max_bottom = r_bottom if max_bottom is None else max(max_bottom, r_bottom)
+        cur_x += _run_advance(draw, seg, run_font)
+
+    left_offset = 0 if min_left is None else math.floor(min_left)
+    advance_width = math.ceil(cur_x) + 2 * stroke_width
+    bbox_width = 0 if min_left is None or max_right is None else math.ceil(max_right - min_left)
+    width = max(advance_width, bbox_width)
+    top_offset = 0 if min_top is None else int(min_top)
+    bottom_offset = (max_ascent + max_descent) if max_bottom is None else int(max_bottom)
+    return _LineLayout(runs, width, left_offset, top_offset, bottom_offset, max_ascent, max_descent)
+
+
+def _measure_line(draw: ImageDraw.ImageDraw, line: str, size: int, stroke_width: int) -> tuple[int, int, int]:
+    layout = _layout_line_runs(draw, line, size, stroke_width)
+    return layout.width, layout.top_offset, layout.bottom_offset
+
+
+def _measure_multiline(
+    draw: ImageDraw.ImageDraw,
+    wrapped: str,
+    size: int,
+    spacing: int,
+    stroke_width: int,
+) -> _MultilineLayout:
+    primary_font = _get_font(size)
+    raw_lines = wrapped.split("\n")
+    line_layouts = tuple(_layout_line_runs(draw, ln, size, stroke_width) for ln in raw_lines)
+    use_single_primary = all(
+        len(layout.runs) == 1 and layout.runs[0][1] is primary_font
+        for layout in line_layouts
+    )
+    if use_single_primary:
+        text_bbox = draw.multiline_textbbox(
+            (0, 0), wrapped, font=primary_font, spacing=spacing, stroke_width=stroke_width,
+        )
+        return _MultilineLayout(
+            size=size,
+            font=primary_font,
+            use_single_primary=True,
+            text_bbox=text_bbox,
+            text_w=text_bbox[2] - text_bbox[0],
+            text_h=text_bbox[3] - text_bbox[1],
+            lines=line_layouts,
+            line_y_offsets=(),
+        )
+
+    y_offsets: list[int] = []
+    cursor_y = 0
+    max_w = 0
+    total_h = 0
+    last_idx = len(line_layouts) - 1
+    for idx, layout in enumerate(line_layouts):
+        y_offsets.append(cursor_y)
+        if layout.width > max_w:
+            max_w = layout.width
+        ink_h = max(1, layout.bottom_offset - layout.top_offset)
+        total_h = max(total_h, cursor_y + ink_h)
+        if idx < last_idx:
+            step = max(ink_h, layout.max_ascent + layout.max_descent)
+            cursor_y += step + spacing
+    return _MultilineLayout(
+        size=size,
+        font=primary_font,
+        use_single_primary=False,
+        text_bbox=(0, 0, max_w, total_h),
+        text_w=max_w,
+        text_h=total_h,
+        lines=line_layouts,
+        line_y_offsets=tuple(y_offsets),
+    )
+
+
+def _draw_multiline(
+    draw: ImageDraw.ImageDraw,
+    wrapped: str,
+    layout: _MultilineLayout,
+    ink_x: int,
+    ink_y: int,
+    *,
+    text_rgba: tuple[int, int, int, int],
+    spacing: int,
+    stroke_width: int,
+    stroke_fill,
+) -> None:
+    if layout.use_single_primary:
+        draw_kwargs = {
+            "font": layout.font,
+            "fill": text_rgba,
+            "spacing": spacing,
+            "stroke_width": stroke_width,
+        }
+        if stroke_width > 0 and stroke_fill is not None:
+            draw_kwargs["stroke_fill"] = stroke_fill
+        draw.multiline_text(
+            (ink_x - layout.text_bbox[0], ink_y - layout.text_bbox[1]),
+            wrapped,
+            **draw_kwargs,
+        )
+        return
+
+    for line_layout, y_offset in zip(layout.lines, layout.line_y_offsets):
+        if not any(seg for seg, _ in line_layout.runs):
+            continue
+        line_baseline_y = ink_y + y_offset - line_layout.top_offset + line_layout.max_ascent
+        cur_x = float(ink_x - line_layout.left_offset)
+        for seg, run_font in line_layout.runs:
+            if not seg:
+                continue
+            run_ascent, _ = _font_metrics(run_font)
+            run_kwargs = {
+                "font": run_font,
+                "fill": text_rgba,
+                "stroke_width": stroke_width,
+            }
+            if stroke_width > 0 and stroke_fill is not None:
+                run_kwargs["stroke_fill"] = stroke_fill
+            draw.text((cur_x, line_baseline_y - run_ascent), seg, **run_kwargs)
+            cur_x += _run_advance(draw, seg, run_font)
+
+
 def _parse_hex_rgb(color: str) -> tuple[int, int, int]:
     cleaned = color.lstrip("#")
     return int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16)
 
 
-def _text_width(draw: ImageDraw.ImageDraw, text: str, font, stroke_width: int) -> int:
+def _text_width(draw: ImageDraw.ImageDraw, text: str, font, stroke_width: int, *, size: int | None = None) -> int:
     if not text:
         return 0
+    if size is not None:
+        return _measure_line(draw, text, size, stroke_width)[0]
     if hasattr(font, "getbbox"):
         bbox = font.getbbox(text, stroke_width=stroke_width)
         return bbox[2] - bbox[0]
@@ -323,7 +756,9 @@ def _text_width(draw: ImageDraw.ImageDraw, text: str, font, stroke_width: int) -
     return bbox[2] - bbox[0]
 
 
-def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, stroke_width: int) -> str:
+def _wrap_text(
+    draw: ImageDraw.ImageDraw, text: str, font, max_width: int, stroke_width: int, *, size: int | None = None,
+) -> str:
     wrapped_lines = []
     for paragraph in text.splitlines() or [""]:
         words = paragraph.split()
@@ -331,25 +766,25 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, strok
             wrapped_lines.append("")
             continue
         joined = " ".join(words)
-        if _text_width(draw, joined, font, stroke_width) <= max_width:
+        if _text_width(draw, joined, font, stroke_width, size=size) <= max_width:
             wrapped_lines.append(joined)
             continue
         current = ""
         for word in words:
             candidate = f"{current} {word}" if current else word
-            if _text_width(draw, candidate, font, stroke_width) <= max_width:
+            if _text_width(draw, candidate, font, stroke_width, size=size) <= max_width:
                 current = candidate
                 continue
             if current:
                 wrapped_lines.append(current)
                 current = ""
-            if _text_width(draw, word, font, stroke_width) <= max_width:
+            if _text_width(draw, word, font, stroke_width, size=size) <= max_width:
                 current = word
                 continue
             chunk = ""
             for ch in word:
                 next_chunk = chunk + ch
-                if chunk and _text_width(draw, next_chunk, font, stroke_width) > max_width:
+                if chunk and _text_width(draw, next_chunk, font, stroke_width, size=size) > max_width:
                     wrapped_lines.append(chunk)
                     chunk = ch
                 else:
@@ -358,6 +793,23 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, strok
         if current:
             wrapped_lines.append(current)
     return "\n".join(wrapped_lines)
+
+
+def _overlapping_min_top(
+    placed_boxes: list[tuple[int, int, int, int]] | tuple[tuple[int, int, int, int], ...] | None,
+    left: int,
+    right: int,
+    base_min_top: int,
+) -> int:
+    min_top = base_min_top
+    if not placed_boxes:
+        return min_top
+    for px1, _py1, px2, py2 in placed_boxes:
+        if px1 < right + _BOX_GAP and px2 > left - _BOX_GAP:
+            candidate = py2 + _BOX_GAP
+            if candidate > min_top:
+                min_top = candidate
+    return min_top
 
 
 _VALID_BOX_POLICIES = frozenset({"cover_box", "fit_text", "compact_bottom"})
@@ -627,15 +1079,14 @@ class LiveOverlay:
             key=lambda item: (item[0][1], item[0][0], item[1]),
         )
 
-        boxes = []
+        placed_boxes: list[tuple[int, int, int, int]] = []
         edit_count = 0
-        min_box_top = 0
         for box, _order, line in projected:
             compact = bool(getattr(line, "compact_background", False))
             box_policy = _resolve_box_policy(line)
             tile_box = self._draw_label(
                 draw, line.translation, box, size,
-                min_box_top=min_box_top,
+                placed_boxes=placed_boxes,
                 text_rgba=text_rgba,
                 stroke_width=stroke_width,
                 stroke_fill=stroke_fill,
@@ -643,8 +1094,7 @@ class LiveOverlay:
                 cover_source=getattr(line, "cover_source", False),
                 box_policy=box_policy,
             )
-            boxes.append(tile_box)
-            min_box_top = tile_box[3] + _BOX_GAP
+            placed_boxes.append(tile_box)
             if self._edit_speaker is not None and getattr(line, "role", "") == "speaker":
                 if self._draw_edit_button(edit_count, line, tile_box, size):
                     edit_count += 1
@@ -652,7 +1102,7 @@ class LiveOverlay:
         self._hide_edit_buttons(edit_count)
         self._rendered_lines = tuple(lines)
         self.last_frame = image
-        self.rendered_boxes = tuple(boxes)
+        self.rendered_boxes = tuple(placed_boxes)
         self._render_key = render_key
         self._rendered_pos = region[:2]
         if self.window.state() != "withdrawn":
@@ -661,7 +1111,7 @@ class LiveOverlay:
 
     def _draw_label(
         self, draw: ImageDraw.ImageDraw, translation: str, box, size, *,
-        min_box_top: int, text_rgba, stroke_width: int, stroke_fill,
+        min_box_top: int = 0, placed_boxes=None, text_rgba, stroke_width: int, stroke_fill,
         compact_background: bool = False, cover_source: bool = False,
         box_policy: str = "cover_box",
     ) -> tuple[int, int, int, int]:
@@ -671,44 +1121,68 @@ class LiveOverlay:
         font_size = max(_MIN_FONT_SIZE, min(48, round(base_size * self._font_scale / 100)))
         target_width = max(1, min(canvas_width - 2 * _PAD_X, max(60, round(right - left))))
         spacing = 2
-        max_region_h = max(1, canvas_height - max(_PAD_Y, min_box_top + _PAD_Y) - _PAD_Y)
-
-        chosen = None
-        for candidate_size in range(font_size, _MIN_FONT_SIZE - 1, -1):
-            font = _get_font(candidate_size)
-            wrapped = _wrap_text(draw, translation, font, target_width, stroke_width)
-            text_bbox = draw.multiline_textbbox(
-                (0, 0), wrapped, font=font, spacing=spacing, stroke_width=stroke_width,
-            )
-            text_w = text_bbox[2] - text_bbox[0]
-            text_h = text_bbox[3] - text_bbox[1]
-            chosen = (font, wrapped, text_bbox, text_w, text_h)
-            if text_h <= max_region_h:
-                break
-
-        font, wrapped, text_bbox, text_w, text_h = chosen
-        ink_x = max(_PAD_X, min(round(left) + _PAD_X, canvas_width - text_w - _PAD_X))
         effective_policy = _normalize_box_policy(box_policy, compact_background=compact_background)
-        if effective_policy == "cover_box" or cover_source:
-            tile_left = max(0, min(round(left), ink_x - _PAD_X))
-            tile_right = min(canvas_width, max(round(right), ink_x + text_w + _PAD_X))
-            tile_h = max(round(bottom - top), text_h + 2 * _PAD_Y)
-        else:
-            tile_left = max(0, ink_x - _PAD_X)
-            tile_right = min(canvas_width, ink_x + text_w + _PAD_X)
-            tile_h = text_h + 2 * _PAD_Y
+
+        est_left = max(0, round(left))
+        est_right = min(canvas_width, max(round(right), est_left + target_width + 2 * _PAD_X))
+        local_min_top = _overlapping_min_top(placed_boxes, est_left, est_right, min_box_top)
+
+        def _fit_for_min_top(bound_top: int):
+            max_region_h = max(1, canvas_height - max(_PAD_Y, bound_top + _PAD_Y) - _PAD_Y)
+            chosen_layout = None
+            for candidate_size in range(font_size, _MIN_FONT_SIZE - 1, -1):
+                font = _get_font(candidate_size)
+                wrapped = _wrap_text(
+                    draw, translation, font, target_width, stroke_width, size=candidate_size,
+                )
+                measured = _measure_multiline(draw, wrapped, candidate_size, spacing, stroke_width)
+                chosen_layout = (wrapped, measured)
+                if measured.text_h <= max_region_h:
+                    break
+            return chosen_layout
+
+        def _compute_tile_bounds(text_w: int, text_h: int):
+            ink_x = max(_PAD_X, min(round(left) + _PAD_X, canvas_width - text_w - _PAD_X))
+            if effective_policy == "cover_box" or cover_source:
+                t_left = max(0, min(round(left), ink_x - _PAD_X))
+                t_right = min(canvas_width, max(round(right), ink_x + text_w + _PAD_X))
+                t_h = max(round(bottom - top), text_h + 2 * _PAD_Y)
+            else:
+                t_left = max(0, ink_x - _PAD_X)
+                t_right = min(canvas_width, ink_x + text_w + _PAD_X)
+                t_h = text_h + 2 * _PAD_Y
+            return ink_x, t_left, t_right, t_h
+
+        wrapped, measured = _fit_for_min_top(local_min_top)
+        ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(measured.text_w, measured.text_h)
+
+        exact_min_top = _overlapping_min_top(placed_boxes, tile_left, tile_right, min_box_top)
+        if exact_min_top > local_min_top and exact_min_top + tile_h > canvas_height:
+            wrapped, measured = _fit_for_min_top(exact_min_top)
+            ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(measured.text_w, measured.text_h)
+            exact_min_top = _overlapping_min_top(placed_boxes, tile_left, tile_right, min_box_top)
+        elif exact_min_top < local_min_top and measured.size < font_size:
+            cand_wrapped, cand_measured = _fit_for_min_top(exact_min_top)
+            cand_ink_x, cand_left, cand_right, cand_h = _compute_tile_bounds(
+                cand_measured.text_w, cand_measured.text_h,
+            )
+            cand_min_top = _overlapping_min_top(placed_boxes, cand_left, cand_right, min_box_top)
+            if cand_min_top <= exact_min_top:
+                wrapped, measured = cand_wrapped, cand_measured
+                ink_x, tile_left, tile_right, tile_h = cand_ink_x, cand_left, cand_right, cand_h
+                exact_min_top = cand_min_top
 
         limit_bottom = (
             min(canvas_height, round(bottom))
-            if (effective_policy == "compact_bottom" and round(bottom) > min_box_top + tile_h)
+            if (effective_policy == "compact_bottom" and round(bottom) > exact_min_top + tile_h)
             else canvas_height
         )
         desired_top = max(0, round(top))
         max_top = max(0, limit_bottom - tile_h)
-        if min_box_top + tile_h <= canvas_height:
-            tile_top = max(min_box_top, min(desired_top, max_top))
+        if exact_min_top + tile_h <= canvas_height:
+            tile_top = max(exact_min_top, min(desired_top, max_top))
         else:
-            tile_top = min(min_box_top, max(0, canvas_height - tile_h))
+            tile_top = min(exact_min_top, max(0, canvas_height - tile_h))
         tile_bottom = min(canvas_height, tile_top + tile_h)
         ink_y = max(_PAD_Y, tile_top + _PAD_Y)
 
@@ -720,15 +1194,17 @@ class LiveOverlay:
                 fill=(*_BG_RGB, bg_alpha),
             )
 
-        draw_kwargs = {
-            "font": font,
-            "fill": text_rgba,
-            "spacing": spacing,
-            "stroke_width": stroke_width,
-        }
-        if stroke_width > 0 and stroke_fill is not None:
-            draw_kwargs["stroke_fill"] = stroke_fill
-        draw.multiline_text((ink_x - text_bbox[0], ink_y - text_bbox[1]), wrapped, **draw_kwargs)
+        _draw_multiline(
+            draw,
+            wrapped,
+            measured,
+            ink_x,
+            ink_y,
+            text_rgba=text_rgba,
+            spacing=spacing,
+            stroke_width=stroke_width,
+            stroke_fill=stroke_fill,
+        )
         return (int(tile_left), int(tile_top), int(max(tile_left + 1, tile_right)), int(max(tile_top + 1, tile_bottom)))
 
     def _draw_edit_button(self, index, line, box, size):
