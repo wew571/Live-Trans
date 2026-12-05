@@ -10,7 +10,10 @@ import time
 
 _ROOT = Path(__file__).resolve().parent.parent
 _STARTUP_TIMEOUT = 20.0
-_METHODS = {'bootstrap', 'validate', 'save', 'manage_rules', 'manage_dictionary', 'manage_speaker_boxes', 'updates'}
+_METHODS = {
+    'bootstrap', 'validate', 'save', 'manage_rules', 'manage_dictionary', 'manage_speaker_boxes', 'manage_script',
+    'updates',
+}
 
 
 class WebSettingsWindow:
@@ -209,6 +212,9 @@ class _ChildBridge:
 
     def manage_dictionary(self):
         return self._open_editor('manage_dictionary', {})
+
+    def manage_script(self):
+        return self._open_editor('manage_script', {})
 
     def manage_speaker_boxes(self):
         return self._open_editor('manage_speaker_boxes', {}, hide_settings=True)

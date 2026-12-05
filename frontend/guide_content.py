@@ -76,6 +76,12 @@ GUIDE_TEXT = {
                 ("Tùy chọn đánh dấu ô tên người nói", "Nếu muốn chỉ rõ ai đang nói, chọn vùng dịch trước. Vào Cài đặt → Nâng cao → Ô tên người nói, bấm Đánh dấu ô tên cạnh crop cần chỉnh rồi khoanh ô tên. Có thể bấm Bỏ dấu để xóa ô tên của crop đó. Nếu tên ở một vùng riêng, có thể gán quy tắc có dòng đầu là Vai trò: Tên người nói."),
                 ("Sửa hoặc xóa tên đã lưu", "Đổi phần bên phải dấu =, hoặc xóa cả dòng để bỏ một tên, rồi bấm Lưu từ điển. Nút Xóa từ điển xóa toàn bộ từ điển đang chọn sau khi xác nhận."),
             )),
+            ("Kịch bản", (
+                ("1. Bật và mở kịch bản", "Vào Cài đặt → Nâng cao, gạt Bật kịch bản (tự tắt Từ điển game) rồi bấm Kịch bản. Kịch bản dùng được với mọi mức từ Flash đến Ultimate, gồm OCR, Qwen Vision và Text Hook."),
+                ("2. Chọn kịch bản cho game", "Với chế độ Cửa sổ hoặc Text Hook, chọn mục mang tên game đang chọn. Với Dịch vùng màn hình, bấm Tạo kịch bản, đặt tên rồi bấm Dùng kịch bản này."),
+                ("3. Nhập câu thoại rồi lưu", "Mỗi dòng nhập câu gốc bên trái dấu = và câu dịch mong muốn bên phải. Dùng \\n nếu muốn xuống dòng phụ đề.\nおはよう = Chào buổi sáng\nBấm Lưu kịch bản rồi bấm Lưu trong Cài đặt để áp dụng."),
+                ("4. Cách hoạt động khi dịch", "Khi gặp câu trùng với kịch bản, app hiện ngay câu đã lưu mà không cần gọi mô hình dịch. Câu chưa có trong kịch bản vẫn được dịch bình thường."),
+            )),
             ("Lỗi thường gặp", (
                 ("Chưa thấy phụ đề", "Xem trạng thái trên màn hình chính. Nếu đang nạp mô hình, đợi phiên bắt đầu. Kiểm tra vùng chọn có chữ và đưa cửa sổ nguồn ra trước nếu đang dịch theo cửa sổ."),
                 ("OCR đọc sai", "Thử khoanh sát dòng chữ rồi kiểm tra lại bằng khung xem trước."),
@@ -137,6 +143,12 @@ GUIDE_TEXT = {
                 ("Dialogue history", "Qwen receives earlier turns only when Dialogue turns in context is above 0. Set it to 0 to translate each line with the dictionary and without earlier turns."),
                 ("Optional speaker-name boxes", "To mark who is speaking, select the translation region first. Open Settings → Advanced → Speaker-name boxes, click Mark name box beside the crop, and draw around the name. Click Clear to remove that crop's name box. For a separate name region, assign a rule starting with Role: Speaker."),
                 ("Edit or remove saved names", "Change the spelling on the right of =, or delete the whole line to remove a name. Click Save dictionary when you finish. Delete dictionary removes the entire selected dictionary after confirmation."),
+            )),
+            ("Script", (
+                ("1. Enable and open Script", "Open Settings → Advanced, turn on Enable script (turns off Game dictionary automatically), and click Script. Script works across all presets from Flash to Ultimate, including OCR, Qwen Vision, and Text Hook."),
+                ("2. Choose a script for the game", "For Window or Text Hook mode, select the entry named after the selected game. For Translate screen area, click Create script, enter a name, and click Use this script."),
+                ("3. Enter lines and save", "On each line, put the original line on the left of = and the desired translation on the right. Use \\n to insert a subtitle line break.\nおはよう = Good morning\nClick Save script, then click Save in Settings to apply."),
+                ("4. How it works during translation", "When a line matches the script, the app displays the saved translation immediately without calling a translation model. Lines not in the script are still translated normally."),
             )),
             ("Common issues", (
                 ("No subtitles yet", "Check the dashboard status. If a model is loading, wait for the session to start. Check that the selected area contains text, and bring the source window forward in window capture mode."),

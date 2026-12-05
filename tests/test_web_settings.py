@@ -9,7 +9,7 @@ def _draft(settings):
     return {key: getattr(settings, key) for key in
             ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "animation_enabled",
              "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms",
-             "qwen_quant", "qwen_thinking", "qwen_vision", "game_dictionary_enabled",
+             "qwen_quant", "qwen_thinking", "qwen_vision", "game_dictionary_enabled", "game_script_enabled",
              "overlay_font_scale", "overlay_bg_opacity", "overlay_text_outline")}
 
 
@@ -322,3 +322,225 @@ def test_web_settings_html_syncs_opacity_label_from_snapped_slider_value():
     assert "overlayBgOpacity.value = s.overlay_bg_opacity;" in html
     assert "overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;" in html
     assert "overlayBgOpacityValue.textContent = `${s.overlay_bg_opacity}%`;" not in html
+
+
+def test_web_settings_script_and_dictionary_mutual_exclusion_and_manage_script(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    import shutil
+    import subprocess
+    from frontend import ocr_settings_window
+    from frontend.game_dictionary_window import SCRIPT_LABELS
+    from frontend.web_settings import WebSettingsSession
+    from frontend.web_settings_host import WebSettingsWindow, _ChildBridge, _METHODS
+
+    # 1. Host bridge exposes manage_script on _METHODS, WebSettingsWindow._dispatch, and _ChildBridge
+    assert "manage_script" in _METHODS
+    sent = []
+
+    class DummyPipe:
+        def write(self, text):
+            sent.append(json.loads(text))
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    with monkeypatch.context() as patch:
+        patch.setattr("frontend.web_settings_host.subprocess.Popen", lambda *a, **k: SimpleNamespace(
+            stdin=DummyPipe(), stdout=iter(()), pid=1, poll=lambda: None,
+        ))
+        patch.setattr("frontend.web_settings_host.threading.Thread.start", lambda self: None)
+        dispatched = []
+        host = WebSettingsWindow(
+            SimpleNamespace(after=lambda _d, cb: cb, after_cancel=lambda _cb: None),
+            lambda method, draft, cb: dispatched.append((method, draft)) or cb({}),
+            lambda: None,
+            lambda: None,
+        )
+        host._dispatch({"id": 7, "method": "manage_script", "draft": {}})
+        assert dispatched == [("manage_script", {})]
+        assert sent[-1] == {"id": 7, "result": {}}
+
+    bridge = _ChildBridge(DummyPipe())
+    bridge._window = Mock()
+    bridge._window.native.Handle.ToInt64.return_value = 456
+    bridge._request = Mock(return_value={})
+    assert bridge.manage_script() == {}
+    bridge._request.assert_called_once_with("manage_script", {"settings_hwnd": 456})
+
+    # 2. WebSettingsSession bootstrap (VI & EN), manage_script RPC, and validation/saving
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    editor_window = Mock()
+    open_script = Mock(return_value=editor_window)
+    open_dict = Mock(return_value=Mock())
+    open_boxes = Mock(return_value=Mock())
+    applied = Mock()
+    for lang in ("VI", "EN"):
+        lang_session = WebSettingsSession(
+            Mock(), tmp_path, OCRSettings(), lang, applied,
+            on_dictionary=open_dict, on_speaker_boxes=open_boxes, on_script=open_script,
+        )
+        lang_boot = _request(lang_session, "bootstrap")
+        assert lang_boot["speaker_boxes"] is True
+        assert lang_boot["game_script"] is True
+        assert lang_boot["game_script_labels"] == {
+            "enabled": SCRIPT_LABELS[lang]["enabled"],
+            "title": SCRIPT_LABELS[lang]["title"],
+        }
+        assert lang_boot["settings"]["game_script_enabled"] is False
+        if lang == "VI":
+            boot = lang_boot
+
+    session = WebSettingsSession(
+        Mock(), tmp_path, OCRSettings(), "VI", applied,
+        on_dictionary=open_dict, on_script=open_script,
+    )
+    reply = Mock()
+    session.request("manage_script", {}, reply)
+    open_script.assert_called_once_with()
+    reply.assert_not_called()
+    editor_window.bind.call_args.args[1](SimpleNamespace(widget=editor_window))
+    reply.assert_called_once_with({})
+
+    draft = _draft(OCRSettings())
+    both_on = draft | {"game_dictionary_enabled": True, "game_script_enabled": True}
+    assert not _request(session, "validate", both_on)["ok"]
+    assert not _request(session, "save", both_on)["ok"]
+    assert not _request(session, "validate", draft | {"game_script_enabled": "yes"})["ok"]
+
+    script_on = _request(session, "save", draft | {"game_dictionary_enabled": False, "game_script_enabled": True})
+    assert script_on["ok"]
+    saved = OCRSettings.load(tmp_path)
+    assert saved.game_script_enabled is True
+    assert saved.game_dictionary_enabled is False
+    assert saved.uses_game_script is True
+    applied.assert_called_once_with(saved)
+
+    # Switching from Dictionary to Script when draft omits game_dictionary_enabled clears dictionary cleanly
+    dict_original = OCRSettings(game_dictionary_enabled=True)
+    switch_session = WebSettingsSession(Mock(), tmp_path, dict_original, "EN", Mock(), on_script=open_script)
+    partial_draft = {k: v for k, v in _draft(dict_original).items() if k != "game_dictionary_enabled"}
+    assert _request(switch_session, "validate", partial_draft | {"game_script_enabled": True})["ok"]
+    assert _request(switch_session, "save", partial_draft | {"game_script_enabled": True})["ok"]
+    assert OCRSettings.load(tmp_path).game_script_enabled is True
+    assert OCRSettings.load(tmp_path).game_dictionary_enabled is False
+
+    # 3. HTML structure + real JS execution check in Node
+    html = (Path(__file__).resolve().parents[1] / "frontend" / "web_settings.html").read_text(encoding="utf-8")
+    for needle in ('id="script-row"', 'id="game-script-enabled"', 'id="manage-script"', 'manage_script'):
+        assert needle in html
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+    harness = f"""
+const assert = require('assert');
+const elements = new Map();
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), style: {{ setProperty() {{}} }}, dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '', innerHTML: '',
+    options: [{{}}, {{}}, {{}}], selectedOptions: [{{ textContent: 'PP-OCRv6 Small' }}],
+    classList: {{ toggle() {{}} }},
+    setAttribute() {{}},
+    animate() {{ return {{ onfinish: null }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, width: 374 }}; }},
+    clientWidth: 374,
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll() {{ return []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, key: '', preventDefault() {{}} }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{ scale(){{}}, clearRect(){{}}, fillRect(){{}}, createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}}, beginPath(){{}}, arc(){{}},
+        moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, fill(){{}}, stroke(){{}}, drawImage(){{}} }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) elements.set(key, makeEl(key));
+  return elements.get(key);
+}}
+const calls = {{ validate: [], save: [], manage_script: 0 }};
+global.performance = {{ now: () => 0 }};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {{}};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: true,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate(d) {{ calls.validate.push(d); return {{ ok: true, message: '' }}; }},
+  async save(d) {{ calls.save.push(d); return {{ ok: true }}; }},
+  async manage_script() {{ calls.manage_script += 1; return {{}}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const dictToggle = getEl('#game-dictionary-enabled');
+  const scriptToggle = getEl('#game-script-enabled');
+  const manageDict = getEl('#manage-dictionary');
+  const manageBoxes = getEl('#manage-speaker-boxes');
+  const manageScript = getEl('#manage-script');
+  const saveBtn = getEl('#save');
+
+  assert.strictEqual(getEl('#script-row').hidden, false);
+  assert.strictEqual(scriptToggle.checked, false);
+  assert.strictEqual(manageScript.hidden, true);
+
+  scriptToggle.checked = true;
+  scriptToggle.dispatch('change');
+  assert.strictEqual(dictToggle.checked, false);
+  assert.strictEqual(manageDict.hidden, true);
+  assert.strictEqual(manageBoxes.hidden, true);
+  assert.strictEqual(manageScript.hidden, false);
+
+  dictToggle.checked = true;
+  dictToggle.dispatch('change');
+  assert.strictEqual(scriptToggle.checked, false);
+  assert.strictEqual(manageScript.hidden, true);
+  assert.strictEqual(manageDict.hidden, false);
+  assert.strictEqual(manageBoxes.hidden, false);
+
+  scriptToggle.checked = true;
+  scriptToggle.dispatch('change');
+  manageScript.dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(calls.manage_script, 1);
+
+  saveBtn.dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(calls.save.length, 1);
+  assert.strictEqual(calls.save[0].game_script_enabled, true);
+  assert.strictEqual(calls.save[0].game_dictionary_enabled, false);
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    script_file = tmp_path / "web_settings_check.js"
+    script_file.write_text(harness, encoding="utf-8")
+    completed = subprocess.run([node_bin, str(script_file)], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, f"Node JS check failed:\n{completed.stderr}"

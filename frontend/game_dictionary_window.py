@@ -6,6 +6,7 @@ import customtkinter as ctk
 
 from core.config import APP_ICON_PATH
 from core.live_game_dictionary import SpeakerListError, desktop_game_id
+from core.live_game_script import ScriptListError
 
 
 LABELS = {
@@ -53,6 +54,49 @@ LABELS = {
     },
 }
 
+SCRIPT_LABELS = {
+    "VI": {
+        "title": "Kịch bản", "profile": "Kịch bản đang sửa", "none": "Chọn kịch bản",
+        "new": "Tạo kịch bản", "game": "Tên kịch bản", "desktop": "Dùng kịch bản này",
+        "clear_desktop": "Bỏ dùng kịch bản",
+        "delete_profile": "Xóa kịch bản",
+        "delete_profile_prompt": "Xóa “{name}” và tất cả câu thoại trong kịch bản này?",
+        "profile_deleted": "Đã xóa kịch bản “{name}”.",
+        "cancel": "Hủy",
+        "desktop_active": "Đang dùng cho vùng màn hình", "desktop_inactive": "Chưa dùng cho vùng màn hình",
+        "window_active": "Đang dùng cho game này", "window_inactive": "Chưa dùng cho game này",
+        "enabled": "Bật kịch bản",
+        "entries": "Danh sách câu thoại",
+        "format": "Mỗi dòng nhập câu gốc = câu dịch mong muốn. Dùng \\n để xuống dòng.",
+        "save_list": "Lưu kịch bản", "list_saved": "Đã lưu {count} câu thoại vào “{name}”.",
+        "no_profile": "Chọn hoặc tạo kịch bản.",
+        "empty_profile": "Nhập tên kịch bản.", "duplicate_profile": "Tên kịch bản này đã có.",
+        "separator": "Dòng {line} thiếu dấu =.",
+        "empty": "Dòng {line} cần có nội dung ở hai bên dấu =.",
+        "duplicate": "Dòng {line} trùng với câu gốc đã có.",
+    },
+    "EN": {
+        "title": "Script", "profile": "Script being edited", "none": "Choose a script",
+        "new": "Create script", "game": "Script name", "desktop": "Use this script",
+        "clear_desktop": "Clear selection",
+        "delete_profile": "Delete script",
+        "delete_profile_prompt": "Delete “{name}” and all its lines?",
+        "profile_deleted": "Deleted “{name}”.",
+        "cancel": "Cancel",
+        "desktop_active": "In use for screen capture", "desktop_inactive": "Not in use for screen capture",
+        "window_active": "In use for this game", "window_inactive": "Not in use for this game",
+        "enabled": "Enable script",
+        "entries": "Dialogue lines",
+        "format": "Enter original line = replacement, one per line. Use \\n for line breaks.",
+        "save_list": "Save script", "list_saved": "Saved {count} lines to “{name}”.",
+        "no_profile": "Choose or create a script.",
+        "empty_profile": "Enter a script name.", "duplicate_profile": "This script name is already in use.",
+        "separator": "Line {line} is missing the = sign.",
+        "empty": "Line {line} needs text on both sides of =.",
+        "duplicate": "Line {line} duplicates an existing source line.",
+    },
+}
+
 
 class _DictionaryDialog(ctk.CTkToplevel):
     def __init__(self, parent, title):
@@ -80,8 +124,9 @@ class _DictionaryDialog(ctk.CTkToplevel):
 
 class GameDictionaryWindow(_DictionaryDialog):
     def __init__(self, parent, language, catalog, active_id, desktop_id, load, create, select_desktop, changed,
-                 *, delete_profile, window_capture=False):
-        self.texts = texts = LABELS[language]
+                 *, delete_profile, window_capture=False,
+                 labels=None, read_list=None, write_list=None, error_type=SpeakerListError):
+        self.texts = texts = LABELS[language] if labels is None else labels
         super().__init__(parent, texts["title"])
         self.geometry("490x525")
         self.minsize(440, 460)
@@ -92,6 +137,9 @@ class GameDictionaryWindow(_DictionaryDialog):
         self._select_desktop = select_desktop
         self._changed = changed
         self._delete_profile_data = delete_profile
+        self._read_list = (lambda item: item.speaker_list_text()) if read_list is None else read_list
+        self._write_list = (lambda item, text: item.replace_speaker_list(text)) if write_list is None else write_list
+        self._error_type = error_type
         self._desktop_id = desktop_id
         self._window_capture = window_capture
         self._window_id = active_id if window_capture else None
@@ -188,7 +236,7 @@ class GameDictionaryWindow(_DictionaryDialog):
 
     def _display_list(self):
         dictionary = self._dictionary
-        self._saved_text = dictionary.speaker_list_text() if dictionary is not None else ""
+        self._saved_text = self._read_list(dictionary) if dictionary is not None else ""
         self.entries_box.configure(state="normal")
         self.entries_box.delete("1.0", "end")
         draft = self._drafts.get(self._game_id, self._saved_text)
@@ -272,8 +320,8 @@ class GameDictionaryWindow(_DictionaryDialog):
         if dictionary is None:
             return
         try:
-            count = dictionary.replace_speaker_list(self.entries_box.get("1.0", "end-1c"))
-        except SpeakerListError as error:
+            count = self._write_list(dictionary, self.entries_box.get("1.0", "end-1c"))
+        except self._error_type as error:
             self.show_message(self.texts[error.reason].format(line=error.line))
             self.entries_box.mark_set("insert", f"{error.line}.0")
             self.entries_box.see(f"{error.line}.0")
@@ -287,6 +335,21 @@ class GameDictionaryWindow(_DictionaryDialog):
         self._display_list()
         name = self._catalog[self._game_id]
         self.show_message(self.texts["list_saved"].format(count=count, name=name), success=True)
+
+
+class GameScriptWindow(GameDictionaryWindow):
+    """Shared profile-and-line editor configured for GameScript."""
+
+    def __init__(self, parent, language, catalog, active_id, desktop_id, load, create, select_desktop, changed,
+                 *, delete_profile, window_capture=False):
+        super().__init__(
+            parent, language, catalog, active_id, desktop_id, load, create, select_desktop, changed,
+            delete_profile=delete_profile, window_capture=window_capture,
+            labels=SCRIPT_LABELS[language],
+            read_list=lambda item: item.entries_text(),
+            write_list=lambda item, text: item.replace_entries_text(text),
+            error_type=ScriptListError,
+        )
 
 
 class _CreateDictionaryDialog(_DictionaryDialog):

@@ -146,7 +146,7 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         guide = dashboard._guide_window
         dashboard.update()
         assert guide.title() == "Hướng dẫn Live Trans"
-        assert len(guide.chapter_bodies) == 8
+        assert len(guide.chapter_bodies) == 9
         assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [0]
         guide.chapter_buttons[2].invoke()
         dashboard.update()
@@ -3000,3 +3000,462 @@ def test_native_settings_mousewheel_handles_precision_touchpad_deltas(panel, mon
     finally:
         if dialog.winfo_exists():
             dialog.destroy()
+
+
+def test_game_script_window_inherits_dictionary_ui_with_script_labels_and_saves(panel, tmp_path, monkeypatch):
+    from core.live_game_dictionary import GameDictionary, GameTerm, game_dictionary_path
+    from core.live_game_script import GameScript, list_game_scripts, script_path
+    from frontend import game_dictionary_window
+    from frontend.game_dictionary_window import GameDictionaryWindow, GameScriptWindow, SCRIPT_LABELS
+
+    dashboard, _, _ = panel
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    monkeypatch.setattr(dashboard, "_desktop_script_id", None)
+    monkeypatch.setattr(game_dictionary_window.messagebox, "askyesno", lambda *_a, **_kw: True)
+    assert issubclass(GameScriptWindow, GameDictionaryWindow)
+
+    dict_profile = GameDictionary(game_dictionary_path("dict-keep"), label="Keep Dict")
+    dict_profile.replace((GameTerm("アトリ", "ATRI"),))
+
+    changed = Mock()
+    editor = GameScriptWindow(
+        dashboard, "VI", {}, None, None,
+        dashboard._load_game_script, dashboard._create_game_script,
+        dashboard._select_desktop_script, changed,
+        delete_profile=dashboard._delete_game_script,
+    )
+    try:
+        assert isinstance(editor, GameDictionaryWindow)
+        assert editor.title() == SCRIPT_LABELS["VI"]["title"]
+        assert editor.save_button.cget("text") == SCRIPT_LABELS["VI"]["save_list"]
+        assert editor.create_button.cget("text") == SCRIPT_LABELS["VI"]["new"]
+        assert editor.delete_profile_button.cget("text") == SCRIPT_LABELS["VI"]["delete_profile"]
+
+        editor.create_button.invoke()
+        editor._create_dialog.name_entry.insert(0, "VN Script")
+        editor._create_dialog.create_button.invoke()
+        game_id = editor._game_id
+        assert game_id is not None
+
+        editor.entries_box.insert("1.0", "おはよう = Chào buổi sáng\nbad line")
+        editor.save_button.invoke()
+        assert editor.status.cget("text") == SCRIPT_LABELS["VI"]["separator"].format(line=2)
+
+        editor.entries_box.delete("1.0", "end")
+        editor.entries_box.insert("1.0", "おはよう = Chào buổi sáng\n" + r"もっと近くで 見てみたい = Tôi muốn\nnhìn gần hơn")
+        editor.save_button.invoke()
+        changed.assert_called_once()
+        saved_script = changed.call_args.args[0]
+        assert isinstance(saved_script, GameScript)
+        assert saved_script.lookup("もっと近くで\n見てみたい") == "Tôi muốn\nnhìn gần hơn"
+        assert script_path(game_id).is_file()
+        assert not (tmp_path / "Live Trans" / "speaker-names" / f"{game_id}.json").exists()
+        assert GameScript(script_path(game_id)).lookup("おはよう") == "Chào buổi sáng"
+        assert list_game_scripts() == ((game_id, "VN Script"),)
+
+        editor.delete_profile_button.invoke()
+        assert list_game_scripts() == ()
+        assert GameDictionary(game_dictionary_path("dict-keep")).entries == (GameTerm("アトリ", "ATRI"),)
+    finally:
+        if editor.winfo_exists():
+            editor.destroy()
+
+    en_editor = GameScriptWindow(
+        dashboard, "EN", {}, None, None,
+        dashboard._load_game_script, dashboard._create_game_script,
+        Mock(), Mock(), delete_profile=Mock(),
+    )
+    try:
+        assert en_editor.title() == SCRIPT_LABELS["EN"]["title"]
+        assert en_editor.save_button.cget("text") == SCRIPT_LABELS["EN"]["save_list"]
+    finally:
+        en_editor.destroy()
+
+
+def test_native_settings_script_and_dictionary_switches_are_mutually_exclusive(panel, tmp_path, monkeypatch):
+    import win32con
+    import win32gui
+
+    from core.ocr_settings import OCRSettings
+    from frontend import ocr_settings_window, ui
+    from frontend.game_dictionary_window import SCRIPT_LABELS
+
+    dashboard, _, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(
+        ocr_settings_window.OCRSettingsWindow,
+        "_work_area",
+        lambda self, anchor=None: (0, 0, 1366, 720),
+    )
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(flow="direct"))
+    try:
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        dialog.advanced_button.invoke()
+        slaves = dialog.advanced_scroll.pack_slaves()
+        assert dialog.game_script_switch.master is dialog.advanced_scroll
+        assert slaves.index(dialog.game_script_switch) > slaves.index(dialog.game_dictionary_switch)
+        assert dialog.game_script_switch.cget("text") == SCRIPT_LABELS["VI"]["enabled"]
+        assert dialog.game_script_button.cget("text") == SCRIPT_LABELS["VI"]["title"]
+        assert not dialog.game_script_switch.get()
+        assert not dialog.game_script_button.winfo_manager()
+
+        # Enable Dictionary -> buttons visible, Script stays OFF.
+        dialog.game_dictionary_switch.toggle()
+        assert dialog.game_dictionary_switch.get()
+        assert dialog.game_dictionary_button.winfo_manager() == "pack"
+        assert dialog.speaker_boxes_button.winfo_manager() == "pack"
+        assert not dialog.game_script_switch.get()
+        assert not dialog.game_script_button.winfo_manager()
+        assert dialog._selection().game_dictionary_enabled is True
+        assert dialog._selection().game_script_enabled is False
+
+        # Enable Script -> immediately turns Dictionary OFF and hides dictionary & speaker-box buttons.
+        dialog.game_script_switch.toggle()
+        assert dialog.game_script_switch.get()
+        assert dialog.game_script_button.winfo_manager() == "pack"
+        assert not dialog.game_dictionary_switch.get()
+        assert not dialog.game_dictionary_button.winfo_manager()
+        assert not dialog.speaker_boxes_button.winfo_manager()
+        assert dialog._selection().game_script_enabled is True
+        assert dialog._selection().game_dictionary_enabled is False
+
+        # Enable Dictionary again -> immediately turns Script OFF and hides script button.
+        dialog.game_dictionary_switch.toggle()
+        assert dialog.game_dictionary_switch.get()
+        assert dialog.game_dictionary_button.winfo_manager() == "pack"
+        assert not dialog.game_script_switch.get()
+        assert not dialog.game_script_button.winfo_manager()
+
+        # Switch back to Script, open Script editor from Settings, then verify 1366x768 fit & save.
+        dialog.game_script_switch.toggle()
+        deadline = monotonic() + 2
+        while not dialog.save_button.winfo_ismapped() and monotonic() < deadline:
+            dialog.update()
+            sleep(0.01)
+        hwnd = win32gui.GetAncestor(dialog.winfo_id(), win32con.GA_ROOT)
+        assert dialog.save_button.winfo_ismapped()
+        assert dialog.save_button.winfo_rooty() + dialog.save_button.winfo_height() <= 720
+        assert win32gui.GetWindowRect(hwnd)[3] <= 720
+
+        dialog.game_script_button.invoke()
+        assert dashboard._script_window is not None and dashboard._script_window.winfo_exists()
+        dashboard._script_window.destroy()
+
+        dialog.save_button.invoke()
+        saved = OCRSettings.load(tmp_path)
+        assert saved.game_script_enabled is True
+        assert saved.game_dictionary_enabled is False
+    finally:
+        for win in (dashboard._script_window, dashboard._settings_window):
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_control_panel_wires_script_across_desktop_window_and_text_hook_and_hot_swaps(panel, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from core import live_text_hook, live_translation
+    from core.live_game_dictionary import window_game_id
+    from core.live_game_script import GameScript, path_game_id, script_path
+    from core.ocr_settings import OCRSettings, PRESETS
+    from frontend import live_game_layout, ui
+
+    dashboard, session, _ = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ui, "model_items", lambda *_: [])
+    monkeypatch.setattr(dashboard, "_layout_root", tmp_path / "layouts")
+    monkeypatch.setattr(dashboard, "_desktop_dictionary_id", None)
+    monkeypatch.setattr(dashboard, "_desktop_script_id", None)
+    monkeypatch.setattr(dashboard, "_window_dictionary_id", None)
+    monkeypatch.setattr(dashboard, "_extra_crops", {"desktop": {}, "window": {}})
+    monkeypatch.setattr("frontend.game_dictionary_window.messagebox.askyesno", lambda *_a, **_kw: True)
+
+    try:
+        # 1. Desktop Script profile selection, layout persistence, and trigger_scan guard.
+        dashboard._apply_ocr_settings(replace(PRESETS["Flash"], game_script_enabled=True))
+        script_win = dashboard._open_game_script()
+        assert not script_win._window_capture
+        script_win._create_profile("Desktop VN")
+        script_win._use_for_desktop()
+        desktop_id = dashboard._desktop_script_id
+        assert desktop_id is not None
+        assert live_game_layout.load_desktop_script_selection(dashboard._layout_root) == desktop_id
+        assert live_game_layout.load_desktop_selection(dashboard._layout_root) is None
+
+        script_win.entries_box.insert("1.0", "おはよう = Chào buổi sáng")
+        script_win.save_button.invoke()
+
+        # Pressing ` / trigger_scan while _script_window is open must not start live capture.
+        session.start.reset_mock()
+        dashboard.trigger_scan()
+        session.start.assert_not_called()
+        script_win.destroy()
+
+        area = (15, 25, 220, 120)
+        dashboard._set_area(area)
+        dashboard._persist_game_layout()
+        dashboard._desktop_area = None
+        assert dashboard._restore_game_layout("desktop", dashboard._active_layout_profile_id())
+        assert dashboard._desktop_area == area
+
+        with monkeypatch.context() as patch:
+            make_live = Mock()
+            patch.setattr(live_translation, "LiveTranslationSession", make_live)
+            dashboard._create_live_session()
+            assert make_live.call_args.kwargs["game_script"].lookup("おはよう") == "Chào buổi sáng"
+
+        # Editing active script refreshes running _live_session.
+        dashboard._live_session = session
+        dashboard._active_script = GameScript(script_path(desktop_id))
+        dashboard._active_script_id = desktop_id
+        script_win = dashboard._open_game_script()
+        script_win.entries_box.insert("end", "\nはい = Vâng")
+        script_win.save_button.invoke()
+        session.refresh_game_script.assert_called_once()
+        script_win.destroy()
+
+        # 2. Window mode shares window_game_id and populates catalog title.
+        dashboard._set_live_capture_mode("window")
+        target = Mock(title="Window VN", pid=4242)
+        target.bounds.return_value = (0, 0, 800, 600)
+        monkeypatch.setattr("core.window_capture.window_executable", lambda pid: (
+            tmp_path / "window_vn.exe" if pid == 4242 else None
+        ))
+        dashboard._select_live_window(target)
+        win_id = window_game_id(4242)
+        assert dashboard._current_script_id() == win_id
+        GameScript(script_path(win_id), label="Window VN").replace_entries_text("開始 = Bắt đầu")
+        script_win = dashboard._open_game_script()
+        assert script_win._window_capture is True
+        assert script_win._game_id == win_id
+        assert script_win._catalog[win_id] == "Window VN"
+        script_win.destroy()
+        with monkeypatch.context() as patch:
+            make_live = Mock()
+            patch.setattr(live_translation, "LiveTranslationSession", make_live)
+            dashboard._create_live_session()
+            assert make_live.call_args.kwargs["game_script"].lookup("開始") == "Bắt đầu"
+        dashboard._set_live_capture_mode("desktop")
+
+        # 3. Review Focus #5: Active Text Hook hot-swaps via configure_script WITHOUT closing LunaHook.
+        game_exe = tmp_path / "novel_hook.exe"
+        game_exe.touch()
+        hook_id = path_game_id(game_exe)
+        GameScript(script_path(hook_id), label="Novel Hook").replace_entries_text("セリフ = Lời thoại kịch bản")
+
+        hook_target = Mock(pid=5150, title="Novel Hook Window")
+        hook_target.bounds.return_value = (10, 20, 800, 600)
+        hook_target.is_foreground.return_value = True
+        hook_session = Mock(selected_stream="dialogue", source_revision=1, token_count=0)
+        hook_session.streams.return_value = ()
+        hook_session.poll.return_value = None
+        make_hook = Mock(return_value=hook_session)
+
+        monkeypatch.setattr(live_text_hook, "find_game_window", lambda _p: hook_target)
+        monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_hook)
+        monkeypatch.setattr(ui, "ocr_model_ready", lambda *_a: True)
+        monkeypatch.setattr(dashboard, "_hook_game_path", game_exe)
+        monkeypatch.setattr(dashboard, "_hook_game_window", hook_target)
+
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_script_enabled=False))
+        dashboard.hook_switch.toggle()
+        dashboard.btn_scan.invoke()
+        assert dashboard._hook_session is hook_session
+        assert make_hook.call_args.kwargs["game_script"] is None
+
+        # Enable Script while Text Hook is active -> configure_script called, close NOT called.
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_script_enabled=True))
+        assert dashboard._hook_session is hook_session
+        hook_session.close.assert_not_called()
+        hook_session.configure_script.assert_called_once()
+        configured = hook_session.configure_script.call_args.args[0]
+        assert configured.lookup("セリフ") == "Lời thoại kịch bản"
+
+        # Opening Script editor under Text Hook binds to path_game_id and refreshes hook_session on save.
+        script_win = dashboard._open_game_script()
+        assert script_win._window_capture is True
+        assert script_win._game_id == hook_id
+        assert script_win.profile_status.cget("text") == script_win.texts["window_active"]
+        script_win.entries_box.insert("end", "\n次 = Tiếp theo")
+        script_win.save_button.invoke()
+        hook_session.refresh_game_script.assert_called_once()
+        script_win.destroy()
+
+        # Disable Script while Text Hook is active -> configure_script(None), still no close.
+        hook_session.configure_script.reset_mock()
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_script_enabled=False))
+        hook_session.configure_script.assert_called_once_with(None)
+        hook_session.close.assert_not_called()
+
+        # Starting Text Hook fresh with Script enabled passes GameScript directly.
+        dashboard._stop_live()
+        make_hook.reset_mock()
+        dashboard._apply_ocr_settings(OCRSettings(flow="direct", game_script_enabled=True))
+        dashboard.btn_scan.invoke()
+        assert make_hook.call_args.kwargs["game_script"].lookup("次") == "Tiếp theo"
+    finally:
+        for win in (dashboard._script_window, dashboard._settings_window):
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+        dashboard._stop_live()
+        dashboard._close_live_session()
+        dashboard._apply_ocr_settings(previous)
+
+
+def test_control_panel_streams_partial_updates_to_overlay_without_polluting_history_box(panel, monkeypatch):
+    from core import live_text_hook
+    from core.live_translation import LiveUpdate, TranslatedLine
+
+    dashboard, session, overlay = panel
+    before_history = dashboard.history_box.get("1.0", "end")
+
+    # 1. Live OCR continuous mode: partials render on overlay, never log to history_box or ack render_id.
+    dashboard._start_live()
+    region = dashboard._live_region
+    partial_1 = TranslatedLine((10, 10, 200, 40), "原文パート", "Đang ")
+    partial_2 = TranslatedLine((10, 10, 200, 40), "原文パート", "Đang dịch ")
+    final_line = TranslatedLine((10, 10, 200, 40), "原文パート", "Đang dịch xong")
+
+    try:
+        session.poll.return_value = LiveUpdate(region, (partial_1,), render_id=7, is_partial=True)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(region, (partial_1,))
+        assert dashboard.history_box.get("1.0", "end") == before_history
+        assert dashboard._last_live_pairs == set()
+        session.acknowledge_render.assert_not_called()
+
+        session.poll.return_value = LiveUpdate(region, (partial_2,), render_id=8, is_partial=True)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(region, (partial_2,))
+        assert dashboard.history_box.get("1.0", "end") == before_history
+        session.acknowledge_render.assert_not_called()
+
+        session.poll.return_value = LiveUpdate(region, (final_line,), render_id=9, is_partial=False)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(region, (final_line,))
+        session.acknowledge_render.assert_called_once_with(9)
+        history_after_live = dashboard.history_box.get("1.0", "end")
+        assert "Đang dịch xong" in history_after_live
+        assert history_after_live.count("原文パート") == before_history.count("原文パート") + 1
+    finally:
+        dashboard._stop_live()
+
+    # 2. Translate-once mode: partial keeps _once_request_id active and doesn't touch history_box.
+    dashboard._set_live_capture_mode("once")
+    session.request_once.return_value = 42
+    try:
+        dashboard._start_live()
+        once_region = dashboard._once_region
+        once_partial = TranslatedLine((10, 10, 200, 40), "一度だけ原文", "Một phần ")
+        once_final = TranslatedLine((10, 10, 200, 40), "一度だけ原文", "Một lần hoàn chỉnh")
+
+        session.poll.return_value = LiveUpdate(once_region, (once_partial,), request_id=42, is_partial=True)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(once_region, (once_partial,))
+        assert dashboard._once_request_id == 42
+        assert dashboard.history_box.get("1.0", "end") == history_after_live
+
+        session.poll.return_value = LiveUpdate(once_region, (once_final,), request_id=42, is_partial=False)
+        dashboard._poll_live()
+        overlay.render.assert_called_with(once_region, (once_final,))
+        assert dashboard._once_request_id is None
+        history_after_once = dashboard.history_box.get("1.0", "end")
+        assert "Một lần hoàn chỉnh" in history_after_once
+        assert "Một phần \n" not in history_after_once
+    finally:
+        dashboard._stop_live()
+        dashboard._set_live_capture_mode("desktop")
+
+    # 3. Text Hook mode: partial HookSubtitle renders on overlay, doesn't pollute history_box or _hook_pair.
+    hook = Mock(selected_stream="dialogue", source_revision=1, token_count=12)
+    hook.streams.return_value = ()
+    hook_target = Mock()
+    hook_target.bounds.return_value = (50, 60, 800, 600)
+    hook_target.is_foreground.return_value = True
+    dashboard._hook_session = hook
+    dashboard._hook_target = hook_target
+    dashboard._hook_region = (50, 60, 800, 600)
+    dashboard._hook_revision = 1
+    dashboard._hook_pair = None
+    dashboard._live_overlay = overlay
+    try:
+        hook.poll.return_value = live_text_hook.HookSubtitle("フック原文", "Bản hook ", is_partial=True)
+        dashboard._poll_live()
+        rendered = overlay.render.call_args.args[1][0]
+        assert rendered.translation == "Bản hook "
+        assert dashboard._hook_pair is None
+        assert dashboard.history_box.get("1.0", "end") == history_after_once
+
+        final_sub = live_text_hook.HookSubtitle("フック原文", "Bản hook đầy đủ", is_partial=False)
+        hook.poll.return_value = final_sub
+        dashboard._poll_live()
+        rendered = overlay.render.call_args.args[1][0]
+        assert rendered.translation == "Bản hook đầy đủ"
+        assert dashboard._hook_pair == final_sub
+        history_after_hook = dashboard.history_box.get("1.0", "end")
+        assert "Bản hook đầy đủ" in history_after_hook
+        assert history_after_hook.count("フック原文") == history_after_once.count("フック原文") + 1
+    finally:
+        dashboard._hook_session = None
+        dashboard._hook_target = None
+        dashboard._hook_region = None
+        dashboard._hook_pair = None
+        dashboard._last_live_pairs.clear()
+
+
+def test_guide_content_includes_concise_script_chapter_in_vi_and_en(panel):
+    from frontend.guide_content import GUIDE_TEXT
+
+    dashboard, _, _ = panel
+    vi_titles = [title for title, _ in GUIDE_TEXT["VI"]["chapters"]]
+    en_titles = [title for title, _ in GUIDE_TEXT["EN"]["chapters"]]
+    assert vi_titles.index("Kịch bản") == vi_titles.index("Từ điển game") + 1
+    assert en_titles.index("Script") == en_titles.index("Game dictionary") + 1
+
+    vi_blocks = dict(GUIDE_TEXT["VI"]["chapters"])["Kịch bản"]
+    en_blocks = dict(GUIDE_TEXT["EN"]["chapters"])["Script"]
+    assert len(vi_blocks) == 4
+    assert len(en_blocks) == 4
+    vi_text = "\n".join(f"{h}: {p}" for h, p in vi_blocks)
+    en_text = "\n".join(f"{h}: {p}" for h, p in en_blocks)
+    for token in ("Cài đặt → Nâng cao", "Bật kịch bản", "Flash", "Ultimate", "Text Hook", "=", "\\n"):
+        assert token in vi_text
+    for token in ("Settings → Advanced", "Enable script", "Flash", "Ultimate", "Text Hook", "=", "\\n"):
+        assert token in en_text
+
+    try:
+        dashboard._change_language("VI")
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        idx = vi_titles.index("Kịch bản")
+        assert "Kịch bản" in guide.chapter_buttons[idx].cget("text")
+        guide.chapter_buttons[idx].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[idx].winfo_ismapped()
+        guide.destroy()
+
+        dashboard._change_language("EN")
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        idx_en = en_titles.index("Script")
+        assert "Script" in guide.chapter_buttons[idx_en].cget("text")
+        guide.chapter_buttons[idx_en].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[idx_en].winfo_ismapped()
+    finally:
+        guide = getattr(dashboard, "_guide_window", None)
+        if guide is not None and guide.winfo_exists():
+            guide.destroy()
+        dashboard._change_language("VI")

@@ -138,6 +138,7 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .settings-action { padding: 4px 8px; cursor: pointer; font-size: 13px; }
 .settings-action:hover, .settings-action:focus-visible { filter: brightness(1.16); }
 .settings-subset { display: grid; gap: 9px; }
+.advanced > .settings-subset { margin-top: 9px; }
 .settings-subset[hidden] { display: none; }
 .qwen-toggles { display: flex; gap: 20px; }
 .qwen-toggles label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
@@ -453,6 +454,12 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
             <button class="settings-action" id="manage-dictionary" type="button" hidden><span class="tier-text">Từ điển game</span></button>
             <button class="settings-action" id="manage-speaker-boxes" type="button" hidden><span class="tier-text">Ô tên người nói</span></button>
           </div>
+          <div class="settings-subset" id="script-row" hidden>
+            <label class="animation-row"><span id="game-script-label">Bật kịch bản</span>
+              <input id="game-script-enabled" type="checkbox" role="switch">
+            </label>
+            <button class="settings-action" id="manage-script" type="button" hidden><span class="tier-text">Kịch bản</span></button>
+          </div>
         </details>
         <div id="app-updates" hidden>
           <label class="animation-row"><span id="update-automatic-label"></span>
@@ -488,6 +495,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     const context = $('#context'), note = $('#preview-note'), save = $('#save');
     const dictionaryEnabled = $('#game-dictionary-enabled'), manageDictionary = $('#manage-dictionary');
     const manageSpeakerBoxes = $('#manage-speaker-boxes');
+    const scriptEnabled = $('#game-script-enabled'), manageScript = $('#manage-script');
     const quant = $('#qwen-quant');
     const thinking = $('#qwen-thinking'), vision = $('#qwen-vision');
     const animation = $('#animation-enabled');
@@ -543,7 +551,8 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       overlay_font_scale:Number(overlayFontScale.value),
       overlay_bg_opacity:Number(overlayBgOpacity.value),
       overlay_text_outline:overlayTextOutline.checked,
-      game_dictionary_enabled:dictionaryEnabled.checked
+      game_dictionary_enabled:dictionaryEnabled.checked,
+      game_script_enabled:scriptEnabled.checked
     });
     function sameRoute(p, d) { return p.flow === d.flow && (d.flow === 'nllb-vinai' || (d.flow === 'direct' ? p.qwen_model === d.qwen_model : p.ja_model === d.ja_model)); }
     function match(d) { return boot.presets.find(p => p.det === d.det && p.rec === d.rec && sameRoute(p, d)); }
@@ -636,7 +645,25 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       manageDictionary.hidden = !dictionaryEnabled.checked;
       manageSpeakerBoxes.hidden = !dictionaryEnabled.checked || !boot?.speaker_boxes;
     }
-    dictionaryEnabled.addEventListener('change', syncDictionaryButton);
+    function syncScriptButton() {
+      manageScript.hidden = !scriptEnabled.checked;
+    }
+    dictionaryEnabled.addEventListener('change', () => {
+      if (dictionaryEnabled.checked && scriptEnabled.checked) {
+        scriptEnabled.checked = false;
+      }
+      syncDictionaryButton();
+      syncScriptButton();
+      validate();
+    });
+    scriptEnabled.addEventListener('change', () => {
+      if (scriptEnabled.checked && dictionaryEnabled.checked) {
+        dictionaryEnabled.checked = false;
+      }
+      syncDictionaryButton();
+      syncScriptButton();
+      validate();
+    });
     async function openGameEditor(method) {
       if (busy) return;
       busy = win.inert = true;
@@ -646,6 +673,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     }
     manageDictionary.addEventListener('click', () => openGameEditor('manage_dictionary'));
     manageSpeakerBoxes.addEventListener('click', () => openGameEditor('manage_speaker_boxes'));
+    manageScript.addEventListener('click', () => openGameEditor('manage_script'));
     document.addEventListener('keydown', async e => {
       if (e.key !== 'Escape' || !boot || busy || win.inert) return;
       e.preventDefault(); busy = true;
@@ -662,10 +690,17 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       renderUpdate(data.updates);
       $('#game-dictionary-settings').hidden = !data.game_dictionary;
       dictionaryEnabled.checked = data.settings.game_dictionary_enabled;
+      $('#script-row').hidden = !data.game_script;
+      scriptEnabled.checked = Boolean(data.settings.game_script_enabled);
       syncDictionaryButton();
+      syncScriptButton();
       $('#game-dictionary-label').textContent = data.language === 'VI' ? 'Bật từ điển game' : 'Enable game dictionary';
       $('#manage-dictionary span').textContent = data.language === 'VI' ? 'Từ điển game' : 'Game dictionary';
       $('#manage-speaker-boxes span').textContent = data.speaker_boxes_label;
+      if (data.game_script_labels) {
+        $('#game-script-label').textContent = data.game_script_labels.enabled;
+        $('#manage-script span').textContent = data.game_script_labels.title;
+      }
       document.documentElement.lang = data.language.toLowerCase(); document.title = T.title;
       $('.xm-title span').textContent = T.title; $('.advanced summary span').textContent = T.advanced;
       $('#det-label').textContent = T.det; $('#rec-label').textContent = T.rec; $('#flow-label').textContent = T.flow;

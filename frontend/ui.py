@@ -15,6 +15,7 @@ from core.config import APP_ICON_PATH, APP_NAME, ASSETS_DIR
 from core.live_game_dictionary import (
     GameDictionary, desktop_game_id, game_dictionary_path, list_game_dictionaries, window_game_id,
 )
+from core.live_game_script import GameScript, list_game_scripts, path_game_id, script_path
 from core.live_translation import LiveUpdate, TranslatedLine, WindowCrop
 from core.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL, TEXT_HOOK_DET_SIZE,
@@ -24,10 +25,13 @@ from core.setup_models import available_model_settings, model_items, ocr_model_r
 from core.window_capture import list_windows, open_window_capture
 from frontend.app_update import AppUpdates, LABELS as UPDATE_LABELS
 from frontend.game_dictionary_window import (
-    GameDictionaryWindow, SpeakerBoxesWindow, SpeakerLabelWindow, LABELS as DICTIONARY_LABELS,
+    GameDictionaryWindow, GameScriptWindow, SpeakerBoxesWindow, SpeakerLabelWindow, LABELS as DICTIONARY_LABELS,
 )
 from frontend.guide_window import GuideWindow
-from frontend.live_game_layout import load_desktop_selection, load_layout, save_desktop_selection, save_layout
+from frontend.live_game_layout import (
+    load_desktop_script_selection, load_desktop_selection, load_layout,
+    save_desktop_script_selection, save_desktop_selection, save_layout,
+)
 from frontend.live_overlay import (
     LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion, virtual_screen_region,
 )
@@ -307,6 +311,7 @@ class ControlPanel(ctk.CTk):
         self._token_count = 0
         self._settings_window = None
         self._dictionary_window = None
+        self._script_window = None
         self._speaker_boxes_window = None
         self._speaker_editor = None
         self._layout_root = game_dictionary_path("region-layouts").parent / "region-layouts"
@@ -316,9 +321,17 @@ class ControlPanel(ctk.CTk):
                 game_dictionary_path(self._desktop_dictionary_id)
             except ValueError:
                 self._desktop_dictionary_id = None
+        self._desktop_script_id = load_desktop_script_selection(self._layout_root)
+        if self._desktop_script_id is not None:
+            try:
+                script_path(self._desktop_script_id)
+            except ValueError:
+                self._desktop_script_id = None
         self._window_dictionary_id = None
         self._active_dictionary = None
         self._active_dictionary_id = None
+        self._active_script = None
+        self._active_script_id = None
         self._guide_window = None
         self._live_session_factory = live_session_factory or self._create_live_session
         self._live_overlay_factory = live_overlay_factory
@@ -350,7 +363,8 @@ class ControlPanel(ctk.CTk):
         from core.live_text_hook import load_game_path
 
         self._hook_game_path = load_game_path(_ROOT)
-        self._restore_game_layout("desktop", self._desktop_dictionary_id)
+        initial_desktop_id = self._desktop_script_id if self._ocr_settings.uses_game_script else self._desktop_dictionary_id
+        self._restore_game_layout("desktop", initial_desktop_id)
         self._app_updates = AppUpdates(_ROOT, self.post_ui, self._show_update_notice, self._install_update)
 
         self._build_ui()
@@ -384,6 +398,13 @@ class ControlPanel(ctk.CTk):
             dictionary = self._load_game_dictionary(game_id, game_label) if game_id else GameDictionary()
             self._active_dictionary = dictionary
             self._active_dictionary_id = game_id
+        script = None
+        if settings.uses_game_script:
+            game_id = getattr(self, "_current_script_id", lambda: None)()
+            game_label = self._live_window.title if game_id and self._live_capture_mode == "window" else None
+            script = self._load_game_script(game_id, game_label) if game_id else GameScript()
+            self._active_script = script
+            self._active_script_id = game_id
         return LiveTranslationSession(
             partial(LiveModelClient, ocr_settings=replace(settings, qwen_context=self._active_qwen_context)),
             capture_fps=int(fps), capture_factory=capture_factory, frame_crop=frame_crop if not crops else None,
@@ -392,6 +413,7 @@ class ControlPanel(ctk.CTk):
             use_vision=direct and settings.qwen_vision,
             prepare_models=True,
             game_dictionary=dictionary,
+            game_script=script,
         )
 
     def _configure_live_session(self, crops=None):
@@ -452,6 +474,7 @@ class ControlPanel(ctk.CTk):
             on_update=self._update_action,
             on_dictionary=self._open_game_dictionary,
             on_speaker_boxes=self._open_speaker_boxes,
+            on_script=self._open_game_script,
         )
         was_topmost = self.attributes("-topmost")
         was_disabled = self.attributes("-disabled")
@@ -487,6 +510,7 @@ class ControlPanel(ctk.CTk):
             on_update=self._update_action,
             on_dictionary=self._open_game_dictionary,
             on_speaker_boxes=self._open_speaker_boxes,
+            on_script=self._open_game_script,
         )
 
     def _open_speaker_boxes(self, settings_parent=None):
@@ -528,16 +552,45 @@ class ControlPanel(ctk.CTk):
     def _current_dictionary_id(self):
         return self._window_dictionary_id if self._live_capture_mode == "window" else self._desktop_dictionary_id
 
+    def _current_script_id(self):
+        if self.hook_switch.get() and self._hook_game_path is not None:
+            return path_game_id(self._hook_game_path)
+        if self._live_capture_mode == "window":
+            return self._window_dictionary_id
+        return self._desktop_script_id
+
+    def _active_layout_profile_id(self):
+        return self._current_script_id() if self._ocr_settings.uses_game_script else self._current_dictionary_id()
+
     def _load_game_dictionary(self, game_id, label=None):
         if game_id == self._active_dictionary_id and self._active_dictionary is not None:
             return self._active_dictionary
         return GameDictionary(game_dictionary_path(game_id), label=label)
+
+    def _hook_game_title(self, target=None):
+        target = target or self._hook_target or self._hook_game_window
+        title = getattr(target, "title", None)
+        if isinstance(title, str) and title.strip():
+            return title
+        return self._hook_game_path.stem if self._hook_game_path is not None else ""
 
     def _create_game_dictionary(self, label):
         game_id = desktop_game_id(label)
         dictionary = self._load_game_dictionary(game_id, label)
         if not game_dictionary_path(game_id).exists():
             dictionary.replace(())
+        return game_id, label
+
+    def _load_game_script(self, game_id, label=None):
+        if game_id == self._active_script_id and self._active_script is not None:
+            return self._active_script
+        return GameScript(script_path(game_id), label=label)
+
+    def _create_game_script(self, label):
+        game_id = desktop_game_id(label)
+        script = self._load_game_script(game_id, label)
+        if not script_path(game_id).exists():
+            script.replace(())
         return game_id, label
 
     def _open_game_dictionary(self, parent=None):
@@ -561,48 +614,120 @@ class ControlPanel(ctk.CTk):
             self._exclude_control(window)
         return window
 
-    def _delete_game_dictionary(self, game_id, dictionary):
-        desktop_selected = game_id == self._desktop_dictionary_id
+    def _open_game_script(self, parent=None):
+        window = self._script_window
+        if window is not None and window.winfo_exists():
+            window.focus_force()
+            return window
+        catalog = dict(list_game_scripts())
+        hook_game = self._hook_game_path if self.hook_switch.get() else None
+        window_capture = hook_game is not None or self._live_capture_mode == "window"
+        if hook_game is not None:
+            catalog.setdefault(path_game_id(hook_game), self._hook_game_title())
+        elif self._window_dictionary_id and self._live_window is not None:
+            catalog.setdefault(self._window_dictionary_id, self._live_window.title)
+        active_id = self._current_script_id()
+        window = GameScriptWindow(
+            parent or self, self.current_lang, catalog, active_id, self._desktop_script_id,
+            self._load_game_script, self._create_game_script, self._select_desktop_script,
+            self._refresh_game_script, delete_profile=self._delete_game_script,
+            window_capture=window_capture,
+        )
+        self._script_window = window
+        window.show()
+        if self._live_region is not None and self._live_capture_mode == "desktop":
+            self._exclude_control(window)
+        return window
+
+    def _delete_game_profile(self, game_id, profile, *, desktop_attr, active_attr, active_id_attr,
+                             save_selection, on_refresh, on_clear_active=None):
+        desktop_selected = game_id == getattr(self, desktop_attr)
         if desktop_selected:
-            save_desktop_selection(self._layout_root, None)
+            save_selection(self._layout_root, None)
         try:
-            dictionary.delete()
+            profile.delete()
         except OSError:
             if desktop_selected:
-                save_desktop_selection(self._layout_root, game_id)
+                save_selection(self._layout_root, game_id)
             raise
-
         if desktop_selected:
-            self._desktop_dictionary_id = None
-        if dictionary is self._active_dictionary:
-            if self._speaker_editor is not None and self._speaker_editor.winfo_exists():
-                self._speaker_editor.destroy()
+            setattr(self, desktop_attr, None)
+        if profile is getattr(self, active_attr):
+            if on_clear_active is not None:
+                on_clear_active()
             if desktop_selected:
-                self._active_dictionary_id = None
-            self._refresh_game_dictionary(dictionary)
+                setattr(self, active_id_attr, None)
+            on_refresh(profile)
 
-    def _select_desktop_dictionary(self, game_id):
-        if game_id == self._desktop_dictionary_id:
+    def _close_speaker_editor(self):
+        if self._speaker_editor is not None and self._speaker_editor.winfo_exists():
+            self._speaker_editor.destroy()
+
+    def _delete_game_dictionary(self, game_id, dictionary):
+        self._delete_game_profile(
+            game_id, dictionary,
+            desktop_attr="_desktop_dictionary_id",
+            active_attr="_active_dictionary",
+            active_id_attr="_active_dictionary_id",
+            save_selection=save_desktop_selection,
+            on_refresh=self._refresh_game_dictionary,
+            on_clear_active=self._close_speaker_editor,
+        )
+
+    def _delete_game_script(self, game_id, script):
+        self._delete_game_profile(
+            game_id, script,
+            desktop_attr="_desktop_script_id",
+            active_attr="_active_script",
+            active_id_attr="_active_script_id",
+            save_selection=save_desktop_script_selection,
+            on_refresh=self._refresh_game_script,
+        )
+
+    def _select_desktop_profile(self, game_id, *, desktop_attr, window_attr, load_profile,
+                                save_selection, persist_if_unrestored):
+        previous = getattr(self, desktop_attr)
+        if game_id == previous:
             return
         if game_id is not None:
-            self._load_game_dictionary(game_id)
-        save_desktop_selection(self._layout_root, game_id)
-        previous = self._desktop_dictionary_id
-        self._desktop_dictionary_id = game_id
+            load_profile(game_id)
+        save_selection(self._layout_root, game_id)
+        setattr(self, desktop_attr, game_id)
         desktop_active = self._live_capture_mode == "desktop" and self._hook_session is None
         was_live = desktop_active and self._live_region is not None
         if desktop_active and self._live_session is not None:
             self._stop_live()
             self._close_live_session()
         if not self._restore_game_layout("desktop", game_id, clear=(previous is not None or not game_id)):
-            if desktop_active and self._desktop_speaker_box is not None:
-                self._persist_game_layout()
+            if desktop_active and persist_if_unrestored():
+                self._save_game_layout(game_id)
         if desktop_active:
             self._update_area_label()
             if was_live:
                 self._start_live()
-                if self._dictionary_window is not None and self._dictionary_window.winfo_exists():
-                    self._exclude_control(self._dictionary_window)
+                window = getattr(self, window_attr)
+                if window is not None and window.winfo_exists():
+                    self._exclude_control(window)
+
+    def _select_desktop_dictionary(self, game_id):
+        self._select_desktop_profile(
+            game_id,
+            desktop_attr="_desktop_dictionary_id",
+            window_attr="_dictionary_window",
+            load_profile=self._load_game_dictionary,
+            save_selection=save_desktop_selection,
+            persist_if_unrestored=lambda: self._desktop_speaker_box is not None,
+        )
+
+    def _select_desktop_script(self, game_id):
+        self._select_desktop_profile(
+            game_id,
+            desktop_attr="_desktop_script_id",
+            window_attr="_script_window",
+            load_profile=self._load_game_script,
+            save_selection=save_desktop_script_selection,
+            persist_if_unrestored=lambda: game_id is not None and bool(self._crop_regions()),
+        )
 
     def _restore_game_layout(self, mode, game_id, *, clear=True):
         try:
@@ -622,18 +747,31 @@ class ControlPanel(ctk.CTk):
             self._desktop_speaker_box = primary.speaker_box if primary else None
         return True
 
+    def _save_game_layout(self, game_id):
+        if not game_id:
+            return
+        try:
+            game_dictionary_path(game_id)
+            save_layout(self._layout_root, game_id, self._live_capture_mode, dict(self._crop_regions()))
+        except (OSError, ValueError) as error:
+            self._set_status("status_live_error", "#f38ba8", str(error))
+
     def _persist_game_layout(self):
-        game_id = self._current_dictionary_id()
-        if game_id:
-            try:
-                game_dictionary_path(game_id)
-                save_layout(self._layout_root, game_id, self._live_capture_mode, dict(self._crop_regions()))
-            except (OSError, ValueError) as error:
-                self._set_status("status_live_error", "#f38ba8", str(error))
+        self._save_game_layout(self._active_layout_profile_id())
 
     def _refresh_game_dictionary(self, dictionary):
         if dictionary is self._active_dictionary and self._live_session is not None:
             request_id = self._live_session.refresh_game_dictionary()
+            if type(request_id) is int and self._once_region is not None and self._once_request_id is None:
+                self._completed_once_id = request_id
+
+    def _refresh_game_script(self, script):
+        if script is not self._active_script:
+            return
+        if self._hook_session is not None:
+            self._hook_session.refresh_game_script()
+        elif self._live_session is not None:
+            request_id = self._live_session.refresh_game_script()
             if type(request_id) is int and self._once_region is not None and self._once_request_id is None:
                 self._completed_once_id = request_id
 
@@ -691,6 +829,20 @@ class ControlPanel(ctk.CTk):
         app_update.launch_installer(_ROOT, update, extra_pids=pids)
         self.after_idle(self.quit_all)
 
+    def _active_hook_script(self, settings, target=None):
+        if settings.uses_game_script and self._hook_game_path is not None:
+            game_id = path_game_id(self._hook_game_path)
+            script = self._load_game_script(game_id, self._hook_game_title(target))
+            self._active_script = script
+            self._active_script_id = game_id
+            return script
+        self._active_script = None
+        self._active_script_id = None
+        return None
+
+    def _configure_hook_script(self, hook, settings):
+        hook.configure_script(self._active_hook_script(settings))
+
     def _apply_ocr_settings(self, settings):
         previous = self._ocr_settings
         regions_changed = settings.crop_count != previous.crop_count
@@ -700,20 +852,28 @@ class ControlPanel(ctk.CTk):
         hook = self._hook_session
         pipeline_settings = replace(settings, crop_rule_slots=previous.crop_rule_slots) if hook is not None else settings
         pipeline_changed = not pipeline_settings.same_pipeline_as(previous)
-        dictionary_changed = (
-            hook is None and self._live_session is not None
-            and settings.uses_game_dictionary != previous.uses_game_dictionary
-        )
-        resume_live = dictionary_changed and not pipeline_changed and self._live_region is not None
-        if pipeline_changed or dictionary_changed:
+        dictionary_changed = settings.uses_game_dictionary != previous.uses_game_dictionary
+        script_changed = settings.uses_game_script != previous.uses_game_script
+        live_mode_changed = hook is None and self._live_session is not None and (dictionary_changed or script_changed)
+        resume_live = live_mode_changed and not pipeline_changed and self._live_region is not None
+        if pipeline_changed or live_mode_changed:
             self._stop_live()
             self._close_live_session()
             if settings.flow == FLOW_DIRECT and settings.qwen_model != previous.qwen_model:
                 self._active_qwen_context = settings.qwen_context
         self._ocr_settings = settings
-        if not pipeline_changed and not dictionary_changed:
-            if hook is not None and settings.flow == FLOW_DIRECT and (history_changed or rules_changed or regions_changed):
-                hook.configure_context(history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings))
+        if hook is None and self._live_capture_mode == "desktop" and (dictionary_changed or script_changed):
+            profile_id = self._desktop_script_id if settings.uses_game_script else (
+                self._desktop_dictionary_id if settings.uses_game_dictionary else None
+            )
+            if profile_id is not None:
+                self._restore_game_layout("desktop", profile_id, clear=False)
+        if not pipeline_changed and not live_mode_changed:
+            if hook is not None:
+                if settings.flow == FLOW_DIRECT and (history_changed or rules_changed or regions_changed):
+                    hook.configure_context(history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings))
+                if script_changed:
+                    self._configure_hook_script(hook, settings)
             elif regions_changed or history_changed or delay_changed:
                 self._apply_live_configuration(regions_changed)
         if pipeline_changed or history_changed:
@@ -1752,7 +1912,8 @@ class ControlPanel(ctk.CTk):
         if self._picker is not None or self.attributes("-disabled"):
             return
         if any(window is not None and window.winfo_exists()
-               for window in (self._dictionary_window, self._speaker_boxes_window, self._speaker_editor)):
+               for window in (self._dictionary_window, self._script_window,
+                              self._speaker_boxes_window, self._speaker_editor)):
             return
         if self._live_region is not None or self._once_request_id is not None or self._hook_session is not None:
             self._cancel_live()
@@ -1847,10 +2008,12 @@ class ControlPanel(ctk.CTk):
             settings = replace(self._ocr_settings, qwen_context=self._active_qwen_context, qwen_vision=False)
             models = partial(LiveModelClient, ocr_settings=settings)
             detector = partial(LiveModelClient, ocr_settings=settings, request_timeout=4)
+            script = self._active_hook_script(settings, target)
             self._hook_session = LiveTextHookSession(
                 _ROOT, target, models, detector_factory=detector, detector_size=TEXT_HOOK_DET_SIZE,
                 game_path=self._hook_game_path, contextual=settings.flow == FLOW_DIRECT,
                 history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings),
+                game_script=script,
             )
             self._hook_session.start()
         except HookError as error:
@@ -1899,23 +2062,32 @@ class ControlPanel(ctk.CTk):
             self._hook_revision = revision
             self._hook_pair = None
             self._live_overlay.clear()
+        subtitle_is_partial = subtitle is not None and getattr(subtitle, "is_partial", False) is True
         if subtitle is not None:
-            self._hook_pair = subtitle
+            if not subtitle_is_partial:
+                self._hook_pair = subtitle
             self._set_status("status_live_running", "#a6e3a1")
-        if self._hook_pair is not None and (subtitle is not None or resized):
+        line = subtitle if subtitle is not None else (self._hook_pair if resized else None)
+        if line is not None:
             _, _, width, height = self._hook_region
-            line = self._hook_pair
             detected = line.box if line.size == (width, height) else None
             margin = width // 16
             box = detected or (margin, height * 4 // 5, width - margin, height * 9 // 10)
             translated = TranslatedLine(box, line.source, line.translation,
                                         compact_background=detected is None, cover_source=detected is not None)
-            update = LiveUpdate(self._hook_region, (translated,), token_count=self._hook_session.token_count)
+            update = LiveUpdate(
+                self._hook_region,
+                (translated,),
+                token_count=self._hook_session.token_count,
+                is_partial=subtitle_is_partial,
+            )
             self._render_live_update(update, self._hook_region)
 
     def _close_text_hook(self):
         if self._hook_session is not None:
             self._hook_session.close()
+            self._active_script = None
+            self._active_script_id = None
         self._hook_session = None
         self._hook_target = None
         self._hook_region = None
@@ -2106,8 +2278,9 @@ class ControlPanel(ctk.CTk):
             return
 
         self._render_live_update(update, update.region)
+        is_partial = getattr(update, "is_partial", False) is True
         render_id = getattr(update, "render_id", None)
-        if render_id is not None:
+        if not is_partial and render_id is not None:
             self._live_session.acknowledge_render(render_id)
         if overlay_visible:
             if update.lines:
@@ -2152,6 +2325,9 @@ class ControlPanel(ctk.CTk):
             if not replay:
                 self._show_inference_status("status_once_busy")
             return
+        if getattr(update, "is_partial", False) is True:
+            self._render_live_update(update, region)
+            return
         self._once_request_id = None
         self._completed_once_id = None
         if replay and update.error:
@@ -2188,6 +2364,8 @@ class ControlPanel(ctk.CTk):
             self._update_token_meter(token_count)
         self._rendered_lines = update.lines
         self._live_overlay.render(region, update.lines)
+        if getattr(update, "is_partial", False) is True:
+            return
         pairs = set()
         for line in update.lines:
             pair = (line.source, line.translation)
@@ -2239,6 +2417,9 @@ class ControlPanel(ctk.CTk):
         self._live_session_crops = None
         self._active_dictionary = None
         self._active_dictionary_id = None
+        if self._hook_session is None:
+            self._active_script = None
+            self._active_script_id = None
 
     def quit_all(self):
         if self._closing:
@@ -2256,6 +2437,8 @@ class ControlPanel(ctk.CTk):
         self._close_live_session()
         if self._live_overlay is not None:
             self._live_overlay.close()
-        if self._settings_window is not None and self._settings_window.winfo_exists():
-            self._settings_window.destroy()
+        for window in (self._settings_window, self._dictionary_window, self._script_window,
+                       self._speaker_boxes_window, self._speaker_editor):
+            if window is not None and window.winfo_exists():
+                window.destroy()
         self.destroy()

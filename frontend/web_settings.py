@@ -22,7 +22,7 @@ from core.ocr_settings import (
     valid_history_turns,
 )
 from core.setup_models import qwen_quant_options
-from frontend.game_dictionary_window import SPEAKER_BOX_LABELS
+from frontend.game_dictionary_window import SCRIPT_LABELS, SPEAKER_BOX_LABELS
 from frontend.ocr_settings_window import (
     _LABELS, _PRESET_APPEARANCES, _QWEN_MODEL_NAMES, selection_status,
 )
@@ -39,7 +39,7 @@ def _preset_fields(settings):
 
 class WebSettingsSession:
     def __init__(self, parent, root, settings, language, on_save, *,
-                 on_update=None, on_dictionary=None, on_speaker_boxes=None):
+                 on_update=None, on_dictionary=None, on_speaker_boxes=None, on_script=None):
         self._parent = parent
         self._root = root
         self._original = settings
@@ -49,6 +49,7 @@ class WebSettingsSession:
         self._on_update = on_update
         self._on_dictionary = on_dictionary
         self._on_speaker_boxes = on_speaker_boxes
+        self._on_script = on_script
         self._selected_rule = settings.qwen_rule
         self._rules_window = None
         self._game_editor = None
@@ -62,6 +63,8 @@ class WebSettingsSession:
             self._manage_game_editor(self._on_dictionary, draft, reply)
         elif method == "manage_speaker_boxes":
             self._manage_game_editor(self._on_speaker_boxes, draft, reply)
+        elif method == "manage_script":
+            self._manage_game_editor(self._on_script, draft, reply)
         elif method == "updates" and self._on_update is not None:
             reply(self._on_update(draft))
         elif method in {"validate", "save"}:
@@ -83,6 +86,11 @@ class WebSettingsSession:
             "game_dictionary": self._on_dictionary is not None,
             "speaker_boxes": self._on_speaker_boxes is not None,
             "speaker_boxes_label": SPEAKER_BOX_LABELS[self._language]["title"],
+            "game_script": self._on_script is not None,
+            "game_script_labels": {
+                "enabled": SCRIPT_LABELS[self._language]["enabled"],
+                "title": SCRIPT_LABELS[self._language]["title"],
+            },
             "settings": {
                 **_preset_fields(self._original),
                 "qwen_context": self._original.qwen_context,
@@ -94,6 +102,7 @@ class WebSettingsSession:
                 "crop_count": self._original.crop_count,
                 "history_turns": self._original.history_turns,
                 "game_dictionary_enabled": self._original.game_dictionary_enabled,
+                "game_script_enabled": self._original.game_script_enabled,
                 "post_translation_delay_ms": self._original.post_translation_delay_ms,
                 "translation_color": self._original.translation_color,
                 "overlay_font_scale": self._original.overlay_font_scale,
@@ -164,6 +173,15 @@ class WebSettingsSession:
             thinking = draft.get("qwen_thinking", self._original.qwen_thinking)
             vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(variant)
             vision = draft.get("qwen_vision", vision_supported and self._original.qwen_vision)
+            game_script_enabled = draft.get("game_script_enabled", self._original.game_script_enabled)
+            if "game_dictionary_enabled" in draft:
+                game_dictionary_enabled = draft["game_dictionary_enabled"]
+            elif game_script_enabled is True:
+                game_dictionary_enabled = False
+            else:
+                game_dictionary_enabled = self._original.game_dictionary_enabled
+            if "game_script_enabled" not in draft and game_dictionary_enabled is True:
+                game_script_enabled = False
             settings = replace(
                 self._original, det=draft["det"], rec=draft["rec"], ja_model=draft["ja_model"],
                 flow=flow, qwen_context=context, qwen_rule=self._selected_rule, qwen_model=variant,
@@ -171,7 +189,8 @@ class WebSettingsSession:
                 animation_enabled=draft.get("animation_enabled", self._original.animation_enabled),
                 settings_interface=draft.get("settings_interface", self._original.settings_interface),
                 crop_count=draft.get("crop_count", self._original.crop_count),
-                game_dictionary_enabled=draft.get("game_dictionary_enabled", self._original.game_dictionary_enabled),
+                game_dictionary_enabled=game_dictionary_enabled,
+                game_script_enabled=game_script_enabled,
                 history_turns=history,
                 post_translation_delay_ms=delay,
                 translation_color=draft.get("translation_color", self._original.translation_color),

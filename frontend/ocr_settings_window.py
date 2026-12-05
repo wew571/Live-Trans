@@ -176,7 +176,7 @@ def selection_status(root, settings, texts, *, original):
 
 class OCRSettingsWindow(ctk.CTkToplevel):
     def __init__(self, parent, root, settings, language, on_save, *,
-                 on_update=None, on_dictionary=None, on_speaker_boxes=None):
+                 on_update=None, on_dictionary=None, on_speaker_boxes=None, on_script=None):
         super().__init__(parent)
         self._parent = parent
         self._root_path = root
@@ -395,7 +395,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._update_rule_label()
 
         self.game_dictionary_switch = None
+        self.game_dictionary_button = None
         self.speaker_boxes_button = None
+        self.game_script_switch = None
+        self.game_script_button = None
         if on_dictionary is not None:
             from frontend.game_dictionary_window import LABELS as DICTIONARY_LABELS, SPEAKER_BOX_LABELS
 
@@ -414,7 +417,21 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                     self.advanced_scroll, text=SPEAKER_BOX_LABELS[language]["title"],
                     command=lambda: on_speaker_boxes(self),
                 )
-            self._sync_game_dictionary_button()
+            self._sync_game_dictionary_visibility()
+        if on_script is not None:
+            from frontend.game_dictionary_window import SCRIPT_LABELS
+
+            script_texts = SCRIPT_LABELS[language]
+            self.game_script_switch = ctk.CTkSwitch(
+                self.advanced_scroll, text=script_texts["enabled"], command=self._sync_game_script_button,
+            )
+            if settings.game_script_enabled:
+                self.game_script_switch.select()
+            self.game_script_switch.pack(anchor="w", pady=(8, 0))
+            self.game_script_button = ctk.CTkButton(
+                self.advanced_scroll, text=script_texts["title"], command=lambda: on_script(self),
+            )
+            self._sync_game_script_visibility()
         if on_update is not None and (update_state := on_update("status")) is not None:
             from frontend.app_update import UpdateSettings
 
@@ -433,7 +450,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.grab_set()
         self.focus_set()
 
-    def _sync_game_dictionary_button(self):
+    def _sync_game_dictionary_visibility(self):
+        if self.game_dictionary_switch is None:
+            return
         if self.game_dictionary_switch.get():
             self.game_dictionary_button.pack(fill="x", pady=(4, 0), after=self.game_dictionary_switch)
             if self.speaker_boxes_button is not None:
@@ -442,6 +461,30 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.game_dictionary_button.pack_forget()
             if self.speaker_boxes_button is not None:
                 self.speaker_boxes_button.pack_forget()
+
+    def _sync_game_script_visibility(self):
+        if self.game_script_switch is None:
+            return
+        if self.game_script_switch.get():
+            self.game_script_button.pack(fill="x", pady=(4, 0), after=self.game_script_switch)
+        else:
+            self.game_script_button.pack_forget()
+
+    def _sync_game_editor(self, active_switch, other_switch):
+        if active_switch is not None and active_switch.get():
+            if other_switch is not None and other_switch.get():
+                other_switch.deselect()
+        self._sync_game_dictionary_visibility()
+        self._sync_game_script_visibility()
+        if self._ready:
+            self._update_selection()
+            self._fit_to_work_area()
+
+    def _sync_game_dictionary_button(self):
+        self._sync_game_editor(self.game_dictionary_switch, self.game_script_switch)
+
+    def _sync_game_script_button(self):
+        self._sync_game_editor(self.game_script_switch, self.game_dictionary_switch)
 
     def _model_menu(self, parent, role, value, options):
         label = ctk.CTkLabel(parent, text=self._texts[role])
@@ -762,6 +805,18 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             if flow == FLOW_DIRECT:
                 return None
             context = self._original.qwen_context
+        game_dictionary_enabled = (
+            bool(self.game_dictionary_switch.get()) if self.game_dictionary_switch is not None
+            else self._original.game_dictionary_enabled
+        )
+        game_script_enabled = (
+            bool(self.game_script_switch.get()) if self.game_script_switch is not None
+            else self._original.game_script_enabled
+        )
+        if self.game_dictionary_switch is None and game_script_enabled:
+            game_dictionary_enabled = False
+        if self.game_script_switch is None and game_dictionary_enabled:
+            game_script_enabled = False
         return replace(
             self._original, det=_OCR_OPTIONS[self.det_menu.get()], rec=_OCR_OPTIONS[self.rec_menu.get()],
             ja_model=_JA_OPTIONS[self.ja_menu.get()], flow=flow, qwen_context=context,
@@ -769,8 +824,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             qwen_quant=self.quant_menu.get(),
             qwen_thinking=bool(self.thinking_checkbox.get()),
             qwen_vision=bool(self.vision_checkbox.get()),
-            game_dictionary_enabled=(bool(self.game_dictionary_switch.get()) if self.game_dictionary_switch is not None
-                                     else self._original.game_dictionary_enabled),
+            game_dictionary_enabled=game_dictionary_enabled,
+            game_script_enabled=game_script_enabled,
             animation_enabled=bool(self.animation_switch.get()),
             settings_interface=self._interface(),
             crop_count=int(self.crop_count_menu.get()),
