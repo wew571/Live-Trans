@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+import ctypes
+from ctypes import wintypes
+import inspect
 from math import ceil, floor
 import os
 from pathlib import Path
+from queue import Queue
 import sys
-from threading import Lock
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
 
-from live_models import _is_image_translation, _is_translation_batch, read_packet, write_packet
+from live_models import (
+    _is_image_translation, _is_translation_batch, _validate_recognition_boxes, read_packet, write_packet,
+)
 from live_translator import load_translator
-from core.live_qwen import QwenOutputError
+try:
+    from core.live_qwen import QwenCancelledError, QwenOutputError
+except ImportError:
+    from core.live_qwen import QwenOutputError
+
+    class QwenCancelledError(RuntimeError):
+        pass
 from core.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, HISTORY_TURNS_MAX, OCR_SIZES, QWEN_4B,
     QWEN_CONTEXT_DEFAULT, OCRSettings, ocr_model_key,
@@ -21,6 +35,100 @@ from core.qwen_assets import DEFAULT_QWEN_QUANT
 from core.setup_models import resolve_model
 
 _ROOT = Path(__file__).resolve().parents[1]
+_STREAM_MIN_INTERVAL = 0.06
+_FILE_TYPE_PIPE = 3
+_ERROR_BROKEN_PIPE = 109
+_ERROR_PIPE_NOT_CONNECTED = 233
+
+if os.name == "nt":
+    import msvcrt
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.GetFileType.argtypes = [wintypes.HANDLE]
+    _KERNEL32.GetFileType.restype = wintypes.DWORD
+    _KERNEL32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _KERNEL32.PeekNamedPipe.restype = wintypes.BOOL
+    _KERNEL32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    _KERNEL32.ReadFile.restype = wintypes.BOOL
+else:
+    _KERNEL32 = None
+
+
+class _WindowsPipeStream:
+    """Wait via PeekNamedPipe before reading so blocked reads never lock CRT/kernel handles."""
+
+    def __init__(self, handle: int, stop_event: Event):
+        self._handle = wintypes.HANDLE(handle)
+        self._stop_event = stop_event
+        self._buffer = bytearray()
+        self._chunk = ctypes.create_string_buffer(65536)
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if size < 0:
+            chunks = [bytes(self._buffer)]
+            self._buffer.clear()
+            while (chunk := self._read_available(len(self._chunk))):
+                chunks.append(chunk)
+            return b"".join(chunks)
+        while len(self._buffer) < size:
+            chunk = self._read_available(size - len(self._buffer))
+            if not chunk:
+                break
+            self._buffer.extend(chunk)
+        data = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return data
+
+    def _read_available(self, max_bytes: int) -> bytes:
+        avail = wintypes.DWORD()
+        read_count = wintypes.DWORD()
+        while not self._stop_event.is_set():
+            if not _KERNEL32.PeekNamedPipe(self._handle, None, 0, None, ctypes.byref(avail), None):
+                err = ctypes.get_last_error()
+                if err in (_ERROR_BROKEN_PIPE, _ERROR_PIPE_NOT_CONNECTED):
+                    return b""
+                raise OSError(err, ctypes.FormatError(err))
+            if avail.value > 0:
+                to_read = min(max_bytes, avail.value, len(self._chunk))
+                if not _KERNEL32.ReadFile(self._handle, self._chunk, to_read, ctypes.byref(read_count), None):
+                    err = ctypes.get_last_error()
+                    if err in (_ERROR_BROKEN_PIPE, _ERROR_PIPE_NOT_CONNECTED):
+                        return b""
+                    raise OSError(err, ctypes.FormatError(err))
+                return self._chunk.raw[:read_count.value]
+            sleep(0.002)
+        return b""
+
+
+def _pipe_input_stream(stream, stop_event: Event):
+    if _KERNEL32 is None:
+        return stream
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return stream
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return stream
+    if _KERNEL32.GetFileType(wintypes.HANDLE(handle)) != _FILE_TYPE_PIPE:
+        return stream
+    return _WindowsPipeStream(handle, stop_event)
 
 
 def _onnx_ocr_path(role, size):
@@ -55,6 +163,48 @@ def _load_text_detector(size):
     from core.live_ocr_onnx import OnnxTextDetector
 
     return OnnxTextDetector(_onnx_ocr_path("det", size))
+
+
+def _load_text_recognizer(size):
+    from core.live_ocr_onnx import OnnxTextRecognizer
+
+    return OnnxTextRecognizer(_onnx_ocr_path("rec", size))
+
+
+def _resolve_recognizer_size(preferred: str) -> str | None:
+    if preferred not in OCR_SIZES:
+        raise ValueError("Unsupported text recognition size")
+    candidates = ("small",) if preferred == "small" else (preferred, "small")
+    for size in candidates:
+        try:
+            _onnx_ocr_path("rec", size)
+            return size
+        except (RuntimeError, OSError):
+            continue
+    return None
+
+
+def _supported_kwargs(func, **candidates):
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+        return candidates
+    return {
+        name: value
+        for name, value in candidates.items()
+        if (param := parameters.get(name)) is not None
+        and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
+def _cancelled_error_types():
+    qwen_mod = sys.modules.get("core.live_qwen")
+    mod_err = getattr(qwen_mod, "QwenCancelledError", None)
+    if isinstance(mod_err, type) and issubclass(mod_err, BaseException) and mod_err is not QwenCancelledError:
+        return (QwenCancelledError, mod_err)
+    return (QwenCancelledError,)
 
 
 def _locate_text(detector, frame):
@@ -153,150 +303,337 @@ def _translation_context(context, *, allow_glossary=False):
 def _serve(input_stream, output_stream, resources):
     ocr = None
     detectors = {}
+    recognizers = {}
     translator = None
     output_lock = Lock()
+    cancel_lock = Lock()
+    request_queue: Queue = Queue()
+    active_request_id: int | None = None
+    active_cancel: Event | None = None
+    active_translator = None
+    cancelled_ids: deque[int] = deque(maxlen=32)
 
     def send_packet(metadata):
         with output_lock:
             write_packet(output_stream, metadata)
 
-    while (packet := read_packet(input_stream)) is not None:
-        request, binary = packet
-        report_progress = request.get("report_progress") is True
+    def register_cancel(rid: int) -> None:
+        with cancel_lock:
+            if active_request_id == rid:
+                if active_cancel is not None:
+                    active_cancel.set()
+                if active_translator is not None:
+                    cancel_fn = getattr(active_translator, "cancel", None)
+                    if callable(cancel_fn):
+                        cancel_fn()
+                return
+            if rid not in cancelled_ids:
+                cancelled_ids.append(rid)
 
-        def report_phase(phase, *, enabled=report_progress):
-            if enabled:
-                send_packet({"phase": phase})
+    stop_reader = Event()
+    pipe_input = _pipe_input_stream(input_stream, stop_reader)
 
+    def read_stdin() -> None:
         try:
-            operation = request.get("op")
-            token_count = None
-            if operation == "prepare":
-                flow = request.get("flow", FLOW_PIVOT)
-                if binary or flow not in (FLOW_PIVOT, FLOW_DIRECT, FLOW_NLLB_VINAI):
-                    raise ValueError("Invalid live model preparation request")
-                if flow == FLOW_DIRECT:
-                    if translator is None:
-                        translator = _load_translation(request, resources)
-                        translator.report_phase = report_phase
-                        report_phase("loading_qwen")
-                        # llama-server loads its weights while this worker initializes OCR.
-                        translator.launch()
-                    else:
-                        translator.report_phase = report_phase
-                    if request.get("qwen_vision"):
-                        if "medium" not in detectors:
+            while (packet := read_packet(pipe_input)) is not None:
+                request, binary = packet
+                if request.get("op") == "cancel" and not binary and type(rid := request.get("request_id")) is int:
+                    register_cancel(rid)
+                    continue
+                request_queue.put(("packet", packet))
+        except (OSError, ValueError) as error:
+            request_queue.put(("error", error))
+            return
+        request_queue.put(("eof", None))
+
+    def run_qwen_call(rid, current_translator, *, streaming: bool, call):
+        nonlocal active_request_id, active_cancel, active_translator
+        cancel_event = Event()
+        last_emitted_text: dict[int | None, str] = {}
+        last_emitted_at: dict[int | None, float] = {}
+        vision_source_sent = False
+
+        def emit_partial(text: str, *, index: int | None = None) -> None:
+            if not streaming or cancel_event.is_set() or not isinstance(text, str) or not text:
+                return
+            if last_emitted_text.get(index) == text:
+                return
+            now = monotonic()
+            prev_at = last_emitted_at.get(index)
+            if prev_at is not None and now - prev_at < _STREAM_MIN_INTERVAL:
+                return
+            last_emitted_text[index] = text
+            last_emitted_at[index] = now
+            send_packet({"partial": text} if index is None else {"partial": text, "index": index})
+
+        def emit_vision_source(source: str) -> None:
+            nonlocal vision_source_sent
+            if not streaming or vision_source_sent or cancel_event.is_set() or not isinstance(source, str) or not source:
+                return
+            vision_source_sent = True
+            send_packet({"vision_source": source})
+
+        with cancel_lock:
+            if type(rid) is int:
+                if rid in cancelled_ids:
+                    cancelled_ids.remove(rid)
+                    cancel_event.set()
+                active_request_id = rid
+            active_cancel = cancel_event
+            active_translator = current_translator
+        try:
+            if cancel_event.is_set():
+                raise QwenCancelledError("Qwen translation cancelled.")
+            return call(cancel_event, emit_partial, emit_vision_source)
+        finally:
+            with cancel_lock:
+                if type(rid) is int and rid in cancelled_ids:
+                    cancelled_ids.remove(rid)
+                if active_cancel is cancel_event:
+                    active_request_id = None
+                    active_cancel = None
+                    active_translator = None
+
+    reader_thread = Thread(target=read_stdin, name="MangaLens worker stdin", daemon=True)
+    reader_thread.start()
+
+    try:
+        while True:
+            kind, payload = request_queue.get()
+            if kind == "eof":
+                return
+            if kind == "error":
+                raise payload
+            request, binary = payload
+            request_id = request.get("request_id")
+            report_progress = request.get("report_progress") is True
+
+            def report_phase(phase, *, enabled=report_progress):
+                if enabled:
+                    send_packet({"phase": phase})
+
+            try:
+                operation = request.get("op")
+                token_count = None
+                if operation == "prepare":
+                    flow = request.get("flow", FLOW_PIVOT)
+                    if binary or flow not in (FLOW_PIVOT, FLOW_DIRECT, FLOW_NLLB_VINAI):
+                        raise ValueError("Invalid live model preparation request")
+                    if flow == FLOW_DIRECT:
+                        if translator is None:
+                            translator = _load_translation(request, resources)
+                            translator.report_phase = report_phase
+                            report_phase("loading_qwen")
+                            # llama-server loads its weights while this worker initializes OCR.
+                            translator.launch()
+                        else:
+                            translator.report_phase = report_phase
+                        if request.get("qwen_vision"):
+                            need_det = "medium" not in detectors
+                            rec_size = (
+                                _resolve_recognizer_size(request.get("rec", "small"))
+                                if request.get("preload_rec") is True
+                                else None
+                            )
+                            need_rec = rec_size is not None and rec_size not in recognizers
+                            if need_det or need_rec:
+                                report_phase("loading_ocr")
+                            if need_det:
+                                detectors["medium"] = _load_text_detector("medium")
+                            if need_rec:
+                                recognizers[rec_size] = _load_text_recognizer(rec_size)
+                        elif ocr is None:
                             report_phase("loading_ocr")
-                            detectors["medium"] = _load_text_detector("medium")
-                    elif ocr is None:
+                            ocr = _load_ocr(OCRSettings(request.get("det", "small"), request.get("rec", "small")))
+                    else:
+                        ocr_settings = OCRSettings(request.get("det", "small"), request.get("rec", "small"))
+                        need_ocr = ocr is None
+                        need_translator = translator is None or getattr(translator, "preload", None) is not None
+
+                        def prepare_translator():
+                            loaded = _load_translation(request, resources) if translator is None else translator
+                            preload = getattr(loaded, "preload", None)
+                            if preload is not None:
+                                preload()
+                            return loaded
+
+                        if need_ocr and need_translator:
+                            report_phase("loading_ocr")
+                            with ThreadPoolExecutor(max_workers=2) as pool:
+                                ocr_future = pool.submit(_load_ocr, ocr_settings)
+                                translator_future = pool.submit(prepare_translator)
+                                ocr = ocr_future.result()
+                                if not translator_future.done():
+                                    report_phase("loading_translator")
+                                translator = translator_future.result()
+                        elif need_ocr:
+                            report_phase("loading_ocr")
+                            ocr = _load_ocr(ocr_settings)
+                        elif need_translator:
+                            report_phase("loading_translator")
+                            translator = prepare_translator()
+                    result = None
+                elif operation == "ocr":
+                    frame = _decode_frame(request, binary)
+                    if ocr is None:
                         report_phase("loading_ocr")
                         ocr = _load_ocr(OCRSettings(request.get("det", "small"), request.get("rec", "small")))
-                else:
-                    ocr_settings = OCRSettings(request.get("det", "small"), request.get("rec", "small"))
-                    need_ocr = ocr is None
-                    need_translator = translator is None or getattr(translator, "preload", None) is not None
-
-                    def prepare_translator():
-                        loaded = _load_translation(request, resources) if translator is None else translator
-                        preload = getattr(loaded, "preload", None)
-                        if preload is not None:
-                            preload()
-                        return loaded
-
-                    if need_ocr and need_translator:
+                    report_phase("recognizing")
+                    result = _recognize(ocr, frame)
+                elif operation == "detect_text":
+                    frame = _decode_frame(request, binary)
+                    size = request.get("det", "medium")
+                    if size not in OCR_SIZES:
+                        raise ValueError("Unsupported text detection size")
+                    if size not in detectors:
                         report_phase("loading_ocr")
-                        with ThreadPoolExecutor(max_workers=2) as pool:
-                            ocr_future = pool.submit(_load_ocr, ocr_settings)
-                            translator_future = pool.submit(prepare_translator)
-                            ocr = ocr_future.result()
-                            if not translator_future.done():
-                                report_phase("loading_translator")
-                            translator = translator_future.result()
-                    elif need_ocr:
-                        report_phase("loading_ocr")
-                        ocr = _load_ocr(ocr_settings)
-                    elif need_translator:
-                        report_phase("loading_translator")
-                        translator = prepare_translator()
-                result = None
-            elif operation == "ocr":
-                frame = _decode_frame(request, binary)
-                if ocr is None:
-                    report_phase("loading_ocr")
-                    ocr = _load_ocr(OCRSettings(request.get("det", "small"), request.get("rec", "small")))
-                report_phase("recognizing")
-                result = _recognize(ocr, frame)
-            elif operation == "detect_text":
-                frame = _decode_frame(request, binary)
-                size = request.get("det", "medium")
-                if size not in OCR_SIZES:
-                    raise ValueError("Unsupported text detection size")
-                if size not in detectors:
-                    report_phase("loading_ocr")
-                    detectors[size] = _load_text_detector(size)
-                report_phase("recognizing")
-                result = _locate_text(detectors[size], frame)
-            elif operation == "translate_image":
-                if request.get("flow") != FLOW_DIRECT or request.get("qwen_vision") is not True:
-                    raise ValueError("Live image translation requires Qwen Vision")
-                frame = _decode_frame(request, binary)
-                context = _translation_context(request.get("context"))
-                if translator is None:
-                    translator = _load_translation(request, resources)
-                translator.report_phase = report_phase
-                result = translator.translate_image(frame, **context)
-                if not _is_image_translation(result):
-                    raise ValueError("The image translator must return the source and translation")
-                token_count = getattr(translator, "last_token_count", None)
-            elif operation == "translate":
-                texts = request.get("texts")
-                if binary or not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
-                    raise ValueError("Live translation expects a list of strings")
-                if request.get("qwen_vision"):
-                    raise ValueError("Qwen Vision expects an image")
-                direct = request.get("flow") == FLOW_DIRECT
-                if translator is None:
-                    if not direct:
-                        report_phase("loading_translator")
-                    translator = _load_translation(request, resources)
-                if direct:
+                        detectors[size] = _load_text_detector(size)
+                    report_phase("recognizing")
+                    result = _locate_text(detectors[size], frame)
+                elif operation == "recognize_boxes":
+                    import numpy as np
+
+                    frame = _decode_frame(request, binary)
+                    height, width = frame.shape[:2]
+                    boxes = request.get("boxes")
+                    if not isinstance(boxes, list):
+                        raise ValueError("Box recognition expects a list of boxes")
+                    parsed_boxes = _validate_recognition_boxes(boxes, width, height)
+                    rec_size = _resolve_recognizer_size(request.get("rec", "small"))
+                    if rec_size is None:
+                        result = None
+                    elif not parsed_boxes:
+                        result = []
+                    else:
+                        if rec_size not in recognizers:
+                            report_phase("loading_ocr")
+                            recognizers[rec_size] = _load_text_recognizer(rec_size)
+                        report_phase("recognizing")
+                        crops = []
+                        for x1, y1, x2, y2 in parsed_boxes:
+                            crop = frame[y1:y2, x1:x2]
+                            if (y2 - y1) >= 1.5 * (x2 - x1):
+                                crop = np.rot90(crop)
+                            crops.append(crop)
+                        result = recognizers[rec_size].recognize_crops(crops)
+                elif operation == "translate_image":
+                    if request.get("flow") != FLOW_DIRECT or request.get("qwen_vision") is not True:
+                        raise ValueError("Live image translation requires Qwen Vision")
+                    frame = _decode_frame(request, binary)
+                    context = _translation_context(request.get("context"))
+                    if translator is None:
+                        translator = _load_translation(request, resources)
                     translator.report_phase = report_phase
-                if not direct:
-                    report_phase("translating")
-                context = request.get("context")
-                if context is not None and request.get("flow") == FLOW_DIRECT:
-                    if len(texts) != 1:
-                        raise ValueError("Contextual translation expects one input")
-                    result = [translator.translate_contextual(
-                        texts[0], **_translation_context(context, allow_glossary=True),
-                    )]
+                    streaming = request.get("stream") is True
+                    result = run_qwen_call(
+                        request_id,
+                        translator,
+                        streaming=streaming,
+                        call=lambda cancel_event, emit_partial, emit_vision_source: translator.translate_image(
+                            frame,
+                            **context,
+                            **_supported_kwargs(
+                                translator.translate_image,
+                                **({"on_delta": emit_partial, "on_source": emit_vision_source} if streaming else {}),
+                                cancel_event=cancel_event,
+                            ),
+                        ),
+                    )
+                    if not _is_image_translation(result):
+                        raise ValueError("The image translator must return the source and translation")
+                    token_count = getattr(translator, "last_token_count", None)
+                elif operation == "translate":
+                    texts = request.get("texts")
+                    if binary or not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
+                        raise ValueError("Live translation expects a list of strings")
+                    if request.get("qwen_vision"):
+                        raise ValueError("Qwen Vision expects an image")
+                    direct = request.get("flow") == FLOW_DIRECT
+                    if translator is None:
+                        if not direct:
+                            report_phase("loading_translator")
+                        translator = _load_translation(request, resources)
+                    if direct:
+                        translator.report_phase = report_phase
+                    if not direct:
+                        report_phase("translating")
+                    context = request.get("context")
+                    if context is not None and direct:
+                        if len(texts) != 1:
+                            raise ValueError("Contextual translation expects one input")
+                        ctx_kwargs = _translation_context(context, allow_glossary=True)
+                        streaming = request.get("stream") is True
+                        result = [run_qwen_call(
+                            request_id,
+                            translator,
+                            streaming=streaming,
+                            call=lambda cancel_event, emit_partial, _emit_source: translator.translate_contextual(
+                                texts[0],
+                                **ctx_kwargs,
+                                **_supported_kwargs(
+                                    translator.translate_contextual,
+                                    **({"on_delta": emit_partial} if streaming else {}),
+                                    cancel_event=cancel_event,
+                                ),
+                            ),
+                        )]
+                    elif direct:
+                        streaming = request.get("stream") is True
+                        result = run_qwen_call(
+                            request_id,
+                            translator,
+                            streaming=streaming,
+                            call=lambda cancel_event, emit_partial, _emit_source: translator(
+                                texts,
+                                **_supported_kwargs(
+                                    translator,
+                                    **({"on_delta": lambda idx, partial: emit_partial(partial, index=idx)}
+                                       if streaming else {}),
+                                    cancel_event=cancel_event,
+                                ),
+                            ),
+                        )
+                    else:
+                        result = translator(texts)
+                    if not _is_translation_batch(result, len(texts)):
+                        raise ValueError("The live translator must return one string per input")
+                    token_count = getattr(translator, "last_token_count", None)
                 else:
-                    result = translator(texts)
-                if not _is_translation_batch(result, len(texts)):
-                    raise ValueError("The live translator must return one string per input")
-                token_count = getattr(translator, "last_token_count", None)
-            else:
-                raise ValueError("Unknown live inference request")
-            reply = {"ok": True, "result": result}
-            if token_count is not None:
-                reply["token_count"] = token_count
-            send_packet(reply)
-        except BrokenPipeError:
-            return
-        except QwenOutputError as error:
-            detail = f"{type(error).__name__}: {error}"[:2000]
-            try:
-                send_packet({"ok": False, "error": detail, "recoverable": True})
+                    raise ValueError("Unknown live inference request")
+                reply = {"ok": True, "result": result}
+                if token_count is not None:
+                    reply["token_count"] = token_count
+                send_packet(reply)
             except BrokenPipeError:
                 return
-            continue
-        except Exception as error:
-            detail = f"{type(error).__name__}: {error}"[:2000]
-            try:
-                send_packet({"ok": False, "error": detail})
-            except BrokenPipeError:
+            except _cancelled_error_types():
+                try:
+                    send_packet({"ok": False, "cancelled": True})
+                except BrokenPipeError:
+                    return
+                continue
+            except QwenOutputError as error:
+                detail = f"{type(error).__name__}: {error}"[:2000]
+                try:
+                    send_packet({"ok": False, "error": detail, "recoverable": True})
+                except BrokenPipeError:
+                    return
+                continue
+            except Exception as error:
+                detail = f"{type(error).__name__}: {error}"[:2000]
+                try:
+                    send_packet({"ok": False, "error": detail})
+                except BrokenPipeError:
+                    return
                 return
-            return
+            finally:
+                if type(request_id) is int:
+                    with cancel_lock:
+                        if request_id in cancelled_ids:
+                            cancelled_ids.remove(request_id)
+    finally:
+        stop_reader.set()
+        reader_thread.join(timeout=0.1)
 
 
 def main():

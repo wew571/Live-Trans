@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 from threading import Lock, Thread
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from core.ocr_settings import FLOW_DIRECT, FLOW_NLLB_VINAI, OCRSettings
@@ -38,6 +39,10 @@ class LiveWorkerDisconnected(LiveModelError):
 
 class RecoverableLiveModelError(LiveModelError):
     """A single-frame inference output error that leaves the worker healthy."""
+
+
+class LiveRequestCancelled(LiveModelError):
+    """The active live inference request was cancelled before completion."""
 
 
 def read_packet(stream):
@@ -91,12 +96,17 @@ class LiveModelClient:
     close() to interrupt a pending request and release the child process.
     """
 
+    supports_streaming = True
+
     def __init__(self, *, request_timeout: float = 180.0, ocr_settings: OCRSettings = OCRSettings()):
         self._request_timeout = request_timeout
         self._ocr_settings = ocr_settings
         self._lock = Lock()
+        self._write_lock = Lock()
         self._process = None
         self._closed = False
+        self._next_request_id = 0
+        self._active_request_id: int | None = None
         # A prepare reply precedes readiness. The first Qwen translation confirms it.
         self.qwen_startup_pending = ocr_settings.flow == FLOW_DIRECT
         self.inference_phase: str | None = None
@@ -145,6 +155,21 @@ class LiveModelClient:
             result.append(((left, top, right, bottom), text))
         return result
 
+    def cancel(self) -> None:
+        """Cancel the active worker request without closing the worker process."""
+        with self._lock:
+            process = self._process
+            request_id = self._active_request_id
+            closed = self._closed
+        if closed or process is None or request_id is None:
+            return
+        stdin = process.stdin
+        if stdin is None:
+            return
+        with self._write_lock:
+            with suppress(OSError, ValueError):
+                write_packet(stdin, {"op": "cancel", "request_id": request_id})
+
     def prepare(self) -> None:
         """Initialize the OCR and translation models for the active flow."""
         metadata = {
@@ -156,12 +181,38 @@ class LiveModelClient:
         }
         if self._ocr_settings.flow == FLOW_DIRECT:
             metadata.update(self._qwen_metadata())
+            if self._ocr_settings.qwen_vision and self._ocr_settings.game_script_enabled:
+                metadata["preload_rec"] = True
         result = self._request(metadata)
         if result is not None:
             self._invalid_response("invalid model preparation result")
 
-    def translate(self, texts: list[str]) -> list[str]:
-        return self._translate(texts)
+    def recognize_boxes(
+        self, frame: np.ndarray, boxes: list[tuple[int, int, int, int]],
+    ) -> list[str] | None:
+        """Run standalone ONNX text recognition on cropped boxes of a BGR frame."""
+        height, width, binary = self._frame_packet(frame, "box recognition")
+        validated_boxes = _validate_recognition_boxes(boxes, width, height)
+        if not validated_boxes:
+            with self._lock:
+                if self._closed:
+                    raise LiveModelError("Live model client is closed")
+            return []
+        result = self._request({
+            "op": "recognize_boxes",
+            "height": height,
+            "width": width,
+            "boxes": validated_boxes,
+            "rec": self._ocr_settings.rec,
+        }, binary)
+        if result is None:
+            return None
+        if not _is_translation_batch(result, len(validated_boxes)):
+            self._invalid_response("invalid box recognition result")
+        return result
+
+    def translate(self, texts: list[str], *, on_partial=None) -> list[str]:
+        return self._translate(texts, on_partial=on_partial)
 
     def detect_text(self, frame: np.ndarray, *, size="medium"):
         height, width, binary = self._frame_packet(frame, "text detection")
@@ -184,23 +235,33 @@ class LiveModelClient:
 
     def translate_contextual(
         self, text: str, *, role: str, rules: str, speaker: str, history,
-        glossary: tuple[tuple[str, str], ...] = (),
+        glossary: tuple[tuple[str, str], ...] = (), on_partial=None,
     ) -> str:
         context = {"role": role, "rules": rules, "speaker": speaker, "history": history}
         if glossary:
             context["glossary"] = glossary
-        return self._translate([text], context)[0]
+        return self._translate([text], context, on_partial=on_partial)[0]
 
-    def translate_image(self, frame: np.ndarray, *, role: str, rules: str, speaker: str, history) -> tuple[str, str]:
+    def translate_image(
+        self, frame: np.ndarray, *, role: str, rules: str, speaker: str, history,
+        on_partial=None, on_vision_source=None,
+    ) -> tuple[str, str]:
         self.last_token_count = None
         if self._ocr_settings.flow != FLOW_DIRECT or not self._ocr_settings.qwen_vision:
             raise LiveModelError("Live image translation requires Qwen Vision.")
         height, width, binary = self._frame_packet(frame, "Qwen Vision")
-        result = self._request({
-            "op": "translate_image", "height": height, "width": width,
-            "context": {"role": role, "rules": rules, "speaker": speaker, "history": history},
-            **self._qwen_metadata(),
-        }, binary)
+        partial_handler = (lambda *args: on_partial(args[-1])) if on_partial is not None else None
+        result = self._request(
+            {
+                "op": "translate_image", "height": height, "width": width,
+                "context": {"role": role, "rules": rules, "speaker": speaker, "history": history},
+                "stream": True,
+                **self._qwen_metadata(),
+            },
+            binary,
+            on_partial=partial_handler,
+            on_vision_source=on_vision_source,
+        )
         if not _is_image_translation(result):
             self._invalid_response("the image translator must return the source and translation")
         return result[0], result[1]
@@ -216,7 +277,7 @@ class LiveModelClient:
             metadata["qwen_rules"] = settings.qwen_rule.text
         return metadata
 
-    def _translate(self, texts: list[str], context=None) -> list[str]:
+    def _translate(self, texts: list[str], context=None, *, on_partial=None) -> list[str]:
         if not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
             raise TypeError("Live translation expects a list of strings")
         self.last_token_count = None
@@ -226,13 +287,23 @@ class LiveModelClient:
                     raise LiveModelError("Live model client is closed")
                 return []
         metadata = {"op": "translate", "texts": texts, "ja_model": self._ocr_settings.ja_model}
+        partial_handler = None
         if self._ocr_settings.flow == FLOW_NLLB_VINAI:
             metadata["flow"] = FLOW_NLLB_VINAI
         if self._ocr_settings.flow == FLOW_DIRECT:
             metadata.update(self._qwen_metadata())
+            metadata["stream"] = True
             if context is not None:
                 metadata["context"] = context
-        result = self._request(metadata)
+                if on_partial is not None:
+                    partial_handler = lambda *args: on_partial(args[-1])
+            elif on_partial is not None:
+                def partial_handler(*args):
+                    idx, partial_text = (args[0], args[1]) if len(args) == 2 else (0, args[0])
+                    if not (0 <= idx < len(texts)):
+                        self._invalid_response("invalid partial translation index")
+                    on_partial(idx, partial_text)
+        result = self._request(metadata, on_partial=partial_handler)
         if not _is_translation_batch(result, len(texts)):
             self._invalid_response("the translator must return one string per input")
         return result
@@ -255,14 +326,17 @@ class LiveModelClient:
                 )
             return self._process
 
-    def _request(self, metadata, binary=b""):
+    def _request(self, metadata, binary=b"", *, on_partial=None, on_vision_source=None):
         self.inference_phase = "starting" if self._process is None else None
         try:
-            return self._exchange_request({**metadata, "report_progress": True}, binary)
+            return self._exchange_request(
+                {**metadata, "report_progress": True}, binary,
+                on_partial=on_partial, on_vision_source=on_vision_source,
+            )
         finally:
             self.inference_phase = None
 
-    def _exchange_request(self, metadata, binary):
+    def _exchange_request(self, metadata, binary, *, on_partial=None, on_vision_source=None):
         operation = metadata["op"]
         try:
             process = self._get_process()
@@ -270,48 +344,109 @@ class LiveModelClient:
             self.close()
             raise LiveModelError(f"Could not start the live inference worker: {error}") from error
 
+        with self._lock:
+            if self._closed or self._process is not process:
+                raise LiveModelError("Live model client is closed")
+            self._next_request_id += 1
+            request_id = self._next_request_id
+            self._active_request_id = request_id
+
+        request_metadata = {**metadata, "request_id": request_id}
         # Timed pipe I/O also covers a worker that stops reading stdin mid-frame.
-        reply = Queue(maxsize=1)
+        events = Queue()
 
         def exchange():
             try:
-                write_packet(process.stdin, metadata, binary)
+                with self._write_lock:
+                    write_packet(process.stdin, request_metadata, binary)
                 while True:
                     packet = read_packet(process.stdout)
-                    if packet is None or "phase" not in packet[0]:
-                        reply.put(packet)
+                    if packet is None:
+                        events.put(("reply", None))
                         return
                     message, data = packet
-                    phase = message["phase"]
-                    if (message.keys() != {"phase"} or data
-                            or not isinstance(phase, str) or phase not in _INFERENCE_PHASES):
-                        raise ValueError("Invalid live inference progress packet")
-                    with self._lock:
-                        if self._process is process:
-                            self.inference_phase = phase
-                            if phase == "translating":
-                                self.qwen_startup_pending = False
+                    if "phase" in message:
+                        phase = message["phase"]
+                        if (message.keys() != {"phase"} or data
+                                or not isinstance(phase, str) or phase not in _INFERENCE_PHASES):
+                            raise ValueError("Invalid live inference progress packet")
+                        with self._lock:
+                            if self._process is process:
+                                self.inference_phase = phase
+                                if phase == "translating":
+                                    self.qwen_startup_pending = False
+                        continue
+                    if "partial" in message:
+                        partial_text = message["partial"]
+                        partial_index = message.get("index")
+                        allowed_keys = {"partial", "index"} if "index" in message else {"partial"}
+                        if (message.keys() != allowed_keys or data
+                                or not isinstance(partial_text, str)
+                                or ("index" in message and (type(partial_index) is not int or partial_index < 0))):
+                            raise ValueError("Invalid live inference partial packet")
+                        if on_partial is not None:
+                            events.put(("partial", (partial_index, partial_text)))
+                        continue
+                    if "vision_source" in message:
+                        source_text = message["vision_source"]
+                        if message.keys() != {"vision_source"} or data or not isinstance(source_text, str):
+                            raise ValueError("Invalid live inference vision source packet")
+                        if on_vision_source is not None:
+                            events.put(("vision_source", source_text))
+                        continue
+                    events.put(("reply", packet))
+                    return
             except (OSError, ValueError) as error:
-                reply.put(error)
+                events.put(("error", error))
 
         thread = Thread(target=exchange, name="MangaLens live model pipe", daemon=True)
         thread.start()
+        deadline = monotonic() + self._request_timeout
         try:
-            response = reply.get(timeout=self._request_timeout)
-        except Empty:
+            while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    self.close()
+                    raise LiveModelError(f"Live {operation} timed out")
+                try:
+                    kind, payload = events.get(timeout=remaining)
+                except Empty:
+                    self.close()
+                    raise LiveModelError(f"Live {operation} timed out") from None
+                if kind == "partial":
+                    partial_index, partial_text = payload
+                    if partial_index is None:
+                        on_partial(partial_text)
+                    else:
+                        on_partial(partial_index, partial_text)
+                    continue
+                if kind == "vision_source":
+                    on_vision_source(payload)
+                    continue
+                if kind == "error":
+                    self.close()
+                    error_type = (LiveWorkerDisconnected if isinstance(payload, (BrokenPipeError, ConnectionResetError))
+                                  else LiveModelError)
+                    raise error_type(f"Live {operation} connection failed: {payload}") from payload
+                response = payload
+                break
+        except LiveModelError:
+            raise
+        except Exception:
             self.close()
-            raise LiveModelError(f"Live {operation} timed out") from None
-        if isinstance(response, Exception):
-            self.close()
-            error_type = (LiveWorkerDisconnected if isinstance(response, (BrokenPipeError, ConnectionResetError))
-                          else LiveModelError)
-            raise error_type(f"Live {operation} connection failed: {response}") from response
+            raise
+        finally:
+            with self._lock:
+                if self._active_request_id == request_id:
+                    self._active_request_id = None
         if response is None:
             self.close()
             raise LiveWorkerDisconnected(
                 f"Live inference worker exited during {operation}. Check the live runtime setup."
             )
         message, data = response
+        if message.get("ok") is False and message.get("cancelled") is True and not data:
+            raise LiveRequestCancelled("Live request cancelled")
         if message.get("ok") is False and isinstance(message.get("error"), str) and not data:
             if message.get("recoverable") is True:
                 raise RecoverableLiveModelError(f"Live {operation} failed: {message['error']}")
@@ -333,6 +468,7 @@ class LiveModelClient:
         """Terminate and reap the worker. Safe before startup or after failure."""
         with self._lock:
             self._closed = True
+            self._active_request_id = None
             process, self._process = self._process, None
         if process is None:
             return
@@ -361,3 +497,21 @@ def _is_image_translation(result):
         and all(isinstance(text, str) for text in result)
         and bool(result[0].strip()) == bool(result[1].strip())
     )
+
+
+def _validate_recognition_boxes(boxes, width: int, height: int) -> list[list[int]]:
+    if not isinstance(boxes, (list, tuple)):
+        raise ValueError("Box recognition expects a sequence of boxes")
+    validated: list[list[int]] = []
+    for box in boxes:
+        if (
+            not isinstance(box, (list, tuple))
+            or len(box) != 4
+            or any(type(value) is not int for value in box)
+        ):
+            raise ValueError("Invalid recognition box")
+        left, top, right, bottom = box
+        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+            raise ValueError("Recognition box is outside the frame")
+        validated.append([left, top, right, bottom])
+    return validated

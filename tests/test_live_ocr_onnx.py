@@ -189,3 +189,81 @@ def test_text_detector_uses_lut_and_contiguous_nchw():
     expected = ((noncontiguous.astype(np.float32) / 255.0 - _MEAN) / _STD).transpose(2, 0, 1)[None]
     np.testing.assert_allclose(tensor, expected, atol=1e-6)
     assert len(result["dt_polys"]) == 1
+
+
+def test_onnx_text_recognizer_buckets_and_matches_onnx_ocr(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from core import live_ocr_onnx
+    from core.live_ocr_onnx import _REC_MIN_WIDTH, OnnxOCR, OnnxTextRecognizer
+
+    image = np.zeros((260, 700, 3), dtype=np.uint8)
+    wide1 = np.array([[10, 10], [610, 10], [610, 58], [10, 58]], dtype=np.float32)
+    short = np.array([[10, 90], [90, 90], [90, 138], [10, 138]], dtype=np.float32)
+    wide2 = np.array([[10, 170], [650, 170], [650, 218], [10, 218]], dtype=np.float32)
+    image[10:58, 10:610] = (10, 10, 10)
+    image[90:138, 10:90] = (20, 20, 20)
+    image[170:218, 10:650] = (30, 30, 30)
+
+    det_dir = tmp_path / "det"
+    rec_dir = tmp_path / "rec"
+    det_dir.mkdir()
+    rec_dir.mkdir()
+
+    symbols = ("", "W", "S", "L", " ")
+    recorded_batches = []
+
+    class FakeDetSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="det_in")]
+
+    class FakeRecSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="rec_in")]
+
+        def run(self, _outputs, feed):
+            batch = feed["rec_in"]
+            assert batch.dtype == np.float32
+            assert batch.flags["C_CONTIGUOUS"]
+            recorded_batches.append((batch.shape[0], batch.shape[3]))
+            logits = np.full((batch.shape[0], 3, len(symbols)), -10.0, dtype=np.float32)
+            logits[:, :, 0] = 10.0
+            for row in range(batch.shape[0]):
+                code = round((float(batch[row, 0, 24, 10]) + 1.0) * 127.5)
+                symbol_index = {10: 1, 20: 2, 30: 3}[code]
+                logits[row, 1, symbol_index] = 20.0
+            return [logits]
+
+    def fake_config(directory):
+        if directory == det_dir:
+            return {"PostProcess": {"thresh": 0.2, "box_thresh": 0.45, "unclip_ratio": 1.4, "max_candidates": 100}}
+        return {"PostProcess": {"character_dict": ["W", "S", "L"]}}
+
+    monkeypatch.setattr(live_ocr_onnx, "_model_config", fake_config)
+    monkeypatch.setattr(live_ocr_onnx, "_session", lambda directory: FakeDetSession() if directory == det_dir else FakeRecSession())
+
+    recognizer = OnnxTextRecognizer(rec_dir)
+    assert recognizer.symbols == symbols
+    assert recognizer.input == "rec_in"
+    assert isinstance(recognizer.recognizer, FakeRecSession)
+    assert recognizer.recognize_crops([]) == []
+    assert recorded_batches == []
+
+    crops = [image[10:58, 10:610], image[90:138, 10:90], image[170:218, 10:650]]
+    rec_texts = recognizer.recognize_crops(crops)
+    assert rec_texts == ["W", "S", "L"]
+    assert recorded_batches == [(1, _REC_MIN_WIDTH), (2, 640)]
+
+    recorded_batches.clear()
+    ocr = OnnxOCR(det_dir, rec_dir)
+    assert isinstance(ocr._recognizer_model, OnnxTextRecognizer)
+    assert ocr.symbols == symbols
+    assert ocr.input == "rec_in"
+    assert ocr.recognizer is ocr._recognizer_model.recognizer
+    ocr.detector = SimpleNamespace(
+        predict=lambda img, **kwargs: iter([{"dt_polys": [wide1, short, wide2], "dt_scores": [0.99, 0.99, 0.99]}]),
+    )
+    ocr_result = next(ocr.predict(image))
+    assert ocr_result["rec_texts"] == rec_texts
+    assert recorded_batches == [(1, _REC_MIN_WIDTH), (2, 640)]
+    assert ocr._recognize_batch(crops[:1]) == ["W"]

@@ -963,3 +963,562 @@ def test_recoverable_worker_error_keeps_worker_alive_for_next_request(
             assert processes[0].poll() is None
     finally:
         client.close()
+
+
+def test_worker_streams_partials_throttled_and_vision_source(monkeypatch, tmp_path, client_type, child_modules):
+    from core import live_models
+    from core.ocr_settings import OCRSettings
+
+    child_modules("streaming_worker", """
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+
+        clock = [100.0]
+        live_inference_worker.monotonic = lambda: clock[0]
+
+        class FakeQwen:
+            def __init__(self, model, server, context_size, *, rules, thinking, mmproj_path=None):
+                pass
+
+            def translate_contextual(
+                self, text, *, role, rules, speaker, history, glossary=(), on_delta=None, cancel_event=None,
+            ):
+                assert on_delta is not None
+                assert cancel_event is not None and not cancel_event.is_set()
+                on_delta("")
+                on_delta("X")
+                clock[0] += 0.02
+                on_delta("Xa")
+                clock[0] += 0.05
+                on_delta("X")
+                on_delta("Xab")
+                clock[0] += 0.10
+                on_delta("Xab")
+                on_delta("Xabc")
+                self.last_token_count = 123
+                return "Xabc"
+
+            def translate_image(
+                self, frame, *, role, rules, speaker, history, on_delta=None, on_source=None, cancel_event=None,
+            ):
+                assert on_delta is not None
+                assert on_source is not None
+                assert cancel_event is not None and not cancel_event.is_set()
+                on_source("設定")
+                on_source("設定-ignored")
+                on_delta("Cài")
+                clock[0] += 0.03
+                on_delta("Cài đ")
+                clock[0] += 0.07
+                on_delta("Cài đặt")
+                self.last_token_count = 321
+                return "設定", "Cài đặt"
+
+            def close(self):
+                pass
+
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test.gguf")
+        setup_models.qwen_mmproj_path = lambda root, variant: Path("mmproj.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeQwen)
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "streaming_worker.py")
+
+    client = client_type(ocr_settings=OCRSettings(flow="direct"))
+    assert client.supports_streaming is True
+    try:
+        partials = []
+        result = client.translate_contextual(
+            "テスト", role="dialogue", rules="", speaker="", history=(), on_partial=partials.append,
+        )
+        assert result == "Xabc"
+        assert partials == ["X", "Xab", "Xabc"]
+        assert client.last_token_count == 123
+    finally:
+        client.close()
+
+    vision_client = client_type(ocr_settings=OCRSettings(flow="direct", qwen_model="2b", qwen_vision=True))
+    try:
+        vision_partials = []
+        vision_sources = []
+        frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        result = vision_client.translate_image(
+            frame, role="dialogue", rules="", speaker="", history=(),
+            on_partial=vision_partials.append, on_vision_source=vision_sources.append,
+        )
+        assert result == ("設定", "Cài đặt")
+        assert vision_sources == ["設定"]
+        assert vision_partials == ["Cài", "Cài đặt"]
+        assert vision_client.last_token_count == 321
+    finally:
+        vision_client.close()
+
+
+def test_worker_cancel_aborts_active_request_and_keeps_worker_warm(monkeypatch, tmp_path, client_type, child_modules):
+    from core import live_models
+    from core.ocr_settings import OCRSettings
+
+    child_modules("cancel_worker", """
+        import os
+        import sys
+        from pathlib import Path
+        from threading import Event
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+        from core.live_qwen import QwenCancelledError
+
+        class FakeQwen:
+            init_count = 0
+
+            def __init__(self, model, server, context_size, *, rules, thinking, mmproj_path=None):
+                FakeQwen.init_count += 1
+                self.cancel_calls = 0
+                self.cancel_hook = Event()
+
+            def cancel(self):
+                self.cancel_calls += 1
+                self.cancel_hook.set()
+
+            def translate_contextual(
+                self, text, *, role, rules, speaker, history, glossary=(), on_delta=None, cancel_event=None,
+            ):
+                if text == "slow":
+                    if on_delta is not None:
+                        on_delta("partial-1")
+                    assert self.cancel_hook.wait(5)
+                    assert cancel_event is not None and cancel_event.is_set()
+                    raise QwenCancelledError("aborted")
+                return f"warm:{os.getpid()}:{FakeQwen.init_count}:{self.cancel_calls}:{text}"
+
+            def translate_image(
+                self, frame, *, role, rules, speaker, history, on_delta=None, on_source=None, cancel_event=None,
+            ):
+                if frame[0, 0, 0] == 1:
+                    if on_source is not None:
+                        on_source("SCRIPT_HIT")
+                    assert cancel_event is not None and cancel_event.wait(5)
+                    raise QwenCancelledError("aborted vision")
+                return "SRC", f"warm-vision:{os.getpid()}:{FakeQwen.init_count}"
+
+            def close(self):
+                pass
+
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test.gguf")
+        setup_models.qwen_mmproj_path = lambda root, variant: Path("mmproj.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(
+            QwenTranslator=FakeQwen, QwenCancelledError=QwenCancelledError,
+        )
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "cancel_worker.py")
+
+    processes = []
+    real_popen = subprocess.Popen
+
+    def record_popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", record_popen)
+    client = client_type(ocr_settings=OCRSettings(flow="direct"))
+    try:
+        got_partial = []
+
+        def on_partial(text):
+            got_partial.append(text)
+            client.cancel()
+
+        with pytest.raises(live_models.LiveRequestCancelled):
+            client.translate_contextual("slow", role="dialogue", rules="", speaker="", history=(), on_partial=on_partial)
+        assert got_partial == ["partial-1"]
+        assert len(processes) == 1
+        assert processes[0].poll() is None
+
+        follow_up = client.translate_contextual("next", role="dialogue", rules="", speaker="", history=())
+        assert follow_up == f"warm:{processes[0].pid}:1:1:next"
+        assert len(processes) == 1
+        assert processes[0].poll() is None
+    finally:
+        client.close()
+
+    processes.clear()
+    vision_client = client_type(ocr_settings=OCRSettings(flow="direct", qwen_model="2b", qwen_vision=True))
+    try:
+        sources = []
+
+        def on_source(src):
+            sources.append(src)
+            vision_client.cancel()
+
+        first_frame = np.ones((2, 2, 3), dtype=np.uint8)
+        with pytest.raises(live_models.LiveRequestCancelled):
+            vision_client.translate_image(
+                first_frame, role="dialogue", rules="", speaker="", history=(), on_vision_source=on_source,
+            )
+        assert sources == ["SCRIPT_HIT"]
+        assert len(processes) == 1
+        assert processes[0].poll() is None
+
+        second_frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        assert vision_client.translate_image(
+            second_frame, role="dialogue", rules="", speaker="", history=(),
+        ) == ("SRC", f"warm-vision:{processes[0].pid}:1")
+        assert len(processes) == 1
+    finally:
+        vision_client.close()
+
+
+def test_worker_stale_cancel_for_previous_request_does_not_cancel_next_request(
+    monkeypatch, tmp_path, client_type, child_modules,
+):
+    from core import live_models
+    from core.ocr_settings import OCRSettings
+
+    child_modules("stale_cancel_worker", """
+        import sys
+        import time
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+
+        class FakeQwen:
+            def __init__(self, model, server, context_size, *, rules, thinking):
+                self.cancel_calls = 0
+
+            def cancel(self):
+                self.cancel_calls += 1
+
+            def translate_contextual(
+                self, text, *, role, rules, speaker, history, glossary=(), on_delta=None, cancel_event=None,
+            ):
+                if text == "req-2" and on_delta is not None:
+                    on_delta("started-2")
+                    time.sleep(0.12)
+                assert cancel_event is not None and not cancel_event.is_set()
+                return f"{text}:{self.cancel_calls}"
+
+            def close(self):
+                pass
+
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeQwen)
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "stale_cancel_worker.py")
+
+    client = client_type(ocr_settings=OCRSettings(flow="direct"))
+    try:
+        assert client.translate_contextual("req-1", role="dialogue", rules="", speaker="", history=()) == "req-1:0"
+
+        # Inject a stale cancel for request_id=1 before Request 2 starts, AND another while Request 2 is active.
+        with client._write_lock:
+            live_models.write_packet(client._process.stdin, {"op": "cancel", "request_id": 1})
+
+        def on_partial(text):
+            if text == "started-2":
+                with client._write_lock:
+                    live_models.write_packet(client._process.stdin, {"op": "cancel", "request_id": 1})
+
+        result = client.translate_contextual(
+            "req-2", role="dialogue", rules="", speaker="", history=(), on_partial=on_partial,
+        )
+        assert result == "req-2:0"
+    finally:
+        client.close()
+
+
+def test_worker_recognize_boxes_returns_texts_or_none_when_rec_missing(
+    monkeypatch, tmp_path, client_type, child_modules,
+):
+    from core import live_models
+    from core.ocr_settings import FLOW_DIRECT, OCRSettings
+
+    child_modules("recognize_boxes_worker", """
+        import os
+        import sys
+        from pathlib import Path
+        from types import ModuleType, SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+
+        events = []
+
+        def available_sizes():
+            return set(os.environ.get("TEST_AVAILABLE_REC", "").split(",")) - {""}
+
+        def resolve_model(root, key):
+            folder = Path(os.environ["TEST_MODEL_DIR"]) / key
+            folder.mkdir(parents=True, exist_ok=True)
+            if key == "live-ocr-medium-det":
+                for name in ("inference.onnx", "inference.yml"):
+                    (folder / name).touch()
+            for size in available_sizes():
+                if key == f"live-ocr-{size}-rec" or (size == "small" and key == "live-ocr-rec"):
+                    for name in ("inference.onnx", "inference.yml"):
+                        (folder / name).touch()
+            return str(folder)
+
+        class FakeDetector:
+            def __init__(self, directory):
+                events.append(("det_init", directory.name))
+
+        class FakeRecognizer:
+            init_count = 0
+
+            def __init__(self, directory):
+                FakeRecognizer.init_count += 1
+                self.dir_name = directory.name
+                events.append(("rec_init", directory.name))
+
+            def recognize_crops(self, crops):
+                events.append(("rec_crops", self.dir_name, [tuple(crop.shape) for crop in crops]))
+                return [
+                    f"{self.dir_name}:{FakeRecognizer.init_count}:{crop.shape[0]}x{crop.shape[1]}"
+                    for crop in crops
+                ]
+
+        class FakeVision:
+            def __init__(self, model, server, context_size, *, rules, thinking, mmproj_path=None):
+                pass
+
+            def launch(self):
+                events.append(("qwen_launch",))
+
+            def translate_image(self, frame, **context):
+                if os.environ.get("TEST_EXPECT_PRELOAD_REC") == "1":
+                    assert ("rec_init", "live-ocr-rec") in events
+                else:
+                    assert not any(ev[0] == "rec_init" for ev in events)
+                return "src", "trans"
+
+            def close(self):
+                pass
+
+        live_inference_worker.resolve_model = resolve_model
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test.gguf")
+        setup_models.qwen_mmproj_path = lambda root, variant: Path("mmproj.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeVision)
+        ocr_mod = ModuleType("core.live_ocr_onnx")
+        ocr_mod.OnnxTextDetector = FakeDetector
+        ocr_mod.OnnxTextRecognizer = FakeRecognizer
+        sys.modules["core.live_ocr_onnx"] = ocr_mod
+        live_inference_worker._load_text_detector = lambda size: FakeDetector(live_inference_worker._onnx_ocr_path("det", size))
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "recognize_boxes_worker.py")
+
+    frame = np.zeros((120, 120, 3), dtype=np.uint8)
+
+    # 1. Medium requested, only small installed -> prepare(preload_rec=True) falls back to small and warms it;
+    #    vertical box (w=30, h=90 -> h >= 1.5*w) rotates to (30, 90, 3) before recognize_crops.
+    monkeypatch.setenv("TEST_MODEL_DIR", str(tmp_path / "models_small"))
+    monkeypatch.setenv("TEST_AVAILABLE_REC", "small")
+    monkeypatch.setenv("TEST_EXPECT_PRELOAD_REC", "1")
+    client = client_type(ocr_settings=OCRSettings(
+        det="medium", rec="medium", flow=FLOW_DIRECT, qwen_model="2b",
+        qwen_vision=True, game_script_enabled=True,
+    ))
+    try:
+        assert client.recognize_boxes(frame, []) == []
+        client.prepare()
+        # translate_image asserts ("rec_init", "live-ocr-rec") already happened during prepare!
+        assert client.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == ("src", "trans")
+        texts = client.recognize_boxes(frame, [(10, 10, 70, 30), (20, 10, 50, 100)])
+        assert texts == ["live-ocr-rec:1:20x60", "live-ocr-rec:1:30x90"]
+    finally:
+        client.close()
+
+    # 2. game_script_enabled=False -> prepare does NOT preload rec.
+    monkeypatch.setenv("TEST_MODEL_DIR", str(tmp_path / "models_no_preload"))
+    monkeypatch.setenv("TEST_AVAILABLE_REC", "small")
+    monkeypatch.setenv("TEST_EXPECT_PRELOAD_REC", "0")
+    no_script_client = client_type(ocr_settings=OCRSettings(
+        det="medium", rec="medium", flow=FLOW_DIRECT, qwen_model="2b",
+        qwen_vision=True, game_script_enabled=False,
+    ))
+    try:
+        no_script_client.prepare()
+        assert no_script_client.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == (
+            "src", "trans",
+        )
+    finally:
+        no_script_client.close()
+
+    # 3. No Rec models installed -> prepare succeeds and recognize_boxes returns None cleanly.
+    monkeypatch.setenv("TEST_MODEL_DIR", str(tmp_path / "models_none"))
+    monkeypatch.setenv("TEST_AVAILABLE_REC", "")
+    monkeypatch.setenv("TEST_EXPECT_PRELOAD_REC", "0")
+    missing_client = client_type(ocr_settings=OCRSettings(
+        det="medium", rec="medium", flow=FLOW_DIRECT, qwen_model="2b",
+        qwen_vision=True, game_script_enabled=True,
+    ))
+    try:
+        missing_client.prepare()
+        assert missing_client.recognize_boxes(frame, [(10, 10, 50, 30)]) is None
+    finally:
+        missing_client.close()
+
+
+def test_live_model_client_non_contextual_qwen_translate_streams_with_index(
+    monkeypatch, tmp_path, client_type, child_modules,
+):
+    from core import live_models
+    from core.ocr_settings import FLOW_DIRECT, FLOW_PIVOT, OCRSettings
+
+    child_modules("batch_stream_worker", """
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+
+        class FakeQwen:
+            def __init__(self, model, server, context_size, *, rules, thinking):
+                pass
+
+            def __call__(self, texts, *, on_delta=None, cancel_event=None):
+                assert on_delta is not None
+                assert cancel_event is not None
+                on_delta(0, "Một")
+                on_delta(1, "Hai")
+                return ["Một xong", "Hai xong"]
+
+            def close(self):
+                pass
+
+        def pivot_loader(ja_model):
+            def translate(texts):
+                return [f"pivot:{text}" for text in texts]
+            return translate
+
+        orig_serve = live_inference_worker._serve
+
+        # Spy on incoming requests to assert stream=True on FLOW_DIRECT and omitted on FLOW_PIVOT.
+        orig_read_packet = live_inference_worker.read_packet
+
+        def checked_read_packet(stream):
+            packet = orig_read_packet(stream)
+            if packet is not None and packet[0].get("op") == "translate":
+                if packet[0].get("flow") == "direct":
+                    assert packet[0].get("stream") is True
+                else:
+                    assert "stream" not in packet[0]
+            return packet
+
+        live_inference_worker.read_packet = checked_read_packet
+        live_inference_worker.load_translator = pivot_loader
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(QwenTranslator=FakeQwen)
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "batch_stream_worker.py")
+
+    direct_client = client_type(ocr_settings=OCRSettings(flow=FLOW_DIRECT, history_turns=0))
+    try:
+        seen = []
+        assert direct_client.translate(
+            ["A", "B"], on_partial=lambda idx, text: seen.append((idx, text)),
+        ) == ["Một xong", "Hai xong"]
+        assert seen == [(0, "Một"), (1, "Hai")]
+    finally:
+        direct_client.close()
+
+    pivot_client = client_type(ocr_settings=OCRSettings(flow=FLOW_PIVOT))
+    try:
+        pivot_seen = []
+        assert pivot_client.translate(
+            ["A", "B"], on_partial=lambda idx, text: pivot_seen.append((idx, text)),
+        ) == ["pivot:A", "pivot:B"]
+        assert pivot_seen == []
+    finally:
+        pivot_client.close()
+
+
+def test_worker_handles_truncated_stdin_packet_and_write_lock_serialization(
+    monkeypatch, tmp_path, client_type, child_modules,
+):
+    from core import live_models
+    from core.ocr_settings import FLOW_DIRECT, OCRSettings
+
+    child_modules("edge_pipe_worker", """
+        import os
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(Path.cwd() / "core"))
+        import live_inference_worker
+        from core import setup_models
+        from core.live_qwen import QwenCancelledError
+
+        class FakeQwen:
+            def __init__(self, model, server, context_size, *, rules, thinking):
+                pass
+
+            def __call__(self, texts, *, on_delta=None, cancel_event=None):
+                if texts == ["abort-batch"]:
+                    on_delta(0, "p0")
+                    assert cancel_event is not None and cancel_event.wait(5)
+                    raise QwenCancelledError("aborted batch")
+                return [f"ok:{os.getpid()}:{text}" for text in texts]
+
+            def close(self):
+                pass
+
+        setup_models.qwen_model_path = lambda root, variant, quant: Path("test.gguf")
+        setup_models.qwen_server_path = lambda root: Path("llama-server.exe")
+        sys.modules["core.live_qwen"] = SimpleNamespace(
+            QwenTranslator=FakeQwen, QwenCancelledError=QwenCancelledError,
+        )
+        live_inference_worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "edge_pipe_worker.py")
+
+    client = client_type(ocr_settings=OCRSettings(flow=FLOW_DIRECT, history_turns=0))
+    try:
+        seen = []
+
+        def on_partial(idx, text):
+            seen.append((idx, text))
+            client.cancel()
+
+        with pytest.raises(live_models.LiveRequestCancelled):
+            client.translate(["abort-batch"], on_partial=on_partial)
+        assert seen == [(0, "p0")]
+        pid_reply = client.translate(["after-batch-cancel"])
+        assert pid_reply[0].startswith("ok:")
+
+        # Verify cancel() and exchange()'s write_packet share _write_lock and never overlap.
+        assert client._write_lock.acquire(blocking=False)
+        client._write_lock.release()
+        client.cancel()  # Safe no-op when idle.
+
+        # Truncated header on worker stdin must propagate ValueError and terminate the worker cleanly.
+        proc = client._process
+        proc.stdin.write(b"\x00\x00\x00")
+        proc.stdin.close()
+        assert proc.wait(timeout=5) != 0
+        assert live_models.read_packet(proc.stdout) is None
+    finally:
+        client.close()

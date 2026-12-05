@@ -171,35 +171,75 @@ def _bucket_crop_indices(widths: list[int], max_batch: int = 8, max_ratio: float
     return buckets
 
 
-class OnnxOCR:
-    def __init__(self, detection: Path, recognition: Path):
-        self.detector = OnnxTextDetector(detection)
+def _run_recognizer_batch(recognizer, input_name: str, symbols, images, widths=None) -> list[str]:
+    if not images:
+        return []
+    if widths is None:
+        widths = [min(3200, ceil(48 * image.shape[1] / image.shape[0])) for image in images]
+    pad_width = max(_REC_MIN_WIDTH, ceil(max(widths) / 16) * 16)
+    batch = np.zeros((len(images), 3, 48, pad_width), dtype=np.float32)
+    for index, (image, width) in enumerate(zip(images, widths, strict=True)):
+        resized = cv2.resize(image, (width, 48))
+        batch[index, :, :, :width] = cv2.LUT(resized, _REC_LUT).transpose(2, 0, 1)
+    output = recognizer.run(None, {input_name: batch})[0]
+    return [_decode_ctc(scores, symbols) for scores in output]
+
+
+def _recognize_crops(crops: list[np.ndarray], recognize_batch) -> list[str]:
+    if not crops:
+        return []
+    widths = [min(3200, ceil(48 * crop.shape[1] / crop.shape[0])) for crop in crops]
+    texts = [""] * len(crops)
+    for bucket in _bucket_crop_indices(widths):
+        bucket_crops = [crops[index] for index in bucket]
+        bucket_widths = [widths[index] for index in bucket]
+        for index, text in zip(bucket, recognize_batch(bucket_crops, bucket_widths), strict=True):
+            texts[index] = text
+    return texts
+
+
+class OnnxTextRecognizer:
+    """Recognize cropped text boxes with PP-OCRv6 ONNX and width bucketing."""
+
+    def __init__(self, recognition: Path):
         config = _model_config(recognition)
         self.symbols = ("", *config["PostProcess"]["character_dict"], " ")
         self.recognizer = _session(recognition)
         self.input = self.recognizer.get_inputs()[0].name
 
+    def _recognize_batch(self, images, widths=None) -> list[str]:
+        return _run_recognizer_batch(self.recognizer, self.input, self.symbols, images, widths)
+
+    def recognize_crops(self, crops: list[np.ndarray]) -> list[str]:
+        """Recognize cropped BGR text images while preserving the input order."""
+        return _recognize_crops(crops, self._recognize_batch)
+
+
+class OnnxOCR:
+    def __init__(self, detection: Path, recognition: Path):
+        self.detector = OnnxTextDetector(detection)
+        self._recognizer_model = OnnxTextRecognizer(recognition)
+        self.symbols = self._recognizer_model.symbols
+        self.recognizer = self._recognizer_model.recognizer
+        self.input = self._recognizer_model.input
+
     def _recognize_batch(self, images, widths=None):
-        if widths is None:
-            widths = [min(3200, ceil(48 * image.shape[1] / image.shape[0])) for image in images]
-        pad_width = max(_REC_MIN_WIDTH, ceil(max(widths) / 16) * 16)
-        batch = np.zeros((len(images), 3, 48, pad_width), dtype=np.float32)
-        for index, (image, width) in enumerate(zip(images, widths, strict=True)):
-            resized = cv2.resize(image, (width, 48))
-            batch[index, :, :, :width] = cv2.LUT(resized, _REC_LUT).transpose(2, 0, 1)
-        output = self.recognizer.run(None, {self.input: batch})[0]
-        return [_decode_ctc(scores, self.symbols) for scores in output]
+        return _run_recognizer_batch(self.recognizer, self.input, self.symbols, images, widths)
 
     def predict(self, image, *, text_det_limit_side_len=960, text_det_limit_type="max"):
         result = next(self.detector.predict(image, limit_side_len=text_det_limit_side_len,
                                             limit_type=text_det_limit_type))
         boxes = sorted(result["dt_polys"], key=lambda box: (box[0, 1], box[0, 0]))
         crops = [_crop(image, box) for box in boxes]
-        widths = [min(3200, ceil(48 * crop.shape[1] / crop.shape[0])) for crop in crops]
-        texts = [""] * len(crops)
-        for bucket in _bucket_crop_indices(widths):
-            bucket_crops = [crops[index] for index in bucket]
-            bucket_widths = [widths[index] for index in bucket]
-            for index, text in zip(bucket, self._recognize_batch(bucket_crops, bucket_widths), strict=True):
-                texts[index] = text
+        recognizer_model = getattr(self, "_recognizer_model", None)
+        if (
+            recognizer_model is not None
+            and recognizer_model.recognizer is self.recognizer
+            and recognizer_model.symbols is self.symbols
+            and recognizer_model.input == self.input
+            and "_recognize_batch" not in self.__dict__
+        ):
+            texts = recognizer_model.recognize_crops(crops)
+        else:
+            texts = _recognize_crops(crops, self._recognize_batch)
         yield {"rec_polys": boxes, "rec_texts": texts}
