@@ -8,7 +8,7 @@ from contextlib import ExitStack, suppress
 import ctypes
 from ctypes import wintypes
 import inspect
-from math import ceil, floor
+from math import ceil, floor, isfinite
 import os
 from pathlib import Path
 from queue import Queue
@@ -229,26 +229,23 @@ def _filter_ocr_detections(
 ) -> list[tuple[tuple[int, int, int, int], str]]:
     stage1 = []
     for box, text, rec_score, det_score in entries:
-        if _is_short_latin_fragment(text):
-            if rec_score is not None and rec_score < 0.85:
-                continue
-            if det_score is not None and det_score < 0.72:
-                continue
-        else:
-            if rec_score is not None and rec_score < 0.55:
-                continue
-            if det_score is not None and det_score < 0.50:
-                continue
-        stage1.append((box, text, rec_score, det_score))
+        is_short = _is_short_latin_fragment(text)
+        rec_threshold = 0.85 if is_short else 0.55
+        det_threshold = 0.72 if is_short else 0.50
+        if rec_score is not None and not (isfinite(rec_score) and rec_score >= rec_threshold):
+            continue
+        if det_score is not None and not (isfinite(det_score) and det_score >= det_threshold):
+            continue
+        stage1.append((box, text, is_short))
 
-    anchor_heights = sorted(box[3] - box[1] for box, text, _, _ in stage1 if not _is_short_latin_fragment(text))
+    anchor_heights = sorted(box[3] - box[1] for box, _, is_short in stage1 if not is_short)
     median_h = anchor_heights[len(anchor_heights) // 2] if anchor_heights else None
 
     kept = []
-    for box, text, _, _ in stage1:
+    for box, text, is_short in stage1:
         w = box[2] - box[0]
         h = box[3] - box[1]
-        if _is_short_latin_fragment(text):
+        if is_short:
             if median_h is not None and h > max(56, 2.2 * median_h):
                 continue
             if median_h is None and h >= 72 and w >= 72:

@@ -1,3 +1,4 @@
+import gc
 from types import SimpleNamespace
 from unittest.mock import Mock
 from time import monotonic, sleep
@@ -33,6 +34,8 @@ def gui():
             yield dashboard, session, overlay, register_hotkey
         finally:
             dashboard.quit_all()
+            del dashboard
+            gc.collect()
 
 
 @pytest.fixture
@@ -3886,6 +3889,52 @@ def test_overlay_renders_japanese_brackets_and_symbols_via_fallback_font_without
         tofu_frame = np.asarray(overlay.last_frame).copy()
 
         assert not np.array_equal(brackets_frame, tofu_frame)
+    finally:
+        overlay.close()
+
+
+def test_overlay_lazy_loads_only_selected_fallback_font_face(panel, monkeypatch):
+    from pathlib import Path
+
+    from frontend.live import live_overlay
+    from frontend.live.live_overlay import LiveOverlay
+
+    assert live_overlay._read_font_codepoints.cache_info().maxsize == 64
+
+    opened: list[tuple[str, int]] = []
+    real_truetype = live_overlay.ImageFont.truetype
+
+    def spy_truetype(font, size, *args, **kwargs):
+        opened.append((Path(str(font)).name.lower(), int(size)))
+        return real_truetype(font, size, *args, **kwargs)
+
+    monkeypatch.setattr(live_overlay, "_FONT_CACHE", {})
+    monkeypatch.setattr(live_overlay, "_FALLBACK_FACE_CACHE", {})
+    monkeypatch.setattr(live_overlay.ImageFont, "truetype", spy_truetype)
+
+    # Resolving the fallback catalog must never eagerly open FreeType faces.
+    catalog = live_overlay._get_fallback_catalog()
+    assert catalog
+    assert opened == []
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 420, 120)
+    try:
+        overlay.prepare(region)
+        overlay.render(region, (SimpleNamespace(box=(20, 30, 320, 74), translation="『Xin chào』"),))
+        assert overlay.last_frame is not None
+        opened_names = {name for name, _size in opened}
+        assert "segoeui.ttf" in opened_names
+        assert any(name in opened_names for name in ("yugothm.ttc", "yugothr.ttc", "meiryo.ttc", "msgothic.ttc"))
+        assert "malgun.ttf" not in opened_names
+        assert "seguisym.ttf" not in opened_names
+
+        # Repeated run splitting at an already-cached size opens zero additional FreeType faces.
+        count_before = len(opened)
+        cached_size = next(size for name, size in opened if name != "segoeui.ttf")
+        live_overlay._split_font_runs("『Xin chào』", cached_size)
+        assert len(opened) == count_before
     finally:
         overlay.close()
 

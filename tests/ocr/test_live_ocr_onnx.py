@@ -315,6 +315,14 @@ def test_ctc_decoder_with_score_handles_probabilities_and_logits():
     assert _decode_ctc_with_score(blanks, symbols) == ("", 0.0)
     assert _decode_ctc_with_score(np.zeros((0, len(symbols)), dtype=np.float32), symbols) == ("", 0.0)
 
+    # 3b. Non-finite (NaN / +inf) CTC rows fail closed to finite 0.0 confidence.
+    nan_rows = np.array([[0.1, np.nan, 0.1, 0.1]], dtype=np.float32)
+    nan_text, nan_score = _decode_ctc_with_score(nan_rows, symbols)
+    assert nan_text == "あ" and nan_score == 0.0
+    inf_rows = np.array([[0.0, np.inf, 0.0, 0.0]], dtype=np.float32)
+    inf_text, inf_score = _decode_ctc_with_score(inf_rows, symbols)
+    assert inf_text == "あ" and inf_score == 0.0
+
     # 4. OnnxOCR.predict aligns rec_scores and det_scores with sorted rec_polys across width buckets.
     image = np.zeros((260, 700, 3), dtype=np.uint8)
     box_top = np.array([[10, 10], [610, 10], [610, 58], [10, 58]], dtype=np.float32)

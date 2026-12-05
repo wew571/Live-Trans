@@ -554,6 +554,27 @@ def test_dialogue_grouping_merges_short_indented_first_line_without_merging_side
     assert _group_dialogue_lines(non_overlapping_columns) == non_overlapping_columns
 
 
+def test_dialogue_grouping_does_not_merge_vertically_stacked_overlapping_lines_horizontally():
+    from core.live.live_translation import _group_dialogue_lines
+
+    stacked_two_lines = [
+        ((267, 156, 340, 180), "だって――"),
+        ((266, 168, 592, 204), "一緒の風を、感じた方だから。"),
+    ]
+    assert _group_dialogue_lines(stacked_two_lines) == [
+        ((266, 156, 592, 204), "だって――\n一緒の風を、感じた方だから。"),
+    ]
+
+    stacked_with_split_second_line = [
+        ((280, 156, 355, 183), "だって――"),
+        ((266, 169, 420, 207), "一緒の風を、"),
+        ((430, 175, 592, 213), "感じた方だから。"),
+    ]
+    assert _group_dialogue_lines(stacked_with_split_second_line) == [
+        ((266, 156, 592, 213), "だって――\n一緒の風を、\u3000感じた方だから。"),
+    ]
+
+
 def test_worker_routes_vision_frames_without_loading_ocr(monkeypatch, tmp_path, client_type, child_modules):
     from core.translation import live_models
     from core.settings.ocr_settings import OCRSettings
@@ -1697,7 +1718,24 @@ def test_recognize_filters_low_confidence_and_giant_sparse_latin_hallucinations(
     )
     assert _recognize(no_anchor_ocr, frame) == [((1020, 160, 1070, 186), "OK")]
 
-    # 3. Legacy mock OnnxOCR omitting rec_scores and det_scores passes cleanly without crashing.
+    # 3. Non-finite (NaN / inf) scores fail closed and are rejected for both short Latin and Japanese lines.
+    nan_ocr = SimpleNamespace(
+        predict=lambda img, **kwargs: [{
+            "rec_polys": [
+                poly(10, 20, 160, 50),
+                poly(10, 60, 160, 90),
+                poly(10, 100, 60, 126),
+                poly(10, 140, 160, 170),
+                poly(10, 180, 160, 210),
+            ],
+            "rec_texts": ["無効スコア", "検出異常", "OK", "無限大", "正常な台詞"],
+            "rec_scores": [float("nan"), 0.95, 0.95, float("inf"), 0.94],
+            "det_scores": [0.90, float("nan"), float("nan"), 0.90, 0.91],
+        }],
+    )
+    assert _recognize(nan_ocr, frame) == [((10, 180, 160, 210), "正常な台詞")]
+
+    # 4. Legacy mock OnnxOCR omitting rec_scores and det_scores passes cleanly without crashing.
     legacy_ocr = SimpleNamespace(
         predict=lambda img, **kwargs: [{
             "rec_polys": [poly(10, 20, 110, 50)],

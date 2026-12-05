@@ -806,6 +806,8 @@ def run_setup(items: Sequence[InstallationItem], *, parent=None, install_now=Fal
                     window.stop_timers()
             return window.ready and not window.closing
     finally:
+        if parent is None and "report_callback_exception" in root.__dict__:
+            del root.report_callback_exception
         if root.winfo_exists():
             root.destroy()
         if parent is not None and previous_grab is not None and previous_grab.winfo_exists():

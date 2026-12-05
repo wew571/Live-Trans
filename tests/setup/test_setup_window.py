@@ -23,7 +23,10 @@ def drive_window(setup_window, monkeypatch):
     try:
         root = tk.Tk()
     except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
+        reason = f"Tk display unavailable: {exc}"
+        del exc
+        gc.collect()
+        pytest.skip(reason)
 
     monkeypatch.setattr(setup_window.tk, "Tk", lambda: root)
 
@@ -58,7 +61,17 @@ def drive_window(setup_window, monkeypatch):
         assert step is None
         return result
 
-    return drive
+    try:
+        yield drive
+    finally:
+        try:
+            if root is not None and root.winfo_exists():
+                root.destroy()
+        except tk.TclError:
+            pass
+        # Clear closure cell so FixtureDef.cached_result cannot keep root alive past gc.collect().
+        root = None
+        gc.collect()
 
 
 def widgets(root):
@@ -234,6 +247,8 @@ def test_confirmed_model_install_uses_modal_and_restores_parent_grab(setup_windo
         assert root.grab_current() == settings
     finally:
         root.destroy()
+        del root
+        gc.collect()
 
 
 def test_install_stays_in_the_selected_group_until_user_starts_the_other(drive_window):

@@ -170,10 +170,14 @@ def _join_line_fragments_with_members(
         for index, ((row_left, row_top, row_right, row_bottom), row_text, members) in enumerate(rows):
             row_height = row_bottom - row_top
             smaller = min(height, row_height)
+            horiz_overlap = min(right, row_right) - max(left, row_left)
+            smaller_width = min(right - left, row_right - row_left)
             if (
                 min(bottom, row_bottom) - max(top, row_top) >= 0.5 * smaller
                 and max(height, row_height) <= 1.5 * smaller
                 and left - row_right <= 3 * smaller
+                and right > row_right
+                and horiz_overlap < 0.5 * smaller_width
             ):
                 members.append((box, text))
                 rows[index] = (
@@ -209,19 +213,21 @@ def _group_dialogue_lines_with_members(
             first_group = len(groups)
             continue
         left, top, right, bottom = box
-        height = bottom - top
+        line_height = max(m_box[3] - m_box[1] for m_box, _ in members)
         for index in range(len(groups) - 1, first_group - 1, -1):
             group = groups[index]
-            previous, _, _ = group[-1]
+            previous, _, prev_members = group[-1]
             other_left, other_top, other_right, other_bottom = previous
             other_height = other_bottom - other_top
-            smaller = min(height, other_height)
+            other_line_height = max(m_box[3] - m_box[1] for m_box, _ in prev_members)
+            smaller = min(line_height, other_line_height)
             overlap = min(right, other_right) - max(left, other_left)
             if (
                 len(group) < 3
-                and -0.35 * smaller <= top - other_bottom <= 0.75 * smaller
+                and -0.55 * smaller <= top - other_bottom <= 0.75 * smaller
                 and top > other_top + 0.45 * other_height
-                and max(height, other_height) <= 1.5 * smaller
+                and bottom > other_bottom
+                and max(line_height, other_line_height) <= 1.5 * smaller
                 and (
                     overlap >= 0.5 * min(right - left, other_right - other_left)
                     or (right > other_left and other_right > left and abs(left - other_left) <= 1.5 * smaller)

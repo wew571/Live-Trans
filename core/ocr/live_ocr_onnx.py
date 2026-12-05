@@ -63,7 +63,7 @@ def _text_polygons(scores, width, height, *, threshold, box_threshold, expansion
             continue
         points = _quad(rect)
         confidence = _confidence(scores, points)
-        if confidence < box_threshold:
+        if not (np.isfinite(confidence) and confidence >= box_threshold):
             continue
         offset = pyclipper.PyclipperOffset()
         offset.AddPath(points.astype(np.int32).tolist(), pyclipper.JT_ROUND, pyclipper.ET_CLOSEDPOLYGON)
@@ -153,6 +153,8 @@ def _decode_ctc_with_score(scores: np.ndarray, symbols) -> tuple[str, float]:
     selected_indices = indices[distinct]
     text = "".join(symbols[index] for index in selected_indices)
     selected_rows = scores[distinct]
+    if np.isnan(selected_rows).any() or np.isposinf(selected_rows).any():
+        return text, 0.0
     if selected_rows.max() > 1.001 or selected_rows.min() < -0.001:
         shifted = selected_rows - selected_rows.max(axis=-1, keepdims=True)
         exp = np.exp(shifted)
@@ -160,6 +162,8 @@ def _decode_ctc_with_score(scores: np.ndarray, symbols) -> tuple[str, float]:
         score = float(probs[np.arange(len(probs)), selected_indices].mean())
     else:
         score = float(selected_rows[np.arange(len(selected_rows)), selected_indices].mean())
+    if not np.isfinite(score):
+        return text, 0.0
     return text, score
 
 

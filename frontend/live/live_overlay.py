@@ -54,10 +54,7 @@ _FALLBACK_FONT_CANDIDATES: tuple[Path, ...] = (
     _FONTS_DIR / "malgun.ttf",
 )
 _FONT_CACHE: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
-_FALLBACK_FONT_CACHE: dict[
-    tuple[int, tuple[Path, ...]],
-    tuple[tuple[frozenset[int], ImageFont.FreeTypeFont], ...],
-] = {}
+_FALLBACK_FACE_CACHE: dict[tuple[Path, int], ImageFont.FreeTypeFont | None] = {}
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -308,7 +305,7 @@ def _move_layered(hwnd: int, x: int, y: int) -> None:
         )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=64)
 def _read_font_codepoints(path: Path, face_index: int = 0) -> frozenset[int]:
     """Read supported Unicode codepoints from a TTF/OTF or TTC font's cmap table."""
     if face_index < 0:
@@ -489,22 +486,20 @@ def _get_font(size: int):
     return font
 
 
-def _get_fallback_fonts(size: int) -> tuple[tuple[frozenset[int], ImageFont.FreeTypeFont], ...]:
-    candidates = tuple(_FALLBACK_FONT_CANDIDATES)
-    cache_key = (size, candidates)
-    cached = _FALLBACK_FONT_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    loaded: list[tuple[frozenset[int], ImageFont.FreeTypeFont]] = []
-    for path, codepoints in _available_fallback_specs(candidates):
-        try:
-            font = ImageFont.truetype(str(path), size)
-        except OSError:
-            continue
-        loaded.append((codepoints, font))
-    result = tuple(loaded)
-    _FALLBACK_FONT_CACHE[cache_key] = result
-    return result
+def _get_fallback_catalog() -> tuple[tuple[Path, frozenset[int]], ...]:
+    return _available_fallback_specs(tuple(_FALLBACK_FONT_CANDIDATES))
+
+
+def _get_fallback_face(path: Path, size: int) -> ImageFont.FreeTypeFont | None:
+    cache_key = (path, size)
+    if cache_key in _FALLBACK_FACE_CACHE:
+        return _FALLBACK_FACE_CACHE[cache_key]
+    try:
+        font: ImageFont.FreeTypeFont | None = ImageFont.truetype(str(path), size)
+    except OSError:
+        font = None
+    _FALLBACK_FACE_CACHE[cache_key] = font
+    return font
 
 
 def _split_font_runs(line: str, size: int) -> list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]:
@@ -514,8 +509,8 @@ def _split_font_runs(line: str, size: int) -> list[tuple[str, ImageFont.FreeType
     primary_cps = _primary_codepoints()
     if not primary_cps or all(ord(ch) in primary_cps for ch in line):
         return [(line, primary_font)]
-    fallbacks = _get_fallback_fonts(size)
-    if not fallbacks:
+    catalog = _get_fallback_catalog()
+    if not catalog:
         return [(line, primary_font)]
     runs: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]] = []
     current_font = None
@@ -526,10 +521,12 @@ def _split_font_runs(line: str, size: int) -> list[tuple[str, ImageFont.FreeType
             chosen_font = primary_font
         else:
             chosen_font = primary_font
-            for fb_cps, fb_font in fallbacks:
+            for fb_path, fb_cps in catalog:
                 if cp in fb_cps:
-                    chosen_font = fb_font
-                    break
+                    fb_font = _get_fallback_face(fb_path, size)
+                    if fb_font is not None:
+                        chosen_font = fb_font
+                        break
         if chosen_font is current_font:
             current_chars.append(ch)
         else:
@@ -624,7 +621,7 @@ def _layout_line_runs(draw: ImageDraw.ImageDraw, line: str, size: int, stroke_wi
 
     left_offset = 0 if min_left is None else math.floor(min_left)
     advance_width = math.ceil(cur_x) + 2 * stroke_width
-    bbox_width = 0 if min_left is None or max_right is None else math.ceil(max_right - min_left)
+    bbox_width = 0 if min_left is None or max_right is None else max(0, math.ceil(max_right - left_offset))
     width = max(advance_width, bbox_width)
     top_offset = 0 if min_top is None else int(min_top)
     bottom_offset = (max_ascent + max_descent) if max_bottom is None else int(max_bottom)
