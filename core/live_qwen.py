@@ -81,7 +81,7 @@ def _looks_like_reasoning_prefix(text: str) -> bool:
     if _REASONING_MARKER.search(text) or _PARTIAL_THINK_TAG.search(text):
         return True
     stripped = text.lstrip().casefold()
-    return 5 <= len(stripped) <= len("thinking process:") and "thinking process:".startswith(stripped)
+    return 1 <= len(stripped) <= len("thinking process:") and "thinking process:".startswith(stripped)
 
 
 def _scan_json_string(text: str, start: int) -> tuple[str, bool, int]:
@@ -650,7 +650,7 @@ class QwenTranslator:
             accumulated = "".join(content_parts)
             if vision:
                 status, completed_source, partial_translation = _extract_vision_stream_fields(accumulated)
-                if status in ("no_text", "uncertain"):
+                if status != "readable":
                     return
                 if not source_emitted and on_source is not None and completed_source is not None:
                     source_text = completed_source.strip()
@@ -689,6 +689,16 @@ class QwenTranslator:
                 if self._active_conn is conn:
                     self._active_conn = None
                     self._active_sock = None
+            with suppress(OSError, http.client.HTTPException):
+                conn.close()
+
+    def _abort_http_attempt(self, conn, response=None) -> None:
+        if response is not None and callable(getattr(response, "close", None)):
+            with suppress(OSError, http.client.HTTPException):
+                response.close()
+        if self._conn is conn:
+            self._close_connection()
+        elif conn is not None:
             with suppress(OSError, http.client.HTTPException):
                 conn.close()
 
@@ -824,31 +834,31 @@ class QwenTranslator:
                     self._close_connection()
                 return None
             except QwenCancelledError:
-                if response is not None and callable(getattr(response, "close", None)):
-                    with suppress(OSError, http.client.HTTPException):
-                        response.close()
-                self._close_connection()
+                self._abort_http_attempt(conn, response)
                 raise
             except HTTPError:
                 raise
             except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
-                self._close_connection()
+                self._abort_http_attempt(conn, response)
                 if active_cancel.is_set():
                     raise QwenCancelledError("Qwen translation cancelled.")
                 if chunks_received or attempt == 1:
                     raise
                 continue
             except (OSError, http.client.HTTPException) as error:
-                self._close_connection()
+                self._abort_http_attempt(conn, response)
                 if active_cancel.is_set():
                     raise QwenCancelledError("Qwen translation cancelled.") from error
                 raise
             except ValueError as error:
                 if active_cancel.is_set():
-                    self._close_connection()
+                    self._abort_http_attempt(conn, response)
                     raise QwenCancelledError("Qwen translation cancelled.") from error
-                if not isinstance(error, json.JSONDecodeError):
-                    self._close_connection()
+                if on_chunk is not None or not isinstance(error, json.JSONDecodeError):
+                    self._abort_http_attempt(conn, response)
+                raise
+            except BaseException:
+                self._abort_http_attempt(conn, response)
                 raise
             finally:
                 with self._active_conn_lock:
