@@ -91,13 +91,70 @@ footer{display:flex;align-items:center;justify-content:space-between;color:#b9b8
 body { background: #101019; align-items: start; }
 main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .xm-stage { overflow: visible; }
-.xm-win { overflow: hidden; --ink: #e9ecfa; --control: #216699; --edge: #477897; }
-.xm-win[data-tier="u"] { --ink: #d9ddff; --control: #31376a; --edge: #6269ab; }
-.xm-win[data-tier="x"] { --ink: #c5f9ca; --control: #24523e; --edge: #448960; }
-.xm-win[data-tier="max"] { --ink: #ffdcaa; --control: #653822; --edge: #a65f36; }
+.xm-win {
+  overflow: hidden;
+  --ink: #e9ecfa;
+  --ink-soft: #e9ecfa;
+  --muted: #bac2de;
+  --surface: #242438;
+  --control: #216699;
+  --edge: #477897;
+  --switch-on: #216699;
+  --switch-edge: #6496bd;
+  --slider-fill: #3b82f6;
+  --preset-sel: #334a73;
+  --thumb-bg: #ffffff;
+  color: var(--ink-soft);
+}
+.xm-win[data-tier="h"] {
+  --slider-fill: #6366f1;
+  --preset-sel: #3a3c7a;
+}
+.xm-win[data-tier="u"] {
+  --ink: #d7cbfd;
+  --ink-soft: #dcd6fd;
+  --muted: #c2bee8;
+  --surface: #272542;
+  --control: #373c73;
+  --edge: #7774cc;
+  --switch-on: #464b92;
+  --switch-edge: #8f96e8;
+  --slider-fill: #514b91;
+  --preset-sel: #464b92;
+  --thumb-bg: #e2e5ff;
+}
+.xm-win[data-tier="x"] {
+  --ink: #bff2cc;
+  --ink-soft: #bff2cc;
+  --muted: #a9d9be;
+  --surface: #20382e;
+  --control: #24523e;
+  --edge: #509668;
+  --switch-on: #336c4d;
+  --switch-edge: #68cc8a;
+  --slider-fill: #236c3b;
+  --preset-sel: #336c4d;
+  --thumb-bg: #d6ffdf;
+}
+.xm-win[data-tier="max"] {
+  --ink: #fed0a4;
+  --ink-soft: #fed0a4;
+  --muted: #e3be9e;
+  --surface: #3d282a;
+  --control: #653822;
+  --edge: #bb713d;
+  --switch-on: #8b481f;
+  --switch-edge: #e89b5a;
+  --slider-fill: #a9542e;
+  --preset-sel: #8b481f;
+  --thumb-bg: #ffe2c1;
+}
 .xm-title { margin: 0 0 14px; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-.xm-version { font-size: 12px; font-weight: 500; color: #9399b2; background: #242438; border: 1px solid #37374d; border-radius: 999px; padding: 1px 8px; letter-spacing: .01em; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.xm-version { font-size: 12px; font-weight: 500; color: var(--muted); background: var(--surface); border: 1px solid var(--edge); border-radius: 999px; padding: 1px 8px; letter-spacing: .01em; font-variant-numeric: tabular-nums; flex: 0 0 auto; transition: color 160ms ease, border-color 160ms ease, background-color 160ms ease; }
 .xm-version[hidden] { display: none; }
+.xm-box, .xm-panel { background: var(--surface); transition: background-color 160ms ease, border-color 160ms ease; }
+.xm-line { color: var(--muted); transition: color 160ms ease; }
+.xm-labels button { color: var(--ink-soft); }
 .xm-panel { padding: 0 0 7px; }
 .xm-slider { width: 100%; height: 42px; }
 .xm-fx { width: var(--fx-width, 372px); }
@@ -113,11 +170,11 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 }
 .xm-win[data-tier="x"] { --shine: linear-gradient(95deg, #87e9a3, #f1fff1 36%, #c5ff9a 67%, #87e9a3); }
 .xm-win[data-tier="max"] { --shine: linear-gradient(95deg, #ffbd83, #fff6d1 36%, #ffd587 67%, #ffbd83); }
-.xm-win[data-tier] .tier-text {
+.xm-win[data-animation="on"][data-tier] .tier-text {
   background: var(--shine) 0 50% / 190% 100%;
   background-clip: text;
 }
-.xm-win:is([data-tier="u"],[data-tier="x"],[data-tier="max"]) .tier-text {
+.xm-win[data-animation="on"]:is([data-tier="u"],[data-tier="x"],[data-tier="max"]) .tier-text {
   color: transparent;
   animation: text-sheen 5s ease-in-out infinite;
 }
@@ -125,18 +182,18 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .xm-win[data-tier="max"] .tier-text { animation-duration: 3s; }
 @keyframes text-sheen { 50% { background-position: 100% 50%; } }
 .advanced { margin-top: 10px; }
-.advanced summary { background: #303043; border-radius: 6px; padding: 6px 9px; cursor: pointer; font-size: 13px; }
+.advanced summary { background: var(--surface); border: 1px solid var(--edge); border-radius: 6px; padding: 6px 9px; cursor: pointer; font-size: 13px; transition: background-color 160ms ease, border-color 160ms ease; }
 .settings-form { display: grid; gap: 9px; margin-top: 10px; }
 .field { display: grid; gap: 5px; font-size: 13px; }
 .field select, .field input, .field textarea, .settings-action {
-  width: 100%; min-width: 0; min-height: 28px; border-radius: 6px; color: #f2f3fa; font: inherit;
+  width: 100%; min-width: 0; min-height: 28px; border-radius: 6px; color: var(--ink-soft); font: inherit;
 }
 .field select, .settings-action { border: 1px solid var(--edge); background: var(--control); }
 .field select { padding: 3px 8px; }
 .field select:disabled { opacity: .8; }
 .field input, .field textarea { padding: 4px 8px; border: 1px solid var(--edge); background: #20202e; }
 .field textarea { resize: vertical; min-height: 144px; }
-.field select option { background: #212135; color: #f2f3fa; }
+.field select option, .interface-row select option { background: #212135; color: #f2f3fa; }
 .settings-action { padding: 4px 8px; cursor: pointer; font-size: 13px; }
 .settings-action:hover, .settings-action:focus-visible { filter: brightness(1.16); }
 .settings-subset { display: grid; gap: 9px; }
@@ -144,33 +201,37 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .settings-subset[hidden] { display: none; }
 .qwen-toggles { display: flex; gap: 20px; }
 .qwen-toggles label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
-.qwen-toggles input { margin: 0; accent-color: var(--control); }
+.qwen-toggles input { margin: 0; accent-color: var(--edge); }
 .qwen-toggles input:disabled + span { color: #bdc2d8; background: none; }
-.rule-current, .settings-note { margin: 0; color: #bdc2d8; font-size: 13px; }
+.rule-current, .settings-note { margin: 0; color: var(--muted); font-size: 13px; transition: color 160ms ease; }
 .settings-footer { display: grid; gap: 7px; margin-top: 11px; }
 .animation-row { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:28px; padding:0 2px; cursor:pointer; }
 .animation-row[hidden] { display:none; }
 .interface-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:0 2px; margin-bottom:6px; }
 .interface-row[hidden] { display:none; }
-.interface-row select, .interface-row input { flex:0 0 136px; min-width:0; padding:4px 8px; border:1px solid var(--edge); border-radius:6px; background:var(--control); color:#f2f3fa; font:inherit; }
+.interface-row select, .interface-row input { flex:0 0 136px; min-width:0; padding:4px 8px; border:1px solid var(--edge); border-radius:6px; background:var(--control); color:var(--ink-soft); font:inherit; }
 .color-controls { display:flex; align-items:center; gap:6px; }
 #app-updates[hidden], #update-install[hidden] { display:none; }
 .color-controls input[type="color"] { flex:0 0 auto; width:48px; height:28px; padding:2px 4px; cursor:pointer; }
 .opacity-controls { display:flex; align-items:center; gap:8px; flex:0 0 156px; justify-content:flex-end; }
-.opacity-controls input[type="range"] { flex:1 1 auto; min-width:0; padding:0; border:0; background:transparent; accent-color:var(--control); cursor:pointer; }
-.opacity-value { min-width:36px; text-align:right; color:#e9ecfa; font-variant-numeric:tabular-nums; }
+.opacity-controls input[type="range"] { flex:1 1 auto; min-width:0; padding:0; border:0; background:transparent; accent-color:var(--edge); cursor:pointer; }
+.opacity-value { min-width:36px; text-align:right; color:var(--ink-soft); font-variant-numeric:tabular-nums; }
 .overlay-outline-row { margin-bottom:6px; }
-.animation-row input { appearance:none; display:grid; align-items:center; width:32px; height:18px; margin:0; padding:2px; border:1px solid #626477; border-radius:10px; background:#3a3a4b; cursor:pointer; }
+.animation-row input { appearance:none; display:grid; align-items:center; width:32px; height:18px; margin:0; padding:2px; border:1px solid #626477; border-radius:10px; background:#3a3a4b; cursor:pointer; transition: background-color 160ms ease, border-color 160ms ease; }
 .animation-row input::before { content:""; width:12px; height:12px; border-radius:50%; background:white; }
-.animation-row input:checked { background:#216699; border-color:#6496bd; justify-items:end; }
+.animation-row input:checked { background:var(--switch-on); border-color:var(--switch-edge); justify-items:end; }
 .animation-row input:focus-visible { outline:2px solid #a6c8ff; outline-offset:2px; }
-.xm-win[data-animation="off"] .xm-box { border-color:transparent !important; }
+.xm-win[data-animation="off"] .xm-box { border-color:var(--edge); }
+.xm-win[data-animation="off"][data-tier="base"] .xm-box { border-color:#3a3a52; }
+.xm-win[data-animation="off"] .xm-fill { background:var(--slider-fill); }
+.xm-win[data-animation="off"] .xm-thumb { background:var(--thumb-bg); }
 .xm-win[data-animation="off"] .xm-slider { height:36px; }
 .xm-win[data-animation="off"] :is(.xm-track, .xm-dot) { margin-top:-6px; }
 .xm-win[data-animation="off"] .xm-knob { top:18px; }
-.xm-win[data-animation="off"] .xm-specs { border:0; }
+.xm-win[data-animation="off"] .xm-specs { border-top:1px solid var(--edge); }
+.xm-win[data-animation="off"][data-tier="base"] .xm-specs { border:0; }
 .xm-win[data-animation="off"] :is(.xm-sky, .xm-bolts, .xm-fx, .xm-ahead, .xm-outline, .xm-contact, .xm-wave, .xm-glow, .xm-core, .xm-box-glow, .xm-crys, .xm-name:not(.is-custom)) { display:none; }
-.xm-win[data-animation="off"] .tier-text { transition:none; }
+.xm-win[data-animation="off"] .tier-text { transition:none; animation:none; background:none; color:var(--ink-soft); }
 @media (max-width: 420px) {
   main { margin: 0 auto; padding: 8px; }
   .xm-win { padding: 13px; }
@@ -364,20 +425,20 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
             <div class="xm-name"></div><div class="xm-line xm-ocr"></div><div class="xm-line xm-model"></div><div class="xm-line xm-route"></div>
           </div>
         </div>
-        <label class="interface-row"><span id="interface-label">Giao diện</span>
+        <label class="interface-row"><span class="tier-text" id="interface-label">Giao diện</span>
           <select id="settings-interface">
             <option value="minimal">Tối giản</option>
             <option value="advanced">Nâng cao</option>
           </select>
         </label>
         <div class="interface-row">
-          <label for="translation-color" id="translation-color-label">Màu chữ bản dịch</label>
+          <label class="tier-text" for="translation-color" id="translation-color-label">Màu chữ bản dịch</label>
           <div class="color-controls">
             <input id="translation-color" type="color">
             <button id="reset-translation-color" class="settings-action" type="button">Mặc định</button>
           </div>
         </div>
-        <label class="interface-row"><span id="overlay-font-scale-label">Cỡ chữ phụ đề</span>
+        <label class="interface-row"><span class="tier-text" id="overlay-font-scale-label">Cỡ chữ phụ đề</span>
           <select id="overlay-font-scale">
             <option value="80">80%</option>
             <option value="90">90%</option>
@@ -391,26 +452,26 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
           </select>
         </label>
         <div class="interface-row">
-          <label for="overlay-bg-opacity" id="overlay-bg-opacity-label">Độ mờ nền phụ đề</label>
+          <label class="tier-text" for="overlay-bg-opacity" id="overlay-bg-opacity-label">Độ mờ nền phụ đề</label>
           <div class="opacity-controls">
             <input id="overlay-bg-opacity" type="range" min="0" max="100" step="5">
-            <span id="overlay-bg-opacity-value" class="opacity-value">75%</span>
+            <span id="overlay-bg-opacity-value" class="opacity-value tier-text">75%</span>
           </div>
         </div>
-        <label class="animation-row overlay-outline-row"><span id="overlay-text-outline-label">Viền chữ phụ đề</span>
+        <label class="animation-row overlay-outline-row"><span class="tier-text" id="overlay-text-outline-label">Viền chữ phụ đề</span>
           <input id="overlay-text-outline" type="checkbox" role="switch">
         </label>
-        <label class="interface-row"><span id="crop-count-label">Số vùng dịch</span>
+        <label class="interface-row"><span class="tier-text" id="crop-count-label">Số vùng dịch</span>
           <select id="crop-count"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
         </label>
-        <label class="interface-row"><span id="delay-label"></span>
+        <label class="interface-row"><span class="tier-text" id="delay-label"></span>
           <input id="post-translation-delay" type="number" min="0" max="5000" step="1" required aria-describedby="delay-hint">
         </label>
         <p class="settings-note" id="delay-hint"></p>
-        <label class="interface-row" id="history-row" hidden><span id="history-turns-label">Lượt thoại trong ngữ cảnh (0 = Tắt)</span>
+        <label class="interface-row" id="history-row" hidden><span class="tier-text" id="history-turns-label">Lượt thoại trong ngữ cảnh (0 = Tắt)</span>
           <input id="history-turns" type="number" min="0" step="1" required>
         </label>
-        <label class="animation-row" id="animation-row"><span>Animation</span><input id="animation-enabled" type="checkbox" role="switch"></label>
+        <label class="animation-row" id="animation-row"><span class="tier-text">Animation</span><input id="animation-enabled" type="checkbox" role="switch"></label>
         <details class="advanced">
           <summary><span class="tier-text">Nâng cao</span></summary>
           <div class="settings-form">
@@ -428,7 +489,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
               </select>
             </label>
             <div class="settings-subset" id="pivot-fields" hidden>
-              <label class="field"><span>Mô hình Nhật → Anh</span>
+              <label class="field"><span class="tier-text">Mô hình Nhật → Anh</span>
                 <select id="ja-model"><option value="mitsua">Mitsua ElanMT</option><option value="nllb">NLLB-200 Distilled 600M</option></select>
               </label>
             </div>
@@ -450,21 +511,21 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
             </div>
           </div>
           <div class="settings-subset" id="game-dictionary-settings" hidden>
-            <label class="animation-row"><span id="game-dictionary-label">Bật từ điển game</span>
+            <label class="animation-row"><span class="tier-text" id="game-dictionary-label">Bật từ điển game</span>
               <input id="game-dictionary-enabled" type="checkbox" role="switch">
             </label>
             <button class="settings-action" id="manage-dictionary" type="button" hidden><span class="tier-text">Từ điển game</span></button>
             <button class="settings-action" id="manage-speaker-boxes" type="button" hidden><span class="tier-text">Ô tên người nói</span></button>
           </div>
           <div class="settings-subset" id="script-row" hidden>
-            <label class="animation-row"><span id="game-script-label">Bật kịch bản</span>
+            <label class="animation-row"><span class="tier-text" id="game-script-label">Bật kịch bản</span>
               <input id="game-script-enabled" type="checkbox" role="switch">
             </label>
             <button class="settings-action" id="manage-script" type="button" hidden><span class="tier-text">Kịch bản</span></button>
           </div>
         </details>
         <div id="app-updates" hidden>
-          <label class="animation-row"><span id="update-automatic-label"></span>
+          <label class="animation-row"><span class="tier-text" id="update-automatic-label"></span>
             <input id="update-automatic" type="checkbox" role="switch">
           </label>
           <div class="color-controls">
@@ -619,10 +680,14 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       renderFields();
       validate();
     });
-    settingsInterface.addEventListener('change', () => { renderFields(); validate(); });
+    const tierFor = index => index === LAST ? 'max' : index >= EXTREME ? 'x' : index >= ULTRA ? 'u' : index >= HIGH ? 'h' : 'base';
+    const isAnimated = () => settingsInterface.value !== 'minimal' && animation.checked;
+    const currentThemePreset = () => boot?.presets?.[st.index]?.name || null;
+    settingsInterface.addEventListener('change', () => { renderFields(); applyAnimation(); validate(); });
     function applyAnimation() {
-      win.dataset.animation = animation.checked ? 'on' : 'off';
-      if (!animation.checked) {
+      const animated = isAnimated();
+      win.dataset.animation = animated ? 'on' : 'off';
+      if (!animated) {
         box.getAnimations({subtree:true}).forEach(effect => effect.cancel());
         slider.querySelectorAll('.xm-wave').forEach(ring => { if (ring !== wave) ring.remove(); });
       }
@@ -634,8 +699,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       if (busy) return; busy = true; $('#manage-rules').disabled = save.disabled = true; renderFields();
       win.inert = true;
       try {
-        const themePreset = animation.checked ? boot.presets[st.index].name : null;
-        const result = await window.pywebview.api.manage_rules(themePreset);
+        const result = await window.pywebview.api.manage_rules(currentThemePreset());
         ruleName = result.rule_name;
       }
       catch (error) { note.textContent = T.error; }
@@ -670,7 +734,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     async function openGameEditor(method) {
       if (busy) return;
       busy = win.inert = true;
-      try { await window.pywebview.api[method](); }
+      try { await window.pywebview.api[method](currentThemePreset()); }
       catch (error) { note.textContent = T.error; }
       finally { busy = win.inert = false; }
     }
@@ -893,7 +957,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     }
 
     function handleMove(u, press) {
-      if (!animation.checked) {
+      if (!isAnimated()) {
         const index = Math.round(u);
         if (press || index !== st.index) select(index);
         st.dragging = true;
@@ -928,7 +992,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
 
     function release() {
       st.dragging = false;
-      if (!animation.checked) return;
+      if (!isAnimated()) return;
       const zone = zoneGate();
       if (zone) {
         st.springBack = zone - 1;
@@ -944,7 +1008,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     function select(index) {
       index = clamp(index, 0, LAST);
       if (index === st.index) { renderSpecs(); return; }
-      if (!animation.checked) { reset(index); return; }
+      if (!isAnimated()) { reset(index); return; }
       const old = st.index;
       commit(index);
       if (GATES.includes(index) && old < index) {
@@ -963,7 +1027,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
         boxBase: (index < HIGH ? BORDER_LOW : BORDER_HIGH).slice(), breath: 0, shim: 0,
       });
       if (apply) renderSpecs(); else renderSummary();
-      if (!animation.checked) renderStatic();
+      if (!isAnimated()) renderStatic();
     }
 
     function drawFx(uLevel, xLevel, fillWidth) {
@@ -1033,7 +1097,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     new ResizeObserver(() => {
       sliderWidth = slider.clientWidth;
       slider.style.setProperty('--fx-width', Math.max(0, sliderWidth - 2) + 'px');
-      if (!animation.checked) renderStatic();
+      if (!isAnimated()) renderStatic();
     }).observe(slider);
     function paintButtons(selectedColor) {
       buttons.forEach((button, i) => {
@@ -1044,13 +1108,14 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     }
     function renderStatic() {
       const x = (START + SEG * st.index) / W * sliderWidth;
-      win.dataset.tier = 'base';
+      win.dataset.tier = tierFor(st.index);
       knob.style.transform = `translateX(${x}px)`;
       fill.style.width = `${st.index / LAST * 100}%`;
-      fill.style.background = '#3b82f6';
+      fill.style.background = '';
+      box.style.borderColor = '';
       $('.xm-track').style.transform = '';
       nameEl.style.color = '';
-      paintButtons(rgb(SEL_BLUE));
+      paintButtons('var(--preset-sel)');
     }
     function render() {
       const p = st.display, x = (START + SEG * p) / W * sliderWidth;
@@ -1062,7 +1127,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('.xm-track').style.transformOrigin='left center';
       $('.xm-track').style.transform='scaleX('+(1+.008*tensionGold)+')';
       win.style.setProperty('--acc', csv(theme.acc));
-      win.dataset.tier = st.index === LAST ? 'max' : st.index >= EXTREME ? 'x' : st.index >= ULTRA ? 'u' : 'base';
+      win.dataset.tier = tierFor(st.index);
       knob.style.transform = `translateX(${x}px)`;
       const fillWidth = (W - 2) * clamp(p / 5);
       fill.style.width = `${clamp(p / 5) * 100}%`;
@@ -1123,7 +1188,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     reset(0, false); nextStorm=now()+R(3000,5000);
     if (window.pywebview && window.pywebview.api) bootstrap(); else window.addEventListener('pywebviewready', bootstrap, {once:true});
 
-    return { update, render, animated: () => animation.checked };
+    return { update, render, animated: isAnimated };
   }
 
   const dialogs = [...document.querySelectorAll('.xm-dialog')].map(createDialog);

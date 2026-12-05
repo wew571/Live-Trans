@@ -3514,3 +3514,85 @@ def test_settings_window_displays_current_version_badge(panel, tmp_path, monkeyp
         assert installed_dialog.version_label.cget("text") == "v0.1.9"
     finally:
         installed_dialog.destroy()
+
+
+def test_minimal_settings_syncs_slider_controls_and_tiered_text_colors(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import INTERFACE_MINIMAL, OCRSettings
+    from frontend import ui
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.ocr_settings_window import _PRESET_APPEARANCES, _STANDARD, _mix_colors
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(settings_interface=INTERFACE_MINIMAL))
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        dashboard.update()
+        canvas = dialog.slider.canvas
+        expected_slider_fills = {3: "#514b91", 4: "#236c3b", 5: "#a9542e"}
+        expected_mixes = {"Ultra": 0.60, "Extreme": 0.80, "Ultimate": 0.95}
+        for index, name in ((3, "Ultra"), (4, "Extreme"), (5, "Ultimate")):
+            dialog.preset_buttons[index].invoke()
+            dashboard.update()
+            theme = _PRESET_APPEARANCES[name]
+            expected_text = _mix_colors(_STANDARD.ink, theme.ink, expected_mixes[name])
+            assert dialog._appearance_job is None
+            assert canvas.itemcget("preset-fill", "fill") == expected_slider_fills[index]
+            assert dialog.levels.cget("fg_color") == theme.surface
+            assert dialog.levels.cget("border_color") == theme.border
+            assert dialog.interface_menu.cget("fg_color") == theme.control
+            assert dialog.font_scale_menu.cget("fg_color") == theme.control
+            assert dialog.crop_count_menu.cget("fg_color") == theme.control
+            assert dialog.translation_color_button.cget("fg_color") == theme.control
+            assert dialog.save_button.cget("fg_color") == theme.control
+            assert dialog.text_outline_switch.cget("progress_color") == theme.selected
+            assert dialog.bg_opacity_slider.cget("progress_color") == theme.selected
+            assert dialog.delay_entry.cget("border_color") == theme.border
+            assert dialog.title_label.cget("text_color") == expected_text
+            assert dialog._primary_labels[0].cget("text_color") == expected_text
+            assert dialog.bg_opacity_value.cget("text_color") == expected_text
+            assert dialog.save_button.cget("text_color") == expected_text
+
+        dialog.preset_buttons[0].invoke()
+        dashboard.update()
+        assert dialog.levels.cget("fg_color") == _STANDARD.surface
+        assert dialog.interface_menu.cget("fg_color") == _STANDARD.control
+        assert dialog.text_outline_switch.cget("progress_color") == _STANDARD.control
+        assert dialog.title_label.cget("text_color") == _STANDARD.ink
+        assert dialog._primary_labels[0].cget("text_color") == _STANDARD.ink
+    finally:
+        dialog.destroy()
+
+
+@pytest.mark.parametrize("preset", ["Ultra", "Extreme", "Ultimate"])
+def test_game_script_and_dictionary_editors_inherit_preset_theme(panel, tmp_path, monkeypatch, preset):
+    from frontend.settings.ocr_settings_window import _PRESET_APPEARANCES
+    from frontend.settings.web_settings import WebSettingsSession
+
+    dashboard, _, _ = panel
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    theme = _PRESET_APPEARANCES[preset]
+    session = WebSettingsSession(
+        dashboard, tmp_path, dashboard._ocr_settings, "VI", lambda _s: None,
+        on_dictionary=dashboard._open_game_dictionary,
+        on_script=dashboard._open_game_script,
+    )
+    try:
+        session.request("manage_script", {"theme_preset": preset}, lambda _r: None)
+        script_win = session._game_editor
+        assert script_win.profile_menu.cget("fg_color") == theme.control
+        assert script_win.save_button.cget("fg_color") == theme.control
+        assert script_win.entries_box.cget("border_color") == theme.border
+        assert script_win._profile_heading.cget("text_color") == theme.ink
+        script_win.destroy()
+
+        session.request("manage_dictionary", {"theme_preset": preset}, lambda _r: None)
+        dict_win = session._game_editor
+        assert dict_win.profile_menu.cget("fg_color") == theme.control
+        assert dict_win.save_button.cget("fg_color") == theme.control
+        assert dict_win.entries_box.cget("border_color") == theme.border
+        dict_win.destroy()
+    finally:
+        session.close()

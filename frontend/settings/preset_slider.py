@@ -175,7 +175,7 @@ class PresetSlider(ctk.CTkFrame):
         if progress > 0:
             clipped = [(min(x, fill_edge), y) for x, y in outline]
             colors = ("#3b82f6", "#3b82f6", "#6366f1", "#514b91", "#236c3b", "#a9542e")
-            fill = colors[min(self._index, 5)] if self._animation_enabled else colors[0]
+            fill = colors[min(self._index, 5)]
             canvas.create_polygon(clipped, fill=fill, tags="preset-fill")
             if self._animation_enabled and self._index >= 3:
                 self._draw_texture(fill_edge, center_y, track_radius)
@@ -200,7 +200,7 @@ class PresetSlider(ctk.CTkFrame):
                                    outline=glow, width=2, tags="preset-arrival")
         thumb_colors = ("#ffffff", "#ffffff", "#ffffff", "#e2e5ff", "#d6ffdf", "#ffe2c1")
         canvas.create_oval(x - radius, center_y - radius, x + radius, center_y + radius,
-                           fill=thumb_colors[min(self._index, 5)] if self._animation_enabled else thumb_colors[0],
+                           fill=thumb_colors[min(self._index, 5)],
                            width=0, tags="preset-thumb")
 
     def _draw_texture(self, edge, center_y, radius):

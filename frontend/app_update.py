@@ -143,6 +143,13 @@ class UpdateSettings(ctk.CTkFrame):
         if data["busy"]:
             self._job = self.after(500, self._refresh)
 
+    def apply_appearance(self, theme, *, text_color, muted_color, is_standard=False):
+        switch_color = theme.control if is_standard else theme.selected
+        self._automatic.configure(progress_color=switch_color, text_color=text_color)
+        for button in (self._check, self._install):
+            button.configure(fg_color=theme.control, hover_color=theme.hover, text_color=text_color)
+        self._status.configure(text_color=muted_color)
+
     def destroy(self):
         if self._job is not None:
             self.after_cancel(self._job)

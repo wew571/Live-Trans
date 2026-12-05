@@ -1,6 +1,7 @@
 """Select a live translation preset or edit its component settings."""
 
 from dataclasses import dataclass, replace
+import inspect
 from math import cos, tau
 import sys
 from time import monotonic
@@ -61,21 +62,46 @@ class _PresetAppearance:
     control: str
     hover: str
     selected: str
+    static_text_mix: float = 0.0
 
 
 _STANDARD = _PresetAppearance(
-    "#e9ecfa", "#e9ecfa", "#242438", "#3a3a52", "#216699", "#144870", "#334a73",
+    "#e9ecfa", "#e9ecfa", "#242438", "#3a3a52", "#216699", "#144870", "#334a73", 0.0,
 )
 _PRESET_APPEARANCES = {
-    "Ultra": _PresetAppearance("#d3c7ff", "#eee3ff", "#272542", "#7774cc", "#373c73", "#474e8e", "#464b92"),
-    "Extreme": _PresetAppearance("#b5f4c0", "#e4ffce", "#20382e", "#509668", "#24523e", "#347050", "#336c4d"),
-    "Ultimate": _PresetAppearance("#ffcf9f", "#fff0c5", "#3d282a", "#bb713d", "#653822", "#854a2b", "#8b481f"),
+    "Ultra": _PresetAppearance("#d3c7ff", "#eee3ff", "#272542", "#7774cc", "#373c73", "#474e8e", "#464b92", 0.60),
+    "Extreme": _PresetAppearance("#b5f4c0", "#e4ffce", "#20382e", "#509668", "#24523e", "#347050", "#336c4d", 0.80),
+    "Ultimate": _PresetAppearance("#ffcf9f", "#fff0c5", "#3d282a", "#bb713d", "#653822", "#854a2b", "#8b481f", 0.95),
 }
 
 
 def _mix_colors(start, end, amount):
     channels = [(int(start[i:i + 2], 16), int(end[i:i + 2], 16)) for i in (1, 3, 5)]
     return "#" + "".join(f"{round(low + (high - low) * amount):02x}" for low, high in channels)
+
+
+def _static_text_color(theme: _PresetAppearance) -> str:
+    if theme.static_text_mix <= 0:
+        return _STANDARD.ink
+    return _mix_colors(_STANDARD.ink, theme.ink, theme.static_text_mix)
+
+
+def _static_muted_color(theme: _PresetAppearance) -> str:
+    if theme.static_text_mix <= 0:
+        return "#bac2de"
+    return _mix_colors("#bac2de", theme.ink, theme.static_text_mix * 0.75)
+
+
+def _call_with_appearance(callback, *args, appearance=None):
+    if appearance is None:
+        return callback(*args)
+    try:
+        params = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return callback(*args)
+    if "appearance" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return callback(*args, appearance=appearance)
+    return callback(*args)
 
 
 _LABELS = {
@@ -190,10 +216,14 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._locked_flow = settings.preset in _LOCKED_FLOW_PRESETS
         self._rules_window = None
         self._appearance = None
+        self._appearance_animated = None
         self._appearance_job = None
         self._appearance_started = 0.0
         self._ultimate_sky = None
         self._field_labels = {}
+        self._primary_labels = []
+        self._muted_labels = []
+        self._update_settings = None
         self._ready = False
         self._flow_options = {self._texts[flow]: flow for flow in (FLOW_PIVOT, FLOW_NLLB_VINAI, FLOW_DIRECT)}
 
@@ -267,7 +297,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
         interface_row = ctk.CTkFrame(body, fg_color="transparent")
         interface_row.pack(fill="x", pady=(0, 5))
-        ctk.CTkLabel(interface_row, text=self._texts["interface"]).pack(side="left")
+        interface_label = ctk.CTkLabel(interface_row, text=self._texts["interface"])
+        interface_label.pack(side="left")
+        self._primary_labels.append(interface_label)
         self._interface_options = {
             self._texts["minimal_interface"]: INTERFACE_MINIMAL,
             self._texts["advanced_interface"]: INTERFACE_ADVANCED,
@@ -280,7 +312,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
         color_row = ctk.CTkFrame(body, fg_color="transparent")
         color_row.pack(fill="x", pady=(0, 5))
-        ctk.CTkLabel(color_row, text=self._texts["translation_color"]).pack(side="left")
+        color_label = ctk.CTkLabel(color_row, text=self._texts["translation_color"])
+        color_label.pack(side="left")
+        self._primary_labels.append(color_label)
         self.translation_color_reset = ctk.CTkButton(
             color_row, width=68, height=26, text=self._texts["default_color"], command=self._reset_translation_color,
         )
@@ -295,7 +329,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
         font_scale_row = ctk.CTkFrame(body, fg_color="transparent")
         font_scale_row.pack(fill="x", pady=(0, 5))
-        ctk.CTkLabel(font_scale_row, text=self._texts["overlay_font_scale"]).pack(side="left")
+        font_scale_label = ctk.CTkLabel(font_scale_row, text=self._texts["overlay_font_scale"])
+        font_scale_label.pack(side="left")
+        self._primary_labels.append(font_scale_label)
         scale_choices = [
             f"{value}%" for value in range(OVERLAY_FONT_SCALE_MIN, OVERLAY_FONT_SCALE_MAX + 1, 10)
         ]
@@ -310,11 +346,14 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
         bg_opacity_row = ctk.CTkFrame(body, fg_color="transparent")
         bg_opacity_row.pack(fill="x", pady=(0, 5))
-        ctk.CTkLabel(bg_opacity_row, text=self._texts["overlay_bg_opacity"]).pack(side="left")
+        bg_opacity_label = ctk.CTkLabel(bg_opacity_row, text=self._texts["overlay_bg_opacity"])
+        bg_opacity_label.pack(side="left")
+        self._primary_labels.append(bg_opacity_label)
         self.bg_opacity_value = ctk.CTkLabel(
             bg_opacity_row, text=f"{settings.overlay_bg_opacity}%", width=36, anchor="e",
         )
         self.bg_opacity_value.pack(side="right")
+        self._primary_labels.append(self.bg_opacity_value)
         self.bg_opacity_slider = ctk.CTkSlider(
             bg_opacity_row, from_=OVERLAY_BG_OPACITY_MIN, to=OVERLAY_BG_OPACITY_MAX,
             number_of_steps=20, width=100, height=16, command=self._on_bg_opacity_change,
@@ -324,7 +363,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
         outline_row = ctk.CTkFrame(body, fg_color="transparent")
         outline_row.pack(fill="x", pady=(0, 5))
-        ctk.CTkLabel(outline_row, text=self._texts["overlay_text_outline"]).pack(side="left")
+        outline_label = ctk.CTkLabel(outline_row, text=self._texts["overlay_text_outline"])
+        outline_label.pack(side="left")
+        self._primary_labels.append(outline_label)
         self.text_outline_switch = ctk.CTkSwitch(
             outline_row, text="", width=42, switch_width=36, switch_height=18,
             command=self._update_selection,
@@ -337,13 +378,19 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         crop_row.pack(fill="x", pady=(0, 5))
         delay_row = ctk.CTkFrame(body, fg_color="transparent")
         delay_row.pack(fill="x", pady=(0, 2))
-        ctk.CTkLabel(delay_row, text=self._texts["post_translation_delay"], wraplength=250).pack(side="left")
+        delay_label = ctk.CTkLabel(delay_row, text=self._texts["post_translation_delay"], wraplength=250)
+        delay_label.pack(side="left")
+        self._primary_labels.append(delay_label)
         self.delay_entry = ctk.CTkEntry(delay_row, width=100, height=26)
         self.delay_entry.insert(0, str(settings.post_translation_delay_ms))
         self.delay_entry.pack(side="right")
-        ctk.CTkLabel(body, text=self._texts["delay_hint"], text_color="#bac2de").pack(anchor="w", pady=(0, 3))
+        delay_hint = ctk.CTkLabel(body, text=self._texts["delay_hint"], text_color="#bac2de")
+        delay_hint.pack(anchor="w", pady=(0, 3))
+        self._muted_labels.append(delay_hint)
         self.history_row = ctk.CTkFrame(body, fg_color="transparent")
-        ctk.CTkLabel(self.history_row, text=self._texts["history_turns"]).pack(side="left")
+        history_label = ctk.CTkLabel(self.history_row, text=self._texts["history_turns"])
+        history_label.pack(side="left")
+        self._primary_labels.append(history_label)
         self.history_entry = ctk.CTkEntry(self.history_row, width=136, height=26)
         self.history_entry.insert(0, str(settings.history_turns))
         self.history_entry.pack(side="right")
@@ -398,12 +445,15 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.context_frame, text=self._texts["qwen_vision_hint"], text_color="#bac2de",
             anchor="w", justify="left", wraplength=380,
         )
+        self._muted_labels.append(self.vision_hint)
         self.active_rule_label = ctk.CTkLabel(self.context_frame, text="", anchor="w", wraplength=380)
         self.active_rule_label.pack(fill="x", pady=(8, 2))
-        ctk.CTkLabel(
+        shared_rule_hint = ctk.CTkLabel(
             self.context_frame, text=self._texts["shared_rule_hint"], text_color="#bac2de",
             anchor="w", justify="left", wraplength=380,
-        ).pack(fill="x", pady=(0, 4))
+        )
+        shared_rule_hint.pack(fill="x", pady=(0, 4))
+        self._muted_labels.extend((shared_rule_hint, self.guide))
         self.manage_rules_button = ctk.CTkButton(self.context_frame, text=self._texts["manage_rules"], command=self._manage_rules)
         self.manage_rules_button.pack(fill="x")
         self._update_rule_label()
@@ -424,12 +474,13 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 self.game_dictionary_switch.select()
             self.game_dictionary_switch.pack(anchor="w", pady=(8, 0))
             self.game_dictionary_button = ctk.CTkButton(
-                self.advanced_scroll, text=dictionary_texts["title"], command=lambda: on_dictionary(self),
+                self.advanced_scroll, text=dictionary_texts["title"],
+                command=lambda: _call_with_appearance(on_dictionary, self, appearance=self._child_appearance()),
             )
             if on_speaker_boxes is not None:
                 self.speaker_boxes_button = ctk.CTkButton(
                     self.advanced_scroll, text=SPEAKER_BOX_LABELS[language]["title"],
-                    command=lambda: on_speaker_boxes(self),
+                    command=lambda: _call_with_appearance(on_speaker_boxes, self, appearance=self._child_appearance()),
                 )
             self._sync_game_dictionary_visibility()
         if on_script is not None:
@@ -443,13 +494,15 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 self.game_script_switch.select()
             self.game_script_switch.pack(anchor="w", pady=(8, 0))
             self.game_script_button = ctk.CTkButton(
-                self.advanced_scroll, text=script_texts["title"], command=lambda: on_script(self),
+                self.advanced_scroll, text=script_texts["title"],
+                command=lambda: _call_with_appearance(on_script, self, appearance=self._child_appearance()),
             )
             self._sync_game_script_visibility()
         if on_update is not None and (update_state := on_update("status")) is not None:
             from frontend.app_update import UpdateSettings
 
-            UpdateSettings(body, on_update, update_state).pack(fill="x", pady=(6, 0))
+            self._update_settings = UpdateSettings(body, on_update, update_state)
+            self._update_settings.pack(fill="x", pady=(6, 0))
 
         self.context_entry.bind("<KeyRelease>", self._update_selection)
         self.history_entry.bind("<KeyRelease>", self._update_selection)
@@ -511,7 +564,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
     def _numeric_row(self, parent, role, value, choices):
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        ctk.CTkLabel(row, text=self._texts[role]).pack(side="left")
+        label = ctk.CTkLabel(row, text=self._texts[role])
+        label.pack(side="left")
+        self._primary_labels.append(label)
         labels = [str(choice) for choice in choices]
         menu = ctk.CTkOptionMenu(row, values=labels, width=136, height=26, command=self._update_selection)
         menu.set(labels[choices.index(value)])
@@ -610,7 +665,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         if event.widget is self:
             if self._ready:
                 self._fit_to_work_area()
-            if self._appearance not in (None, _STANDARD):
+            if self._appearance_animated and self._appearance not in (None, _STANDARD):
                 self._schedule_appearance()
 
     def _unmap_appearance(self, event):
@@ -629,32 +684,61 @@ class OCRSettingsWindow(ctk.CTkToplevel):
     def _animate_appearance(self):
         self._appearance_job = None
         theme = self._appearance
-        if not self.winfo_viewable() or theme is _STANDARD:
+        if not self.winfo_viewable() or not self._appearance_animated or theme is _STANDARD:
             return
         elapsed = monotonic() - self._appearance_started
         phase = elapsed * tau / 3
-        self._paint_appearance_text(theme, phase)
+        self._paint_appearance_text(theme, phase, animated=True)
         self._schedule_appearance()
 
-    def _paint_appearance_text(self, theme, phase=0.0):
+    def _child_appearance(self):
+        return self._appearance if self._appearance not in (None, _STANDARD) else None
+
+    def _paint_appearance_text(self, theme, phase=0.0, *, animated=False):
         headings = (self.title_label, self.preset_name)
-        fields = (self.advanced_button, *self._field_labels.values(), self.context_label,
-                  self.thinking_checkbox, self.vision_checkbox)
-        actions = (self.manage_rules_button, self.save_button)
+        switches = tuple(
+            w for w in (self.animation_switch, self.game_dictionary_switch, self.game_script_switch) if w is not None
+        )
+        fields = (self.advanced_button, *self._primary_labels, *self._field_labels.values(), self.context_label,
+                  self.thinking_checkbox, self.vision_checkbox, *switches)
+        actions = (
+            self.translation_color_button, self.translation_color_reset,
+            self.manage_rules_button, self.save_button,
+            *(w for w in (self.game_dictionary_button, self.speaker_boxes_button, self.game_script_button) if w is not None),
+        )
+        muted = tuple(self._muted_labels)
         if theme is _STANDARD:
-            groups = ((headings + fields + actions + (self.active_rule_label,), theme.ink), ((self.summary,), "#bac2de"))
+            groups = (
+                (headings + fields + actions + (self.active_rule_label,), theme.ink),
+                ((self.summary, *muted), "#bac2de"),
+                ((self.version_label,), "#9399b2"),
+            )
+            primary_color, muted_color = theme.ink, "#bac2de"
+        elif not animated:
+            primary_color = _static_text_color(theme)
+            muted_color = _static_muted_color(theme)
+            groups = (
+                (headings + fields + actions + (self.active_rule_label,), primary_color),
+                ((self.summary, *muted, self.version_label), muted_color),
+            )
         else:
             groups = tuple(
                 (widgets, _mix_colors(theme.ink, theme.highlight, (1 - cos(phase + offset)) / 2))
                 for widgets, offset in (
-                    (headings, 0.8), ((self.summary, self.active_rule_label), 1.8),
+                    (headings, 0.8), ((self.summary, self.active_rule_label, *muted, self.version_label), 1.8),
                     (fields, 0.0), (actions, 0.4),
                 )
             )
+            primary_color = groups[2][1]
+            muted_color = groups[1][1]
         for widgets, color in groups:
             for widget in widgets:
                 if widget.cget("text_color") != color:
                     widget.configure(text_color=color)
+        if self._update_settings is not None:
+            self._update_settings.apply_appearance(
+                theme, text_color=primary_color, muted_color=muted_color, is_standard=theme is _STANDARD,
+            )
 
     def _show_ultimate_sky(self, visible):
         if not visible:
@@ -678,10 +762,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         else:
             self.animation_switch.pack_forget()
         animated = advanced and bool(self.animation_switch.get())
-        theme = _PRESET_APPEARANCES.get(name, _STANDARD) if animated else _STANDARD
+        theme = _PRESET_APPEARANCES.get(name, _STANDARD)
         self.slider.set_animation_enabled(animated)
-        self.levels.configure(border_width=int(animated))
-        if animated:
+        self.levels.configure(border_width=1)
+        if animated or theme is not _STANDARD:
             if not self.level_divider.winfo_manager():
                 before = self.preset_name if self.preset_name.winfo_manager() else self.summary
                 self.level_divider.pack(fill="x", padx=14, pady=(8, 3), before=before)
@@ -692,25 +776,66 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 self.preset_name.pack(anchor="w", padx=14, before=self.summary)
         else:
             self.preset_name.pack_forget()
-        if theme is not self._appearance:
+        if theme is not self._appearance or animated != self._appearance_animated:
             self._appearance = theme
+            self._appearance_animated = animated
             self._cancel_appearance()
+            is_standard = theme is _STANDARD
+            accent = theme.control if is_standard else theme.selected
             self.levels.configure(fg_color=theme.surface, border_color=theme.border)
             self.slider.set_surface_color(theme.surface)
             self.level_divider.configure(fg_color=theme.border)
-            self._show_ultimate_sky(theme is _PRESET_APPEARANCES["Ultimate"])
-            for menu in (self.det_menu, self.rec_menu, self.flow_menu, self.ja_menu, self.quant_menu):
-                menu.configure(fg_color=theme.control, button_color=theme.hover, button_hover_color=theme.control)
-            self.context_entry.configure(border_color=theme.border)
-            for button in (self.manage_rules_button, self.save_button):
-                button.configure(fg_color=theme.control, hover_color=theme.hover)
-            self._paint_appearance_text(theme)
-            if theme is not _STANDARD:
+            self._show_ultimate_sky(animated and theme is _PRESET_APPEARANCES["Ultimate"])
+            for menu in (
+                self.interface_menu, self.font_scale_menu, self.crop_count_menu,
+                self.det_menu, self.rec_menu, self.flow_menu, self.ja_menu, self.quant_menu,
+            ):
+                menu.configure(
+                    fg_color=theme.control, button_color=theme.hover,
+                    button_hover_color=theme.selected, dropdown_hover_color=theme.control,
+                )
+            for entry in (self.context_entry, self.delay_entry, self.history_entry):
+                entry.configure(border_color=theme.border)
+            for button in (
+                self.translation_color_button, self.translation_color_reset,
+                self.manage_rules_button, self.save_button,
+                self.game_dictionary_button, self.speaker_boxes_button, self.game_script_button,
+            ):
+                if button is not None:
+                    button.configure(fg_color=theme.control, hover_color=theme.hover)
+            self.advanced_button.configure(
+                fg_color="#313244" if is_standard else theme.surface,
+                hover_color="#45475a" if is_standard else theme.selected,
+                border_width=0 if is_standard else 1,
+                border_color=theme.border,
+            )
+            for switch in (
+                self.text_outline_switch, self.animation_switch,
+                self.game_dictionary_switch, self.game_script_switch,
+            ):
+                if switch is not None:
+                    switch.configure(progress_color=accent)
+            self.bg_opacity_slider.configure(
+                progress_color=accent,
+                button_color=theme.control if is_standard else theme.border,
+                button_hover_color=theme.highlight,
+            )
+            for checkbox in (self.thinking_checkbox, self.vision_checkbox):
+                checkbox.configure(fg_color=accent, hover_color=theme.hover, border_color=theme.border)
+            self.version_label.configure(fg_color=theme.surface)
+            self._paint_appearance_text(theme, animated=animated)
+            if animated and not is_standard:
                 self._appearance_started = monotonic()
                 if self.winfo_viewable():
                     self._schedule_appearance()
-        for name, button in zip(_PRESET_NAMES, self.preset_buttons):
-            button.configure(fg_color=theme.selected if name == preset else "transparent")
+        preset_hover = "#313244" if theme is _STANDARD else theme.hover
+        preset_text = "#cdd6f4" if theme is _STANDARD else _static_text_color(theme)
+        for btn_name, button in zip(_PRESET_NAMES, self.preset_buttons):
+            button.configure(
+                fg_color=theme.selected if btn_name == preset else "transparent",
+                hover_color=preset_hover,
+                text_color=preset_text,
+            )
 
     def _choose_preset(self, index):
         index = round(index)
@@ -874,7 +999,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self._rules_window.focus_set()
             return
         self._rules_window = QwenRulesWindow(
-            self, self._root_path, self._language, self._selected_rule, self._select_rule, on_delete=self._rule_deleted,
+            self, self._root_path, self._language, self._selected_rule, self._select_rule,
+            on_delete=self._rule_deleted, appearance=self._child_appearance(),
         )
 
     def _show_status(self, message="", color="#f9e2af"):

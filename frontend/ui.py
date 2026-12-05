@@ -514,14 +514,15 @@ class ControlPanel(ctk.CTk):
             on_script=self._open_game_script,
         )
 
-    def _open_speaker_boxes(self, settings_parent=None):
+    def _open_speaker_boxes(self, settings_parent=None, *, appearance=None):
         window = self._speaker_boxes_window
         if window is not None and window.winfo_exists():
             window.focus_force()
             return window
         window = SpeakerBoxesWindow(
             settings_parent or self, self.current_lang, self._speaker_box_rows,
-            self.start_area_selection, self._clear_speaker_box, settings_parent=settings_parent,
+            self.start_area_selection, self._clear_speaker_box,
+            settings_parent=settings_parent, appearance=appearance,
         )
         self._speaker_boxes_window = window
         window.show()
@@ -594,7 +595,7 @@ class ControlPanel(ctk.CTk):
             script.replace(())
         return game_id, label
 
-    def _open_game_dictionary(self, parent=None):
+    def _open_game_dictionary(self, parent=None, *, appearance=None):
         window = self._dictionary_window
         if window is not None and window.winfo_exists():
             window.focus_force()
@@ -608,6 +609,7 @@ class ControlPanel(ctk.CTk):
             self._load_game_dictionary, self._create_game_dictionary, self._select_desktop_dictionary,
             self._refresh_game_dictionary, delete_profile=self._delete_game_dictionary,
             window_capture=self._live_capture_mode == "window",
+            appearance=appearance,
         )
         self._dictionary_window = window
         window.show()
@@ -615,7 +617,7 @@ class ControlPanel(ctk.CTk):
             self._exclude_control(window)
         return window
 
-    def _open_game_script(self, parent=None):
+    def _open_game_script(self, parent=None, *, appearance=None):
         window = self._script_window
         if window is not None and window.winfo_exists():
             window.focus_force()
@@ -633,6 +635,7 @@ class ControlPanel(ctk.CTk):
             self._load_game_script, self._create_game_script, self._select_desktop_script,
             self._refresh_game_script, delete_profile=self._delete_game_script,
             window_capture=window_capture,
+            appearance=appearance,
         )
         self._script_window = window
         window.show()

@@ -25,7 +25,7 @@ from core.settings.ocr_settings import (
 from core.setup.setup_models import qwen_quant_options
 from frontend.live.game_dictionary_window import SCRIPT_LABELS, SPEAKER_BOX_LABELS
 from frontend.settings.ocr_settings_window import (
-    _LABELS, _PRESET_APPEARANCES, _QWEN_MODEL_NAMES, selection_status,
+    _LABELS, _PRESET_APPEARANCES, _QWEN_MODEL_NAMES, _call_with_appearance, selection_status,
 )
 from frontend.settings.qwen_rules_window import QwenRulesWindow
 from frontend.windows_shell import place_window_beside, raise_settings_window
@@ -266,9 +266,12 @@ class WebSettingsSession:
         if open_editor is None or self._game_editor is not None:
             reply({})
             return
-        window = open_editor()
+        options = draft if isinstance(draft, dict) else {}
+        preset = options.get("theme_preset")
+        appearance = _PRESET_APPEARANCES.get(preset) if isinstance(preset, str) else None
+        window = _call_with_appearance(open_editor, appearance=appearance)
         self._game_editor = window
-        settings_hwnd = draft.get("settings_hwnd") if isinstance(draft, dict) else None
+        settings_hwnd = options.get("settings_hwnd")
         if type(settings_hwnd) is not int or settings_hwnd <= 0:
             settings_hwnd = None
 

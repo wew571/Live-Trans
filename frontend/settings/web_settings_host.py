@@ -210,14 +210,17 @@ class _ChildBridge:
     def manage_rules(self, theme_preset=None):
         return self._open_editor('manage_rules', {"theme_preset": theme_preset})
 
-    def manage_dictionary(self):
-        return self._open_editor('manage_dictionary', {})
+    def manage_dictionary(self, theme_preset=None):
+        draft = {"theme_preset": theme_preset} if theme_preset is not None else {}
+        return self._open_editor('manage_dictionary', draft)
 
-    def manage_script(self):
-        return self._open_editor('manage_script', {})
+    def manage_script(self, theme_preset=None):
+        draft = {"theme_preset": theme_preset} if theme_preset is not None else {}
+        return self._open_editor('manage_script', draft)
 
-    def manage_speaker_boxes(self):
-        return self._open_editor('manage_speaker_boxes', {}, hide_settings=True)
+    def manage_speaker_boxes(self, theme_preset=None):
+        draft = {"theme_preset": theme_preset} if theme_preset is not None else {}
+        return self._open_editor('manage_speaker_boxes', draft, hide_settings=True)
 
     def _open_editor(self, method, draft, *, hide_settings=False):
         self._rules_open.set()

@@ -370,6 +370,9 @@ def test_web_settings_script_and_dictionary_mutual_exclusion_and_manage_script(t
     bridge._request = Mock(return_value={})
     assert bridge.manage_script() == {}
     bridge._request.assert_called_once_with("manage_script", {"settings_hwnd": 456})
+    bridge._request.reset_mock()
+    assert bridge.manage_script("Ultra") == {}
+    bridge._request.assert_called_once_with("manage_script", {"settings_hwnd": 456, "theme_preset": "Ultra"})
 
     # 2. WebSettingsSession bootstrap (VI & EN), manage_script RPC, and validation/saving
     monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
@@ -572,3 +575,25 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener()
     script_file.write_text(harness, encoding="utf-8")
     completed = subprocess.run([node_bin, str(script_file)], capture_output=True, text=True, check=False)
     assert completed.returncode == 0, f"Node JS check failed:\n{completed.stderr}"
+
+
+def test_web_settings_html_syncs_tier_colors_in_static_and_animated_modes():
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    assert "background:var(--switch-on); border-color:var(--switch-edge);" in html
+    assert "background:#216699;" not in html
+    assert "win.dataset.tier = tierFor(st.index);" in html
+    assert '.xm-win[data-animation="off"] .tier-text { transition:none; animation:none; background:none; color:var(--ink-soft); }' in html
+    for label_id in (
+        'id="interface-label"',
+        'id="translation-color-label"',
+        'id="overlay-font-scale-label"',
+        'id="overlay-bg-opacity-label"',
+        'id="overlay-text-outline-label"',
+        'id="crop-count-label"',
+        'id="game-dictionary-label"',
+        'id="game-script-label"',
+    ):
+        line = html.split(label_id)[0].splitlines()[-1]
+        assert "tier-text" in line, f"Missing tier-text on {label_id}"
