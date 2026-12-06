@@ -2033,3 +2033,121 @@ def test_filter_ocr_detections_scales_giant_limit_for_wide_4k_dialogue_crop():
     )
     assert _recognize(ocr_crop, crop_4k) == [((20, 20, 140, 110), "OK")]
 
+
+def test_qwen_temperature_validation_persistence_and_worker_hot_update(
+    tmp_path, monkeypatch, child_modules, client_type,
+):
+    from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, PRESETS
+    from core.translation import live_models
+
+    s = OCRSettings(det="medium", rec="medium", flow="direct", qwen_model="2b", qwen_temperature=0.1 + 0.2)
+    assert s.qwen_temperature == 0.3
+    assert s.preset == "High"
+    assert s.same_pipeline_as(PRESETS["High"])
+    assert OCRSettings(flow="direct", qwen_temperature=-0.0).qwen_temperature == 0.0
+    assert OCRSettings(flow="direct", qwen_temperature=0).qwen_temperature == 0.0
+    assert OCRSettings(flow="direct", qwen_temperature=1.5).qwen_temperature == 1.5
+    s.save(tmp_path)
+    assert OCRSettings.load(tmp_path) == s
+
+    for bad in (-0.1, 1.6, True, False, "0.5", None, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="temperature"):
+            OCRSettings(flow="direct", qwen_temperature=bad)
+
+    OCRSettings._path(tmp_path).write_text('{"flow":"direct","qwen_temperature":9.9}', encoding="utf-8")
+    assert OCRSettings.load(tmp_path).qwen_temperature == 0.0
+
+    log_file = tmp_path / "qwen_temps.json"
+    child_modules("qwen_temp_worker", f"""
+        import json
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path.cwd() / "core" / "translation"))
+        import live_inference_worker as worker
+        from core.translation import live_qwen
+        from core.setup import setup_models
+
+        events = []
+        log_path = Path({str(log_file)!r})
+
+        class FakeQwen:
+            def __init__(self, model_path, server_path, context_size, *,
+                         rules="", thinking=False, mmproj_path=None, temperature=0.0):
+                self._temperature = temperature
+                self.report_phase = None
+                self.last_token_count = 12
+                events.append(("init", temperature))
+                log_path.write_text(json.dumps(events), encoding="utf-8")
+
+            def set_temperature(self, temperature):
+                self._temperature = temperature
+                events.append(("set", temperature))
+                log_path.write_text(json.dumps(events), encoding="utf-8")
+
+            def __call__(self, texts, *, on_delta=None, cancel_event=None):
+                events.append(("batch", self._temperature))
+                log_path.write_text(json.dumps(events), encoding="utf-8")
+                return [f"t={{self._temperature}}:{{t}}" for t in texts]
+
+            def translate_contextual(self, text, *, role, rules, speaker, history, glossary=(),
+                                     on_delta=None, cancel_event=None):
+                eff = 0.0 if role == "speaker" else self._temperature
+                events.append(("ctx", role, eff))
+                log_path.write_text(json.dumps(events), encoding="utf-8")
+                return f"t={{eff}}:{{text}}"
+
+            def translate_image(self, frame, *, role, rules, speaker, history,
+                                on_delta=None, on_source=None, cancel_event=None):
+                eff = 0.0 if role == "speaker" else self._temperature
+                events.append(("img", role, eff))
+                log_path.write_text(json.dumps(events), encoding="utf-8")
+                return ("アトリ", f"t={{eff}}")
+
+            def close(self):
+                pass
+
+        live_qwen.QwenTranslator = FakeQwen
+        setup_models.qwen_model_path = lambda root, m, q: Path({str(tmp_path / 'm.gguf')!r})
+        setup_models.qwen_mmproj_path = lambda root, m: Path({str(tmp_path / 'mm.gguf')!r})
+        setup_models.qwen_server_path = lambda root: Path({str(tmp_path / 'srv.exe')!r})
+        worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "qwen_temp_worker.py")
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    client = client_type(ocr_settings=OCRSettings(
+        det="medium", rec="medium", flow=FLOW_DIRECT, qwen_model="2b", qwen_temperature=0.2,
+    ))
+    try:
+        assert client.translate(["こんにちは"]) == ["t=0.2:こんにちは"]
+        client.set_qwen_temperature(0.8)
+        assert client.translate(["ありがとう"]) == ["t=0.8:ありがとう"]
+        assert client.translate_contextual(
+            "アトリ", role="speaker", rules="", speaker="", history=(),
+        ) == "t=0.0:アトリ"
+        assert client.translate_contextual(
+            "おはよう", role="dialogue", rules="", speaker="Atri", history=(),
+        ) == "t=0.8:おはよう"
+        with pytest.raises(ValueError, match="temperature"):
+            client.set_qwen_temperature(1.6)
+    finally:
+        client.close()
+
+    recorded = json.loads(log_file.read_text(encoding="utf-8"))
+    assert [entry for entry in recorded if entry[0] == "init"] == [["init", 0.2]]
+    assert ["batch", 0.2] in recorded
+    assert ["batch", 0.8] in recorded
+    assert ["ctx", "speaker", 0.0] in recorded
+    assert ["ctx", "dialogue", 0.8] in recorded
+
+    v_client = client_type(ocr_settings=OCRSettings(
+        det="medium", rec="medium", flow=FLOW_DIRECT, qwen_model="2b", qwen_vision=True, qwen_temperature=0.5,
+    ))
+    try:
+        assert v_client.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == ("アトリ", "t=0.5")
+        v_client.set_qwen_temperature(1.1)
+        assert v_client.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == ("アトリ", "t=1.1")
+    finally:
+        v_client.close()
+
+

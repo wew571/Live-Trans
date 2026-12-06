@@ -73,7 +73,8 @@ except ImportError:
         pass
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, HISTORY_TURNS_MAX, OCR_SIZES, QWEN_4B,
-    QWEN_CONTEXT_DEFAULT, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE, OCRSettings, ocr_model_key,
+    QWEN_CONTEXT_DEFAULT, QWEN_TEMPERATURE_DEFAULT, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE, OCRSettings,
+    normalize_qwen_temperature, ocr_model_key,
 )
 from core.translation.qwen_assets import DEFAULT_QWEN_QUANT
 from core.setup.setup_models import resolve_model
@@ -353,6 +354,7 @@ def _load_translation(request, resources):
         qwen_quant=request.get("qwen_quant", DEFAULT_QWEN_QUANT),
         qwen_thinking=request.get("qwen_thinking", False),
         qwen_vision=request.get("qwen_vision", False),
+        qwen_temperature=request.get("qwen_temperature", QWEN_TEMPERATURE_DEFAULT),
     )
     if settings.flow == FLOW_NLLB_VINAI:
         return load_translator(direct_japanese=True)
@@ -366,6 +368,8 @@ def _load_translation(request, resources):
     options = {"rules": request.get("qwen_rules", ""), "thinking": settings.qwen_thinking}
     if settings.qwen_vision:
         options["mmproj_path"] = qwen_mmproj_path(_ROOT, settings.qwen_model)
+    if "temperature" in inspect.signature(QwenTranslator).parameters:
+        options["temperature"] = settings.qwen_temperature
     translator = QwenTranslator(model_path, qwen_server_path(_ROOT), settings.qwen_context, **options)
     resources.callback(translator.close)
     return translator
@@ -632,6 +636,11 @@ def _serve(input_stream, output_stream, resources):
                     context = _translation_context(request.get("context"))
                     if translator is None:
                         translator = _load_translation(request, resources)
+                    set_temp = getattr(translator, "set_temperature", None)
+                    if callable(set_temp):
+                        set_temp(normalize_qwen_temperature(
+                            request.get("qwen_temperature", QWEN_TEMPERATURE_DEFAULT),
+                        ))
                     translator.report_phase = report_phase
                     streaming = request.get("stream") is True
                     result = run_qwen_call(
@@ -663,6 +672,11 @@ def _serve(input_stream, output_stream, resources):
                             report_phase("loading_translator")
                         translator = _load_translation(request, resources)
                     if direct:
+                        set_temp = getattr(translator, "set_temperature", None)
+                        if callable(set_temp):
+                            set_temp(normalize_qwen_temperature(
+                                request.get("qwen_temperature", QWEN_TEMPERATURE_DEFAULT),
+                            ))
                         translator.report_phase = report_phase
                     if not direct:
                         report_phase("translating")

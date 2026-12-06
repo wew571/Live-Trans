@@ -20,7 +20,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from core.live.live_text_processing import normalize_live_text
-from core.settings.ocr_settings import HISTORY_TURNS_MAX
+from core.settings.ocr_settings import HISTORY_TURNS_MAX, QWEN_TEMPERATURE_DEFAULT, normalize_qwen_temperature
 from core.settings.qwen_rules import parse_crop_rule
 
 
@@ -276,12 +276,15 @@ class QwenTranslator:
     def __init__(
         self, model_path: Path, server_path: Path | None, context_size: int, *,
         rules: str = "", thinking: bool = False, mmproj_path: Path | None = None,
+        temperature: float = QWEN_TEMPERATURE_DEFAULT,
     ):
         self._model_path = model_path.resolve()
         self._server_path = server_path.resolve() if server_path is not None else None
         self._mmproj_path = mmproj_path.resolve() if mmproj_path is not None else None
         self._thinking = thinking
         self._context_size = context_size
+        self._temperature = QWEN_TEMPERATURE_DEFAULT
+        self.set_temperature(temperature)
         if not isinstance(rules, str):
             raise ValueError("Qwen rules must be text.")
         _, rules = parse_crop_rule(rules)
@@ -316,6 +319,9 @@ class QwenTranslator:
         self._log = None
         self.last_token_count: int | None = None
         self.report_phase = None
+
+    def set_temperature(self, temperature: float) -> None:
+        self._temperature = normalize_qwen_temperature(temperature)
 
     def cancel(self) -> None:
         """Abort any active Qwen HTTP request immediately without restarting llama-server."""
@@ -442,10 +448,12 @@ class QwenTranslator:
                 {"role": "assistant", "content": translation},
             ))
         max_tokens = 64 if role == "speaker" else min(512, max(132, len(text) * 2))
+        call_temp = 0.0 if role == "speaker" else self._temperature
         result = self._with_recent_history(
             prefix, current,
             lambda messages: self._translate(
-                text, messages, max_tokens=max_tokens, on_delta=on_delta, cancel_event=cancel_event,
+                text, messages, max_tokens=max_tokens, temperature=call_temp,
+                on_delta=on_delta, cancel_event=cancel_event,
             ),
         )
         norm = normalize_live_text(text, True)
@@ -493,10 +501,12 @@ class QwenTranslator:
             {"type": "image_url", "image_url": {"url": data_url}},
             {"type": "text", "text": region},
         ]
+        call_temp = 0.0 if role == "speaker" else self._temperature
         source, translation = self._with_recent_history(
             prefix, current,
             lambda messages: self._translate_image(
-                messages, on_delta=on_delta, on_source=on_source, cancel_event=cancel_event,
+                messages, temperature=call_temp,
+                on_delta=on_delta, on_source=on_source, cancel_event=cancel_event,
             ),
         )
         norm = normalize_live_text(source, True) if source else ""
@@ -545,10 +555,12 @@ class QwenTranslator:
                 drop = max(1, turn_count // 2)
                 del prefix[1 : 1 + 2 * drop]
 
-    def _translate_image(self, messages, *, on_delta=None, on_source=None, cancel_event=None):
+    def _translate_image(
+        self, messages, *, temperature: float | None = None, on_delta=None, on_source=None, cancel_event=None,
+    ):
         try:
             response = self._complete(
-                messages, 512, response_format=_VISION_RESPONSE,
+                messages, 512, response_format=_VISION_RESPONSE, temperature=temperature,
                 on_delta=on_delta, on_source=on_source, cancel_event=cancel_event, vision=True,
             )
             content, finish = self._final_answer(response)
@@ -572,7 +584,8 @@ class QwenTranslator:
         return source, translation
 
     def _translate(
-        self, text: str, messages=None, *, max_tokens: int | None = None, on_delta=None, cancel_event=None,
+        self, text: str, messages=None, *, max_tokens: int | None = None,
+        temperature: float | None = None, on_delta=None, cancel_event=None,
     ) -> str:
         try:
             response = self._complete(
@@ -581,6 +594,7 @@ class QwenTranslator:
                     {"role": "user", "content": f"Người nói: (không rõ)\nLời thoại OCR:\n{text}"},
                 ],
                 min(512, max(132, len(text) * 2)) if max_tokens is None else max_tokens,
+                temperature=temperature,
                 on_delta=on_delta, cancel_event=cancel_event,
             )
             content, finish = self._final_answer(response)
@@ -613,14 +627,15 @@ class QwenTranslator:
         self.last_token_count = count if type(count) is int and count >= 0 else None
 
     def _complete(
-        self, messages, max_tokens, *, response_format=None,
+        self, messages, max_tokens, *, response_format=None, temperature: float | None = None,
         on_delta=None, on_source=None, cancel_event=None, vision: bool = False,
     ):
         streaming = on_delta is not None or on_source is not None or cancel_event is not None
+        effective_temp = self._temperature if temperature is None else temperature
         payload = {
             "messages": messages,
             "chat_template_kwargs": {"enable_thinking": self._thinking},
-            "temperature": 0,
+            "temperature": 0 if effective_temp == 0 else effective_temp,
             "max_tokens": max_tokens + (_THINKING_TOKENS if self._thinking else 0),
             "stream": streaming,
         }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from contextlib import suppress
 import json
 import logging
@@ -21,6 +22,7 @@ from core.settings.ocr_settings import (
     OCRSettings,
     VISION_DET_SIZE,
     VISION_SCRIPT_REC_SIZE,
+    normalize_qwen_temperature,
 )
 
 if TYPE_CHECKING:
@@ -118,6 +120,11 @@ class LiveModelClient:
         self.qwen_startup_pending = ocr_settings.flow == FLOW_DIRECT
         self.inference_phase: str | None = None
         self.last_token_count: int | None = None
+
+    def set_qwen_temperature(self, temperature: float) -> None:
+        normalized = normalize_qwen_temperature(temperature)
+        with self._lock:
+            self._ocr_settings = replace(self._ocr_settings, qwen_temperature=normalized)
 
     @staticmethod
     def _frame_packet(frame, label):
@@ -285,11 +292,13 @@ class LiveModelClient:
         return result[0], result[1]
 
     def _qwen_metadata(self):
-        settings = self._ocr_settings
+        with self._lock:
+            settings = self._ocr_settings
         metadata = {
             "flow": FLOW_DIRECT, "qwen_context": settings.qwen_context, "qwen_model": settings.qwen_model,
             "qwen_quant": settings.qwen_quant,
             "qwen_thinking": settings.qwen_thinking, "qwen_vision": settings.qwen_vision,
+            "qwen_temperature": settings.qwen_temperature,
         }
         if settings.qwen_rule is not None:
             metadata["qwen_rules"] = settings.qwen_rule.text

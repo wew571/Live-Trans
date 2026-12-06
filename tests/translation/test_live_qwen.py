@@ -1795,3 +1795,48 @@ def test_qwen_deduplicates_crop_rules_matching_global_rules_in_text_and_vision(m
     # 6. No global rules -> crop rules returned stripped verbatim.
     no_global = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000, rules="")
     assert no_global._deduplicate_crop_rules("  Custom rule.  ") == "Custom rule."
+
+
+def test_qwen_temperature_applies_to_dialogue_and_keeps_speaker_zero(monkeypatch):
+    import numpy as np
+    from core.translation.live_qwen import QwenTranslator
+
+    translator = QwenTranslator(
+        Path("test.gguf"), Path("llama-server.exe"), 3000,
+        mmproj_path=Path("mmproj.gguf"), temperature=0.1 + 0.2,
+    )
+    payloads = []
+
+    def fake_request(endpoint, payload=None, *, timeout=90):
+        payloads.append(payload)
+        if payload.get("response_format"):
+            return {"choices": [{"message": {"content": '{"status":"readable","source":"アトリ","translation":"Atri"}'}}]}
+        return {"choices": [{"message": {"content": "Xin chào"}}]}
+
+    monkeypatch.setattr(translator, "_start", Mock())
+    monkeypatch.setattr(translator, "_request", fake_request)
+
+    assert translator(["こんにちは"]) == ["Xin chào"]
+    assert translator.translate_contextual(
+        "アトリ", role="speaker", rules="", speaker="", history=[],
+    ) == "Xin chào"
+    assert translator.translate_contextual(
+        "こんにちは", role="dialogue", rules="", speaker="Atri", history=[],
+    ) == "Xin chào"
+    frame = np.zeros((16, 16, 3), dtype=np.uint8)
+    assert translator.translate_image(frame, role="speaker", rules="", speaker="", history=[]) == ("アトリ", "Atri")
+    assert translator.translate_image(frame, role="dialogue", rules="", speaker="Atri", history=[]) == ("アトリ", "Atri")
+
+    translator.set_temperature(1.5)
+    assert translator.translate_contextual(
+        "ありがとう", role="dialogue", rules="", speaker="Atri", history=[],
+    ) == "Xin chào"
+    translator.set_temperature(0.0)
+    assert translator(["ありがとう"]) == ["Xin chào"]
+    assert [p["temperature"] for p in payloads] == [0.3, 0, 0.3, 0, 0.3, 1.5, 0]
+    assert type(payloads[-1]["temperature"]) is int
+
+    for bad in (-0.1, 1.6, True, "0.5", float("nan")):
+        with pytest.raises(ValueError, match="temperature"):
+            translator.set_temperature(bad)
+

@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass, replace
 import json
+import math
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
@@ -35,6 +36,10 @@ QWEN_MODEL_LABELS = {
 QWEN_CONTEXT_MIN = 1000
 QWEN_CONTEXT_MAX = 25000
 QWEN_CONTEXT_DEFAULT = 3000
+QWEN_TEMPERATURE_MIN = 0.0
+QWEN_TEMPERATURE_MAX = 1.5
+QWEN_TEMPERATURE_STEP = 0.1
+QWEN_TEMPERATURE_DEFAULT = 0.0
 CROP_COUNTS = (1, 2, 3)
 HISTORY_TURNS_MAX = 50
 POST_TRANSLATION_DELAY_MAX = 5000
@@ -80,6 +85,7 @@ class OCRSettings:
     qwen_quant: str = DEFAULT_QWEN_QUANT
     qwen_thinking: bool = False
     qwen_vision: bool = False
+    qwen_temperature: float = QWEN_TEMPERATURE_DEFAULT
     game_dictionary_enabled: bool = False
     game_script_enabled: bool = False
     overlay_font_scale: int = DEFAULT_OVERLAY_FONT_SCALE
@@ -121,6 +127,7 @@ class OCRSettings:
             raise ValueError("Qwen Thinking and Vision must be enabled or disabled.")
         if self.qwen_vision and (self.flow != FLOW_DIRECT or not supports_qwen_vision(self.qwen_model)):
             raise ValueError("Vision requires direct translation with a Qwen projector.")
+        object.__setattr__(self, "qwen_temperature", normalize_qwen_temperature(self.qwen_temperature))
         if not valid_post_translation_delay(self.post_translation_delay_ms):
             raise ValueError("Post-translation delay must be an integer from 0 to 5000 ms.")
         if self.translation_color is not None and not _valid_translation_color(self.translation_color):
@@ -153,6 +160,7 @@ class OCRSettings:
             self, animation_enabled=other.animation_enabled, settings_interface=other.settings_interface,
             translation_color=other.translation_color, post_translation_delay_ms=other.post_translation_delay_ms,
             crop_count=other.crop_count, history_turns=other.history_turns, qwen_context=other.qwen_context,
+            qwen_temperature=other.qwen_temperature,
             game_dictionary_enabled=other.game_dictionary_enabled,
             game_script_enabled=other.game_script_enabled,
             overlay_font_scale=other.overlay_font_scale, overlay_bg_opacity=other.overlay_bg_opacity,
@@ -226,6 +234,12 @@ class OCRSettings:
                 font_scale = values.get("overlay_font_scale")
                 bg_opacity = values.get("overlay_bg_opacity")
                 text_outline = values.get("overlay_text_outline")
+                raw_temperature = values.get("qwen_temperature")
+                qwen_temperature = (
+                    normalize_qwen_temperature(raw_temperature)
+                    if valid_qwen_temperature(raw_temperature)
+                    else QWEN_TEMPERATURE_DEFAULT
+                )
                 qwen_vision = (
                     values.get("qwen_vision") is True and flow == FLOW_DIRECT and supports_qwen_vision(qwen_model)
                 )
@@ -251,6 +265,7 @@ class OCRSettings:
                     qwen_quant=quant,
                     qwen_thinking=values.get("qwen_thinking") is True,
                     qwen_vision=qwen_vision,
+                    qwen_temperature=qwen_temperature,
                     game_dictionary_enabled=game_dictionary_enabled,
                     game_script_enabled=game_script_enabled,
                     overlay_font_scale=(
@@ -326,6 +341,21 @@ def delete_saved_qwen_rule(root: Path, slot_id: str) -> None:
 
 def _valid_context(context) -> bool:
     return type(context) is int and QWEN_CONTEXT_MIN <= context <= QWEN_CONTEXT_MAX
+
+
+def valid_qwen_temperature(value) -> bool:
+    return (
+        type(value) in (int, float)
+        and math.isfinite(value)
+        and QWEN_TEMPERATURE_MIN <= value <= QWEN_TEMPERATURE_MAX
+    )
+
+
+def normalize_qwen_temperature(value) -> float:
+    if not valid_qwen_temperature(value):
+        raise ValueError("Qwen temperature must be a number from 0.0 to 1.5.")
+    rounded = round(float(value), 1)
+    return 0.0 if rounded == 0 else rounded
 
 
 def valid_post_translation_delay(value) -> bool:
