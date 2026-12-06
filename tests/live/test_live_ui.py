@@ -4705,5 +4705,51 @@ def test_overlay_strips_cjk_ivs_and_zero_width_format_chars_without_tofu_or_empt
         gc.collect()
 
 
+def test_speaker_box_selection_restores_capture_exclusion_for_settings_and_speaker_boxes_dialogs(
+    panel, tmp_path, monkeypatch,
+):
+    from dataclasses import replace
+    from core.settings.ocr_settings import PRESETS
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ui, "model_items", lambda *_: [])
+    monkeypatch.setattr("frontend.settings.ocr_settings_window.model_items", lambda *_: [])
+
+    picker_callbacks = []
+
+    class FakePicker:
+        def __init__(self, _parent, callback, *_args, **_kwargs):
+            picker_callbacks.append(callback)
+
+    monkeypatch.setattr(ui, "RegionPicker", FakePicker)
+    dashboard._apply_ocr_settings(replace(PRESETS["High"], game_dictionary_enabled=True))
+    dashboard._desktop_area = (10, 10, 300, 120)
+    dashboard._start_live()
+
+    try:
+        dashboard._open_native_ocr_settings()
+        boxes_win = dashboard._open_speaker_boxes(settings_parent=dashboard._settings_window)
+        assert dashboard._settings_window in dashboard._excluded_controls
+        assert boxes_win in dashboard._excluded_controls
+
+        dashboard.start_area_selection(0, speaker=True, on_picker_state=boxes_win._on_picker_state)
+        assert len(picker_callbacks) == 1
+        picker_callbacks[0]((20, 20, 80, 25))
+
+        assert dashboard._live_region is not None
+        assert dashboard._settings_window in dashboard._excluded_controls
+        assert boxes_win in dashboard._excluded_controls
+    finally:
+        dashboard._stop_live()
+        for attr in ("_speaker_boxes_window", "_settings_window"):
+            win = getattr(dashboard, attr, None)
+            if win is not None and hasattr(win, "destroy") and win.winfo_exists():
+                win.destroy()
+            setattr(dashboard, attr, None)
+
+
+
 
 

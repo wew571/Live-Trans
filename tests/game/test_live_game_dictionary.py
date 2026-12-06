@@ -481,3 +481,20 @@ def test_multiline_speaker_confirmation_round_trips_through_speaker_list_text():
     assert reloaded.replace_speaker_list(dictionary.speaker_list_text()) == 1
     assert reloaded.speaker("カレン ブーケドール") == "Curren Bouquetd'or"
 
+
+def test_fuzzy_lookup_rejects_cross_kana_honorific_swaps():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("マルグリットさま", "Lady Marguerite", "both"),
+        GameTerm("あさぎりさん", "Ms. Asagiri", "both"),
+        GameTerm("マルグリットサマ", "Lady M", "both"),
+    ])
+
+    assert dictionary.speaker("マルグリットさん") is None
+    assert dictionary.dialogue("マルグリットさんが来た") == ()
+    assert dictionary.speaker("あさぎりくん") is None
+    assert dictionary.dialogue("あさぎりくんが来た") == ()
+    assert dictionary.speaker("マルグリットサン") is None
+    assert dictionary.dialogue("マルグリットサンが来た") == ()
+
+

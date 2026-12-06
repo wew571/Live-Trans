@@ -388,6 +388,8 @@ class GameDictionary:
                 continue
             if cand_key.startswith(key) and cand_key[key_len:] in _HONORIFIC_SUFFIXES:
                 continue
+            if _mismatched_honorific_suffix(key, cand_key):
+                continue
             min_len = key_len if key_len < cand_len else cand_len
             max_dist = 1 if min_len <= 7 else 2
             if best_dist is not None and max_dist > best_dist:
@@ -669,8 +671,26 @@ def _uncovered_cjk_segments(
     return segments
 
 
+def _split_honorific_suffix(text: str) -> tuple[str, str | None]:
+    for suffix in sorted(_HONORIFIC_SUFFIXES, key=len, reverse=True):
+        if len(text) > len(suffix) and text.endswith(suffix):
+            return text[:-len(suffix)], suffix
+    return text, None
+
+
+def _mismatched_honorific_suffix(query: str, cand: str) -> bool:
+    q_stem, q_suffix = _split_honorific_suffix(query)
+    c_stem, c_suffix = _split_honorific_suffix(cand)
+    if q_suffix == c_suffix:
+        return False
+    return bool(q_stem and c_stem and _ocr_levenshtein(q_stem, c_stem, 1) <= 1)
+
+
 def _has_stray_honorific_tail(segment: str, start: int, end: int, cand_key: str) -> bool:
     window = segment[start:end]
+    if _mismatched_honorific_suffix(window, cand_key):
+        return True
+    c_stem, c_suffix = _split_honorific_suffix(cand_key)
     for suffix in _HONORIFIC_SUFFIXES:
         if window.endswith(suffix) and not cand_key.endswith(suffix):
             prefix = window[:-len(suffix)]
@@ -678,14 +698,17 @@ def _has_stray_honorific_tail(segment: str, start: int, end: int, cand_key: str)
                 return True
         if cand_key.endswith(suffix) and not window.endswith(suffix):
             stem = cand_key[:-len(suffix)]
-            if stem and _levenshtein(window, stem, 1) <= 1:
+            if stem and _ocr_levenshtein(window, stem, 1) <= 1:
                 return True
     if window:
         tail = segment[end - 1:]
         for suffix in _HONORIFIC_SUFFIXES:
             if len(suffix) > 1 and tail.startswith(suffix) and not cand_key.endswith(suffix):
                 prefix = window[:-1]
-                if prefix and _ocr_levenshtein(prefix, cand_key, 1) <= 1:
+                if prefix and (
+                    _ocr_levenshtein(prefix, cand_key, 1) <= 1
+                    or (c_suffix is not None and c_stem and _ocr_levenshtein(prefix, c_stem, 1) <= 1)
+                ):
                     return True
     return False
 

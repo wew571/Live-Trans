@@ -1438,10 +1438,10 @@ class ControlPanel(ctk.CTk):
                 self.restore_dashboard()
             elif self.floating_widget:
                 self.floating_widget.deiconify()
-            if was_live and not preview:
-                self._start_live(reset_context=region is not None)
             if on_picker_state is not None:
                 on_picker_state(False)
+            if was_live and not preview:
+                self._start_live(reset_context=region is not None)
 
         texts = LANG_TEXTS[self.current_lang]
         def pick_next():
