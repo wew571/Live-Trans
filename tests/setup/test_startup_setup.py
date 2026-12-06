@@ -181,3 +181,29 @@ def test_opencv_relaunch_preserves_python_isolation_flags(tmp_path, monkeypatch)
 
     assert main.main() == 17
     assert calls == [([str(python), "-E", "-s", str(project / "main.py")], project)]
+
+
+def test_main_uses_project_python_when_system_site_packages_is_read_only(tmp_path, monkeypatch):
+    import main
+    from core.setup import setup_libraries
+    from frontend.setup import model_manager
+
+    shared = tmp_path / "program-files-python"
+    shared.mkdir()
+    project = tmp_path / "project"
+    environment = project / ".venv"
+    python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (environment / "pyvenv.cfg").touch()
+
+    monkeypatch.setattr(main, "__file__", str(project / "main.py"))
+    monkeypatch.setattr(setup_libraries.sysconfig, "get_path", lambda name: str(shared))
+    monkeypatch.setattr(setup_libraries, "site_packages_writable", lambda: False)
+    monkeypatch.setattr(model_manager, "run_model_manager", lambda *_args, **_kwargs: pytest.fail("Setup ran in read-only Python"))
+    calls = []
+    monkeypatch.setattr(main.subprocess, "call", lambda command, cwd, **kwargs: calls.append((command, cwd)) or 23)
+
+    assert main.main() == 23
+    assert calls == [([str(python), str(project / "main.py")], project)]
+

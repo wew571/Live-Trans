@@ -536,3 +536,27 @@ def test_model_request_refuses_hf_token_over_plain_http(monkeypatch):
 
     assert setup_models._request({"HF_TOKEN": ""}, "http://127.0.0.1:8080/model") is response
     assert calls[-1].get_header("Authorization") is None
+
+
+def test_nllb_custom_model_ignores_unpinned_cached_snapshot_until_pinned_revision_present(tmp_path, monkeypatch):
+    from core.settings.ocr_settings import PRESETS
+    from core.setup.setup_models import NLLB_CUSTOM_MODEL_KEY, _cache_repo, _model_specs, model_items, resolve_model
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    spec = _model_specs(tmp_path)[NLLB_CUSTOM_MODEL_KEY]
+    repo = _cache_repo(tmp_path / "models" / "hub", spec.source)
+    stale_snapshot = repo / "snapshots" / ("0" * 40)
+    for name in spec.files.required:
+        _asset(stale_snapshot / name, b"{}" if name.endswith(".json") else b"onnx")
+    _asset(repo / "refs" / "main", ("0" * 40).encode("ascii"))
+
+    item = {entry.key: entry for entry in model_items(tmp_path, PRESETS["Medium"])}[NLLB_CUSTOM_MODEL_KEY]
+    assert not item.is_ready()
+    assert resolve_model(tmp_path, NLLB_CUSTOM_MODEL_KEY) == spec.source
+
+    pinned_snapshot = repo / "snapshots" / spec.revision
+    for name in spec.files.required:
+        _asset(pinned_snapshot / name, b"{}" if name.endswith(".json") else b"onnx")
+    assert item.is_ready()
+    assert resolve_model(tmp_path, NLLB_CUSTOM_MODEL_KEY) == str(pinned_snapshot)
+

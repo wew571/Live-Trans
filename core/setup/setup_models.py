@@ -275,6 +275,12 @@ def _ready_path(root: Path, env: dict[str, str], model: _Model) -> Path | None:
 def _find_ready_path(caches: tuple[Path, ...], model: _Model) -> Path | None:
     if model.target is not None and _has_files(model.target, model.files):
         return model.target
+    if model.revision is not None:
+        for cache in caches:
+            location = _cache_repo(cache, model.source) / "snapshots" / model.revision
+            if location.is_dir() and _has_files(location, model.files):
+                return location
+        return None
     for cache in caches:
         for location in _snapshots(cache, model.source):
             if _has_files(location, model.files):

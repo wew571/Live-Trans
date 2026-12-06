@@ -254,8 +254,8 @@ def test_hf_snapshot_stays_read_only_and_exposes_source_revision(project, tmp_pa
     key = setup_models.NLLB_CUSTOM_MODEL_KEY
     cache = tmp_path / "hf"
     monkeypatch.setenv("HF_HUB_CACHE", str(cache))
-    revision = "a" * 40
     spec = setup_models._model_specs(project)[key]
+    revision = spec.revision
     snapshot = setup_models._cache_repo(cache, spec.source) / "snapshots" / revision
     for name in spec.files.required:
         _write(snapshot / name, b"{}")
@@ -316,7 +316,7 @@ def test_project_cached_nllb_can_be_removed_and_downloaded_again(project, monkey
     cache = project / folder / "hub"
     monkeypatch.setenv("HF_HUB_CACHE", str(cache))
     repo = setup_models._cache_repo(cache, spec.source)
-    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot = repo / "snapshots" / spec.revision
 
     def install(*_args):
         for name in spec.files.required:
@@ -342,7 +342,7 @@ def test_external_nllb_cache_is_protected(project, tmp_path, monkeypatch):
     cache = tmp_path / "external-cache"
     monkeypatch.setenv("HF_HUB_CACHE", str(cache))
     spec = setup_models._model_specs(project)[key]
-    snapshot = setup_models._cache_repo(cache, spec.source) / "snapshots" / ("b" * 40)
+    snapshot = setup_models._cache_repo(cache, spec.source) / "snapshots" / spec.revision
     for name in spec.files.required:
         _write(snapshot / name, b"{}")
     resource = _resources(_catalog(project))[key]
@@ -359,7 +359,7 @@ def test_project_nllb_removal_leaves_hugging_face_blobs_intact(project):
     key = setup_models.NLLB_CUSTOM_MODEL_KEY
     spec = setup_models._model_specs(project)[key]
     repo = setup_models._cache_repo(project / "models" / "hub", spec.source)
-    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot = repo / "snapshots" / spec.revision
     blob = repo / "blobs" / ("b" * 64)
     _write(blob, b"weights")
     *names, linked = spec.files.required
@@ -404,7 +404,7 @@ def test_manager_reads_checkpoint_tokenizer_once_per_status(project, monkeypatch
     from frontend.setup.model_manager import _read_status
 
     spec = setup_models._model_specs(project)[setup_models.NLLB_CUSTOM_MODEL_KEY]
-    snapshot = project / "models" / "hub" / ("models--" + spec.source.replace("/", "--")) / "snapshots" / ("a" * 40)
+    snapshot = project / "models" / "hub" / ("models--" + spec.source.replace("/", "--")) / "snapshots" / spec.revision
     for name in spec.files.required:
         _write(snapshot / name, b"{}" if name.endswith(".json") else b"onnx")
     reads = []

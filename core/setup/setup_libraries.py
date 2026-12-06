@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from time import sleep
 
 from core.config import APP_NAME
@@ -108,8 +108,30 @@ def _distribution_name(dist: metadata.Distribution) -> str | None:
     return _normalize_name(raw_name) if raw_name else None
 
 
+def _main_search_paths() -> list[str]:
+    try:
+        import site
+        user_site = site.getusersitepackages()
+    except Exception:
+        user_site = None
+    if not isinstance(user_site, str) or not user_site:
+        return list(sys.path)
+    prefix_norm = os.path.normcase(os.path.abspath(sys.prefix))
+    user_norm = os.path.normcase(os.path.abspath(user_site))
+    if user_norm == prefix_norm or user_norm.startswith(prefix_norm + os.sep):
+        return list(sys.path)
+    return [
+        entry for entry in sys.path
+        if not (
+            isinstance(entry, (str, os.PathLike))
+            and entry
+            and os.path.normcase(os.path.abspath(entry)) == user_norm
+        )
+    ]
+
+
 def _distribution(name: str, paths=None):
-    search_paths = sys.path if paths is None else paths
+    search_paths = _main_search_paths() if paths is None else paths
     snapshot = _distributions_snapshot.get()
     if snapshot is None:
         return next(metadata.Distribution.discover(name=name, path=search_paths), None)
@@ -249,6 +271,20 @@ def opencv_install_conflicts() -> list[str]:
     return [name for name in _OTHER_OPENCV if _distribution(name, install_dirs)]
 
 
+def site_packages_writable() -> bool:
+    purelib = sysconfig.get_path("purelib")
+    if not purelib:
+        return True
+    target = Path(purelib)
+    while not target.exists() and target.parent != target:
+        target = target.parent
+    try:
+        with NamedTemporaryFile(dir=target, prefix=".livetrans-write-probe-"):
+            return True
+    except OSError:
+        return False
+
+
 def _check_opencv_install_directory():
     conflicts = opencv_install_conflicts()
     if conflicts:
@@ -299,7 +335,7 @@ def _compute_live_paths(root, runtime):
     configured_path = settings.get("LIVE_PYTHONPATH")
     overlay = str(runtime) if configured_path is None else configured_path
     if executable == sys.executable:
-        return [*(str(root / entry) for entry in overlay.split(os.pathsep) if entry), *sys.path]
+        return [*(str(root / entry) for entry in overlay.split(os.pathsep) if entry), *_main_search_paths()]
     pythonpath = os.pathsep.join(path for path in (overlay, str(root)) if path)
     return _interpreter_paths(executable, root, pythonpath)
 

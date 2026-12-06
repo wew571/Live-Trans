@@ -496,3 +496,28 @@ def test_live_requirements_pins_pywin32_matching_main_requirements():
 
     assert "pywin32" in live_pins
     assert live_pins["pywin32"] == main_pins["pywin32"] == "312"
+
+
+def test_main_distribution_check_ignores_external_user_site_packages(tmp_path, monkeypatch):
+    import site
+    from core.setup import setup_libraries as setup
+
+    purelib = tmp_path / "env" / "Lib" / "site-packages"
+    user_site = tmp_path / "appdata" / "Python" / "Python312" / "site-packages"
+    dist_info = user_site / "pywebview-6.2.1.dist-info"
+    purelib.mkdir(parents=True)
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Name: pywebview\nVersion: 6.2.1\n", encoding="utf-8")
+    (user_site / "webview").mkdir()
+    (user_site / "webview" / "__init__.py").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(setup.sys, "prefix", str(tmp_path / "env"))
+    monkeypatch.setattr(setup.sys, "path", [str(purelib), str(user_site)])
+    monkeypatch.setattr(site, "getusersitepackages", lambda: str(user_site))
+
+    assert setup._distribution("pywebview") is None
+    with setup.distributions_snapshot():
+        assert setup._distribution("pywebview") is None
+        live_paths = setup._compute_live_paths(tmp_path / "repo", tmp_path / "repo" / "models" / "live-runtime")
+        assert str(user_site) not in live_paths
+

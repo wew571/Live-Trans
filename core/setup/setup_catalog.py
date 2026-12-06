@@ -243,6 +243,9 @@ def _hf_resource(root: Path, item: InstallationItem, spec: models._Model) -> Set
             return ready
         if spec.target is not None:
             return spec.target
+        if spec.revision is not None:
+            pinned = repository / "snapshots" / spec.revision
+            return pinned if pinned.is_dir() else repository
         return next(models._snapshots(cache, spec.source), repository)
 
     def installed_revision() -> str | None:
@@ -255,6 +258,9 @@ def _hf_resource(root: Path, item: InstallationItem, spec: models._Model) -> Set
     def downloaded_bytes() -> int | None:
         if spec.target is not None:
             directories = (spec.target,)
+        elif spec.revision is not None:
+            _, repository, _ = context()
+            directories = (repository / "snapshots" / spec.revision,)
         else:
             _, _, cache = context()
             directories = models._snapshots(cache, spec.source)

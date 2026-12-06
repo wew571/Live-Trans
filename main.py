@@ -58,9 +58,15 @@ def _launch_application(root: Path) -> int:
 
 def main() -> int:
     from core.setup.setup_libraries import opencv_install_conflicts
+    try:
+        from core.setup.setup_libraries import site_packages_writable
+    except ImportError:
+        site_packages_writable = lambda: True
 
     root = Path(__file__).resolve().parent
-    if opencv_install_conflicts() and (python := _project_setup_python(root)) is not None:
+    if (opencv_install_conflicts() or not site_packages_writable()) and (
+        python := _project_setup_python(root)
+    ) is not None:
         return _run_child([str(python), *_python_isolation_flags(), str(root / "main.py")], root)
 
     from core.setup.setup_catalog import build_setup_catalog
