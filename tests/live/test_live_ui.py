@@ -4559,3 +4559,122 @@ def test_exclude_control_excludes_new_ctk_toplevel_and_skips_intentionally_hidde
         dashboard.update()
 
 
+def test_creating_and_editing_crop_only_qwen_rule_refreshes_dashboard_and_active_session(panel, tmp_path, monkeypatch):
+    import customtkinter as ctk
+    from dataclasses import replace
+
+    from core.settings.ocr_settings import PRESETS
+    from core.settings.qwen_rules import save_rule_slot
+    from frontend import ui
+
+    dashboard, session, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ui, "model_items", lambda *_: [])
+    monkeypatch.setattr("frontend.settings.ocr_settings_window.model_items", lambda *_: [])
+    base_settings = replace(PRESETS["High"], crop_count=2, qwen_rule=None)
+    dashboard._apply_ocr_settings(base_settings)
+    dashboard._desktop_area = (10, 10, 200, 60)
+    dashboard._extra_crops["desktop"] = {1: ui.WindowCrop(0.1, 0.5, 0.9, 0.9)}
+    dashboard._update_area_label()
+
+    def crop_menu_values():
+        menus = [
+            child
+            for row in dashboard.crop_panel.winfo_children()
+            for child in row.winfo_children()
+            if isinstance(child, ctk.CTkOptionMenu)
+        ]
+        assert len(menus) == 2
+        return menus[0].cget("values")
+
+    try:
+        dashboard._open_native_ocr_settings()
+        slot = save_rule_slot(tmp_path, name="Speaker Slot", text="Role: Speaker\nKeep honorifics")
+        dashboard._settings_window._rule_updated(slot)
+        assert "Speaker Slot" in crop_menu_values()
+
+        # Assign slot to Crop 1 while global qwen_rule stays None, start live capture, then edit slot text/name.
+        assigned = replace(base_settings, crop_rule_slots=(slot.id, "", ""))
+        dashboard._apply_ocr_settings(assigned)
+        dashboard._start_live()
+        assert dashboard._live_session_crops[0][1:] == ("speaker", "Keep honorifics")
+        session.configure_live.reset_mock()
+
+        edited = save_rule_slot(
+            tmp_path, name="Speaker Slot v2", text="Role: Speaker\nUpdated speaker rules", slot_id=slot.id,
+        )
+        dashboard._settings_window._rule_updated(edited)
+        assert "Speaker Slot v2" in crop_menu_values()
+        assert dashboard._live_session_crops[0][1:] == ("speaker", "Updated speaker rules")
+        assert session.configure_live.call_count == 1
+    finally:
+        dashboard._stop_live()
+        if dashboard._settings_window is not None and dashboard._settings_window.winfo_exists():
+            dashboard._settings_window.destroy()
+            dashboard._settings_window = None
+
+
+def test_trigger_scan_ignores_hotkey_while_model_setup_is_open(panel, monkeypatch):
+    dashboard, _, _ = panel
+    cancel_live = Mock()
+    start_live = Mock()
+    monkeypatch.setattr(dashboard, "_cancel_live", cancel_live)
+    monkeypatch.setattr(dashboard, "_start_live", start_live)
+    monkeypatch.setattr(dashboard, "_setup_open", True)
+
+    dashboard.trigger_scan()
+    start_live.assert_not_called()
+    cancel_live.assert_not_called()
+
+    monkeypatch.setattr(dashboard, "_live_region", (0, 0, 100, 100))
+    dashboard.trigger_scan()
+    cancel_live.assert_not_called()
+
+
+def test_desktop_live_excludes_native_settings_rules_and_guide_windows_and_handles_exclusion_failure(
+    panel, tmp_path, monkeypatch,
+):
+    from core.settings.ocr_settings import PRESETS
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ui, "model_items", lambda *_: [])
+    monkeypatch.setattr("frontend.settings.ocr_settings_window.model_items", lambda *_: [])
+    dashboard._apply_ocr_settings(PRESETS["High"])
+    dashboard._start_live()
+    assert dashboard._live_region is not None
+
+    try:
+        dashboard._open_native_ocr_settings()
+        assert dashboard._settings_window in dashboard._excluded_controls
+
+        dashboard._settings_window._manage_rules()
+        rules_win = dashboard._settings_window._rules_window
+        assert rules_win in dashboard._excluded_controls
+        rules_win.destroy()
+        dashboard._settings_window.destroy()
+        dashboard._settings_window = None
+
+        dashboard._open_guide()
+        assert dashboard._guide_window in dashboard._excluded_controls
+        dashboard._guide_window.destroy()
+        dashboard._guide_window = None
+
+        def fail_exclude(_win):
+            raise RuntimeError("Display affinity rejected")
+
+        monkeypatch.setattr(dashboard, "_exclude_control", fail_exclude)
+        created = dashboard._open_game_dictionary()
+        assert created is None or not created.winfo_exists()
+        assert dashboard._live_region is None
+    finally:
+        dashboard._stop_live()
+        for attr in ("_settings_window", "_guide_window", "_dictionary_window"):
+            win = getattr(dashboard, attr, None)
+            if win is not None and hasattr(win, "destroy") and win.winfo_exists():
+                win.destroy()
+            setattr(dashboard, attr, None)
+
+
+

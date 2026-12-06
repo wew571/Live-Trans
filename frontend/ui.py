@@ -486,6 +486,8 @@ class ControlPanel(ctk.CTk):
             on_dictionary=self._open_game_dictionary,
             on_speaker_boxes=self._open_speaker_boxes,
             on_script=self._open_game_script,
+            on_rules_changed=self._on_rules_changed,
+            on_auxiliary_window=self._exclude_auxiliary_window,
         )
         was_topmost = self.attributes("-topmost")
         was_disabled = self.attributes("-disabled")
@@ -516,13 +518,18 @@ class ControlPanel(ctk.CTk):
             self.attributes("-disabled", True)
 
     def _open_native_ocr_settings(self):
-        self._settings_window = OCRSettingsWindow(
+        window = OCRSettingsWindow(
             self, _ROOT, self._ocr_settings, self.current_lang, self._apply_ocr_settings,
             on_update=self._update_action,
             on_dictionary=self._open_game_dictionary,
             on_speaker_boxes=self._open_speaker_boxes,
             on_script=self._open_game_script,
+            on_rules_changed=self._on_rules_changed,
+            on_auxiliary_window=self._exclude_auxiliary_window,
         )
+        self._settings_window = window
+        if not self._exclude_auxiliary_window(window):
+            self._settings_window = None
 
     def _open_speaker_boxes(self, settings_parent=None, *, appearance=None):
         window = self._speaker_boxes_window
@@ -536,8 +543,9 @@ class ControlPanel(ctk.CTk):
         )
         self._speaker_boxes_window = window
         window.show()
-        if self._live_region is not None and self._live_capture_mode == "desktop":
-            self._exclude_control(window)
+        if not self._exclude_auxiliary_window(window):
+            self._speaker_boxes_window = None
+            return None
         return window
 
     def _speaker_box_rows(self):
@@ -623,8 +631,9 @@ class ControlPanel(ctk.CTk):
         )
         self._dictionary_window = window
         window.show()
-        if self._live_region is not None and self._live_capture_mode == "desktop":
-            self._exclude_control(window)
+        if not self._exclude_auxiliary_window(window):
+            self._dictionary_window = None
+            return None
         return window
 
     def _open_game_script(self, parent=None, *, appearance=None):
@@ -649,8 +658,9 @@ class ControlPanel(ctk.CTk):
         )
         self._script_window = window
         window.show()
-        if self._live_region is not None and self._live_capture_mode == "desktop":
-            self._exclude_control(window)
+        if not self._exclude_auxiliary_window(window):
+            self._script_window = None
+            return None
         return window
 
     def _delete_game_profile(self, game_id, profile, *, desktop_attr, active_attr, active_id_attr,
@@ -721,7 +731,7 @@ class ControlPanel(ctk.CTk):
                 self._start_live()
                 window = getattr(self, window_attr)
                 if window is not None and window.winfo_exists():
-                    self._exclude_control(window)
+                    self._exclude_auxiliary_window(window)
 
     def _select_desktop_dictionary(self, game_id):
         self._select_desktop_profile(
@@ -807,8 +817,8 @@ class ControlPanel(ctk.CTk):
         self._speaker_editor = window
         window.show()
         window.target.focus_set()
-        if self._live_region is not None and self._live_capture_mode == "desktop":
-            self._exclude_control(window)
+        if not self._exclude_auxiliary_window(window):
+            self._speaker_editor = None
 
     def _save_speaker_label(self, dictionary, line, target, include_dialogue):
         dictionary.confirm_speaker(line.source, target, include_dialogue=include_dialogue)
@@ -949,12 +959,27 @@ class ControlPanel(ctk.CTk):
         finally:
             self._setup_open = False
 
+    def _on_rules_changed(self):
+        self._update_area_label()
+        settings = self._ocr_settings
+        if settings.flow != FLOW_DIRECT:
+            return
+        if self._hook_session is not None:
+            self._hook_session.configure_context(
+                history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings),
+            )
+        elif self._live_session is not None and self._session_crops() != self._live_session_crops:
+            self._apply_live_configuration(regions_changed=True)
+
     def _open_guide(self):
         if self._guide_window is not None and self._guide_window.winfo_exists():
             self._guide_window.lift()
             self._guide_window.focus_set()
             return
-        self._guide_window = GuideWindow(self, self.current_lang)
+        window = GuideWindow(self, self.current_lang)
+        self._guide_window = window
+        if not self._exclude_auxiliary_window(window):
+            self._guide_window = None
 
     def _prepare_setup_change(self):
         if (self._closing or self._live_region is not None or self._once_request_id is not None
@@ -1939,7 +1964,7 @@ class ControlPanel(ctk.CTk):
         self._set_status("status_ready", "#a6e3a1")
 
     def trigger_scan(self):
-        if self._picker is not None or self.attributes("-disabled"):
+        if self._picker is not None or self._setup_open or self.attributes("-disabled"):
             return
         if any(
             window is not None and window.winfo_exists()
@@ -2201,6 +2226,17 @@ class ControlPanel(ctk.CTk):
                 self._exclude_control(self)
                 if self.floating_widget:
                     self._exclude_control(self.floating_widget)
+                for aux in (
+                    self._dictionary_window,
+                    self._script_window,
+                    self._speaker_boxes_window,
+                    self._speaker_editor,
+                    self._settings_window,
+                    self._guide_window,
+                    getattr(self._settings_window, "_rules_window", None),
+                ):
+                    if aux is not None and hasattr(aux, "state"):
+                        self._exclude_control(aux)
                 if self._live_session is None:
                     self._live_session = self._live_session_factory()
             if once:
@@ -2271,6 +2307,21 @@ class ControlPanel(ctk.CTk):
             and not getattr(control, "_iconify_called_after_windows_set_titlebar_color", False)
             and getattr(control, "_state_before_windows_set_titlebar_color", "normal") == "normal"
         )
+
+    def _exclude_auxiliary_window(self, window) -> bool:
+        if window is None:
+            return False
+        if (self._live_region is not None or self._once_request_id is not None) and (
+            self._live_capture_mode == "desktop"
+        ):
+            try:
+                self._exclude_control(window)
+            except RuntimeError as error:
+                if hasattr(window, "winfo_exists") and window.winfo_exists():
+                    window.destroy()
+                self._abort_live(error)
+                return False
+        return True
 
     def _exclude_control(self, control):
         if control in self._excluded_controls or not control.winfo_exists():

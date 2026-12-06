@@ -202,13 +202,19 @@ def selection_status(root, settings, texts, *, original):
 
 
 class OCRSettingsWindow(ctk.CTkToplevel):
+    _on_rules_changed = None
+    _on_auxiliary_window = None
+
     def __init__(self, parent, root, settings, language, on_save, *,
-                 on_update=None, on_dictionary=None, on_speaker_boxes=None, on_script=None):
+                 on_update=None, on_dictionary=None, on_speaker_boxes=None, on_script=None,
+                 on_rules_changed=None, on_auxiliary_window=None):
         super().__init__(parent)
         self._parent = parent
         self._root_path = root
         self._original = settings
         self._on_save = on_save
+        self._on_rules_changed = on_rules_changed
+        self._on_auxiliary_window = on_auxiliary_window
         self._texts = _LABELS[language]
         self._language = language
         self._selected_rule = settings.qwen_rule
@@ -997,6 +1003,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         if updated != self._original:
             self._original = updated
             self._on_save(updated)
+        if self._on_rules_changed is not None:
+            self._on_rules_changed()
 
     def _rule_updated(self, rule):
         if self._selected_rule is not None and self._selected_rule.id == rule.id:
@@ -1006,15 +1014,20 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         if updated != self._original:
             self._original = updated
             self._on_save(updated)
+        if self._on_rules_changed is not None:
+            self._on_rules_changed()
 
     def _manage_rules(self):
         if self._rules_window is not None and self._rules_window.winfo_exists():
             self._rules_window.focus_set()
             return
-        self._rules_window = QwenRulesWindow(
+        window = QwenRulesWindow(
             self, self._root_path, self._language, self._selected_rule, self._select_rule,
             on_delete=self._rule_deleted, on_update=self._rule_updated, appearance=self._child_appearance(),
         )
+        self._rules_window = window
+        if self._on_auxiliary_window is not None and self._on_auxiliary_window(window) is False:
+            self._rules_window = None
 
     def _show_status(self, message="", color="#f9e2af"):
         self.status.configure(text=message, text_color=color)

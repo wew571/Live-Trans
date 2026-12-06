@@ -39,8 +39,12 @@ def _preset_fields(settings):
 
 
 class WebSettingsSession:
+    _on_rules_changed = None
+    _on_auxiliary_window = None
+
     def __init__(self, parent, root, settings, language, on_save, *,
-                 on_update=None, on_dictionary=None, on_speaker_boxes=None, on_script=None):
+                 on_update=None, on_dictionary=None, on_speaker_boxes=None, on_script=None,
+                 on_rules_changed=None, on_auxiliary_window=None):
         self._parent = parent
         self._root = root
         self._original = settings
@@ -51,6 +55,8 @@ class WebSettingsSession:
         self._on_dictionary = on_dictionary
         self._on_speaker_boxes = on_speaker_boxes
         self._on_script = on_script
+        self._on_rules_changed = on_rules_changed
+        self._on_auxiliary_window = on_auxiliary_window
         self._selected_rule = settings.qwen_rule
         self._rules_window = None
         self._game_editor = None
@@ -233,6 +239,9 @@ class WebSettingsSession:
             on_delete=self._rule_deleted, on_update=self._rule_updated,
             restore_parent_grab=False, appearance=appearance,
         )
+        if self._on_auxiliary_window is not None and self._on_auxiliary_window(window) is False:
+            reply({"rule_name": self._rule_name()})
+            return
         self._rules_window = window
 
         def closed(event):
@@ -261,6 +270,8 @@ class WebSettingsSession:
         if updated != self._original:
             self._original = updated
             self._on_save(updated)
+        if self._on_rules_changed is not None:
+            self._on_rules_changed()
 
     def _rule_updated(self, rule):
         if self._selected_rule is not None and self._selected_rule.id == rule.id:
@@ -269,6 +280,8 @@ class WebSettingsSession:
         if updated != self._original:
             self._original = updated
             self._on_save(updated)
+        if self._on_rules_changed is not None:
+            self._on_rules_changed()
 
     def _select_rule(self, rule):
         self._selected_rule = rule
@@ -281,6 +294,9 @@ class WebSettingsSession:
         preset = options.get("theme_preset")
         appearance = _PRESET_APPEARANCES.get(preset) if isinstance(preset, str) else None
         window = _call_with_appearance(open_editor, appearance=appearance)
+        if window is None:
+            reply({})
+            return
         self._game_editor = window
         settings_hwnd = options.get("settings_hwnd")
         if type(settings_hwnd) is not int or settings_hwnd <= 0:

@@ -794,3 +794,37 @@ def test_web_settings_manage_rules_syncs_updated_active_rule(tmp_path, monkeypat
     assert none_session._original.qwen_rule is None
     assert none_session._selected_rule == edited
     applied_none.assert_not_called()
+
+
+def test_web_settings_notifies_on_rules_changed_and_excludes_rules_dialog(tmp_path, monkeypatch):
+    from frontend.settings import web_settings
+    from frontend.settings.web_settings import WebSettingsSession
+
+    other = QwenRule("b" * 32, "Crop Speaker", "Role: Speaker\nKeep titles")
+    applied = Mock()
+    rules_changed = Mock()
+    exclude_aux = Mock()
+    session = WebSettingsSession(
+        Mock(), tmp_path, OCRSettings(flow="direct", qwen_rule=None), "EN", applied,
+        on_rules_changed=rules_changed, on_auxiliary_window=exclude_aux,
+    )
+
+    fake_window = Mock()
+    captured = {}
+
+    def fake_rules_window(*args, **kwargs):
+        captured["kwargs"] = kwargs
+        return fake_window
+
+    monkeypatch.setattr(web_settings, "QwenRulesWindow", fake_rules_window)
+    session.request("manage_rules", {}, Mock())
+    exclude_aux.assert_called_once_with(fake_window)
+
+    captured["kwargs"]["on_update"](other)
+    applied.assert_not_called()
+    assert rules_changed.call_count == 1
+
+    captured["kwargs"]["on_delete"](other.id)
+    applied.assert_not_called()
+    assert rules_changed.call_count == 2
+
