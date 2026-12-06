@@ -156,7 +156,7 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         guide = dashboard._guide_window
         dashboard.update()
         assert guide.title() == "Hướng dẫn Live Trans"
-        assert len(guide.chapter_bodies) == 9
+        assert len(guide.chapter_bodies) == 10
         assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [0]
         guide.chapter_buttons[2].invoke()
         dashboard.update()
@@ -173,13 +173,14 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [4]
         quantization = [widget.cget("text") for widget in guide.chapter_bodies[4].winfo_children()]
         assert any("Q4_K_M" in text and "IQ3_XS" in text and "Q8_0" in text for text in quantization)
-        advanced = [widget.cget("text") for widget in guide.chapter_bodies[5].winfo_children()]
+        assert "Độ sáng tạo (Temperature)" in guide.chapter_buttons[5].cget("text")
+        advanced = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
         assert not any("Q4_K_M" in text for text in advanced)
-        assert "Từ điển game" in guide.chapter_buttons[6].cget("text")
-        guide.chapter_buttons[6].invoke()
+        assert "Từ điển game" in guide.chapter_buttons[7].cget("text")
+        guide.chapter_buttons[7].invoke()
         dashboard.update()
-        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [6]
-        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [7]
+        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[7].winfo_children()]
         assert any("Cài đặt → Nâng cao" in text and "gạt Bật từ điển game" in text for text in dictionary)
         assert any("Cài đặt → Nâng cao → Ô tên người nói" in text for text in dictionary)
         assert any("Lượt thoại trong ngữ cảnh lớn hơn 0" in text for text in dictionary)
@@ -200,12 +201,13 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         assert "Quick start" in guide.chapter_buttons[0].cget("text")
         assert "Hardware estimates" in guide.chapter_buttons[3].cget("text")
         assert "Qwen quantization" in guide.chapter_buttons[4].cget("text")
+        assert "Temperature (Qwen)" in guide.chapter_buttons[5].cget("text")
         assert guide.chapter_bodies[0].winfo_ismapped()
-        assert "Game dictionary" in guide.chapter_buttons[6].cget("text")
-        guide.chapter_buttons[6].invoke()
+        assert "Game dictionary" in guide.chapter_buttons[7].cget("text")
+        guide.chapter_buttons[7].invoke()
         dashboard.update()
-        assert guide.chapter_bodies[6].winfo_ismapped()
-        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
+        assert guide.chapter_bodies[7].winfo_ismapped()
+        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[7].winfo_children()]
         assert any("Settings → Advanced" in text and "turn on Enable game dictionary" in text for text in dictionary)
         assert any("Settings → Advanced → Speaker-name boxes" in text for text in dictionary)
         assert any("Dialogue turns in context is above 0" in text for text in dictionary)
