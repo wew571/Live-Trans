@@ -271,6 +271,7 @@ def _filter_ocr_detections(
     entries: list[tuple[tuple[int, int, int, int], str, float | None, float | None]],
     *,
     frame_height: int | None = None,
+    frame_width: int | None = None,
 ) -> list[tuple[tuple[int, int, int, int], str]]:
     stage1 = []
     for box, text, rec_score, det_score in entries:
@@ -285,7 +286,11 @@ def _filter_ocr_detections(
 
     anchor_heights = sorted(box[3] - box[1] for box, _, is_short, _, _ in stage1 if not is_short)
     median_h = anchor_heights[len(anchor_heights) // 2] if anchor_heights else None
-    giant_limit = max(72, round(frame_height * 0.14)) if (frame_height is not None and frame_height > 0) else 72
+    effective_height = max(
+        frame_height if (frame_height is not None and frame_height > 0) else 0,
+        round(frame_width * 9 / 16) if (frame_width is not None and frame_width > 0) else 0,
+    )
+    giant_limit = max(72, round(effective_height * 0.14)) if effective_height > 0 else 72
 
     kept = []
     for box, text, is_short, rec_score, det_score in stage1:
@@ -336,7 +341,7 @@ def _recognize(ocr, frame):
                     None if rec_score is None else float(rec_score),
                     None if det_score is None else float(det_score),
                 ))
-    return _filter_ocr_detections(entries, frame_height=height)
+    return _filter_ocr_detections(entries, frame_height=height, frame_width=width)
 
 
 def _load_translation(request, resources):

@@ -4677,4 +4677,33 @@ def test_desktop_live_excludes_native_settings_rules_and_guide_windows_and_handl
             setattr(dashboard, attr, None)
 
 
+def test_overlay_strips_cjk_ivs_and_zero_width_format_chars_without_tofu_or_empty_boxes():
+    import tkinter as tk
+    from core.live.live_translation import TranslatedLine
+    from frontend.live import live_overlay
+    from frontend.live.live_overlay import LiveOverlay, _split_font_runs
+
+    runs_with_ivs = _split_font_runs("禰\U000e0100豆子", 20)
+    runs_clean = _split_font_runs("禰豆子", 20)
+    assert len(runs_with_ivs) == len(runs_clean) == 1
+    assert runs_with_ivs[0][0] == "禰豆子"
+    assert live_overlay._strip_invisible_render_chars("A\u200b\u2060\ufe00\U000e01efB") == "AB"
+
+    root = tk.Tk()
+    root.withdraw()
+    overlay = LiveOverlay(root)
+    try:
+        overlay.prepare((0, 0, 200, 80))
+        overlay.render((0, 0, 200, 80), (TranslatedLine((10, 10, 120, 40), "src", "\u200b\u2060\ufe0f"),))
+        assert overlay.rendered_boxes == ()
+        assert overlay.last_frame is None
+    finally:
+        overlay.close()
+        root.destroy()
+        del overlay, root
+        import gc
+        gc.collect()
+
+
+
 

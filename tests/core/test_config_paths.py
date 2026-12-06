@@ -145,3 +145,12 @@ def test_app_update_uses_config_and_falls_back_to_legacy_models(tmp_path, monkey
     assert app_update.fetch_update(tmp_path, "0.1.5") is None
     assert app_update.cached_update(tmp_path, "0.1.5") is None
     assert not (legacy_dir / "ready.txt").exists()
+
+
+def test_app_version_is_bumped_to_0_1_6(tmp_path):
+    from core.app_update import display_version
+    from core.config import APP_VERSION
+
+    assert APP_VERSION == "0.1.6"
+    assert display_version(tmp_path) == "0.1.6"
+

@@ -2004,3 +2004,32 @@ def test_worker_bootstrap_processes_pth_files_and_preserves_precedence(tmp_path)
     finally:
         sys.path[:] = saved_path
         sys.modules.pop("pth_probe_mod", None)
+
+
+def test_filter_ocr_detections_scales_giant_limit_for_wide_4k_dialogue_crop():
+    from core.translation.live_inference_worker import _filter_ocr_detections, _recognize
+
+    def poly(x1, y1, x2, y2):
+        return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+    entries = [
+        ((20, 20, 140, 110), "OK", 0.90, 0.80),   # 120x90 button inside wide 4K crop -> kept
+        ((300, 10, 620, 330), "JN", 0.94, 0.85),  # 320x320 >= 252 giant noise -> dropped
+    ]
+    assert _filter_ocr_detections(entries, frame_height=380, frame_width=3200) == [
+        ((20, 20, 140, 110), "OK"),
+    ]
+    # Compact non-4K crop (400x380) keeps giant_limit at 72, dropping 120x90 low-conf short noise.
+    assert _filter_ocr_detections(entries, frame_height=380, frame_width=400) == []
+
+    crop_4k = np.zeros((380, 3200, 3), dtype=np.uint8)
+    ocr_crop = SimpleNamespace(
+        predict=lambda img, **kwargs: [{
+            "rec_polys": [poly(20, 20, 140, 110), poly(300, 10, 620, 330)],
+            "rec_texts": ["OK", "JN"],
+            "rec_scores": [0.90, 0.94],
+            "det_scores": [0.80, 0.85],
+        }],
+    )
+    assert _recognize(ocr_crop, crop_4k) == [((20, 20, 140, 110), "OK")]
+

@@ -54,7 +54,18 @@ _FALLBACK_FONT_CANDIDATES: tuple[Path, ...] = (
     _FONTS_DIR / "msyh.ttc",
     _FONTS_DIR / "malgun.ttf",
 )
-_INVISIBLE_RENDER_CHARS = str.maketrans("", "", "\ufe0e\ufe0f\ufeff")
+_INVISIBLE_RENDER_CHARS = dict.fromkeys((
+    *range(0x200B, 0x2010),
+    *range(0x202A, 0x202F),
+    *range(0x2060, 0x2070),
+    *range(0xFE00, 0xFE10),
+    0xFEFF,
+    *range(0xE0100, 0xE01F0),
+))
+
+
+def _strip_invisible_render_chars(text: str) -> str:
+    return text.translate(_INVISIBLE_RENDER_CHARS)
 _FONT_CACHE: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 _FALLBACK_FACE_CACHE: dict[tuple[Path, int], ImageFont.FreeTypeFont | None] = {}
 
