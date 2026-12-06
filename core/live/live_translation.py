@@ -1041,6 +1041,7 @@ class LiveTranslationSession:
         contextual_cache: OrderedDict[tuple, str] = OrderedDict()
         cached_script_revision = self._script_revision
         cached_clear_revision = self._cache_clear_revision
+        pending_temp_retranslate = False
         history = deque(maxlen=self._history_turns)
         pre_round_history = deque(maxlen=self._history_turns)
         history_frame = None
@@ -1155,6 +1156,7 @@ class LiveTranslationSession:
                 pre_round_history.clear()
                 contextual_cache.clear()
                 history_frame = None
+                pending_temp_retranslate = False
                 context_revision = revision
 
             if cached_clear_revision != clear_revision:
@@ -1162,6 +1164,7 @@ class LiveTranslationSession:
                 contextual_cache.clear()
                 previous_once = None
                 committed_live = None
+                pending_temp_retranslate = True
                 cached_clear_revision = clear_revision
 
             if not waiting_for_sample and analysis == last_analysis and np.array_equal(last_frame, frame):
@@ -1192,7 +1195,7 @@ class LiveTranslationSession:
                     refreshing_dict = (
                         generation_changed and dictionary_refresh is not None and dictionary_refresh[0] == generation
                     )
-                    frame_retranslate = script_refresh or temp_refresh
+                    frame_retranslate = script_refresh or temp_refresh or pending_temp_retranslate
                     refreshing = refreshing_dict or frame_retranslate
                     if refreshing or cached_script_revision != self._script_revision:
                         contextual_cache.clear()
@@ -1324,6 +1327,7 @@ class LiveTranslationSession:
                                 self._waiting_for_ocr_sample = any(gate.waiting_for_sample for gate in ocr_gates)
                                 if not self._waiting_for_ocr_sample:
                                     retried_generation = None
+                                    pending_temp_retranslate = False
                                     self._completed_context_frame = frame
                                 committed_live = (
                                     live_key, region_lines.copy(), previous_tiles.copy(),
@@ -1432,6 +1436,7 @@ class LiveTranslationSession:
             with self._state:
                 if self._analysis_is_current(analysis):
                     retried_generation = None
+                    pending_temp_retranslate = False
                     if token_count is not None or analysis != last_analysis:
                         last_token_count = token_count
                     last_frame, last_analysis = frame, analysis

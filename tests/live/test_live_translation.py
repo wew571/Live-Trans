@@ -1834,13 +1834,99 @@ def test_configure_temperature_updates_models_clears_dialogue_caches_and_keeps_s
             # Re-translating the same frame must not feed its own stale 0.0 turn as prior history.
             assert scene.dialogue_calls[-1][3] == ()
 
-        # 2. Stopped warm session (Translate once) clears cache and uses new temperature on next request_once.
+        # 2. Stopped warm session (Translate once) clears cache and uses new temperature on next request_once
+        # without feeding the same frame's stale prior-temperature translation as history.
         session.stop(reset_context=False)
         session.configure_temperature(1.2)
         once = wait_update(session.request_once(region))
         assert any("t=1.2:おはようございます" == line.translation for line in once.lines)
         assert scene.closed == 0
+        if history_turns > 0:
+            assert scene.dialogue_calls[-1][3] == ()
+
+        # 3. Repeated request_once -> configure_temperature -> request_once on the same static frame
+        # also rolls back history_frame so the 1.2 translation is not fed into the 1.4 call's history.
+        session.configure_temperature(1.4)
+        once2 = wait_update(session.request_once(region))
+        assert any("t=1.4:おはようございます" == line.translation for line in once2.lines)
+        if history_turns > 0:
+            assert scene.dialogue_calls[-1][3] == ()
     finally:
         session.close()
+
+
+def test_configure_temperature_followed_by_configure_live_preserves_same_frame_history_rollback():
+    from contextlib import nullcontext
+    from core.live.live_translation import WindowCrop
+
+    ocr_entered = threading.Event()
+    release_ocr = threading.Event()
+
+    class SupersedeScene:
+        def __init__(self):
+            self.temp = 0.0
+            self.block_next_ocr = False
+            self.dialogue_calls = []
+
+        def set_qwen_temperature(self, temperature: float) -> None:
+            self.temp = temperature
+
+        def grab(self, region):
+            return np.full((region[3], region[2], 3), 77, dtype=np.uint8)
+
+        def ocr(self, frame):
+            if self.block_next_ocr:
+                self.block_next_ocr = False
+                ocr_entered.set()
+                release_ocr.wait(2)
+            return [((2, 2, 50, 16), "おはようございます")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            self.dialogue_calls.append((self.temp, text, tuple(history)))
+            return f"t={self.temp}:{text}"
+
+        def close(self):
+            pass
+
+    scene = SupersedeScene()
+    region = (0, 0, 80, 40)
+    crops = ((WindowCrop(0.0, 0.0, 1.0, 1.0), "dialogue", ""),)
+    session = LiveTranslationSession(
+        lambda: scene,
+        capture_factory=lambda: nullcontext(scene),
+        group_dialogue=True,
+        frame_crops=crops,
+        history_turns=2,
+    )
+
+    def wait_matching(prefix: str):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None and any(line.translation.startswith(prefix) for line in update.lines):
+                return update
+            time.sleep(0.005)
+        pytest.fail(f"Timed out waiting for update starting with {prefix!r}")
+
+    try:
+        session.start(region)
+        wait_matching("t=0.0:")
+        assert scene.dialogue_calls[-1] == (0.0, "おはようございます", ())
+
+        # Simulate _apply_ocr_settings calling configure_temperature then configure_live while first retranslate is in OCR.
+        scene.block_next_ocr = True
+        session.configure_temperature(0.8)
+        assert ocr_entered.wait(2)
+        session.configure_live(
+            frame_crop=None, frame_crops=crops, history_turns=5, post_translation_delay_ms=0,
+        )
+        release_ocr.set()
+
+        wait_matching("t=0.8:")
+        assert scene.dialogue_calls[-1] == (0.8, "おはようございます", ())
+    finally:
+        release_ocr.set()
+        session.close()
+
 
 
