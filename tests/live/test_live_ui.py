@@ -4750,6 +4750,46 @@ def test_speaker_box_selection_restores_capture_exclusion_for_settings_and_speak
             setattr(dashboard, attr, None)
 
 
+def test_apply_ocr_settings_hot_updates_qwen_temperature_without_closing_sessions(panel, monkeypatch):
+    from dataclasses import replace
+    from core.settings.ocr_settings import PRESETS
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "model_items", lambda *_: [])
+
+    dashboard._apply_ocr_settings(PRESETS["High"])
+    live_session = Mock()
+    live_session.model_startup_pending = False
+    dashboard._live_session = live_session
+    dashboard._live_region = (0, 0, 200, 80)
+
+    try:
+        dashboard._apply_ocr_settings(replace(PRESETS["High"], qwen_temperature=0.6))
+        live_session.configure_temperature.assert_called_once_with(0.6)
+        live_session.close.assert_not_called()
+        assert dashboard._live_session is live_session
+
+        # Also verify Text Hook session hot-update and no duplicate requeue when history_turns also changes.
+        dashboard._live_region = None
+        dashboard._live_session = None
+        hook = Mock()
+        dashboard._hook_session = hook
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, qwen_temperature=0.9))
+        hook.configure_temperature.assert_called_once_with(0.9, requeue=True)
+        hook.close.assert_not_called()
+
+        hook.configure_temperature.reset_mock()
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, qwen_temperature=1.1, history_turns=5))
+        hook.configure_temperature.assert_called_once_with(1.1, requeue=False)
+        hook.configure_context.assert_called_once()
+    finally:
+        dashboard._hook_session = None
+        dashboard._live_session = None
+        dashboard._live_region = None
+
+
+
 
 
 

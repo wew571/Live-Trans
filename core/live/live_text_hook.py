@@ -30,7 +30,7 @@ from core.translation.live_models import (
 )
 from core.live.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
 from core.live.live_translation import Box, _supported_kwargs, _vision_text_regions
-from core.settings.ocr_settings import valid_history_turns
+from core.settings.ocr_settings import normalize_qwen_temperature, valid_history_turns
 from core.window_capture import list_windows, open_window_capture
 from core.window_capture import window_executable as _window_executable
 
@@ -246,6 +246,7 @@ class LiveTextHookSession:
         self._contextual = contextual
         self._rules = rules
         self._game_script = game_script
+        self._qwen_temperature: float | None = None
         self._history = deque(maxlen=history_turns)
         self._helper = None
         self._models = None
@@ -428,6 +429,33 @@ class LiveTextHookSession:
             inflight = self._capture_inflight(self._inflight_models)
         self._invoke_cancel(*inflight)
 
+    def configure_temperature(self, temperature: float, *, requeue: bool = True) -> None:
+        normalized = normalize_qwen_temperature(temperature)
+        inflight = (None, None)
+        with self._condition:
+            if self._closed:
+                return
+            self._qwen_temperature = normalized
+            models = self._models
+            if models is not None:
+                set_temp = getattr(models, "set_qwen_temperature", None)
+                if callable(set_temp):
+                    set_temp(normalized)
+            if not self._contextual:
+                return
+            self._cache.clear()
+            if requeue:
+                if self._history and self._published_revision == self._revision:
+                    self._history.pop()
+                    self._published_revision = None
+                latest = self._previous
+                self._clear_subtitle()
+                if latest is not None:
+                    self._queue_text(latest)
+                inflight = self._capture_inflight(self._inflight_models)
+                self._condition.notify_all()
+        self._invoke_cancel(*inflight)
+
     def _has_script_entries(self) -> bool:
         return self._game_script is not None and bool(self._game_script.entries)
 
@@ -499,6 +527,10 @@ class LiveTextHookSession:
                 discard = created
                 client = None
             elif getattr(self, attr) is None:
+                if attr == "_models" and self._qwen_temperature is not None:
+                    set_temp = getattr(created, "set_qwen_temperature", None)
+                    if callable(set_temp):
+                        set_temp(self._qwen_temperature)
                 setattr(self, attr, created)
                 client = created
                 discard = None

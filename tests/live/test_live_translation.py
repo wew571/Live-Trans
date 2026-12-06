@@ -1751,3 +1751,96 @@ def test_restart_syncs_script_edited_while_stopped(restart_mode):
     finally:
         session.close()
 
+
+@pytest.mark.parametrize("history_turns", [2, 0])
+def test_configure_temperature_updates_models_clears_dialogue_caches_and_keeps_speaker_cache(history_turns):
+    from contextlib import nullcontext
+    from core.live.live_translation import WindowCrop
+
+    class TempScene:
+        def __init__(self):
+            self.temp = 0.0
+            self.closed = 0
+            self.speaker_calls = 0
+            self.dialogue_calls = []
+
+        def set_qwen_temperature(self, temperature: float) -> None:
+            self.temp = temperature
+
+        def grab(self, region):
+            return np.full((region[3], region[2], 3), 42, dtype=np.uint8)
+
+        def ocr(self, frame):
+            if frame.shape[0] <= 12:
+                return [((1, 1, 20, 10), "アリス")]
+            return [((2, 2, 50, 16), "おはようございます")]
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            if role == "speaker":
+                self.speaker_calls += 1
+                return "Arisu"
+            self.dialogue_calls.append((self.temp, text, speaker, tuple(history)))
+            return f"t={self.temp}:{text}"
+
+        def translate(self, texts):
+            self.dialogue_calls.append((self.temp, tuple(texts)))
+            return [f"t={self.temp}:{t}" for t in texts]
+
+        def close(self):
+            self.closed += 1
+
+    scene = TempScene()
+    region = (0, 0, 80, 40)
+    crops = (
+        (
+            (WindowCrop(0.0, 0.0, 1.0, 0.25), "speaker", ""),
+            (WindowCrop(0.0, 0.25, 1.0, 1.0), "dialogue", ""),
+        )
+        if history_turns > 0
+        else ()
+    )
+    session = LiveTranslationSession(
+        lambda: scene,
+        capture_factory=lambda: nullcontext(scene),
+        group_dialogue=True,
+        frame_crops=crops,
+        history_turns=history_turns,
+    )
+
+    def wait_update(expected_request=None):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None and (expected_request is None or update.request_id == expected_request):
+                assert update.error is None
+                return update
+            time.sleep(0.005)
+        pytest.fail("Timed out waiting for live update after temperature change")
+
+    try:
+        # 1. Active live session hot-retranslates current frame and preserves speaker cache.
+        session.start(region)
+        first = wait_update()
+        assert any("t=0.0:おはようございます" == line.translation for line in first.lines)
+        if history_turns > 0:
+            assert scene.speaker_calls == 1
+
+        session.configure_temperature(0.7)
+        updated = wait_update()
+        assert any("t=0.7:おはようございます" == line.translation for line in updated.lines)
+        assert scene.closed == 0
+        if history_turns > 0:
+            assert scene.speaker_calls == 1
+            # Re-translating the same frame must not feed its own stale 0.0 turn as prior history.
+            assert scene.dialogue_calls[-1][3] == ()
+
+        # 2. Stopped warm session (Translate once) clears cache and uses new temperature on next request_once.
+        session.stop(reset_context=False)
+        session.configure_temperature(1.2)
+        once = wait_update(session.request_once(region))
+        assert any("t=1.2:おはようございます" == line.translation for line in once.lines)
+        assert scene.closed == 0
+    finally:
+        session.close()
+
+

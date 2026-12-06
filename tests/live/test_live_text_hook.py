@@ -1633,3 +1633,53 @@ def test_text_hook_keyed_cancel_passes_active_request_id_and_skips_idle_client(m
     finally:
         release.set()
         session.close()
+
+
+def test_text_hook_configure_temperature_clears_cache_retranslates_without_duplicating_history(
+    monkeypatch, tmp_path,
+):
+    class TempHookModels:
+        def __init__(self):
+            self.temp = 0.0
+            self.calls = []
+            self.closed = 0
+            self.last_token_count = 15
+
+        def set_qwen_temperature(self, temperature: float) -> None:
+            self.temp = temperature
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            self.calls.append((self.temp, text, tuple(history)))
+            return f"t={self.temp}:{text}"
+
+        def close(self):
+            self.closed += 1
+
+    models = TempHookModels()
+    session, send = _game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        send("s1", "こんにちは")
+        _wait_for(session.streams)
+        session.select_stream("s1")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "こんにちは", "t=0.0:こんにちは", None, None,
+        )
+        assert models.calls == [(0.0, "こんにちは", ())]
+
+        session.configure_temperature(0.6)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "こんにちは", "t=0.6:こんにちは", None, None,
+        )
+        assert models.closed == 0
+        # Retranslating the active line must not include its own prior 0.0 translation in history.
+        assert models.calls[-1] == (0.6, "こんにちは", ())
+
+        # Subsequent turn sees only the single 0.6 turn in history.
+        send("s1", "ありがとう")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "ありがとう", "t=0.6:ありがとう", None, None,
+        )
+        assert models.calls[-1] == (0.6, "ありがとう", (("", "こんにちは", "t=0.6:こんにちは"),))
+    finally:
+        session.close()
+

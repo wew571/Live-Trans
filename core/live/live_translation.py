@@ -17,6 +17,7 @@ from numpy.typing import NDArray
 
 from core.game.live_game_dictionary import GameDictionary, normalize_name
 from core.game.live_game_script import GameScript
+from core.settings.ocr_settings import normalize_qwen_temperature
 from core.translation.live_models import (
     LiveRequestCancelled,
     LiveWorkerDisconnected,
@@ -416,6 +417,9 @@ class LiveTranslationSession:
         self._game_script = game_script
         self._script_revision = game_script.revision if game_script is not None else 0
         self._script_refresh = False
+        self._temp_refresh = False
+        self._qwen_temperature: float | None = None
+        self._cache_clear_revision = 0
         self._speaker_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._frame_crops = tuple(frame_crops)
         self._history_turns = history_turns
@@ -550,6 +554,37 @@ class LiveTranslationSession:
             self._render_gate = None
             inflight = self._capture_inflight(self._inflight_models)
             self._state.notify_all()
+        self._invoke_cancel(*inflight)
+
+    def configure_temperature(self, temperature: float) -> None:
+        normalized = normalize_qwen_temperature(temperature)
+        inflight = (None, None)
+        with self._state:
+            if self._closed:
+                return
+            self._qwen_temperature = normalized
+            models = self._models
+            if models is not None:
+                set_temp = getattr(models, "set_qwen_temperature", None)
+                if callable(set_temp):
+                    set_temp(normalized)
+            self._cache_clear_revision += 1
+            self._generation += 1
+            self._live_cache_revision = max(self._live_cache_revision + 1, self._context_revision)
+            self._completed_once = None
+            if self._region is not None:
+                preserve_once = self._update is not None and self._update.request_id is not None
+                self._suppress_unchanged = False
+                self._completed_context_frame = None
+                self._waiting_for_ocr_sample = False
+                self._render_gate = None
+                if not preserve_once:
+                    self._update = None
+                if self._last_captured is not None:
+                    self._pending_frame = self._last_captured
+                    self._temp_refresh = True
+                inflight = self._capture_inflight(self._inflight_models)
+                self._state.notify_all()
         self._invoke_cancel(*inflight)
 
     def acknowledge_render(self, render_id: int) -> None:
@@ -755,6 +790,7 @@ class LiveTranslationSession:
         self._pending_frame = None
         self._waiting_for_ocr_sample = False
         self._script_refresh = False
+        self._temp_refresh = False
         self._update = None
         self._state.notify_all()
 
@@ -971,6 +1007,10 @@ class LiveTranslationSession:
         models = self._model_factory()
         with self._state:
             if not self._closed and (generation is None or generation == self._generation):
+                if self._qwen_temperature is not None:
+                    set_temp = getattr(models, "set_qwen_temperature", None)
+                    if callable(set_temp):
+                        set_temp(self._qwen_temperature)
                 self._models = models
                 return models
         self._close_models(models)
@@ -1000,6 +1040,7 @@ class LiveTranslationSession:
         cache: OrderedDict[str, str] = OrderedDict()
         contextual_cache: OrderedDict[tuple, str] = OrderedDict()
         cached_script_revision = self._script_revision
+        cached_clear_revision = self._cache_clear_revision
         history = deque(maxlen=self._history_turns)
         pre_round_history = deque(maxlen=self._history_turns)
         history_frame = None
@@ -1038,9 +1079,12 @@ class LiveTranslationSession:
                 if preparing:
                     self._preparing_models = True
                     script_refresh = False
+                    temp_refresh = False
                 else:
                     frame, self._pending_frame = self._pending_frame, None
                     script_refresh, self._script_refresh = self._script_refresh, False
+                    temp_refresh, self._temp_refresh = self._temp_refresh, False
+                clear_revision = self._cache_clear_revision
                 region = self._region
                 generation = self._generation
                 models = self._models
@@ -1113,6 +1157,13 @@ class LiveTranslationSession:
                 history_frame = None
                 context_revision = revision
 
+            if cached_clear_revision != clear_revision:
+                cache.clear()
+                contextual_cache.clear()
+                previous_once = None
+                committed_live = None
+                cached_clear_revision = clear_revision
+
             if not waiting_for_sample and analysis == last_analysis and np.array_equal(last_frame, frame):
                 continue
 
@@ -1141,30 +1192,31 @@ class LiveTranslationSession:
                     refreshing_dict = (
                         generation_changed and dictionary_refresh is not None and dictionary_refresh[0] == generation
                     )
-                    refreshing = refreshing_dict or script_refresh
+                    frame_retranslate = script_refresh or temp_refresh
+                    refreshing = refreshing_dict or frame_retranslate
                     if refreshing or cached_script_revision != self._script_revision:
                         contextual_cache.clear()
                         cached_script_revision = self._script_revision
                     prior_once_key = (dictionary_refresh[1], *once_key[1:]) if refreshing_dict else once_key
                     prior_live_key = (dictionary_refresh[2], *live_key[1:]) if refreshing_dict else live_key
-                    if script_refresh or request_id is None or (
+                    if frame_retranslate or request_id is None or (
                         previous_once and previous_once[0] not in (once_key, prior_once_key)
                     ):
                         previous_once = None
                     # Only commit context from a completed, uncancelled round.
-                    if script_refresh and history_frame is not None and np.array_equal(history_frame, frame):
+                    if frame_retranslate and history_frame is not None and np.array_equal(history_frame, frame):
                         round_history = deque(pre_round_history, maxlen=history_turns)
                     else:
                         round_history = history.copy()
                     analysis_changed = analysis != last_analysis
-                    if script_refresh or analysis_changed:
-                        if not script_refresh and previous_once is not None:
+                    if frame_retranslate or analysis_changed:
+                        if not frame_retranslate and previous_once is not None:
                             _, region_lines, previous_tiles, speakers, last_token_count = previous_once
                             region_lines, previous_tiles, speakers = (
                                 region_lines.copy(), previous_tiles.copy(), speakers.copy()
                             )
                             crop_revisions = [revision] * len(crops)
-                        elif not script_refresh and request_id is None and committed_live is not None and committed_live[0] in (
+                        elif not frame_retranslate and request_id is None and committed_live is not None and committed_live[0] in (
                             live_key, prior_live_key,
                         ):
                             _, region_lines, previous_tiles, speakers, last_token_count, crop_revisions = committed_live
@@ -1264,7 +1316,7 @@ class LiveTranslationSession:
                         with self._state:
                             if self._analysis_is_current(analysis):
                                 if changed_batch and not (
-                                    script_refresh and history_frame is not None and np.array_equal(history_frame, frame)
+                                    frame_retranslate and history_frame is not None and np.array_equal(history_frame, frame)
                                 ):
                                     pre_round_history = history.copy()
                                     history_frame = frame
@@ -1387,7 +1439,7 @@ class LiveTranslationSession:
                     if request_id is not None:
                         if contextual:
                             if changed_batch and not (
-                                script_refresh and history_frame is not None and np.array_equal(history_frame, frame)
+                                frame_retranslate and history_frame is not None and np.array_equal(history_frame, frame)
                             ):
                                 pre_round_history = history.copy()
                                 history_frame = frame

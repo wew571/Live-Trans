@@ -417,7 +417,7 @@ class ControlPanel(ctk.CTk):
             self._active_script = script
             self._active_script_id = game_id
         return LiveTranslationSession(
-            partial(LiveModelClient, ocr_settings=replace(settings, qwen_context=self._active_qwen_context)),
+            lambda: LiveModelClient(ocr_settings=replace(self._ocr_settings, qwen_context=self._active_qwen_context)),
             capture_fps=int(fps), capture_factory=capture_factory, frame_crop=frame_crop if not crops else None,
             group_dialogue=direct, frame_crops=crops, history_turns=settings.history_turns if direct else 0,
             post_translation_delay_ms=settings.post_translation_delay_ms,
@@ -873,6 +873,7 @@ class ControlPanel(ctk.CTk):
         history_changed = settings.history_turns != previous.history_turns
         delay_changed = settings.post_translation_delay_ms != previous.post_translation_delay_ms
         rules_changed = settings.crop_rule_slots != previous.crop_rule_slots
+        temp_changed = settings.qwen_temperature != previous.qwen_temperature
         hook = self._hook_session
         pipeline_settings = replace(settings, crop_rule_slots=previous.crop_rule_slots) if hook is not None else settings
         pipeline_changed = not pipeline_settings.same_pipeline_as(previous)
@@ -894,12 +895,18 @@ class ControlPanel(ctk.CTk):
                 self._restore_game_layout("desktop", profile_id, clear=False)
         if not pipeline_changed and not live_mode_changed:
             if hook is not None:
-                if settings.flow == FLOW_DIRECT and (history_changed or rules_changed or regions_changed):
+                context_requeue = settings.flow == FLOW_DIRECT and (history_changed or rules_changed or regions_changed)
+                if settings.flow == FLOW_DIRECT and temp_changed:
+                    hook.configure_temperature(settings.qwen_temperature, requeue=not context_requeue)
+                if context_requeue:
                     hook.configure_context(history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings))
                 if script_changed:
                     self._configure_hook_script(hook, settings)
-            elif regions_changed or history_changed or delay_changed:
-                self._apply_live_configuration(regions_changed)
+            else:
+                if settings.flow == FLOW_DIRECT and temp_changed and self._live_session is not None:
+                    self._live_session.configure_temperature(settings.qwen_temperature)
+                if regions_changed or history_changed or delay_changed:
+                    self._apply_live_configuration(regions_changed)
         if pipeline_changed or history_changed:
             self._sync_token_card()
         if settings.translation_color != previous.translation_color:
@@ -2071,7 +2078,9 @@ class ControlPanel(ctk.CTk):
             self._live_overlay.prepare(region, exclude_from_capture=False)
             self._live_overlay.set_visible(target.is_foreground())
             settings = replace(self._ocr_settings, qwen_context=self._active_qwen_context, qwen_vision=False)
-            models = partial(LiveModelClient, ocr_settings=settings)
+            models = lambda: LiveModelClient(
+                ocr_settings=replace(self._ocr_settings, qwen_context=self._active_qwen_context, qwen_vision=False),
+            )
             detector = partial(LiveModelClient, ocr_settings=settings, request_timeout=4)
             script = self._active_hook_script(settings, target)
             self._hook_session = LiveTextHookSession(
