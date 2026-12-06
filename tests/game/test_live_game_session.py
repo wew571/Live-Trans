@@ -562,3 +562,58 @@ def test_fuzzy_dictionary_resolves_ocr_typo_without_speaker_crop():
         ]
     finally:
         session.close()
+
+
+def test_wrapped_dialogue_starting_with_character_name_and_particle_groups_and_calls_qwen():
+    scene = Scene()
+    scene.detections = {
+        20: [
+            ((2, 2, 42, 11), "ブエナビスタは"),
+            ((2, 13, 60, 22), "もう帰ったよ。"),
+        ],
+    }
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("ブエナビスタ", "Buena Vista", "speaker"),))
+    session = new_session(scene, dictionary, crops=())
+    try:
+        update = wait_result(session, request=session.request_once(REGION))
+        assert [(line.source, line.translation, line.role) for line in update.lines] == [
+            ("ブエナビスタは\nもう帰ったよ。", "? · ブエナビスタは\nもう帰ったよ。", "dialogue"),
+        ]
+        assert scene.calls == [
+            (
+                "dialogue",
+                "ブエナビスタは\nもう帰ったよ。",
+                "",
+                (),
+                (("ブエナビスタ", "Buena Vista"),),
+            ),
+        ]
+    finally:
+        session.close()
+
+
+def test_dedicated_speaker_source_does_not_skip_qwen_when_dialogue_equals_confirmed_name():
+    scene = Scene()
+    scene.detections = {
+        20: [((2, 2, 25, 11), "アリス")],
+        21: [((2, 18, 33, 29), "ボブ")],
+    }
+    dictionary = GameDictionary()
+    dictionary.replace((
+        GameTerm("アリス", "Alice", "speaker"),
+        GameTerm("ボブ", "Bob", "speaker"),
+    ))
+    session = new_session(scene, dictionary, crops=SEPARATE_CROPS)
+    try:
+        update = wait_result(session, request=session.request_once(REGION))
+        assert [(line.role, line.source, line.translation) for line in update.lines] == [
+            ("speaker", "アリス", "Alice"),
+            ("dialogue", "ボブ", "Alice · ボブ"),
+        ]
+        assert scene.calls == [
+            ("dialogue", "ボブ", "Alice", (), (("ボブ", "Bob"),)),
+        ]
+    finally:
+        session.close()
+

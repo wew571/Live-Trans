@@ -446,3 +446,38 @@ def test_compiled_state_precompiles_fuzzy_tuples_longest_first():
     assert [key for key, _, _ in state.fuzzy_glossary] == [
         "カレンブーケドール", "デアリングタクト", "ブエナビスタ",
     ]
+
+
+def test_fuzzy_lookup_rejects_trailing_particles_symmetric_honorifics_and_kanji_swaps():
+    dictionary = GameDictionary()
+    dictionary.replace([
+        GameTerm("ブエナビスタ", "Buena Vista", "both"),
+        GameTerm("おにいちゃん", "Anh trai", "both"),
+        GameTerm("マルグリット様", "Tiểu thư Marguerite", "speaker"),
+        GameTerm("近衛騎士団長", "Đội trưởng Đội Cận vệ", "both"),
+        GameTerm("第一近衛騎士団", "Đội Cận vệ Số 1", "both"),
+        GameTerm("学園生徒会長", "Hội trưởng Hội học sinh", "both"),
+    ])
+
+    for particle_form in ("ブエナビスタは", "ブエナビスタが", "ブエナビスタか", "おにいちゃんも", "おにいちゃんは"):
+        assert dictionary.speaker(particle_form) is None
+    assert dictionary.dialogue("マルグリットは今日来ない", include_speaker_names=True) == ()
+    assert dictionary.dialogue("マルグリットさんが来た", include_speaker_names=True) == ()
+    assert dictionary.dialogue("ブエナビスタサンが来た") == (("ブエナビスタ", "Buena Vista"),)
+    assert dictionary.speaker("ブエナビスタサン") is None
+    assert dictionary.speaker("マルグリット殿") is None
+
+    assert dictionary.speaker("近衛騎士団員") is None
+    assert dictionary.dialogue("近衛騎士団員が来た") == ()
+    assert dictionary.speaker("第二近衛騎士団") is None
+    assert dictionary.dialogue("第二近衛騎士団が到着した") == ()
+    assert dictionary.dialogue("明日は学園生徒会室に来てください") == ()
+
+
+def test_multiline_speaker_confirmation_round_trips_through_speaker_list_text():
+    dictionary = GameDictionary()
+    dictionary.confirm_speaker("カレン\nブーケドール", "Curren\nBouquetd'or")
+    reloaded = GameDictionary()
+    assert reloaded.replace_speaker_list(dictionary.speaker_list_text()) == 1
+    assert reloaded.speaker("カレン ブーケドール") == "Curren Bouquetd'or"
+

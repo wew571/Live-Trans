@@ -23,7 +23,130 @@ _ESCAPED_NAME_CHAR = re.compile(r"\\([\\=])")
 _CJK_KANA_CHAR = r"[\u3040-\u30ff\u3400-\u9fff\u3005\u30fc\uff66-\uff9f]"
 _CJK_KANA_TERM = re.compile(rf"\s*{_CJK_KANA_CHAR}(?:{_CJK_KANA_CHAR}|\s)*")
 _CJK_KANA_RUN = re.compile(rf"{_CJK_KANA_CHAR}+")
-_HONORIFIC_SUFFIXES = ("さん", "ちゃん", "くん", "さま", "様", "殿", "先輩", "先生", "氏")
+_HONORIFIC_SUFFIXES = (
+    "さん", "ちゃん", "くん", "さま",
+    "サン", "チャン", "クン", "サマ",
+    "様", "殿", "先輩", "先生", "氏",
+)
+_SMALL_KANA = frozenset("ァィゥェォッャュョヮぁぃぅぇぉっゃゅょ")
+_LOOKALIKE_PAIRS = (
+    ("ー", "一"), ("ト", "卜"), ("タ", "夕"), ("ロ", "口"), ("カ", "力"),
+    ("エ", "工"), ("ニ", "二"), ("ハ", "八"), ("チ", "千"), ("ノ", "丿"),
+    ("ヒ", "匕"), ("ム", "厶"), ("メ", "乂"), ("リ", "刂"),
+)
+_KATAKANA_KANJI_LOOKALIKES = frozenset(
+    pair for left_ch, right_ch in _LOOKALIKE_PAIRS for pair in ((left_ch, right_ch), (right_ch, left_ch))
+)
+
+
+def _is_hiragana(ch: str) -> bool:
+    return ("\u3041" <= ch <= "\u3096") or ch in ("\u309d", "\u309e")
+
+
+def _is_katakana(ch: str) -> bool:
+    return ("\u30a1" <= ch <= "\u30fa") or ch in ("\u30fc", "\u30fd", "\u30fe")
+
+
+def _valid_ocr_sub(ca: str, cb: str) -> bool:
+    return (
+        ca == cb
+        or (_is_hiragana(ca) and _is_hiragana(cb))
+        or (_is_katakana(ca) and _is_katakana(cb))
+        or (ca, cb) in _KATAKANA_KANJI_LOOKALIKES
+    )
+
+
+def _valid_ocr_indel(ch: str, left_neighbor: str | None, right_neighbor: str | None) -> bool:
+    if _is_hiragana(ch):
+        return (
+            (left_neighbor is not None and _is_hiragana(left_neighbor))
+            or (right_neighbor is not None and _is_hiragana(right_neighbor))
+        )
+    if _is_katakana(ch):
+        return (
+            (left_neighbor is not None and (_is_katakana(left_neighbor) or left_neighbor == "一"))
+            or (right_neighbor is not None and (_is_katakana(right_neighbor) or right_neighbor == "一"))
+        )
+    if ch == "一":
+        return (
+            (left_neighbor is not None and _is_katakana(left_neighbor))
+            or (right_neighbor is not None and _is_katakana(right_neighbor))
+        )
+    return False
+
+
+def _ocr_levenshtein(query: str, cand: str, max_dist: int) -> int:
+    if query == cand:
+        return 0
+    limit = max_dist + 1
+    if max_dist <= 0:
+        return limit
+    len_q = len(query)
+    len_c = len(cand)
+    if abs(len_q - len_c) > max_dist or len_q == 0 or len_c == 0:
+        return limit
+    if len_q > len_c and query.startswith(cand):
+        extra = query[len_c:]
+        if not all(ch == cand[-1] or ch in ("ー", "一") or ch in _SMALL_KANA for ch in extra):
+            return limit
+    prev = [limit] * (len_c + 1)
+    prev[0] = 0
+    for j in range(1, min(len_c, max_dist) + 1):
+        if prev[j - 1] < limit and _valid_ocr_indel(
+            cand[j - 1], cand[j - 2] if j > 1 else None, cand[j] if j < len_c else None,
+        ):
+            prev[j] = j
+        else:
+            break
+    curr = [limit] * (len_c + 1)
+    for i, cq in enumerate(query, start=1):
+        lo = max(1, i - max_dist)
+        hi = min(len_c, i + max_dist)
+        curr[0] = (
+            prev[0] + 1
+            if (i <= max_dist and prev[0] < limit and _valid_ocr_indel(cq, None, cand[0]))
+            else limit
+        )
+        if lo > 1:
+            curr[lo - 1] = limit
+        row_min = curr[0]
+        prev_hi = i - 1 + max_dist
+        for j in range(lo, hi + 1):
+            cc = cand[j - 1]
+            del_cost = (
+                prev[j] + 1
+                if (
+                    j <= prev_hi
+                    and prev[j] < limit
+                    and _valid_ocr_indel(cq, cand[j - 1] if j > 0 else None, cand[j] if j < len_c else None)
+                )
+                else limit
+            )
+            ins_cost = (
+                curr[j - 1] + 1
+                if (
+                    curr[j - 1] < limit
+                    and _valid_ocr_indel(cc, cand[j - 2] if j > 1 else None, cand[j] if j < len_c else None)
+                )
+                else limit
+            )
+            if cq == cc:
+                sub_cost = prev[j - 1]
+            elif prev[j - 1] < limit and _valid_ocr_sub(cq, cc):
+                sub_cost = prev[j - 1] + 1
+            else:
+                sub_cost = limit
+            val = del_cost if del_cost < ins_cost else ins_cost
+            if sub_cost < val:
+                val = sub_cost
+            curr[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return limit
+        prev, curr = curr, prev
+    result = prev[len_c]
+    return result if result <= max_dist else limit
 
 
 def normalize_name(text: str) -> str:
@@ -271,7 +394,7 @@ class GameDictionary:
                 max_dist = best_dist
             if not _char_bag_l1_le(key, cand_key, 2 * max_dist):
                 continue
-            dist = _levenshtein(key, cand_key, max_dist)
+            dist = _ocr_levenshtein(key, cand_key, max_dist)
             if dist > max_dist:
                 continue
             total_len = key_len + cand_len
@@ -461,12 +584,13 @@ def _compile_terms(entries: Iterable[GameTerm], revision: int) -> _DictionarySta
             key = normalize_name(value) if isinstance(value, str) else ""
             if not key:
                 raise ValueError("Game dictionary source and variants must contain text.")
-            forms.setdefault(key, value.strip())
-        if not isinstance(entry.target, str) or not entry.target.strip():
+            forms.setdefault(key, " ".join(value.split()))
+        target_clean = " ".join(entry.target.split()) if isinstance(entry.target, str) else ""
+        if not target_clean:
             raise ValueError("Game dictionary target must contain text.")
 
         source, *variants = forms.values()
-        term = GameTerm(source, entry.target.strip(), entry.scope, tuple(variants))
+        term = GameTerm(source, target_clean, entry.scope, tuple(variants))
         validated.append(term)
         for key, form in forms.items():
             if term.scope in ("speaker", "both"):
@@ -550,14 +674,18 @@ def _has_stray_honorific_tail(segment: str, start: int, end: int, cand_key: str)
     for suffix in _HONORIFIC_SUFFIXES:
         if window.endswith(suffix) and not cand_key.endswith(suffix):
             prefix = window[:-len(suffix)]
-            if prefix and _levenshtein(prefix, cand_key, 1) <= 1:
+            if prefix and _ocr_levenshtein(prefix, cand_key, 1) <= 1:
+                return True
+        if cand_key.endswith(suffix) and not window.endswith(suffix):
+            stem = cand_key[:-len(suffix)]
+            if stem and _levenshtein(window, stem, 1) <= 1:
                 return True
     if window:
         tail = segment[end - 1:]
         for suffix in _HONORIFIC_SUFFIXES:
             if len(suffix) > 1 and tail.startswith(suffix) and not cand_key.endswith(suffix):
                 prefix = window[:-1]
-                if prefix and _levenshtein(prefix, cand_key, 1) <= 1:
+                if prefix and _ocr_levenshtein(prefix, cand_key, 1) <= 1:
                     return True
     return False
 
@@ -573,7 +701,7 @@ def _is_ambiguous_dialogue_window(
             continue
         if abs(win_len - len(other_key)) > 1:
             continue
-        if _char_bag_l1_le(window, other_key, 2) and _levenshtein(window, other_key, 1) <= 1:
+        if _char_bag_l1_le(window, other_key, 2) and _ocr_levenshtein(window, other_key, 1) <= 1:
             return True
     return False
 
@@ -602,7 +730,7 @@ def _find_fuzzy_dialogue_matches(
             window = segment[pos:end]
             if not _char_bag_l1_le(window, cand_key, 2):
                 continue
-            if _levenshtein(window, cand_key, 1) != 1:
+            if _ocr_levenshtein(window, cand_key, 1) != 1:
                 continue
             if _has_stray_honorific_tail(segment, pos, end, cand_key):
                 continue

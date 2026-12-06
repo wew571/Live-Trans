@@ -1431,11 +1431,19 @@ class LiveTranslationSession:
                     speaker = " ".join(line.translation for line in name_lines)
             previous_speaker = " ".join(line.translation for line in previous_names)
             previous = tuple(line for line in previous if line.role == "dialogue") if speaker == previous_speaker else ()
+        has_dedicated_speaker = speaker_box is not None or any(
+            crop_role == "speaker" for _, crop_role, *_ in self._frame_crops
+        )
         member_boxes = None
         if self._group_dialogue and role == "dialogue":
             dictionary = self._game_dictionary
             grouped = _group_dialogue_lines_with_members(
-                detected, lookup_name=dictionary.speaker if dictionary is not None else None,
+                detected,
+                lookup_name=(
+                    dictionary.speaker
+                    if dictionary is not None and not has_dedicated_speaker
+                    else None
+                ),
             )
             detected = [(box, text) for box, text, _ in grouped]
             member_boxes = [[m_box for m_box, _ in members] for _, _, members in grouped]
@@ -1449,6 +1457,7 @@ class LiveTranslationSession:
             models, detected, crop_index, role, rules, speaker, history, previous, offset, cache, analysis,
             publish_partial=dialogue_partial, tile=tile, capture_frame=capture_frame,
             contextual_cache=contextual_cache, member_boxes=member_boxes,
+            allow_inline_speaker=not has_dedicated_speaker,
         )
         return name_lines + lines, name_tokens if dialogue_tokens is None else dialogue_tokens
 
@@ -1456,7 +1465,8 @@ class LiveTranslationSession:
                              previous, offset, cache, analysis, *, publish_partial=None,
                              tile: Frame | None = None, capture_frame: Frame | None = None,
                              contextual_cache: OrderedDict | None = None,
-                             member_boxes: list[list[Box]] | None = None):
+                             member_boxes: list[list[Box]] | None = None,
+                             allow_inline_speaker: bool = True):
         left, top = offset
         detected = [((x1 + left, y1 + top, x2 + left, y2 + top), strip_lone_surrogates(source))
                     for (x1, y1, x2, y2), source in detected]
@@ -1505,7 +1515,11 @@ class LiveTranslationSession:
             text = normalize_live_text(source, True, minimum_alnum=minimum_alnum)
             name_key = normalize_name(source) if is_speaker else None
             canon_key = (canonical_live_key(text or source) or text) if not is_speaker else None
-            confirmed = dictionary.speaker(source) if dictionary is not None else None
+            confirmed = (
+                dictionary.speaker(source)
+                if dictionary is not None and (is_speaker or allow_inline_speaker)
+                else None
+            )
             script_hit = None
             if script is not None:
                 script_hit = script.lookup(source)
