@@ -60,6 +60,13 @@ GUIDE_TEXT = {
                 ("-- Nặng hơn · Q6_K, Q8_0", "Giữ trọng số gần bản gốc hơn và cần thêm bộ nhớ. Nếu còn dư bộ nhớ, thử Q6_K trước rồi so trên cùng đoạn thoại. Q8_0 là bản lớn nhất trong danh sách."),
                 ("Ví dụ dung lượng tải của Extreme (9B)", _quant_sizes("VI") + ". Khi chạy cần thêm bộ nhớ cho ngữ cảnh và xử lý."),
             )),
+            ("Độ sáng tạo (Temperature)", (
+                ("Temperature là gì?", "Thanh kéo Độ sáng tạo (Temperature) nằm trong Cài đặt → Nâng cao từ mức High trở lên (0.0 đến 1.5, bước 0.1). Thông số này chỉnh độ linh hoạt khi Qwen chọn từ dịch lời thoại: số càng thấp câu chữ càng cố định, số càng cao cách diễn đạt càng đa dạng. Riêng vùng tên người nói luôn tự giữ cố định ở 0.0 để tên nhân vật không bị nhảy cách viết giữa các câu."),
+                ("Mặc định · 0.0 (Khuyên dùng khi mới bắt đầu)", "Mô hình luôn chọn cách dịch ổn định và bám sát câu gốc nhất. Cùng một câu dịch lại sẽ cho kết quả nhất quán, hạn chế tối đa việc tự suy diễn ở các mô hình nhỏ như High (2B) hoặc Ultra (4B). Nếu bạn chưa quen với mô hình ngôn ngữ, hãy giữ nguyên 0.0."),
+                ("Hội thoại tự nhiên hơn · 0.2 – 0.5", "Giúp lời thoại đời thường trong game hoặc manga mềm mại, bớt khô cứng hơn mà vẫn giữ đúng ý gốc. Khoảng này phát huy tốt nhất từ mức Ultra (4B), Extreme (9B) đến Ultimate (27B)."),
+                ("Khi bật Thinking · 0.6", "Khi tích chọn Thinking để mô hình suy luận trước khi dịch, mức 0.5 – 0.6 giúp bước suy nghĩ mượt mà hơn, tránh lặp ý và cho câu trả lời cuối tự nhiên."),
+                ("Thử nghiệm sáng tạo · 0.8 – 1.5", "Cách dùng từ phóng khoáng và giàu biến hóa, nhưng dễ dịch thoáng quá mức, lệch giọng nhân vật hoặc thêm ý không có trong bản gốc (nhất là ở mức 2B và 4B). Nếu thấy bản dịch kém ổn định, hãy kéo thanh trượt về lại 0.0 – 0.3."),
+            )),
             ("Tùy chỉnh nâng cao", (
                 ("Nhiều vùng và ngữ cảnh", "Chọn từ một đến ba vùng trong Cài đặt rồi khoanh theo thứ tự trên màn hình chính. Dùng khung xem trước để kiểm tra. Khi sang đoạn hội thoại mới, bấm Xóa ngữ cảnh để bỏ các lượt thoại trước."),
                 ("OCR và luồng dịch", "Trong Cài đặt Live Trans → Nâng cao, Det tìm vùng chữ và Rec đọc chữ trong vùng. Chọn Tiny, Small hoặc Medium riêng cho từng bước. Cài nhanh Flash cài Tiny Det để Text Hook tìm vị trí đặt phụ đề. Tiny Rec có trong nhóm OCR bổ sung và thiếu hiragana, katakana. Với chữ Nhật, hãy dùng Small Rec hoặc Medium Rec, ví dụ Tiny Det + Small Rec."),
@@ -127,6 +134,13 @@ GUIDE_TEXT = {
                 ("Smallest · IQ3_XS", "Saves more memory, with potentially less consistent translations. Available for High, Ultra, and Extreme."),
                 ("Larger · Q6_K, Q8_0", "Preserve more weight precision and need more memory. If you have room, try Q6_K first and compare the same dialogue. Q8_0 is the largest option."),
                 ("Example download sizes for Extreme (9B)", _quant_sizes("EN") + ". The running model also needs memory for context and processing."),
+            )),
+            ("Temperature (Qwen)", (
+                ("What is Temperature?", "The Temperature slider appears under Settings → Advanced from High and higher presets (0.0 to 1.5, step 0.1). It controls how strictly or flexibly Qwen chooses words when translating dialogue: lower values keep phrasing predictable, while higher values allow more variety. Speaker-name regions always stay pinned at 0.0 so character names remain consistent across turns."),
+                ("Default · 0.0 (Recommended to start)", "Always picks the most stable, literal-faithful phrasing. Translating the same line twice gives consistent results and minimizes drift on compact models like High (2B) and Ultra (4B). If you are new to language models, keep it at 0.0."),
+                ("More natural dialogue · 0.2 – 0.5", "Softens stiff phrasing in everyday game or manga conversations while staying faithful to the original meaning. Works best on Ultra (4B), Extreme (9B), and Ultimate (27B)."),
+                ("With Thinking on · 0.6", "When Thinking is enabled so the model reasons before answering, setting Temperature around 0.5 – 0.6 helps avoid repetitive reasoning loops and produces smoother final lines."),
+                ("Creative / experimental · 0.8 – 1.5", "Produces looser, more varied phrasing, with a higher chance of paraphrasing too freely or adding unstated nuance (especially on 2B and 4B models). If translations feel inconsistent, slide back down to 0.0 – 0.3."),
             )),
             ("Advanced settings", (
                 ("Multiple regions and dialogue context", "Choose one to three regions in Settings, then draw them in order on the dashboard. Check the region preview. Use Clear context when a new conversation starts."),

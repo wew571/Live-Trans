@@ -4827,6 +4827,63 @@ def test_native_settings_window_qwen_temperature_slider_saves_for_high_and_hides
             win.destroy()
 
 
+def test_guide_content_includes_beginner_temperature_chapter_in_vi_and_en(panel):
+    from pathlib import Path
+    from frontend.guide.guide_content import GUIDE_TEXT
+
+    dashboard, _, _ = panel
+    vi_titles = [title for title, _ in GUIDE_TEXT["VI"]["chapters"]]
+    en_titles = [title for title, _ in GUIDE_TEXT["EN"]["chapters"]]
+    assert vi_titles.index("Độ sáng tạo (Temperature)") == vi_titles.index("Lượng tử Qwen") + 1
+    assert en_titles.index("Temperature (Qwen)") == en_titles.index("Qwen quantization") + 1
+    assert vi_titles.index("Kịch bản") == vi_titles.index("Từ điển game") + 1
+    assert en_titles.index("Script") == en_titles.index("Game dictionary") + 1
+
+    vi_blocks = dict(GUIDE_TEXT["VI"]["chapters"])["Độ sáng tạo (Temperature)"]
+    en_blocks = dict(GUIDE_TEXT["EN"]["chapters"])["Temperature (Qwen)"]
+    assert len(vi_blocks) == 5
+    assert len(en_blocks) == 5
+    vi_text = "\n".join(f"{h}: {p}" for h, p in vi_blocks)
+    en_text = "\n".join(f"{h}: {p}" for h, p in en_blocks)
+    for token in ("0.0", "0.2", "0.5", "0.6", "0.8", "1.5", "High", "Thinking", "Cài đặt → Nâng cao"):
+        assert token in vi_text
+    for token in ("0.0", "0.2", "0.5", "0.6", "0.8", "1.5", "High", "Thinking", "Settings → Advanced"):
+        assert token in en_text
+
+    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+    assert "### Dùng kịch bản cho lời thoại có sẵn" in readme
+    assert "Bật kịch bản" in readme
+    assert "Độ sáng tạo (Temperature)" in readme
+
+    try:
+        dashboard._change_language("VI")
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        idx_vi = vi_titles.index("Độ sáng tạo (Temperature)")
+        assert "Độ sáng tạo (Temperature)" in guide.chapter_buttons[idx_vi].cget("text")
+        guide.chapter_buttons[idx_vi].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[idx_vi].winfo_ismapped()
+        guide.destroy()
+
+        dashboard._change_language("EN")
+        dashboard.btn_guide.invoke()
+        guide = dashboard._guide_window
+        dashboard.update()
+        idx_en = en_titles.index("Temperature (Qwen)")
+        assert "Temperature (Qwen)" in guide.chapter_buttons[idx_en].cget("text")
+        guide.chapter_buttons[idx_en].invoke()
+        dashboard.update()
+        assert guide.chapter_bodies[idx_en].winfo_ismapped()
+    finally:
+        if dashboard._guide_window is not None and dashboard._guide_window.winfo_exists():
+            dashboard._guide_window.destroy()
+        dashboard._guide_window = None
+        dashboard._change_language("VI")
+
+
+
 
 
 

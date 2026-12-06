@@ -138,6 +138,26 @@ Nếu muốn chỉ rõ ai đang nói, chọn vùng dịch trước rồi mở **
 
 Để sửa cách viết, đổi phần bên phải dấu `=` rồi bấm **Lưu từ điển**. Để bỏ một tên, xóa dòng đó rồi lưu lại. **Xóa từ điển** sẽ xóa toàn bộ từ điển đang chọn sau khi bạn xác nhận.
 
+### Dùng kịch bản cho lời thoại có sẵn
+
+Khi bạn đã có bản dịch chuẩn cho một số câu thoại cố định, menu hoặc đoạn mở đầu của game, tính năng **Kịch bản** giúp hiển thị ngay câu dịch đã lưu mà không cần gọi mô hình dịch. Tính năng này hỗ trợ mọi mức từ **Flash** đến **Ultimate**, hoạt động trên cả **OCR văn bản**, **Qwen Vision** và **Text Hook**.
+
+1. Mở **Cài đặt → Nâng cao**, bật **Bật kịch bản** (ứng dụng sẽ tự tắt **Từ điển game**) rồi bấm **Kịch bản**.
+2. Chọn kịch bản cho game đang dùng:
+   - Với chế độ **Dịch cửa sổ** hoặc **Text Hook**, chọn mục mang tên game đang chọn.
+   - Với chế độ **Dịch vùng màn hình**, bấm **Tạo kịch bản**, đặt tên rồi bấm **Dùng kịch bản này** (trạng thái hiện **Đang dùng cho vùng màn hình**).
+3. Trong ô **Danh sách câu thoại**, nhập mỗi câu trên một dòng theo mẫu `câu gốc = câu dịch mong muốn`. Dùng `\n` ở phần dịch nếu muốn xuống dòng phụ đề (nếu câu gốc có dấu `=` hoặc `\`, viết `\=` hoặc `\\`).
+
+   ```text
+   おはよう = Chào buổi sáng
+   つづく = Còn tiếp\nHẹn gặp lại ở chương sau
+   ```
+
+   Bấm **Lưu kịch bản**, đóng cửa sổ kịch bản rồi bấm **Lưu** trong **Cài đặt** để áp dụng.
+4. Khi dịch, câu trùng khớp với kịch bản sẽ hiện tức thì theo nội dung đã lưu; những câu chưa có trong kịch bản vẫn tiếp tục được mô hình dịch bình thường.
+
+Để chỉnh sửa hoặc bỏ bớt câu, cập nhật nội dung trong **Danh sách câu thoại** rồi bấm **Lưu kịch bản**. Nút **Xóa kịch bản** xóa toàn bộ kịch bản đang chọn sau khi xác nhận. Các tệp kịch bản được lưu riêng tại `%LOCALAPPDATA%\Live Trans\scripts\`.
+
 ### Chọn mức dịch
 
 Trong **Cài đặt**, chọn mức bằng thanh trượt.
@@ -153,7 +173,7 @@ Mục **Nâng cao** cho phép chọn riêng det, rec và model Nhật → Anh kh
 
 Qwen dùng **llama.cpp Vulkan** cho cả dịch văn bản và Vision. Cấu hình đã lưu với bộ chạy CUDA cũ tự chuyển sang Vulkan và dùng lại model GGUF hiện có. Nếu thiếu bộ chạy Vulkan, cài mục **llama.cpp Vulkan (Qwen)** trong **Quản lý mô hình**.
 
-Trong **Nâng cao**, **Lượng tử** chọn bản GGUF của model Qwen đang dùng và mặc định là `Q4_K_M`. **Thinking** mặc định tắt. Khi bật, Live Trans chỉ đưa phần trả lời cuối vào bản dịch. **Vision** hỗ trợ các mức High, Ultra, Extreme và Ultimate với bộ chạy llama.cpp Vulkan. Trong **Quản lý mô hình**, cài tệp Vision (`mmproj`) đúng mức đã chọn và **PP-OCRv6 Tiny Det** (cùng **PP-OCRv6 Small Rec** khi bật **Kịch bản game**). Tiny Det tìm các khung chữ; nếu bật Kịch bản game, app dùng Small Rec khớp nhanh kịch bản trước rồi mới gọi Qwen Vision đọc và dịch ảnh các vùng còn lại. Nếu không có cụm nào được xác nhận, Qwen thử đọc ảnh toàn vùng và app đặt bản dịch ở cuối vùng.
+Trong **Nâng cao**, **Lượng tử** chọn bản GGUF của model Qwen đang dùng và mặc định là `Q4_K_M`. Thanh trượt **Độ sáng tạo (Temperature)** (từ `0.0` đến `1.5`, bước `0.1`, mặc định `0.0`) điều chỉnh độ linh hoạt khi Qwen diễn đạt lời thoại, trong khi vùng tên người nói luôn giữ cố định ở `0.0`; xem thêm gợi ý chọn mốc cho người mới trong mục **Độ sáng tạo (Temperature)** của cửa sổ **Hướng dẫn**. **Thinking** mặc định tắt. Khi bật, Live Trans chỉ đưa phần trả lời cuối vào bản dịch. **Vision** hỗ trợ các mức High, Ultra, Extreme và Ultimate với bộ chạy llama.cpp Vulkan. Trong **Quản lý mô hình**, cài tệp Vision (`mmproj`) đúng mức đã chọn và **PP-OCRv6 Tiny Det** (cùng **PP-OCRv6 Small Rec** khi bật **Bật kịch bản**). Tiny Det tìm các khung chữ; nếu bật **Bật kịch bản**, app dùng Small Rec khớp nhanh kịch bản trước rồi mới gọi Qwen Vision đọc và dịch ảnh các vùng còn lại. Nếu không có cụm nào được xác nhận, Qwen thử đọc ảnh toàn vùng và app đặt bản dịch ở cuối vùng.
 
 Trong luồng Qwen, mở **Quản lý quy tắc** để lưu từng bộ quy tắc theo slot có tên. Chọn slot hoặc chọn **Không dùng quy tắc**, rồi bấm **Lưu** trong **Cài đặt** để áp dụng ở lần **Bắt đầu** tiếp theo. Các slot được lưu cục bộ trong `config/qwen-rules/`.
 
@@ -167,7 +187,7 @@ Chế độ **Nâng cao** dùng **pywebview** và **Microsoft Edge WebView2 Runt
 
 Live Trans mặc định chạy PP-OCRv6 bằng ONNX Runtime trên CPU. Trong **Cài đặt Live Trans → Nâng cao**, chọn **Tiny**, **Small** hoặc **Medium** riêng cho **Dò vùng chữ (det)** và **Đọc nội dung (rec)**. **Tiny Rec** thiếu hiragana và katakana. Với chữ Nhật, chọn **Small Rec** hoặc **Medium Rec**. Bạn có thể kết hợp **Tiny Det + Small Rec**. Nếu muốn dùng **Tiny Rec**, cài model này trong **Quản lý mô hình → Mô hình → OCR bổ sung**.
 
-Ở các mức **High, Ultra, Extreme và Ultimate**, khi tắt Vision, app nạp cặp Det/Rec đã chọn trong lúc Qwen khởi động. Khi bật Vision, app dùng **Tiny Det** để tìm vùng chữ (kèm **Small Rec** nếu bật Kịch bản game để khớp kịch bản trước) rồi gọi Qwen đọc ảnh.
+Ở các mức **High, Ultra, Extreme và Ultimate**, khi tắt Vision, app nạp cặp Det/Rec đã chọn trong lúc Qwen khởi động. Khi bật Vision, app dùng **Tiny Det** để tìm vùng chữ (kèm **Small Rec** nếu bật **Bật kịch bản** để khớp kịch bản trước) rồi gọi Qwen đọc ảnh.
 
 App và Setup không cần PyTorch. PP-OCRv6 luôn dùng ONNX Runtime, kể cả khi `.env` còn cấu hình OCR cũ. Có thể cài thêm cuBLAS trong **Thư viện** để tăng tốc dịch CTranslate2 trên CUDA.
 
