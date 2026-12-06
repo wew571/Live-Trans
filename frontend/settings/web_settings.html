@@ -209,6 +209,7 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .animation-row { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:28px; padding:0 2px; cursor:pointer; }
 .animation-row[hidden] { display:none; }
 .interface-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:0 2px; margin-bottom:6px; }
+.settings-subset .interface-row { margin-bottom:0; font-size:13px; }
 .interface-row[hidden] { display:none; }
 .interface-row select, .interface-row input { flex:0 0 136px; min-width:0; padding:4px 8px; border:1px solid var(--edge); border-radius:6px; background:var(--control); color:var(--ink-soft); font:inherit; }
 .color-controls { display:flex; align-items:center; gap:6px; }
@@ -501,6 +502,14 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
               <label class="field"><span class="tier-text" id="qwen-quant-label"></span>
                 <select id="qwen-quant"></select>
               </label>
+              <div class="interface-row">
+                <label class="tier-text" for="qwen-temperature" id="qwen-temperature-label"></label>
+                <div class="opacity-controls">
+                  <input id="qwen-temperature" type="range" min="0" max="1.5" step="0.1" aria-describedby="qwen-temperature-hint">
+                  <span id="qwen-temperature-value" class="opacity-value tier-text">0.0</span>
+                </div>
+              </div>
+              <p class="settings-note" id="qwen-temperature-hint"></p>
               <div class="qwen-toggles">
                 <label><input id="qwen-thinking" type="checkbox"><span class="tier-text" id="qwen-thinking-label"></span></label>
                 <label><input id="qwen-vision" type="checkbox" aria-describedby="qwen-vision-hint"><span class="tier-text" id="qwen-vision-label"></span></label>
@@ -561,6 +570,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     const manageSpeakerBoxes = $('#manage-speaker-boxes');
     const scriptEnabled = $('#game-script-enabled'), manageScript = $('#manage-script');
     const quant = $('#qwen-quant');
+    const temperature = $('#qwen-temperature'), temperatureValue = $('#qwen-temperature-value');
     const thinking = $('#qwen-thinking'), vision = $('#qwen-vision');
     const animation = $('#animation-enabled');
     const settingsInterface = $('#settings-interface');
@@ -608,6 +618,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     const draft = () => ({
       det:det.value, rec:rec.value, ja_model:jaModel.value, flow:flow.value, qwen_model:qwenModel,
       qwen_context:context.value,
+      qwen_temperature:Number(Number(temperature.value).toFixed(1)),
       qwen_quant:quant.value, qwen_thinking:thinking.checked, qwen_vision:vision.checked,
       animation_enabled:animation.checked, settings_interface:settingsInterface.value,
       crop_count:Number(cropCount.value), history_turns:historyTurns.value === '' ? null : historyTurns.valueAsNumber,
@@ -639,7 +650,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('#animation-row').hidden = settingsInterface.value === 'minimal';
       settingsInterface.disabled = animation.disabled = cropCount.disabled = historyTurns.disabled = delay.disabled = busy;
       overlayFontScale.disabled = overlayBgOpacity.disabled = overlayTextOutline.disabled = busy;
-      det.disabled = rec.disabled = quant.disabled = thinking.disabled = busy;
+      det.disabled = rec.disabled = quant.disabled = temperature.disabled = thinking.disabled = busy;
       dictionaryEnabled.disabled = scriptEnabled.disabled = manageDictionary.disabled = manageSpeakerBoxes.disabled = manageScript.disabled = busy;
       syncQwenOptions();
       const usingVision = hasQwen() && vision.checked;
@@ -675,6 +686,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     [cropCount, thinking, overlayFontScale, overlayTextOutline].forEach(field => field.addEventListener('change', validate));
     overlayBgOpacity.addEventListener('input', () => {
       overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;
+      validate();
+    });
+    temperature.addEventListener('input', () => {
+      temperatureValue.textContent = Number(temperature.value).toFixed(1);
       validate();
     });
     quant.addEventListener('change', changed);
@@ -793,9 +808,16 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       const s = data.settings; det.value = s.det; rec.value = s.rec; flow.value = s.flow; jaModel.value = s.ja_model;
       qwenModel = s.qwen_model; context.value = s.qwen_context; context.min = data.context_min; context.max = data.context_max; ruleName = s.rule_name;
       $('#qwen-quant-label').textContent = data.qwen_option_labels.quant;
+      $('#qwen-temperature-label').textContent = data.qwen_option_labels.temperature;
+      $('#qwen-temperature-hint').textContent = data.qwen_option_labels.temperature_hint;
       $('#qwen-thinking-label').textContent = data.qwen_option_labels.thinking;
       $('#qwen-vision-label').textContent = data.qwen_option_labels.vision;
       $('#qwen-vision-hint').textContent = data.qwen_option_labels.vision_hint;
+      temperature.min = data.qwen_temperature_min;
+      temperature.max = data.qwen_temperature_max;
+      temperature.step = data.qwen_temperature_step;
+      temperature.value = Number(s.qwen_temperature ?? 0).toFixed(1);
+      temperatureValue.textContent = temperature.value;
       thinking.checked = s.qwen_thinking;
       vision.checked = s.qwen_vision;
       syncQwenOptions(s.qwen_quant);

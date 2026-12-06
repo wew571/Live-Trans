@@ -4789,6 +4789,45 @@ def test_apply_ocr_settings_hot_updates_qwen_temperature_without_closing_session
         dashboard._live_region = None
 
 
+def test_native_settings_window_qwen_temperature_slider_saves_for_high_and_hides_on_flash(
+    panel, tmp_path, monkeypatch,
+):
+    from core.settings.ocr_settings import OCRSettings, PRESETS
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.ocr_settings_window import OCRSettingsWindow
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    saved = []
+
+    win = OCRSettingsWindow(dashboard, tmp_path, PRESETS["Flash"], "VI", saved.append)
+    try:
+        win._toggle_advanced()
+        dashboard.update()
+        assert not win.context_frame.winfo_manager()
+
+        win._choose_preset(2)  # High
+        dashboard.update()
+        assert bool(win.context_frame.winfo_manager())
+        assert win.temperature_value.cget("text") == "0.0"
+        assert "0.0" in win.temperature_hint.cget("text")
+
+        win.temperature_slider.set(0.1 + 0.6)
+        win._on_temperature_change(0.1 + 0.6)
+        assert win.temperature_value.cget("text") == "0.7"
+        assert win._selection().preset == "High"
+        assert win._selection().qwen_temperature == 0.7
+
+        win._save()
+        assert len(saved) == 1
+        assert saved[0].qwen_temperature == 0.7
+        assert OCRSettings.load(tmp_path).qwen_temperature == 0.7
+    finally:
+        if win.winfo_exists():
+            win.destroy()
+
+
+
 
 
 

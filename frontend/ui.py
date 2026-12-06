@@ -417,7 +417,7 @@ class ControlPanel(ctk.CTk):
             self._active_script = script
             self._active_script_id = game_id
         return LiveTranslationSession(
-            lambda: LiveModelClient(ocr_settings=replace(self._ocr_settings, qwen_context=self._active_qwen_context)),
+            partial(LiveModelClient, ocr_settings=replace(settings, qwen_context=self._active_qwen_context)),
             capture_fps=int(fps), capture_factory=capture_factory, frame_crop=frame_crop if not crops else None,
             group_dialogue=direct, frame_crops=crops, history_turns=settings.history_turns if direct else 0,
             post_translation_delay_ms=settings.post_translation_delay_ms,
@@ -2078,9 +2078,7 @@ class ControlPanel(ctk.CTk):
             self._live_overlay.prepare(region, exclude_from_capture=False)
             self._live_overlay.set_visible(target.is_foreground())
             settings = replace(self._ocr_settings, qwen_context=self._active_qwen_context, qwen_vision=False)
-            models = lambda: LiveModelClient(
-                ocr_settings=replace(self._ocr_settings, qwen_context=self._active_qwen_context, qwen_vision=False),
-            )
+            models = partial(LiveModelClient, ocr_settings=settings)
             detector = partial(LiveModelClient, ocr_settings=settings, request_timeout=4)
             script = self._active_hook_script(settings, target)
             self._hook_session = LiveTextHookSession(

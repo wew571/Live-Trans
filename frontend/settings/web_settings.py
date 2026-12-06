@@ -19,6 +19,10 @@ from core.settings.ocr_settings import (
     PRESETS,
     QWEN_CONTEXT_MAX,
     QWEN_CONTEXT_MIN,
+    QWEN_TEMPERATURE_MAX,
+    QWEN_TEMPERATURE_MIN,
+    QWEN_TEMPERATURE_STEP,
+    normalize_qwen_temperature,
     supports_qwen_vision,
     valid_history_turns,
 )
@@ -105,6 +109,7 @@ class WebSettingsSession:
                 "qwen_quant": self._original.qwen_quant,
                 "qwen_thinking": self._original.qwen_thinking,
                 "qwen_vision": self._original.qwen_vision,
+                "qwen_temperature": self._original.qwen_temperature,
                 "animation_enabled": self._original.animation_enabled,
                 "settings_interface": self._original.settings_interface,
                 "crop_count": self._original.crop_count,
@@ -124,7 +129,8 @@ class WebSettingsSession:
             "qwen_quants": {variant: list(qwen_quant_options(variant)) for variant in _QWEN_MODEL_NAMES},
             "qwen_vision_models": [variant for variant in _QWEN_MODEL_NAMES if supports_qwen_vision(variant)],
             "qwen_option_labels": {
-                key: self._texts[f"qwen_{key}"] for key in ("quant", "thinking", "vision", "vision_hint")
+                key: self._texts[f"qwen_{key}"]
+                for key in ("quant", "temperature", "temperature_hint", "thinking", "vision", "vision_hint")
             },
             "crop_labels": {
                 "count": self._texts["crop_count"], "history": self._texts["history_turns"],
@@ -148,6 +154,9 @@ class WebSettingsSession:
             "default_translation_color": DEFAULT_TRANSLATION_COLOR,
             "context_min": QWEN_CONTEXT_MIN,
             "context_max": QWEN_CONTEXT_MAX,
+            "qwen_temperature_min": QWEN_TEMPERATURE_MIN,
+            "qwen_temperature_max": QWEN_TEMPERATURE_MAX,
+            "qwen_temperature_step": QWEN_TEMPERATURE_STEP,
         }
 
     def _check(self, draft, *, save):
@@ -181,6 +190,9 @@ class WebSettingsSession:
             thinking = draft.get("qwen_thinking", self._original.qwen_thinking)
             vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(variant)
             vision = draft.get("qwen_vision", vision_supported and self._original.qwen_vision)
+            temperature = normalize_qwen_temperature(
+                draft.get("qwen_temperature", self._original.qwen_temperature),
+            )
             game_script_enabled = draft.get("game_script_enabled", self._original.game_script_enabled)
             if vision is True:
                 game_dictionary_enabled = False
@@ -196,6 +208,7 @@ class WebSettingsSession:
                 self._original, det=draft["det"], rec=draft["rec"], ja_model=draft["ja_model"],
                 flow=flow, qwen_context=context, qwen_rule=self._selected_rule, qwen_model=variant,
                 qwen_quant=quant, qwen_thinking=thinking, qwen_vision=vision,
+                qwen_temperature=temperature,
                 animation_enabled=draft.get("animation_enabled", self._original.animation_enabled),
                 settings_interface=draft.get("settings_interface", self._original.settings_interface),
                 crop_count=draft.get("crop_count", self._original.crop_count),

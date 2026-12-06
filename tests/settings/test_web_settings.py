@@ -7,7 +7,7 @@ from core.settings.qwen_rules import QwenRule
 
 def _draft(settings):
     return {key: getattr(settings, key) for key in
-            ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "animation_enabled",
+            ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "qwen_temperature", "animation_enabled",
              "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms",
              "qwen_quant", "qwen_thinking", "qwen_vision", "game_dictionary_enabled", "game_script_enabled",
              "overlay_font_scale", "overlay_bg_opacity", "overlay_text_outline")}
@@ -592,6 +592,7 @@ def test_web_settings_html_syncs_tier_colors_in_static_and_animated_modes():
         'id="overlay-bg-opacity-label"',
         'id="overlay-text-outline-label"',
         'id="crop-count-label"',
+        'id="qwen-temperature-label"',
         'id="game-dictionary-label"',
         'id="game-script-label"',
     ):
@@ -827,4 +828,162 @@ def test_web_settings_notifies_on_rules_changed_and_excludes_rules_dialog(tmp_pa
     captured["kwargs"]["on_delete"](other.id)
     applied.assert_not_called()
     assert rules_changed.call_count == 2
+
+
+def test_web_qwen_temperature_round_trips_validates_and_renders_slider(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    inventory = Mock(return_value=[])
+    monkeypatch.setattr(ocr_settings_window, "model_items", inventory)
+    original = PRESETS["High"]
+    applied = Mock()
+    session = WebSettingsSession(Mock(), tmp_path, original, "VI", applied)
+
+    boot = _request(session, "bootstrap")
+    assert boot["settings"]["qwen_temperature"] == 0.0
+    assert boot["qwen_temperature_min"] == 0.0
+    assert boot["qwen_temperature_max"] == 1.5
+    assert boot["qwen_temperature_step"] == 0.1
+    assert "Temperature" in boot["qwen_option_labels"]["temperature"]
+    assert "0.0" in boot["qwen_option_labels"]["temperature_hint"]
+
+    en_boot = _request(WebSettingsSession(Mock(), tmp_path, original, "EN", Mock()), "bootstrap")
+    assert en_boot["qwen_option_labels"]["temperature"] != boot["qwen_option_labels"]["temperature"]
+    assert en_boot["qwen_option_labels"]["temperature_hint"] != boot["qwen_option_labels"]["temperature_hint"]
+
+    draft = _draft(original)
+    for bad in (-0.1, 1.6, True, False, "0.5", None):
+        assert not _request(session, "validate", draft | {"qwen_temperature": bad})["ok"]
+        assert not _request(session, "save", draft | {"qwen_temperature": bad})["ok"]
+
+    assert _request(session, "save", draft | {"qwen_temperature": 0.1 + 0.5}) == {
+        "ok": True, "message": "", "preset": "High",
+    }
+    inventory.assert_not_called()
+    saved = OCRSettings.load(tmp_path)
+    assert saved.qwen_temperature == 0.6
+    assert saved.preset == "High"
+    assert saved.same_pipeline_as(original)
+    applied.assert_called_once_with(saved)
+
+    reopened = WebSettingsSession(Mock(), tmp_path, saved, "EN", applied)
+    assert _request(reopened, "bootstrap")["settings"]["qwen_temperature"] == 0.6
+    assert _request(reopened, "save", _draft(saved) | {"qwen_temperature": 1.5})["ok"]
+    assert OCRSettings.load(tmp_path).qwen_temperature == 1.5
+
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+    harness = f"""
+const assert = require('assert');
+const elements = new Map();
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), style: {{ setProperty() {{}} }}, dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '', innerHTML: '',
+    options: [{{}}, {{}}, {{}}], selectedOptions: [{{ textContent: 'PP-OCRv6 Medium' }}],
+    classList: {{ toggle() {{}} }},
+    setAttribute() {{}},
+    animate() {{ return {{ onfinish: null }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, width: 374 }}; }},
+    clientWidth: 374,
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll() {{ return []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, key: '', preventDefault() {{}} }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{ scale(){{}}, clearRect(){{}}, fillRect(){{}}, createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}}, beginPath(){{}}, arc(){{}},
+        moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, fill(){{}}, stroke(){{}}, drawImage(){{}} }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) elements.set(key, makeEl(key));
+  return elements.get(key);
+}}
+const calls = {{ validate: [], save: [] }};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate(d) {{ calls.validate.push(d); return {{ ok: true, message: '' }}; }},
+  async save(d) {{ calls.save.push(d); return {{ ok: true }}; }},
+  async close() {{}},
+}};
+global.performance = {{ now: () => 0 }};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {{}};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: true,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const tempSlider = getEl('#qwen-temperature');
+  const tempVal = getEl('#qwen-temperature-value');
+  const flowEl = getEl('#flow');
+  const qwenFields = getEl('#qwen-fields');
+  const saveBtn = getEl('#save');
+
+  assert.strictEqual(qwenFields.hidden, false);
+  assert.strictEqual(tempSlider.value, '0.0');
+  assert.strictEqual(tempVal.textContent, '0.0');
+
+  tempSlider.value = '0.6';
+  tempSlider.dispatch('input');
+  assert.strictEqual(tempVal.textContent, '0.6');
+
+  flowEl.value = 'pivot';
+  flowEl.dispatch('change');
+  assert.strictEqual(qwenFields.hidden, true);
+
+  flowEl.value = 'direct';
+  flowEl.dispatch('change');
+  assert.strictEqual(qwenFields.hidden, false);
+
+  let disabledDuringSave = null;
+  const origSave = api.save;
+  api.save = async d => {{
+    disabledDuringSave = tempSlider.disabled;
+    return origSave(d);
+  }};
+  saveBtn.dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(disabledDuringSave, true);
+  assert.strictEqual(tempSlider.disabled, false);
+  assert.strictEqual(calls.save.length, 1);
+  assert.strictEqual(calls.save[0].qwen_temperature, 0.6);
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    script_file = tmp_path / "web_settings_temp_check.js"
+    script_file.write_text(harness, encoding="utf-8")
+    completed = subprocess.run([node_bin, str(script_file)], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, f"Node Temperature JS check failed:\n{completed.stderr}"
+
 

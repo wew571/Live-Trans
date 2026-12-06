@@ -36,6 +36,9 @@ from core.settings.ocr_settings import (
     QWEN_CONTEXT_MAX,
     QWEN_CONTEXT_MIN,
     QWEN_MODEL_LABELS,
+    QWEN_TEMPERATURE_MAX,
+    QWEN_TEMPERATURE_MIN,
+    normalize_qwen_temperature,
     supports_qwen_vision,
     valid_history_turns,
 )
@@ -120,6 +123,8 @@ _LABELS = {
         "det": "Dò vùng chữ (det)", "rec": "Đọc nội dung (rec)", "flow": "Luồng dịch",
         "ja_model": "Mô hình Nhật → Anh", "context": "Context {model}",
         "qwen_quant": "Lượng tử",
+        "qwen_temperature": "Độ sáng tạo (Temperature)",
+        "qwen_temperature_hint": "0.0 = ổn định, bám sát bản gốc (mặc định). Xem thêm ở Hướng dẫn.",
         "qwen_thinking": "Thinking",
         "qwen_vision": "Vision",
         "qwen_vision_hint": "Vision cần mô hình Qwen có bộ chiếu ảnh.",
@@ -148,6 +153,8 @@ _LABELS = {
         "det": "Find text regions (det)", "rec": "Read text (rec)", "flow": "Translation flow",
         "ja_model": "Japanese → English model", "context": "Context {model}",
         "qwen_quant": "Quantization",
+        "qwen_temperature": "Temperature",
+        "qwen_temperature_hint": "0.0 = consistent, faithful (default). See Guide for details.",
         "qwen_thinking": "Thinking",
         "qwen_vision": "Vision",
         "qwen_vision_hint": "Vision requires a Qwen model with an image projector.",
@@ -433,6 +440,28 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         )
         self.quant_menu.set(settings.qwen_quant)
         self.quant_menu.pack(side="right")
+        temperature_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        temperature_row.pack(fill="x", pady=(8, 0))
+        temperature_label = ctk.CTkLabel(temperature_row, text=self._texts["qwen_temperature"])
+        temperature_label.pack(side="left")
+        self._field_labels["qwen_temperature"] = temperature_label
+        self.temperature_value = ctk.CTkLabel(
+            temperature_row, text=f"{settings.qwen_temperature:.1f}", width=32, anchor="e",
+        )
+        self.temperature_value.pack(side="right")
+        self._primary_labels.append(self.temperature_value)
+        self.temperature_slider = ctk.CTkSlider(
+            temperature_row, from_=QWEN_TEMPERATURE_MIN, to=QWEN_TEMPERATURE_MAX,
+            number_of_steps=15, width=108, height=16, command=self._on_temperature_change,
+        )
+        self.temperature_slider.set(settings.qwen_temperature)
+        self.temperature_slider.pack(side="right", padx=(0, 6))
+        self.temperature_hint = ctk.CTkLabel(
+            self.context_frame, text=self._texts["qwen_temperature_hint"], text_color="#bac2de",
+            anchor="w", justify="left", wraplength=380,
+        )
+        self.temperature_hint.pack(fill="x", pady=(2, 0))
+        self._muted_labels.append(self.temperature_hint)
         toggles = ctk.CTkFrame(self.context_frame, fg_color="transparent")
         toggles.pack(fill="x", pady=(8, 0))
         self.thinking_checkbox = ctk.CTkCheckBox(
@@ -821,11 +850,12 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             ):
                 if switch is not None:
                     switch.configure(progress_color=accent)
-            self.bg_opacity_slider.configure(
-                progress_color=accent,
-                button_color=theme.control if is_standard else theme.border,
-                button_hover_color=theme.highlight,
-            )
+            for slider in (self.bg_opacity_slider, self.temperature_slider):
+                slider.configure(
+                    progress_color=accent,
+                    button_color=theme.control if is_standard else theme.border,
+                    button_hover_color=theme.highlight,
+                )
             for checkbox in (self.thinking_checkbox, self.vision_checkbox):
                 checkbox.configure(fg_color=accent, hover_color=theme.hover, border_color=theme.border)
             self.version_label.configure(fg_color=theme.surface)
@@ -883,6 +913,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
     def _on_bg_opacity_change(self, value):
         self.bg_opacity_value.configure(text=f"{round(value)}%")
+        self._update_selection()
+
+    def _on_temperature_change(self, value):
+        self.temperature_value.configure(text=f"{normalize_qwen_temperature(value):.1f}")
         self._update_selection()
 
     def _history_value(self):
@@ -973,6 +1007,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             qwen_quant=self.quant_menu.get(),
             qwen_thinking=bool(self.thinking_checkbox.get()),
             qwen_vision=using_vision,
+            qwen_temperature=normalize_qwen_temperature(self.temperature_slider.get()),
             game_dictionary_enabled=game_dictionary_enabled,
             game_script_enabled=game_script_enabled,
             animation_enabled=bool(self.animation_switch.get()),
@@ -1074,6 +1109,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                     self.game_dictionary_switch.pack(anchor="w", pady=(8, 0))
                 self._sync_game_dictionary_visibility()
         self.bg_opacity_value.configure(text=f"{round(self.bg_opacity_slider.get())}%")
+        self.temperature_value.configure(text=f"{normalize_qwen_temperature(self.temperature_slider.get()):.1f}")
         qwen_label = f"{_QWEN_MODEL_NAMES[self._qwen_model]} {self.quant_menu.get()}"
         self.context_label.configure(text=self._texts["context"].format(model=qwen_label))
         preset = settings.preset if settings else None
@@ -1122,6 +1158,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
     def _save(self):
         settings = self._selection()
         self.bg_opacity_value.configure(text=f"{round(self.bg_opacity_slider.get())}%")
+        self.temperature_value.configure(text=f"{normalize_qwen_temperature(self.temperature_slider.get()):.1f}")
         if not self._check_selection(settings):
             return
         if settings == self._original:
