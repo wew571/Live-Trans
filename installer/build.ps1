@@ -45,7 +45,7 @@ try {
 
     $sourceArchive = Join-Path $stage 'source.zip'
     & git -C $repo archive --format=zip --output=$sourceArchive $commit -- `
-        core frontend third_party installer main.py LICENSE `
+        core frontend installer main.py LICENSE `
         requirements.txt requirements-live.txt requirements-nodeps.txt
     if ($LASTEXITCODE -ne 0) { throw "Could not export $commit." }
     $source = Join-Path $stage 'source'

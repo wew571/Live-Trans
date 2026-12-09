@@ -99,7 +99,7 @@ def test_session_translates_hook_text_without_ocr(monkeypatch, tmp_path):
         models.translate.assert_called_once_with(["ありがとう。"])
         models.ocr.assert_not_called()
         assert create_helper.call_args.args[0] == [
-            sys.executable, "-I", str(tmp_path / "third_party/lunahook/worker.py"),
+            sys.executable, "-I", str(tmp_path / "core/hook/worker.py"),
             str(tmp_path), "7", str(game),
         ]
     finally:
@@ -1682,4 +1682,2777 @@ def test_text_hook_configure_temperature_clears_cache_retranslates_without_dupli
         assert models.calls[-1] == (0.6, "ありがとう", (("", "こんにちは", "t=0.6:こんにちは"),))
     finally:
         session.close()
+
+
+def _frida_game_session(monkeypatch, root, game, models, *, contextual=False):
+    game.touch()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game)
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+    session = live_text_hook.LiveTextHookSession(
+        root, Mock(pid=7), lambda: models, game_path=game, contextual=contextual,
+    )
+    session.start()
+
+    def send_event(stream, text, **extra):
+        payload = {
+            "pid": 7,
+            "hook": "Generic",
+            "stream": stream,
+            "label": stream.title(),
+            "text": text,
+        }
+        payload.update(extra)
+        messages.put(payload)
+
+    return session, send_event
+
+
+def test_auto_select_vm_stream_translates_immediately_with_speaker_and_persists_stream(monkeypatch, tmp_path):
+    assert live_text_hook.AtriDialogue(7).read({"pid": 7, "hook": "Kirikiri", "text": "ありがとう。"}) == "ありがとう。"
+
+    game = tmp_path / "RenPyNovel.exe"
+    calls = []
+    models = Mock(last_token_count=6)
+
+    def translate_contextual(text, *, role, rules, speaker, history):
+        calls.append((speaker, text, history, rules))
+        prefix = f"[{speaker}] " if speaker else ""
+        return f"{prefix}Vi: {text}"
+
+    models.translate_contextual.side_effect = translate_contextual
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+    try:
+        send_event("gdi:TextOutW", "Menu", hook="GDI", priority=10, auto_select=False)
+        _wait_for(lambda: len(session.streams()) == 1)
+        assert session.selected_stream is None
+        assert calls == []
+
+        send_event(
+            "renpy:say", "こんにちは。", hook="RenPy",
+            speaker="  アトリ \n ", priority=100, auto_select=True,
+        )
+        first = _wait_for(session.poll)
+        assert session.selected_stream == "renpy:say"
+        assert first == live_text_hook.HookSubtitle("こんにちは。", "[アトリ] Vi: こんにちは。")
+        assert calls == [("アトリ", "こんにちは。", (), "")]
+
+        send_event(
+            "renpy:say", "おはよう。", hook="RenPy",
+            speaker="夏生", priority=100, auto_select=True,
+        )
+        second = _wait_for(session.poll)
+        assert second == live_text_hook.HookSubtitle("おはよう。", "[夏生] Vi: おはよう。")
+        assert calls[-1] == (
+            "夏生",
+            "おはよう。",
+            (("アトリ", "こんにちは。", "[アトリ] Vi: こんにちは。"),),
+            "",
+        )
+    finally:
+        session.close()
+
+    # Subsequent session restores the persisted stream and ignores competing auto_select streams.
+    restored, send_restored = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+    try:
+        send_restored("other:vm", "別のストリーム", hook="RenPy", auto_select=True)
+        _wait_for(restored.streams)
+        assert restored.selected_stream is None
+
+        send_restored("renpy:say", "ただいま。", hook="RenPy", speaker="アトリ")
+        resumed = _wait_for(restored.poll)
+        assert restored.selected_stream == "renpy:say"
+        assert resumed == live_text_hook.HookSubtitle("ただいま。", "[アトリ] Vi: ただいま。")
+    finally:
+        restored.close()
+
+
+def test_same_utterance_with_different_speaker_is_not_dropped_as_duplicate(monkeypatch, tmp_path):
+    game = tmp_path / "DialogueGame.exe"
+    calls = []
+    models = Mock(last_token_count=5)
+
+    def translate_contextual(text, *, role, rules, speaker, history):
+        calls.append((speaker, text, history, rules))
+        tag = speaker or "narrator"
+        return f"{rules or 'base'}:{tag}:{text}"
+
+    models.translate_contextual.side_effect = translate_contextual
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+    try:
+        send_event("vm:say", "うん。", speaker="アトリ", auto_select=True)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("うん。", "base:アトリ:うん。")
+        assert len(calls) == 1
+
+        # Exact same speaker and normalized text is dropped as duplicate.
+        send_event("vm:say", "  うん。 \r\n", speaker="  アトリ ")
+        sleep(0.05)
+        assert session.poll() is None
+        assert len(calls) == 1
+
+        # Same utterance spoken by a different speaker must NOT be dropped.
+        send_event("vm:say", "うん。", speaker="夏生")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("うん。", "base:夏生:うん。")
+        assert len(calls) == 2
+        assert calls[-1] == ("夏生", "うん。", (("アトリ", "うん。", "base:アトリ:うん。"),), "")
+
+        # Same utterance transitioning to unnamed narration (speaker="") must NOT be dropped either.
+        send_event("vm:say", "うん。")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("うん。", "base:narrator:うん。")
+        assert len(calls) == 3
+        assert calls[-1][0] == ""
+
+        # Re-queueing on context/temperature change preserves the active line's speaker.
+        send_event("vm:say", "またね。", speaker="アトリ")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("またね。", "base:アトリ:またね。")
+        session.configure_context(history_turns=2, rules="updated")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("またね。", "updated:アトリ:またね。")
+        assert calls[-1] == ("アトリ", "またね。", (), "updated")
+    finally:
+        session.close()
+
+
+def test_streams_are_ordered_by_priority_descending_preserving_insertion_ties(monkeypatch, tmp_path):
+    game = tmp_path / "PriorityGame.exe"
+    models = Mock(last_token_count=4)
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=False)
+    try:
+        send_event("gdi_a", "Line 1", priority=10)
+        send_event("unranked_a", "Line 2")
+        send_event("bool_prio", "Line 3", priority=True)
+        send_event("vm_primary", "Line 4", priority=100)
+        send_event("gdi_b", "Line 5", priority=10)
+        send_event("engine_mid", "Line 6", priority=50)
+        # Updating an existing stream preserves both its max priority and its tie-break order.
+        send_event("gdi_a", "Line 1 updated")
+
+        _wait_for(lambda: len(session.streams()) == 6 and dict((s.id, s.preview) for s in session.streams()).get("gdi_a") == "Line 1 updated")
+        assert [s.id for s in session.streams()] == [
+            "vm_primary",
+            "engine_mid",
+            "gdi_a",
+            "gdi_b",
+            "unranked_a",
+            "bool_prio",
+        ]
+    finally:
+        session.close()
+
+
+def test_cancelled_transient_noise_event_does_not_retranslate_or_duplicate_active_line_in_history(
+    monkeypatch, tmp_path,
+):
+    noise_started = Event()
+    noise_cancelled = Event()
+
+    class TransientCancelModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 12
+            self.calls = []
+
+        def cancel(self, request_id=None):
+            noise_cancelled.set()
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.calls.append((speaker, text, tuple(history)))
+            if text == "ログ":
+                noise_started.set()
+                assert noise_cancelled.wait(3)
+                raise LiveRequestCancelled("transient hover cancelled by active dialogue redraw")
+            return f"Vi#{len(self.calls)}: {text}"
+
+        def close(self):
+            pass
+
+    models = TransientCancelModels()
+    game = tmp_path / "ATRI-MyDearMoments-.exe"
+    (tmp_path / "data.xp3").touch()
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+    dialogue_line = "最初はその予定だったらしい。"
+    try:
+        # 1. Active dialogue line publishes once.
+        send_event("krkr:glyph|ATRI+0x168638", dialogue_line, hook="Kirikiri")
+        first = _wait_for(session.poll)
+        assert first == live_text_hook.HookSubtitle(dialogue_line, f"Vi#1: {dialogue_line}", is_partial=False)
+        assert len(models.calls) == 1
+        assert list(session._history) == [("", dialogue_line, f"Vi#1: {dialogue_line}")]
+
+        # 2. A transient UI hover ("ログ") fires on the same GDI RVA stream and is immediately
+        # cancelled when the active dialogue line re-emits before "ログ" ever finishes.
+        send_event("krkr:glyph|ATRI+0x168638", "ログ", hook="Kirikiri")
+        assert noise_started.wait(3)
+        send_event("krkr:glyph|ATRI+0x168638", dialogue_line, hook="Kirikiri")
+        assert noise_cancelled.wait(3)
+
+        # Subtitle must restore from cache using the prior history without re-invoking the LLM
+        # or polluting _history with duplicate copies of the same line.
+        restored = _wait_for(session.poll)
+        assert restored == live_text_hook.HookSubtitle(dialogue_line, f"Vi#1: {dialogue_line}", is_partial=False)
+        assert len(models.calls) == 2  # Only initial line + cancelled "ログ", zero duplicate LLM calls
+        assert list(session._history) == [("", dialogue_line, f"Vi#1: {dialogue_line}")]
+    finally:
+        noise_cancelled.set()
+        session.close()
+
+
+def test_saved_gdi_fallback_stream_auto_upgrades_to_primary_kirikiri_tjs_stream(monkeypatch, tmp_path):
+    game = tmp_path / "ATRI-MyDearMoments-.exe"
+    game.touch()
+    (tmp_path / "data.xp3").touch()
+
+    # Simulate stale GDI cache-miss stream persisted from an earlier fallback run.
+    stream_path = live_text_hook._stream_setting(tmp_path, game.resolve())
+    live_text_hook._write_setting(
+        stream_path,
+        json.dumps("krkr:glyph|ATRI-MyDearMoments-.exe+0x16885a"),
+    )
+
+    calls = []
+    models = Mock(last_token_count=9)
+
+    def translate_contextual(text, *, role, rules, speaker, history):
+        calls.append((speaker, text, tuple(history)))
+        prefix = f"[{speaker}] " if speaker else ""
+        return f"{prefix}Vi: {text}"
+
+    models.translate_contextual.side_effect = translate_contextual
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+    try:
+        send_event(
+            "krkr:tjs_text",
+            "「アトリちゃんはどれやりたい？」",
+            hook="Kirikiri",
+            label="Kirikiri · Lời thoại (krkr:tjs_text)",
+            speaker="キャサリン",
+            auto_select=True,
+            priority=100,
+        )
+        sub = _wait_for(session.poll)
+        assert session.selected_stream == "krkr:tjs_text"
+        assert sub == live_text_hook.HookSubtitle(
+            "「アトリちゃんはどれやりたい？」",
+            "[キャサリン] Vi: 「アトリちゃんはどれやりたい？」",
+            is_partial=False,
+        )
+        assert calls == [("キャサリン", "「アトリちゃんはどれやりたい？」", ())]
+        assert live_text_hook._load_stream_setting(stream_path) == "krkr:tjs_text"
+
+        # Also ensure AtriDialogue does not drop identical short replies spoken by a different speaker.
+        send_event(
+            "krkr:tjs_text",
+            "「うん！」",
+            hook="Kirikiri",
+            speaker="アトリ",
+            auto_select=True,
+            priority=100,
+        )
+        assert _wait_for(session.poll).translation == "[アトリ] Vi: 「うん！」"
+
+        send_event(
+            "krkr:tjs_text",
+            "「うん！」",
+            hook="Kirikiri",
+            speaker="夏生",
+            auto_select=True,
+            priority=100,
+        )
+        assert _wait_for(session.poll).translation == "[夏生] Vi: 「うん！」"
+    finally:
+        session.close()
+
+
+def test_leading_ellipsis_sentence_recovers_when_model_truncates_to_dots_and_keeps_dots_out_of_history(
+    monkeypatch, tmp_path,
+):
+    class EllipsisTruncatingModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 24
+            self.calls = []
+
+        def cancel(self, request_id=None):
+            pass
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.calls.append((speaker, text, tuple(history)))
+            if text == "「……っ」":
+                if on_partial is not None:
+                    on_partial('"..."')
+                return '"..."'
+            # Simulate Qwen stopping right after '"..."' whenever input starts with '「……'
+            if text.startswith("「……"):
+                if on_partial is not None:
+                    on_partial('"')
+                    on_partial('"..."')
+                return '"..."'
+            if text == "「お別れって、ただたんに悲しいものと思ってました」":
+                if on_partial is not None:
+                    on_partial('"Em từng nghĩ')
+                return '"Em từng nghĩ rằng lời tạm biệt chỉ đơn thuần là điều buồn."'
+            if text == "「悲しさに変わりはありませんが、それって、楽しかったからなんですね」":
+                return '"Nỗi buồn vẫn còn đó, nhưng là vì khoảng thời gian ấy đã rất vui nhỉ."'
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    models = EllipsisTruncatingModels()
+    game = tmp_path / "ATRI-MyDearMoments-.exe"
+    (tmp_path / "data.xp3").touch()
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+
+    def poll_final():
+        sub = session.poll()
+        return sub if sub is not None and not sub.is_partial else None
+
+    try:
+        # 1. Genuine 1-kana sigh "「……っ」" -> displays '"..."' on screen, but MUST NOT enter _history!
+        send_event("krkr:tjs_text", "「……っ」", hook="Kirikiri", speaker="アトリ", auto_select=True, priority=100)
+        sigh_sub = _wait_for(poll_final)
+        assert sigh_sub == live_text_hook.HookSubtitle("「……っ」", '"..."', is_partial=False)
+        assert list(session._history) == []
+
+        # 2. Substantive sentence starting with "「……" that initially truncates to '"..."'
+        #    must auto-retry with leading ellipsis stripped and restore "..." inside the opening quote!
+        line1 = "「……お別れって、ただたんに悲しいものと思ってました」"
+        send_event("krkr:tjs_text", line1, hook="Kirikiri", speaker="アトリ", auto_select=True, priority=100)
+        sub1 = _wait_for(poll_final)
+        assert sub1 == live_text_hook.HookSubtitle(
+            line1,
+            '"...Em từng nghĩ rằng lời tạm biệt chỉ đơn thuần là điều buồn."',
+            is_partial=False,
+        )
+        assert list(session._history) == [
+            ("アトリ", line1, '"...Em từng nghĩ rằng lời tạm biệt chỉ đơn thuần là điều buồn."'),
+        ]
+
+        # 3. Second leading-ellipsis sentence also recovers cleanly and sees full prior translation in history.
+        line2 = "「……悲しさに変わりはありませんが、それって、楽しかったからなんですね」"
+        send_event("krkr:tjs_text", line2, hook="Kirikiri", speaker="アトリ", auto_select=True, priority=100)
+        sub2 = _wait_for(poll_final)
+        assert sub2 == live_text_hook.HookSubtitle(
+            line2,
+            '"...Nỗi buồn vẫn còn đó, nhưng là vì khoảng thời gian ấy đã rất vui nhỉ."',
+            is_partial=False,
+        )
+        assert models.calls[-1][2] == (
+            ("アトリ", line1, '"...Em từng nghĩ rằng lời tạm biệt chỉ đơn thuần là điều buồn."'),
+        )
+    finally:
+        session.close()
+
+
+def test_dual_stream_speaker_pairing_combines_nameplate_and_dialogue_into_single_llm_call(
+    monkeypatch, tmp_path,
+):
+    from core.hook.auto_hook_store import load_game_hook_config
+
+    now = [1000.0]
+    monkeypatch.setattr(live_text_hook, "monotonic", lambda: now[0])
+
+    game = tmp_path / "UnityVN.exe"
+    speaker_stream = "unity:tmp_text|GameAssembly.dll+0x100"
+    dialogue_stream = "unity:tmp_text|GameAssembly.dll+0x200"
+
+    late_started = Event()
+    late_cancelled = Event()
+    cancel_lock_states = []
+    calls = []
+
+    class PairingModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 7
+            self.block_speakerless_line = None
+
+        def cancel(self, request_id=None):
+            cancel_lock_states.append(session._condition._is_owned())
+            late_cancelled.set()
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            calls.append((speaker, text, tuple(history)))
+            if text == self.block_speakerless_line and speaker == "":
+                self.block_speakerless_line = None
+                late_started.set()
+                assert late_cancelled.wait(3)
+                raise LiveRequestCancelled("cancelled by late speaker catchup")
+            prefix = f"[{speaker}] " if speaker else ""
+            return f"{prefix}Vi: {text}"
+
+        def close(self):
+            pass
+
+    models = PairingModels()
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+    try:
+        assert session.selected_speaker_stream is None
+
+        # Multi-widget Unity streams arrive with auto_select=False: neither hijacks dialogue.
+        send_event(speaker_stream, "アトリ", hook="Unity", priority=40, auto_select=False)
+        send_event(dialogue_stream, "「よろしくね！」", hook="Unity", priority=85, auto_select=False)
+        _wait_for(lambda: len(session.streams()) == 2)
+        assert session.selected_stream is None
+        assert session.selected_speaker_stream is None
+        assert calls == []
+
+        # Manual selection of dialogue stream translates without speaker first (auto mode, no event speaker).
+        session.select_stream(dialogue_stream)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "「よろしくね！」", "Vi: 「よろしくね！」",
+        )
+        assert calls == [("", "「よろしくね！」", ())]
+
+        # Validation: cannot pair dialogue stream with itself or an unknown stream.
+        with pytest.raises(ValueError):
+            session.select_speaker_stream(dialogue_stream)
+        with pytest.raises(ValueError):
+            session.select_speaker_stream("unity:tmp_text|unknown")
+
+        # Selecting speaker stream seeds from _stream_events and immediately re-translates current line.
+        now[0] += 5.0
+        session.select_speaker_stream(speaker_stream)
+        assert session.selected_speaker_stream == speaker_stream
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "「よろしくね！」", "[アトリ] Vi: 「よろしくね！」",
+        )
+        assert calls[-1] == ("アトリ", "「よろしくね！」", ())
+
+        # Next turn: speaker arrives 20 ms BEFORE dialogue -> 1 single LLM call with speaker="夏生".
+        calls_before = len(calls)
+        now[0] += 2.0
+        send_event(speaker_stream, "  夏生 \n", hook="Unity", priority=40, auto_select=False)
+        sleep(0.03)
+        assert session.poll() is None
+        assert len(calls) == calls_before
+
+        now[0] += 0.02
+        send_event(dialogue_stream, "「おはよう！」", hook="Unity", priority=85, auto_select=False)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "「おはよう！」", "[夏生] Vi: 「おはよう！」",
+        )
+        assert len(calls) == calls_before + 1
+        assert calls[-1][0] == "夏生"
+        assert calls[-1][1] == "「おはよう！」"
+
+        # Narrator turn 800 ms later (> 600 ms window) without speaker event -> speaker decays to "".
+        now[0] += 0.80
+        send_event(dialogue_stream, "静かな朝だった。", hook="Unity", priority=85, auto_select=False)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "静かな朝だった。", "Vi: 静かな朝だった。",
+        )
+        assert calls[-1][0] == ""
+
+        # Late speaker arriving > 80 ms (150 ms) after narrator line must NOT retroactively overwrite narrator.
+        calls_after_narrator = len(calls)
+        now[0] += 0.15
+        send_event(speaker_stream, "キャサリン", hook="Unity", priority=40, auto_select=False)
+        sleep(0.03)
+        assert session.poll() is None
+        assert len(calls) == calls_after_narrator
+
+        # Late-speaker catchup (<= 80 ms): dialogue arrives first (after prior speaker expired),
+        # then speaker arrives 30 ms later -> cancels speakerless request and re-runs with nameplate!
+        now[0] += 1.0
+        models.block_speakerless_line = "「待って！」"
+        send_event(dialogue_stream, "「待って！」", hook="Unity", priority=85, auto_select=False)
+        assert late_started.wait(3)
+        now[0] += 0.03
+        send_event(speaker_stream, "アトリ", hook="Unity", priority=40, auto_select=False)
+        assert late_cancelled.wait(3)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "「待って！」", "[アトリ] Vi: 「待って！」",
+        )
+        assert all(not owned for owned in cancel_lock_states)
+        assert list(session._history)[-1] == ("アトリ", "「待って！」", "[アトリ] Vi: 「待って！」")
+        assert not any(h[0] == "" and h[1] == "「待って！」" for h in session._history)
+
+        # Explicit Off ("") suppresses even embedded event["speaker"].
+        session.select_speaker_stream("")
+        assert session.selected_speaker_stream == ""
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "「待って！」", "Vi: 「待って！」",
+        )
+        send_event(
+            dialogue_stream, "「本当に？」", hook="Unity",
+            speaker="キャサリン", priority=85, auto_select=False,
+        )
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "「本当に？」", "Vi: 「本当に？」",
+        )
+        assert calls[-1][0] == ""
+
+        # Auto (None) restores embedded event["speaker"].
+        session.select_speaker_stream(None)
+        assert session.selected_speaker_stream is None
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle(
+            "「本当に？」", "[キャサリン] Vi: 「本当に？」",
+        )
+        assert calls[-1][0] == "キャサリン"
+
+        # Switching dialogue stream onto the currently selected speaker stream auto-resets speaker to None.
+        session.select_speaker_stream(speaker_stream)
+        assert session.selected_speaker_stream == speaker_stream
+        _wait_for(session.poll)
+        session.select_stream(speaker_stream)
+        assert session.selected_stream == speaker_stream
+        assert session.selected_speaker_stream is None
+        saved_after_collision = load_game_hook_config(tmp_path, game.resolve())
+        assert saved_after_collision.dialogue_stream == speaker_stream
+        assert saved_after_collision.speaker_stream is None
+    finally:
+        late_cancelled.set()
+        session.close()
+
+
+def test_saved_hook_config_persists_across_sessions_and_loads_legacy_string(monkeypatch, tmp_path):
+    from core.hook.auto_hook_store import SavedHookConfig, load_game_hook_config, save_hook_config
+
+    game = tmp_path / "PersistVN.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    stream_path = live_text_hook._stream_setting(tmp_path, resolved_game)
+
+    # 1. Legacy plain JSON string file loads cleanly and preserves auto_hooks once upgraded.
+    live_text_hook._write_setting(stream_path, json.dumps("dlg:main"))
+    assert live_text_hook._load_stream_setting(stream_path) == "dlg:main"
+
+    save_hook_config(
+        stream_path,
+        SavedHookConfig(
+            dialogue_stream="dlg:main",
+            speaker_stream="dlg:name",
+            auto_hooks=("auto:PersistVN.exe+0x1234|rcx|utf-16-le",),
+        ),
+    )
+    assert live_text_hook._load_stream_setting(stream_path) == "dlg:main"
+
+    calls = []
+    models = Mock(last_token_count=4)
+    models.prepare = Mock()
+
+    def translate_contextual(text, *, role, rules, speaker, history):
+        calls.append((speaker, text))
+        return f"[{speaker}] {text}" if speaker else f"Vi: {text}"
+
+    models.translate_contextual.side_effect = translate_contextual
+
+    # 2. Restored session automatically pairs saved speaker_stream & dialogue_stream and keeps auto_hooks.
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+    try:
+        send_event("dlg:name", "アトリ", priority=40, auto_select=False)
+        send_event("dlg:main", "「ただいま！」", priority=85, auto_select=False)
+        sub = _wait_for(session.poll)
+        assert session.selected_stream == "dlg:main"
+        assert session.selected_speaker_stream == "dlg:name"
+        assert sub == live_text_hook.HookSubtitle("「ただいま！」", "[アトリ] 「ただいま！」")
+
+        # Switching speaker to explicit Off ("") persists speaker="" while preserving saved auto_hooks!
+        session.select_speaker_stream("")
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("「ただいま！」", "Vi: 「ただいま！」")
+        persisted = load_game_hook_config(tmp_path, resolved_game)
+        assert persisted == SavedHookConfig(
+            dialogue_stream="dlg:main",
+            speaker_stream="",
+            auto_hooks=("auto:PersistVN.exe+0x1234|rcx|utf-16-le",),
+        )
+    finally:
+        session.close()
+
+    # 3. Next session restores speaker_stream="" immediately on startup, suppressing embedded speaker on line 1.
+    session_off, send_off = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=True)
+    try:
+        send_off("dlg:main", "「おかえり！」", speaker="夏生", priority=85, auto_select=False)
+        sub_off = _wait_for(session_off.poll)
+        assert session_off.selected_speaker_stream == ""
+        assert sub_off == live_text_hook.HookSubtitle("「おかえり！」", "Vi: 「おかえり！」")
+    finally:
+        session_off.close()
+
+
+def test_discover_hooks_via_ocr_uses_isolated_probe_client_writes_stdin_command_and_persists_auto_hook(
+    monkeypatch, tmp_path,
+):
+    from core.hook.auto_hook_store import load_game_hook_config
+
+    game = tmp_path / "CustomNative.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    frame = np.full((800, 1200, 3), 32, dtype=np.uint8)
+
+    @contextmanager
+    def fake_open_capture(hwnd):
+        assert hwnd == 202
+        yield SimpleNamespace(grab=lambda _region: frame)
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+    stdin_writes = []
+    stdin_flushed = Event()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    class FakeStdin:
+        def write(self, data):
+            stdin_writes.append(data)
+            return len(data)
+
+        def flush(self):
+            stdin_flushed.set()
+
+        def close(self):
+            messages.put(None)
+
+    helper = Mock(stdout=events(), stdin=FakeStdin())
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    probe_ocr_shapes = []
+    probe_closed = Event()
+
+    class IsolatedOcrProbe:
+        def ocr(self, img):
+            probe_ocr_shapes.append(img.shape)
+            if img.shape[0] < 800:
+                # Lower band contains only short < 4 char UI label -> triggers full-frame fallback!
+                return [((10, 10, 60, 30), "はい")]
+            return [
+                ((20, 20, 80, 45), "SKIP"),
+                ((100, 520, 980, 560), "「おはようございます、夏生さん！」"),
+                ((100, 570, 860, 610), "静かな朝の海が輝いていた。"),
+                ((100, 620, 740, 660), "アトリは嬉しそうに笑った。"),
+            ]
+
+        def close(self):
+            probe_closed.set()
+
+    models = Mock(last_token_count=5)
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+    models.ocr = Mock(side_effect=AssertionError("self._models.ocr must NEVER be called"))
+
+    target = Mock(pid=7, hwnd=202)
+    target.bounds.return_value = (0, 0, 1200, 800)
+
+    probe_factory = Mock(side_effect=IsolatedOcrProbe)
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        game_path=resolved_game,
+        ocr_probe_factory=probe_factory,
+    )
+    session.start()
+    try:
+        # Ensure worker reader loop is up and stream_path is initialized via a non-fatal status event.
+        messages.put({
+            "pid": 7,
+            "status": "watchdog_no_stream",
+            "message": "Chưa thấy luồng chữ tự động — hãy bấm 'Tự dò bằng OCR'.",
+        })
+        first_notice = _wait_for(session.poll_hook_notice)
+        assert first_notice == (
+            "watchdog_no_stream",
+            "Chưa thấy luồng chữ tự động — hãy bấm 'Tự dò bằng OCR'.",
+        )
+        assert session.poll_hook_notice() is None
+
+        assert session.discover_hooks_via_ocr() is True
+        assert stdin_flushed.wait(3)
+        assert probe_closed.wait(3)
+        models.ocr.assert_not_called()
+        probe_factory.assert_called_once_with()
+
+        # Cropped lower band [int(800*0.50) : int(800*0.96)] = 400..768 -> height 368, followed by full 800.
+        assert probe_ocr_shapes == [(368, 1200, 3), (800, 1200, 3)]
+        assert len(stdin_writes) == 1
+        assert stdin_writes[0].endswith("\n")
+        cmd = json.loads(stdin_writes[0])
+        assert cmd["cmd"] == "discover"
+        assert cmd["samples"] == [
+            "「おはようございます、夏生さん！」",
+            "静かな朝の海が輝いていた。",
+            "アトリは嬉しそうに笑った。",
+        ]
+
+        # Worker emits discovering -> discovered with valid auto_hook spec (plus one malformed spec ignored).
+        messages.put({
+            "pid": 7,
+            "status": "discovering",
+            "message": "Đang quét RAM tìm hàm thoại bằng OCR...",
+        })
+        auto_spec = "auto:CustomNative.exe+0x4020|rcx|utf-16-le"
+        messages.put({
+            "pid": 7,
+            "status": "discovered",
+            "auto_hook": auto_spec,
+            "message": "Đã khóa thành công hàm thoại mới trong RAM!",
+        })
+        messages.put({
+            "pid": 7,
+            "status": "discovered",
+            "auto_hook": "invalid_spec_without_prefix",
+            "message": "Ignored invalid hook spec",
+        })
+        assert _wait_for(session.poll_hook_notice) == (
+            "discovering",
+            "Đang quét RAM tìm hàm thoại bằng OCR...",
+        )
+        assert _wait_for(session.poll_hook_notice) == (
+            "discovered",
+            "Đã khóa thành công hàm thoại mới trong RAM!",
+        )
+        assert _wait_for(session.poll_hook_notice) == (
+            "discovered",
+            "Ignored invalid hook spec",
+        )
+
+        saved = load_game_hook_config(tmp_path, resolved_game)
+        assert saved.auto_hooks == (auto_spec,)
+
+        # Discovered stream immediately translates normal text_event records without error!
+        messages.put({
+            "pid": 7,
+            "hook": "AutoHook",
+            "stream": auto_spec,
+            "label": auto_spec,
+            "text": "「おはようございます、夏生さん！」",
+            "priority": 94,
+            "auto_select": True,
+        })
+        sub = _wait_for(session.poll)
+        assert sub == live_text_hook.HookSubtitle(
+            "「おはようございます、夏生さん！」",
+            "Vi: 「おはようございます、夏生さん！」",
+        )
+    finally:
+        session.close()
+
+
+def test_discover_hooks_via_ocr_without_probe_factory_emits_nonfatal_missing_rec_notice(
+    monkeypatch, tmp_path,
+):
+    game = tmp_path / "VisionOnlyGame.exe"
+    models = Mock(last_token_count=4)
+    models.translate.side_effect = lambda texts: [f"Vi: {texts[0]}"]
+    models.ocr = Mock(side_effect=AssertionError("self._models.ocr must NEVER be called"))
+
+    session, send_event = _frida_game_session(monkeypatch, tmp_path, game, models, contextual=False)
+    try:
+        assert session.discover_hooks_via_ocr() is False
+        notice = session.poll_hook_notice()
+        assert notice is not None
+        assert notice[0] == "discover_missing_ocr"
+        assert "PP-OCRv6" in notice[1]
+        assert session.poll_hook_notice() is None
+        models.ocr.assert_not_called()
+
+        # Session stays healthy and continues translating hook events after missing-OCR notice.
+        send_event("vm:say", "元気ですか？", auto_select=True)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("元気ですか？", "Vi: 元気ですか？")
+    finally:
+        session.close()
+
+
+def test_ocr_discovery_concurrency_guard_failure_cleanup_and_fast_late_speaker_history(
+    monkeypatch, tmp_path,
+):
+    now = [2000.0]
+    monkeypatch.setattr(live_text_hook, "monotonic", lambda: now[0])
+
+    game = tmp_path / "EdgeCaseVN.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    current_frame = [None]
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: current_frame[0])
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+    stdin_writes = []
+    stdin_flushed = Event()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    class FakeStdin:
+        def write(self, data):
+            stdin_writes.append(data)
+            return len(data)
+
+        def flush(self):
+            stdin_flushed.set()
+
+        def close(self):
+            messages.put(None)
+
+    helper = Mock(stdout=events(), stdin=FakeStdin())
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    probe_entered = Event()
+    release_probe = Event()
+    probe_closes = []
+    probe_mode = ["block_empty"]
+
+    class EdgeProbe:
+        def ocr(self, _img):
+            mode = probe_mode[0]
+            if mode == "block_empty":
+                probe_entered.set()
+                assert release_probe.wait(3)
+                return [(((0, 0, 20, 20)), "あ", 0.99)]
+            if mode == "error":
+                raise RuntimeError("transient ONNX probe error")
+            return [
+                (((0, 0, 80, 30)), "MENU", 0.55),
+                (((0, 50, 400, 90)), "「さあ、出発しましょう！」", 0.98),
+            ]
+
+        def close(self):
+            probe_closes.append(True)
+
+    calls = []
+    models = Mock(last_token_count=5)
+    models.translate_contextual.side_effect = (
+        lambda text, *, speaker, history, **_: (
+            calls.append((speaker, text, tuple(history))) or f"[{speaker or 'none'}] {text}"
+        )
+    )
+    models.ocr = Mock(side_effect=AssertionError("self._models.ocr must NEVER be called"))
+
+    target = Mock(pid=7, hwnd=303)
+    target.bounds.return_value = (0, 0, 640, 480)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        game_path=resolved_game,
+        contextual=True,
+        ocr_probe_factory=EdgeProbe,
+    )
+    session.start()
+    try:
+        # 1. Missing capture frame emits discover_empty and resets _discovering_ocr for retry.
+        assert session.discover_hooks_via_ocr() is True
+        notice1 = _wait_for(session.poll_hook_notice)
+        assert notice1[0] == "discover_empty"
+        assert stdin_writes == []
+
+        # 2. Blocking OCR run prevents overlapping second discovery call, then emits discover_empty on <4-char text.
+        current_frame[0] = np.full((480, 640, 3), 64, dtype=np.uint8)
+        assert session.discover_hooks_via_ocr() is True
+        assert probe_entered.wait(2)
+        assert session.discover_hooks_via_ocr() is False
+        release_probe.set()
+        notice2 = _wait_for(session.poll_hook_notice)
+        assert notice2[0] == "discover_empty"
+        assert len(probe_closes) == 1
+
+        # 3. Probe raising RuntimeError still closes probe in finally: and allows next retry to succeed.
+        probe_mode[0] = "error"
+        assert session.discover_hooks_via_ocr() is True
+        notice3 = _wait_for(session.poll_hook_notice)
+        assert notice3[0] == "discover_empty"
+        assert len(probe_closes) == 2
+
+        probe_mode[0] = "valid"
+        assert session.discover_hooks_via_ocr() is True
+        assert stdin_flushed.wait(2)
+        _wait_for(lambda: len(probe_closes) == 3)
+        cmd = json.loads(stdin_writes[-1])
+        assert cmd["samples"][0] == "「さあ、出発しましょう！」"
+
+        # 4. Fast synchronous model completes speakerless translation BEFORE 25 ms late speaker arrives:
+        #    late-speaker catchup must replace the premature speakerless history entry cleanly!
+        messages.put({"pid": 7, "hook": "U", "stream": "sp", "label": "Sp", "text": "初期"})
+        messages.put({"pid": 7, "hook": "U", "stream": "dlg", "label": "Dlg", "text": "準備完了。"})
+        _wait_for(lambda: len(session.streams()) == 2)
+        session.select_stream("dlg")
+        _wait_for(session.poll)
+        session.select_speaker_stream("sp")
+        _wait_for(session.poll)
+
+        now[0] += 2.0  # Expire previous speaker (> 600 ms)
+        messages.put({"pid": 7, "hook": "U", "stream": "dlg", "label": "Dlg", "text": "「急ごう！」"})
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("「急ごう！」", "[none] 「急ごう！」")
+
+        now[0] += 0.025  # Within 80 ms catchup window AFTER fast model already finished!
+        messages.put({"pid": 7, "hook": "U", "stream": "sp", "label": "Sp", "text": "アトリ"})
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("「急ごう！」", "[アトリ] 「急ごう！」")
+        assert list(session._history) == [
+            ("初期", "準備完了。", "[初期] 準備完了。"),
+            ("アトリ", "「急ごう！」", "[アトリ] 「急ごう！」"),
+        ]
+    finally:
+        release_probe.set()
+        session.close()
+
+    assert session.discover_hooks_via_ocr() is False
+    with pytest.raises(ValueError, match="closed"):
+        session.select_speaker_stream(None)
+
+
+def test_discovered_ocr_auto_hook_promotes_over_manually_selected_wrong_hud_stream(
+    monkeypatch, tmp_path,
+):
+    from core.hook.auto_hook_store import load_game_hook_config
+
+    game = tmp_path / "Game.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    hud_inflight_started = Event()
+    hud_cancelled = Event()
+    calls = []
+
+    class CancelTrackingModels:
+        last_token_count = 6
+
+        def cancel(self, request_id=None):
+            hud_cancelled.set()
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            calls.append((speaker, text, tuple(history)))
+            if text == "HP 999 / 999":
+                hud_inflight_started.set()
+                assert hud_cancelled.wait(3)
+                raise LiveRequestCancelled("stale HUD translation cancelled on auto_hook discovery")
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    models = CancelTrackingModels()
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        Mock(pid=7),
+        lambda: models,
+        game_path=resolved_game,
+        contextual=True,
+    )
+    session.start()
+    try:
+        wrong_hud_stream = "unity:ui_text|GameAssembly.dll+0x900"
+        auto_spec = "auto:Game.exe+0x4020|rcx|utf-16-le"
+
+        # 1. User manually selects a wrong HUD stream (and an update on that HUD stream enters flight).
+        messages.put({
+            "pid": 7,
+            "hook": "UnityUI",
+            "stream": wrong_hud_stream,
+            "label": "Unity UI Text",
+            "text": "HP 100 / 100",
+            "priority": 75,
+            "auto_select": False,
+        })
+        _wait_for(session.streams)
+        session.select_stream(wrong_hud_stream)
+        assert session.selected_stream == wrong_hud_stream
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("HP 100 / 100", "Vi: HP 100 / 100")
+
+        messages.put({
+            "pid": 7,
+            "hook": "UnityUI",
+            "stream": wrong_hud_stream,
+            "label": "Unity UI Text",
+            "text": "HP 999 / 999",
+            "priority": 75,
+            "auto_select": False,
+        })
+        assert hud_inflight_started.wait(3)
+
+        # 2. OCR discovery reports a new auto_hook before its first text_event arrives:
+        #    cancels stale HUD translation, clears wrong HUD history, persists dialogue_stream=auto_spec,
+        #    and ignores subsequent noise on the deselected HUD stream.
+        messages.put({
+            "pid": 7,
+            "status": "discovered",
+            "auto_hook": auto_spec,
+            "message": "Đã khóa thành công hàm thoại mới trong RAM!",
+        })
+        assert hud_cancelled.wait(3)
+        assert _wait_for(session.poll_hook_notice) == (
+            "discovered",
+            "Đã khóa thành công hàm thoại mới trong RAM!",
+        )
+        assert session.selected_stream is None
+        saved = load_game_hook_config(tmp_path, resolved_game)
+        assert saved.dialogue_stream == auto_spec
+        assert saved.auto_hooks == (auto_spec,)
+
+        # Another HUD update arriving before auto_spec's first text_event must NOT be translated.
+        messages.put({
+            "pid": 7,
+            "hook": "UnityUI",
+            "stream": wrong_hud_stream,
+            "label": "Unity UI Text",
+            "text": "MP 50 / 50",
+            "priority": 75,
+            "auto_select": False,
+        })
+
+        # 3. First text_event on auto_spec immediately locks selected_stream == auto_spec and translates cleanly!
+        messages.put({
+            "pid": 7,
+            "hook": "AutoHook",
+            "stream": auto_spec,
+            "label": "Auto OCR (Game.exe+0x4020)",
+            "text": "「やっと見つけたよ！」",
+            "priority": 94,
+            "auto_select": True,
+        })
+        sub = _wait_for(session.poll)
+        assert session.selected_stream == auto_spec
+        assert sub == live_text_hook.HookSubtitle("「やっと見つけたよ！」", "Vi: 「やっと見つけたよ！」")
+        assert calls[-1] == ("", "「やっと見つけたよ！」", ())
+
+        # 4. Also verify when a discovered auto_hook already emitted into _streams (or collided with speaker_stream),
+        #    re-discovering it after selecting wrong_hud_stream immediately switches and translates its latest event.
+        auto_spec_2 = "auto:Game.exe+0x5080|rdx|utf-8"
+        messages.put({
+            "pid": 7,
+            "hook": "AutoHook",
+            "stream": auto_spec_2,
+            "label": "Auto OCR (Game.exe+0x5080)",
+            "text": "「二番目の自動フック！」",
+            "priority": 94,
+            "auto_select": True,
+        })
+        _wait_for(lambda: len(session.streams()) == 3)
+        session.select_stream(wrong_hud_stream)
+        assert _wait_for(session.poll) == live_text_hook.HookSubtitle("MP 50 / 50", "Vi: MP 50 / 50")
+        session.select_speaker_stream(auto_spec_2)
+        assert session.selected_speaker_stream == auto_spec_2
+
+        messages.put({
+            "pid": 7,
+            "status": "discovered",
+            "auto_hook": auto_spec_2,
+            "message": "Đã khóa thành công hàm thoại mới trong RAM!",
+        })
+        sub2 = _wait_for(session.poll)
+        assert session.selected_stream == auto_spec_2
+        assert session.selected_speaker_stream is None
+        assert sub2 == live_text_hook.HookSubtitle("「二番目の自動フック！」", "Vi: 「二番目の自動フック！」")
+        saved2 = load_game_hook_config(tmp_path, resolved_game)
+        assert saved2.dialogue_stream == auto_spec_2
+        assert saved2.speaker_stream is None
+        assert saved2.auto_hooks == (auto_spec, auto_spec_2)
+    finally:
+        hud_cancelled.set()
+        session.close()
+
+
+def test_hook_subtitle_extra_defaults_empty_and_preserves_equality():
+    base = live_text_hook.HookSubtitle("src", "tr")
+    assert base.extra == ()
+    assert base.is_partial is False
+    assert base == live_text_hook.HookSubtitle("src", "tr", None, None, False, ())
+
+    child = live_text_hook.HookSubtitle("choice2", "lựa chọn 2", (808, 1024), (164, 630, 338, 656))
+    parent = live_text_hook.HookSubtitle(
+        "choice1", "lựa chọn 1", (808, 1024), (167, 519, 356, 545), extra=(child,),
+    )
+    assert parent.extra == (child,)
+    assert parent != live_text_hook.HookSubtitle("choice1", "lựa chọn 1", (808, 1024), (167, 519, 356, 545))
+
+
+def test_smart_screen_anchor_matches_multiline_dialogue_and_ignores_hud_noise(monkeypatch, tmp_path):
+    game = tmp_path / "UmamusumePrettyDerby.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    frame = np.full((1024, 808, 3), 48, dtype=np.uint8)
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: frame)
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    # 14 raw line boxes: 3 choices + 2-line bottom dialogue + 9 HUD noise boxes (including tiny badge).
+    tiny_badge_box = (10, 10, 38, 30)  # 28x20 < 5.5% of 808x1024 (44.4x56.3)
+    ocr_by_box = {
+        (167, 519, 356, 545): "The Realm of Magic!",
+        (164, 630, 338, 656): "The Wild Savanna!",
+        (166, 743, 366, 769): "Dungeon Exploration!",
+        (160, 806, 573, 830): "All of those options do sound very unique.",
+        (160, 837, 460, 861): "I guess I'll choose...",
+        (24, 18, 118, 44): "Career",
+        (130, 18, 290, 44): "13 turn(s) left",
+        (650, 18, 785, 44): "Connecting",
+        (680, 92, 775, 118): "Effects",
+        (40, 960, 115, 986): "Menu",
+        (140, 960, 215, 986): "Log",
+        (580, 960, 655, 986): "Auto",
+        (675, 960, 755, 986): "Skip",
+        tiny_badge_box: "Lv1",
+    }
+
+    detect_shapes = []
+    rec_seen_boxes = []
+    anchor_rec_closed = Event()
+
+    class FakeDetector:
+        def detect_text(self, img, *, size="medium"):
+            assert size == "tiny"
+            detect_shapes.append(img.shape)
+            return [(box, 0.96) for box in ocr_by_box]
+
+        def recognize_boxes(self, *_args, **_kwargs):
+            raise AssertionError("recognize_boxes must NEVER be called on detector")
+
+        def close(self):
+            pass
+
+    class FakeAnchorRec:
+        def recognize_boxes(self, img, boxes):
+            assert img.shape == (1024, 808, 3)
+            rec_seen_boxes.extend(boxes)
+            return [ocr_by_box.get(tuple(b), "") for b in boxes]
+
+        def close(self):
+            anchor_rec_closed.set()
+
+    models = Mock(last_token_count=6)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+
+    target = Mock(pid=7, hwnd=404)
+    target.bounds.return_value = (0, 0, 808, 1024)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        detector_factory=FakeDetector,
+        detector_size="tiny",
+        game_path=resolved_game,
+        ocr_probe_factory=FakeAnchorRec,
+    )
+    session.start()
+    try:
+        dialogue_src = "All of those options do sound very unique.\nI guess I'll choose..."
+        messages.put({
+            "pid": 7,
+            "hook": "Unity",
+            "stream": "unity:dlg",
+            "label": "Unity Dialogue",
+            "text": dialogue_src,
+            "priority": 98,
+            "auto_select": True,
+        })
+        result = _wait_for(session.poll)
+        assert result == live_text_hook.HookSubtitle(
+            dialogue_src,
+            f"Vi: {dialogue_src}",
+            (808, 1024),
+            (160, 806, 573, 861),
+            is_partial=False,
+            extra=(),
+        )
+        # Full window frame (NOT cropped to lower 0.55..0.95 band!) was passed to Tiny Det.
+        assert detect_shapes == [(1024, 808, 3)]
+        # Tiny corner badge was pre-filtered before Small Rec recognize_boxes.
+        assert tiny_badge_box not in rec_seen_boxes
+        assert (160, 806, 573, 830) in rec_seen_boxes
+        assert (160, 837, 460, 861) in rec_seen_boxes
+    finally:
+        session.close()
+    assert anchor_rec_closed.wait(2)
+
+
+def test_choice_burst_batches_three_choices_into_one_shot_and_collapses_typewriter_prefixes(
+    monkeypatch, tmp_path,
+):
+    game = tmp_path / "ChoiceGame.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    frame_counter = [1]
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        def grab(_region):
+            val = frame_counter[0]
+            return np.full((1024, 808, 3), val, dtype=np.uint8)
+
+        yield SimpleNamespace(grab=grab)
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    ocr_by_box = {
+        (167, 519, 356, 545): "The Realm of Magic!",
+        (164, 630, 338, 656): "The Wild Savanna!",
+        (166, 743, 366, 769): "Dungeon Exploration!",
+        (160, 806, 500, 834): "Hello world!",
+        (24, 18, 118, 44): "Career",
+        (650, 18, 785, 44): "Connecting",
+    }
+
+    class FakeDetector:
+        def detect_text(self, _img, *, size="medium"):
+            return [(box, 0.95) for box in ocr_by_box]
+
+        def close(self):
+            pass
+
+    class FakeAnchorRec:
+        def recognize_boxes(self, _img, boxes):
+            return [ocr_by_box.get(tuple(b), "") for b in boxes]
+
+        def close(self):
+            pass
+
+    translate_batches = []
+    models = Mock(last_token_count=12)
+
+    def translate(texts):
+        translate_batches.append(list(texts))
+        return [f"Vi: {t}" for t in texts]
+
+    models.translate.side_effect = translate
+
+    target = Mock(pid=7, hwnd=505)
+    target.bounds.return_value = (0, 0, 808, 1024)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        detector_factory=FakeDetector,
+        detector_size="tiny",
+        game_path=resolved_game,
+        ocr_probe_factory=FakeAnchorRec,
+    )
+    session.start()
+    try:
+        # 1. Rapid 3-choice burst on one stream -> batched into 1 translate call and 1 HookSubtitle!
+        for choice in ("The Realm of Magic!", "The Wild Savanna!", "Dungeon Exploration!"):
+            messages.put({
+                "pid": 7,
+                "hook": "Unity",
+                "stream": "unity:choices",
+                "label": "Unity Choices",
+                "text": choice,
+                "priority": 98,
+                "auto_select": True,
+            })
+
+        burst_result = _wait_for(session.poll)
+        assert translate_batches == [[
+            "The Realm of Magic!",
+            "The Wild Savanna!",
+            "Dungeon Exploration!",
+        ]]
+        assert burst_result.source == "The Realm of Magic!"
+        assert burst_result.translation == "Vi: The Realm of Magic!"
+        assert burst_result.box == (167, 519, 356, 545)
+        assert len(burst_result.extra) == 2
+        assert burst_result.extra[0] == live_text_hook.HookSubtitle(
+            "The Wild Savanna!", "Vi: The Wild Savanna!", (808, 1024), (164, 630, 338, 656),
+        )
+        assert burst_result.extra[1] == live_text_hook.HookSubtitle(
+            "Dungeon Exploration!", "Vi: Dungeon Exploration!", (808, 1024), (166, 743, 366, 769),
+        )
+
+        # 2. Rapid typewriter prefixes + shorter redraw collapse into 1 single item (extra == ()).
+        frame_counter[0] = 2
+        for partial_text in ("Hel", "Hello", "Hel", "Hello world!"):
+            messages.put({
+                "pid": 7,
+                "hook": "Unity",
+                "stream": "unity:choices",
+                "label": "Unity Choices",
+                "text": partial_text,
+                "priority": 98,
+                "auto_select": True,
+            })
+
+        tw_result = _wait_for(session.poll)
+        assert tw_result == live_text_hook.HookSubtitle(
+            "Hello world!",
+            "Vi: Hello world!",
+            (808, 1024),
+            (160, 806, 500, 834),
+            is_partial=False,
+            extra=(),
+        )
+        assert translate_batches[-1] == ["Hello world!"]
+    finally:
+        session.close()
+
+
+def test_dual_streams_coexistence_speaker_isolation_cross_slot_dedup_toggle_and_stale_autoclear(
+    monkeypatch, tmp_path,
+):
+    from core.hook.auto_hook_store import load_game_hook_config
+
+    game = tmp_path / "UmamusumeDual.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    active_ocr_map = [
+        {
+            (167, 519, 356, 545): "The Realm of Magic!",
+            (164, 630, 338, 656): "The Wild Savanna!",
+            (166, 743, 366, 769): "Dungeon Exploration!",
+            (160, 806, 573, 830): "All of those options do sound very unique.",
+            (160, 837, 460, 861): "I guess I'll choose...",
+            (24, 18, 118, 44): "Career",
+            (130, 18, 290, 44): "13 turn(s) left",
+        }
+    ]
+    frame_seq = [10]
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(
+            grab=lambda _region: np.full((1024, 808, 3), frame_seq[0], dtype=np.uint8),
+        )
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    class FakeDetector:
+        def detect_text(self, _img, *, size="medium"):
+            return [(box, 0.95) for box in active_ocr_map[0]]
+
+        def close(self):
+            pass
+
+    class FakeAnchorRec:
+        def recognize_boxes(self, _img, boxes):
+            mapping = active_ocr_map[0]
+            return [mapping.get(tuple(b), "") for b in boxes]
+
+        def close(self):
+            pass
+
+    contextual_calls = []
+    models = Mock(last_token_count=8)
+
+    def translate_contextual(text, *, role, rules, speaker, history):
+        contextual_calls.append((speaker, text))
+        prefix = f"[{speaker}] " if speaker else ""
+        return f"{prefix}Vi: {text}"
+
+    models.translate_contextual.side_effect = translate_contextual
+
+    target = Mock(pid=7, hwnd=606)
+    target.bounds.return_value = (0, 0, 808, 1024)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        detector_factory=FakeDetector,
+        detector_size="tiny",
+        game_path=resolved_game,
+        contextual=True,
+        ocr_probe_factory=FakeAnchorRec,
+        dual_streams=True,
+    )
+    session.start()
+
+    def send_ev(stream, text):
+        messages.put({
+            "pid": 7,
+            "hook": "Unity",
+            "stream": stream,
+            "label": stream,
+            "text": text,
+            "priority": 80,
+            "auto_select": False,
+        })
+
+    try:
+        assert session.selected_secondary_stream is None
+
+        # Register 3 distinct streams without triggering auto_select.
+        send_ev("s_speaker", "Silence Suzuka")
+        send_ev("s_main", "Warmup line.")
+        send_ev("s_choice", "Warmup choice.")
+        _wait_for(lambda: len(session.streams()) == 3)
+
+        session.select_stream("s_main")
+        _wait_for(session.poll)
+        session.select_speaker_stream("s_speaker")
+        _wait_for(session.poll)
+
+        # Validation guards on select_secondary_stream & select_speaker_stream.
+        with pytest.raises(ValueError):
+            session.select_secondary_stream("s_main")
+        with pytest.raises(ValueError):
+            session.select_secondary_stream("s_missing")
+        with pytest.raises(ValueError):
+            session.select_secondary_stream(123)  # type: ignore[arg-type]
+
+        session.select_secondary_stream("s_choice")
+        assert session.selected_secondary_stream == "s_choice"
+        _wait_for(session.poll)
+
+        with pytest.raises(ValueError, match="unavailable"):
+            session.select_speaker_stream("s_choice")
+
+        saved_cfg = load_game_hook_config(tmp_path, resolved_game)
+        assert saved_cfg.dialogue_stream == "s_main"
+        assert saved_cfg.secondary_dialogue_stream == "s_choice"
+        assert saved_cfg.speaker_stream == "s_speaker"
+
+        # Turn 1: Speaker + Primary Dialogue (Slot 0) + 3 Choices (Slot 1) fire together!
+        contextual_calls.clear()
+        frame_seq[0] = 20
+        dialogue_1 = "All of those options do sound very unique.\nI guess I'll choose..."
+        send_ev("s_speaker", "Silence Suzuka")
+        send_ev("s_main", dialogue_1)
+        send_ev("s_choice", "The Realm of Magic!")
+        send_ev("s_choice", "The Wild Savanna!")
+        send_ev("s_choice", "Dungeon Exploration!")
+
+        combined = _wait_for(session.poll)
+        # Wait if Slot 0 published first before Slot 1 finished, or if combined together:
+        if len(combined.extra) < 3:
+            combined = _wait_for(lambda: (sub := session.poll()) if (sub and len(sub.extra) == 3) else None)
+
+        assert combined.source == dialogue_1
+        assert combined.translation == f"[Silence Suzuka] Vi: {dialogue_1}"
+        assert combined.box == (160, 806, 573, 861)
+        assert len(combined.extra) == 3
+        assert [item.source for item in combined.extra] == [
+            "The Realm of Magic!",
+            "The Wild Savanna!",
+            "Dungeon Exploration!",
+        ]
+        assert [item.box for item in combined.extra] == [
+            (167, 519, 356, 545),
+            (164, 630, 338, 656),
+            (166, 743, 366, 769),
+        ]
+        # Speaker isolation: ONLY Slot 0 got speaker="Silence Suzuka"; all 3 Slot 1 choices got speaker="".
+        speakers_by_text = dict((text, sp) for sp, text in contextual_calls)
+        assert speakers_by_text[dialogue_1] == "Silence Suzuka"
+        assert speakers_by_text["The Realm of Magic!"] == ""
+        assert speakers_by_text["The Wild Savanna!"] == ""
+        assert speakers_by_text["Dungeon Exploration!"] == ""
+
+        # Cross-slot canonical_live_key duplicate suppression within 1.5s:
+        calls_before_dup = len(contextual_calls)
+        send_ev("s_choice", "  All of those options do sound very unique. I guess I'll choose... ")
+        sleep(0.08)
+        assert session.poll() is None
+        assert len(contextual_calls) == calls_before_dup
+
+        # Turn 2 (> 0.15s later): Player clicks a choice -> choices vanish from screen, s_main emits next line!
+        sleep(0.20)
+        dialogue_2 = "Great! Let's explore the Realm of Magic together!"
+        active_ocr_map[0] = {
+            (160, 806, 590, 840): dialogue_2,
+            (24, 18, 118, 44): "Career",
+            (130, 18, 290, 44): "12 turn(s) left",
+        }
+        frame_seq[0] = 30
+        send_ev("s_speaker", "Silence Suzuka")
+        send_ev("s_main", dialogue_2)
+
+        after_choice = _wait_for(session.poll)
+        assert after_choice.source == dialogue_2
+        assert after_choice.box == (160, 806, 590, 840)
+        assert after_choice.extra == ()
+
+        # Put choices back on Slot 1, then test live configure_dual_streams(False -> True).
+        active_ocr_map[0] = {
+            (160, 806, 590, 840): dialogue_2,
+            (167, 519, 356, 545): "Option Alpha",
+        }
+        frame_seq[0] = 40
+        send_ev("s_choice", "Option Alpha")
+        with_alpha = _wait_for(session.poll)
+        assert len(with_alpha.extra) == 1
+        assert with_alpha.extra[0].source == "Option Alpha"
+
+        session.configure_dual_streams(False)
+        assert session.selected_secondary_stream is None
+        # Saved config on disk MUST retain secondary_dialogue_stream="s_choice"!
+        assert load_game_hook_config(tmp_path, resolved_game).secondary_dialogue_stream == "s_choice"
+        only_slot0 = _wait_for(session.poll)
+        assert only_slot0.source == dialogue_2
+        assert only_slot0.extra == ()
+
+        # Re-enabling dual_streams restores "s_choice" and queues its latest event onto Slot 1!
+        frame_seq[0] = 50
+        session.configure_dual_streams(True)
+        assert session.selected_secondary_stream == "s_choice"
+        restored_dual = _wait_for(session.poll)
+        assert restored_dual.source == dialogue_2
+        assert len(restored_dual.extra) == 1
+        assert restored_dual.extra[0].source == "Option Alpha"
+
+        # Explicit select_secondary_stream(None) disables Slot 1 AND persists None on disk.
+        session.select_secondary_stream(None)
+        assert session.selected_secondary_stream is None
+        assert load_game_hook_config(tmp_path, resolved_game).secondary_dialogue_stream is None
+        cleared_sec = _wait_for(session.poll)
+        assert cleared_sec.source == dialogue_2
+        assert cleared_sec.extra == ()
+
+        # Collision hierarchy: selecting speaker stream as secondary clears speaker stream (secondary > speaker).
+        session.select_secondary_stream("s_speaker")
+        assert session.selected_secondary_stream == "s_speaker"
+        assert session.selected_speaker_stream is None
+        _wait_for(session.poll)
+
+        # Selecting secondary stream as primary clears secondary stream (dialogue > secondary).
+        session.select_stream("s_speaker")
+        assert session.selected_stream == "s_speaker"
+        assert session.selected_secondary_stream is None
+        assert load_game_hook_config(tmp_path, resolved_game).secondary_dialogue_stream is None
+    finally:
+        session.close()
+
+
+def test_typewriter_stabilization_refines_box_after_260ms_without_retranslating(
+    monkeypatch, tmp_path,
+):
+    game = tmp_path / "TypewriterVN.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    # Grab 1: partial typewriter text (< 72% length); Grab 2 (after 260ms): full 2-line paragraph!
+    capture_step = [0]
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        def grab(_region):
+            capture_step[0] += 1
+            return np.full((1024, 808, 3), capture_step[0] * 20, dtype=np.uint8)
+
+        yield SimpleNamespace(grab=grab)
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    partial_box = (160, 806, 295, 830)
+    line1_box = (160, 806, 585, 830)
+    line2_box = (160, 837, 470, 861)
+    full_merged_box = (160, 806, 585, 861)
+
+    class FakeDetector:
+        def detect_text(self, img, *, size="medium"):
+            if int(img[0, 0, 0]) <= 20:
+                return [(partial_box, 0.94)]
+            return [(line1_box, 0.96), (line2_box, 0.95)]
+
+        def close(self):
+            pass
+
+    class FakeAnchorRec:
+        def recognize_boxes(self, img, boxes):
+            if int(img[0, 0, 0]) <= 20:
+                return ["The triathlon is" for _ in boxes]
+            mapping = {
+                line1_box: "The triathlon is finally starting tomorrow morning,",
+                line2_box: "so make sure you rest well!",
+            }
+            return [mapping.get(tuple(b), "") for b in boxes]
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=9)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+
+    target = Mock(pid=7, hwnd=707)
+    target.bounds.return_value = (0, 0, 808, 1024)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        detector_factory=FakeDetector,
+        detector_size="tiny",
+        game_path=resolved_game,
+        ocr_probe_factory=FakeAnchorRec,
+    )
+    session.start()
+    try:
+        full_sentence = (
+            "The triathlon is finally starting tomorrow morning, so make sure you rest well!"
+        )
+        messages.put({
+            "pid": 7,
+            "hook": "Unity",
+            "stream": "unity:dlg",
+            "label": "Unity Dlg",
+            "text": full_sentence,
+            "priority": 98,
+            "auto_select": True,
+        })
+
+        initial = _wait_for(session.poll)
+        assert initial == live_text_hook.HookSubtitle(
+            full_sentence,
+            f"Vi: {full_sentence}",
+            (808, 1024),
+            partial_box,
+        )
+        assert models.translate.call_count == 1
+
+        # ~260ms later, background stabilization refines box to full_merged_box WITHOUT retranslating!
+        refined = _wait_for(session.poll)
+        assert refined == live_text_hook.HookSubtitle(
+            full_sentence,
+            f"Vi: {full_sentence}",
+            (808, 1024),
+            full_merged_box,
+        )
+        assert models.translate.call_count == 1
+    finally:
+        session.close()
+
+
+def test_geometry_fallback_without_anchor_rec_and_saved_secondary_stream_startup_restore(
+    monkeypatch, tmp_path,
+):
+    from core.hook.auto_hook_store import SavedHookConfig, save_hook_config
+
+    game = tmp_path / "GeomFallback.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    stream_path = live_text_hook._stream_setting(tmp_path, resolved_game)
+    save_hook_config(
+        stream_path,
+        SavedHookConfig(
+            dialogue_stream="s_primary",
+            secondary_dialogue_stream="s_secondary",
+        ),
+    )
+
+    frame = np.full((900, 1000, 3), 64, dtype=np.uint8)
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: frame)
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    class GeomOnlyDetector:
+        def detect_text(self, _img, *, size="medium"):
+            # Top-left narrow HUD badge + lower dialogue block
+            return [
+                ((15, 18, 120, 42), 0.96),
+                ((150, 740, 820, 810), 0.95),
+            ]
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=5)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+
+    target = Mock(pid=7, hwnd=808)
+    target.bounds.return_value = (0, 0, 1000, 900)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        detector_factory=GeomOnlyDetector,
+        detector_size="tiny",
+        game_path=resolved_game,
+        ocr_probe_factory=None,
+        dual_streams=True,
+    )
+    session.start()
+    try:
+        # Saved secondary stream activates automatically on startup when its event arrives!
+        messages.put({
+            "pid": 7,
+            "hook": "Unity",
+            "stream": "s_secondary",
+            "label": "Secondary",
+            "text": "Secondary line on startup.",
+        })
+        first = _wait_for(session.poll)
+        assert session.selected_secondary_stream == "s_secondary"
+        assert first == live_text_hook.HookSubtitle(
+            "Secondary line on startup.",
+            "Vi: Secondary line on startup.",
+            (1000, 900),
+            (150, 740, 820, 810),
+        )
+
+        # Flooding > _MAX_STREAMS (128) noise streams never evicts selected_secondary_stream.
+        for idx in range(135):
+            messages.put({
+                "pid": 7,
+                "hook": "Unity",
+                "stream": f"noise_{idx}",
+                "label": f"Noise {idx}",
+                "text": f"Noise text {idx}",
+            })
+        _wait_for(lambda: any(s.id == "noise_134" for s in session.streams()))
+        assert any(s.id == "s_secondary" for s in session.streams())
+    finally:
+        session.close()
+
+
+def test_mock_safety_midflight_dual_slot_merge_and_anchor_rec_cooldown_recovery(
+    monkeypatch, tmp_path,
+):
+    # 1. Mock detector + unconfigured Mock(pid=7) target without monkeypatching _submit_locate:
+    #    must never call detector.recognize_boxes and must cleanly return box=None without crashing.
+    game = tmp_path / "MockSafe.exe"
+    models_mock = Mock(last_token_count=3)
+    models_mock.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    game.touch()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game.resolve())
+    q1 = Queue()
+
+    def ev1():
+        while (line := q1.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper1 = Mock(stdout=ev1(), stdin=Mock(close=lambda: q1.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper1)
+
+    raw_mock_detector = Mock(close=lambda: None)
+    sess1 = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        Mock(pid=7),
+        lambda: models_mock,
+        detector_factory=lambda: raw_mock_detector,
+        game_path=game.resolve(),
+    )
+    sess1.start()
+    try:
+        q1.put({
+            "pid": 7,
+            "hook": "Unity",
+            "stream": "s1",
+            "label": "S1",
+            "text": "Safe under plain mocks.",
+            "auto_select": True,
+            "priority": 98,
+        })
+        sub1 = _wait_for(sess1.poll)
+        assert sub1 == live_text_hook.HookSubtitle(
+            "Safe under plain mocks.", "Vi: Safe under plain mocks.", None, None,
+        )
+        raw_mock_detector.recognize_boxes.assert_not_called()
+    finally:
+        sess1.close()
+
+    with pytest.raises(ValueError, match="closed"):
+        sess1.select_secondary_stream(None)
+
+    # 2. Mid-flight Slot 0 slow LLM request cancelled when Slot 1 burst arrives:
+    #    Slot 0 utterance must NOT be lost, and anchor_rec transient error falls back to geometry then recovers.
+    now = [500.0]
+    monkeypatch.setattr(live_text_hook, "monotonic", lambda: now[0])
+
+    game2 = tmp_path / "MidflightDual.exe"
+    game2.touch()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game2.resolve())
+    q2 = Queue()
+
+    def ev2():
+        while (line := q2.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper2 = Mock(stdout=ev2(), stdin=Mock(close=lambda: q2.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper2)
+
+    frame_val = [1]
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(
+            grab=lambda _region: np.full((900, 1000, 3), frame_val[0], dtype=np.uint8),
+        )
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    det_mode = ["empty_then_full"]
+    rec_fail_once = [True]
+
+    class Detector2:
+        def detect_text(self, img, *, size="medium"):
+            if det_mode[0] == "empty_then_full":
+                if int(img[0, 0, 0]) == 1:
+                    return []
+                return [((150, 740, 820, 810), 0.96)]
+            return [
+                ((160, 500, 380, 530), 0.95),
+                ((160, 620, 380, 650), 0.95),
+                ((150, 760, 820, 810), 0.96),
+            ]
+
+        def close(self):
+            pass
+
+    class FlakyAnchorRec:
+        def recognize_boxes(self, _img, boxes):
+            if rec_fail_once[0]:
+                rec_fail_once[0] = False
+                raise RuntimeError("transient Small Rec ONNX failure")
+            mapping = {
+                (160, 500, 380, 530): "Choice One",
+                (160, 620, 380, 650): "Choice Two",
+                (150, 760, 820, 810): "Slow main dialogue.",
+                (150, 740, 820, 810): "Delayed fade-in line.",
+            }
+            return [mapping.get(tuple(b), "") for b in boxes]
+
+        def close(self):
+            pass
+
+    slot0_started = Event()
+    slot0_cancelled = Event()
+
+    class CancellableDualModels:
+        last_token_count = 5
+
+        def __init__(self):
+            self.block_once = True
+            self.calls = []
+
+        def cancel(self, request_id=None):
+            slot0_cancelled.set()
+
+        def translate_contextual(self, text, *, role, rules, speaker, history):
+            self.calls.append(text)
+            if text == "Slow main dialogue." and self.block_once:
+                self.block_once = False
+                slot0_started.set()
+                assert slot0_cancelled.wait(3)
+                raise LiveRequestCancelled("superseded by Slot 1 arrival")
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    models2 = CancellableDualModels()
+    target2 = Mock(pid=7, hwnd=909)
+    target2.bounds.return_value = (0, 0, 1000, 900)
+
+    sess2 = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target2,
+        lambda: models2,
+        detector_factory=Detector2,
+        detector_size="tiny",
+        game_path=game2.resolve(),
+        contextual=True,
+        ocr_probe_factory=FlakyAnchorRec,
+        dual_streams=True,
+    )
+    sess2.start()
+    try:
+        # Step A: box=None on initial empty frame -> 260ms relocate finds box after fade-in without retranslating!
+        rec_fail_once[0] = False
+        q2.put({"pid": 7, "hook": "U", "stream": "s_main", "label": "Main", "text": "Delayed fade-in line."})
+        q2.put({"pid": 7, "hook": "U", "stream": "s_sec", "label": "Sec", "text": "Init sec"})
+        _wait_for(lambda: len(sess2.streams()) == 2)
+        sess2.select_stream("s_main")
+        first_none = _wait_for(sess2.poll)
+        assert first_none.box is None
+        calls_after_first = len(models2.calls)
+        frame_val[0] = 2
+        refined_after_none = _wait_for(sess2.poll)
+        assert refined_after_none.box == (150, 740, 820, 810)
+        assert len(models2.calls) == calls_after_first
+
+        # Step B: Select secondary stream, test transient anchor_rec failure falling back to geometry,
+        # then advance monotonic past cooldown and test mid-flight Slot 0 merge with Slot 1 burst!
+        det_mode[0] = "multi"
+        rec_fail_once[0] = True
+        frame_val[0] = 3
+        sess2.select_secondary_stream("s_sec")
+        fallback_sub = _wait_for(sess2.poll)
+        assert fallback_sub.source == "Delayed fade-in line."
+        assert len(fallback_sub.extra) == 1
+
+        # Advance past 2.0s anchor_rec cooldown so Small Rec recovers.
+        now[0] += 2.5
+        frame_val[0] = 4
+        q2.put({"pid": 7, "hook": "U", "stream": "s_main", "label": "Main", "text": "Slow main dialogue."})
+        assert slot0_started.wait(3)
+
+        # While Slot 0 is mid-flight, Slot 1 emits 2 choices -> cancels inflight, merges BOTH slots!
+        q2.put({"pid": 7, "hook": "U", "stream": "s_sec", "label": "Sec", "text": "Choice One"})
+        q2.put({"pid": 7, "hook": "U", "stream": "s_sec", "label": "Sec", "text": "Choice Two"})
+        assert slot0_cancelled.wait(3)
+
+        merged = _wait_for(sess2.poll)
+        assert merged.source == "Slow main dialogue."
+        assert merged.box == (150, 760, 820, 810)
+        assert [it.source for it in merged.extra] == ["Choice One", "Choice Two"]
+        assert [it.box for it in merged.extra] == [(160, 500, 380, 530), (160, 620, 380, 650)]
+
+        # Disabling secondary stream via "" when Slot 0 is cleared results in poll() == None.
+        sess2.clear()
+        sess2.select_secondary_stream("")
+        assert sess2.selected_secondary_stream is None
+        assert sess2.poll() is None
+    finally:
+        slot0_cancelled.set()
+        sess2.close()
+
+
+def test_choice_hover_and_per_frame_redraw_preserve_siblings_while_submenu_burst_captures_shared_item(
+    monkeypatch, tmp_path,
+):
+    game = tmp_path / "HoverChoiceVN.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    translate_batches = []
+    models = Mock(last_token_count=6)
+
+    def translate(texts):
+        translate_batches.append(list(texts))
+        return [f"Vi: {t}" for t in texts]
+
+    models.translate.side_effect = translate
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        Mock(pid=7),
+        lambda: models,
+        game_path=resolved_game,
+    )
+    session.start()
+
+    def send_choice(text):
+        messages.put({
+            "pid": 7,
+            "hook": "Unity",
+            "stream": "unity:choices",
+            "label": "Choices",
+            "text": text,
+            "priority": 98,
+            "auto_select": True,
+        })
+
+    try:
+        # 1. Initial 3-choice burst [Choice A, Choice B, Choice C].
+        for c in ("Choice A", "Choice B", "Choice C"):
+            send_choice(c)
+
+        initial = _wait_for(session.poll)
+        assert initial.source == "Choice A"
+        assert [it.source for it in initial.extra] == ["Choice B", "Choice C"]
+        rev_after_burst = session.source_revision
+        calls_after_burst = len(translate_batches)
+
+        # 2. Hovering "Choice B" alone must NOT wipe out Choice A and Choice C or strobe the overlay.
+        send_choice("Choice B")
+        sleep(0.08)
+        assert session.poll() is None
+        assert session.source_revision == rev_after_burst
+        assert len(translate_batches) == calls_after_burst
+        assert [it.source for it in session._slots[0].active_items] == [
+            "Choice A", "Choice B", "Choice C",
+        ]
+
+        # 3. Per-frame redraw of [Choice A, Choice B, Choice C] must also be ignored cleanly.
+        for c in ("Choice A", "Choice B", "Choice C"):
+            send_choice(c)
+        sleep(0.08)
+        assert session.poll() is None
+        assert session.source_revision == rev_after_burst
+        assert len(translate_batches) == calls_after_burst
+
+        # 4. Pause past _BURST_EXTEND_STEP_SECONDS, then emit a new submenu [Choice B, New Choice D] in a burst!
+        sleep(0.05)
+        send_choice("Choice B")
+        send_choice("New Choice D")
+
+        submenu = _wait_for(session.poll)
+        assert submenu.source == "Choice B"
+        assert submenu.translation == "Vi: Choice B"
+        assert [it.source for it in submenu.extra] == ["New Choice D"]
+        assert submenu.extra[0].translation == "Vi: New Choice D"
+        assert translate_batches[-1] == ["New Choice D"]
+    finally:
+        session.close()
+
+
+def test_tightly_stacked_vn_choices_split_into_separate_boxes_while_two_line_dialogue_stays_merged_and_clamps_bounds(
+    monkeypatch, tmp_path,
+):
+    game = tmp_path / "StackedRPGMaker.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    frame = np.full((900, 1000, 3), 30, dtype=np.uint8)
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: frame)
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    choice_1_box = (200, 400, 520, 426)
+    choice_2_box = (200, 436, 510, 462)
+    choice_3_box = (200, 472, 535, 498)
+    dlg_line1_box = (160, 600, 820, 626)
+    dlg_line2_box = (160, 634, 680, 660)
+
+    class StackedDetector:
+        def detect_text(self, _img, *, size="medium"):
+            return [
+                # Tightly-stacked choices: height=26, gap=10 (< 0.75 * 26 = 19.5), same left=200
+                (choice_1_box, 0.96),
+                (choice_2_box, 0.95),
+                (choice_3_box, 0.95),
+                # 2-line bottom dialogue paragraph: height=26, gap=8
+                (dlg_line1_box, 0.97),
+                (dlg_line2_box, 0.96),
+                # Slightly out-of-bounds detector boxes to verify defensive coordinate clamping
+                ((-8, 12, 120, 38), 0.92),
+                ((880, 12, 1015, 38), 0.91),
+                ((-25, -20, 6, 7), 0.95),
+            ]
+
+        def close(self):
+            pass
+
+    class ValidatingAnchorRec:
+        def recognize_boxes(self, _img, boxes):
+            out = []
+            mapping = {
+                choice_1_box: "Attack the dragon",
+                choice_2_box: "Cast protective ward",
+                choice_3_box: "Retreat to camp",
+                dlg_line1_box: "Three paths lie ahead in the ancient ruins.",
+                dlg_line2_box: "Which strategy will your party choose?",
+                (0, 12, 120, 38): "Chapter 4",
+                (880, 12, 1000, 38): "Auto Save",
+            }
+            for b in boxes:
+                left, top, right, bottom = b
+                if not (0 <= left < right <= 1000 and 0 <= top < bottom <= 900):
+                    raise ValueError(f"text detection box is outside the frame: {b}")
+                out.append(mapping.get(tuple(b), ""))
+            return out
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=10)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+
+    target = Mock(pid=7, hwnd=1111)
+    target.bounds.return_value = (0, 0, 1000, 900)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        detector_factory=StackedDetector,
+        detector_size="tiny",
+        game_path=resolved_game,
+        ocr_probe_factory=ValidatingAnchorRec,
+        dual_streams=True,
+    )
+    session.start()
+
+    def send_ev(stream, text):
+        messages.put({
+            "pid": 7,
+            "hook": "RPGMaker",
+            "stream": stream,
+            "label": stream,
+            "text": text,
+            "priority": 80,
+            "auto_select": False,
+        })
+
+    try:
+        send_ev("s_dlg", "Init dlg")
+        send_ev("s_choices", "Init choice")
+        _wait_for(lambda: len(session.streams()) == 2)
+        session.select_stream("s_dlg")
+        _wait_for(session.poll)
+        session.select_secondary_stream("s_choices")
+        _wait_for(session.poll)
+
+        paragraph = (
+            "Three paths lie ahead in the ancient ruins.\n"
+            "Which strategy will your party choose?"
+        )
+        send_ev("s_dlg", paragraph)
+        send_ev("s_choices", "Attack the dragon")
+        send_ev("s_choices", "Cast protective ward")
+        send_ev("s_choices", "Retreat to camp")
+
+        combined = _wait_for(
+            lambda: sub if ((sub := session.poll()) and len(sub.extra) == 3) else None
+        )
+        # 2-line bottom dialogue stays merged into 1 paragraph box:
+        assert combined.source == paragraph
+        assert combined.box == (160, 600, 820, 660)
+        # 3 tightly-stacked choices split cleanly into 3 individual choice boxes:
+        assert [it.source for it in combined.extra] == [
+            "Attack the dragon",
+            "Cast protective ward",
+            "Retreat to camp",
+        ]
+        assert [it.box for it in combined.extra] == [
+            choice_1_box,
+            choice_2_box,
+            choice_3_box,
+        ]
+    finally:
+        session.close()
+
+
+def test_stale_fading_choices_surviving_45ms_pass_are_autocleared_on_260ms_relocate_pass(
+    monkeypatch, tmp_path,
+):
+    game = tmp_path / "FadeOutChoices.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    # Phase 0: initial dialogue + 2 choices
+    # Phase 1 (t=45ms): choices still mid-100ms fade-out + partial typewriter dialogue
+    # Phase 2 (t=260ms relocate): choices faded out completely + full dialogue rendered
+    screen_phase = [0]
+    grab_seq = [1]
+
+    @contextmanager
+    def fake_open_capture(_hwnd):
+        def grab(_region):
+            grab_seq[0] += 1
+            return np.full((900, 1000, 3), (screen_phase[0] + 1) * 40 + (grab_seq[0] % 5), dtype=np.uint8)
+
+        yield SimpleNamespace(grab=grab)
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_open_capture)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    choice_a_box = (240, 380, 560, 412)
+    choice_b_box = (240, 460, 560, 492)
+    init_dlg_box = (160, 700, 580, 736)
+    partial_dlg_box = (160, 700, 330, 728)
+    full_dlg_line1 = (160, 700, 790, 728)
+    full_dlg_line2 = (160, 736, 640, 764)
+    full_dlg_merged = (160, 700, 790, 764)
+
+    def current_ocr_map():
+        if screen_phase[0] == 0:
+            return {
+                init_dlg_box: "Choose your weapon wisely.",
+                choice_a_box: "Take the broadsword",
+                choice_b_box: "Take the tower shield",
+            }
+        if screen_phase[0] == 1:
+            return {
+                partial_dlg_box: "You gripped the",
+                choice_a_box: "Take the broadsword",
+                choice_b_box: "Take the tower shield",
+            }
+        return {
+            full_dlg_line1: "You gripped the broadsword hilt tightly",
+            full_dlg_line2: "and stepped into the dark cavern.",
+        }
+
+    class PhaseDetector:
+        def detect_text(self, _img, *, size="medium"):
+            if screen_phase[0] == 1:
+                # Advance to phase 2 immediately after the 45ms locate pass so the 260ms relocate sees phase 2!
+                boxes = [(b, 0.95) for b in current_ocr_map()]
+                return boxes
+            return [(b, 0.95) for b in current_ocr_map()]
+
+        def close(self):
+            pass
+
+    class PhaseAnchorRec:
+        def recognize_boxes(self, _img, boxes):
+            mapping = current_ocr_map()
+            res = [mapping.get(tuple(b), "") for b in boxes]
+            if screen_phase[0] == 1:
+                screen_phase[0] = 2
+            return res
+
+        def close(self):
+            pass
+
+    models = Mock(last_token_count=8)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+
+    target = Mock(pid=7, hwnd=1212)
+    target.bounds.return_value = (0, 0, 1000, 900)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        detector_factory=PhaseDetector,
+        detector_size="tiny",
+        game_path=resolved_game,
+        ocr_probe_factory=PhaseAnchorRec,
+        dual_streams=True,
+    )
+    session.start()
+
+    def send_ev(stream, text):
+        messages.put({
+            "pid": 7,
+            "hook": "Unity",
+            "stream": stream,
+            "label": stream,
+            "text": text,
+            "priority": 80,
+            "auto_select": False,
+        })
+
+    try:
+        send_ev("s_main", "Choose your weapon wisely.")
+        send_ev("s_choice", "Warmup")
+        _wait_for(lambda: len(session.streams()) == 2)
+        session.select_stream("s_main")
+        _wait_for(session.poll)
+        session.select_secondary_stream("s_choice")
+        _wait_for(session.poll)
+
+        send_ev("s_choice", "Take the broadsword")
+        send_ev("s_choice", "Take the tower shield")
+        turn1 = _wait_for(
+            lambda: sub if ((sub := session.poll()) and len(sub.extra) == 2) else None
+        )
+        assert [it.source for it in turn1.extra] == ["Take the broadsword", "Take the tower shield"]
+
+        # Wait > _STALE_SLOT_AGE_SECONDS (0.15s), then click a choice:
+        # At t=45ms (screen_phase=1), choices are STILL fading out on screen while new dialogue is typewriter-partial.
+        sleep(0.20)
+        screen_phase[0] = 1
+        next_dlg = "You gripped the broadsword hilt tightly and stepped into the dark cavern."
+        send_ev("s_main", next_dlg)
+
+        at_45ms = _wait_for(session.poll)
+        assert at_45ms.source == next_dlg
+        assert at_45ms.box == partial_dlg_box
+        assert len(at_45ms.extra) == 2
+
+        # By the 260ms relocate pass (screen_phase=2), choices have faded out and must be auto-cleared!
+        at_260ms = _wait_for(session.poll)
+        assert at_260ms.source == next_dlg
+        assert at_260ms.box == full_dlg_merged
+        assert at_260ms.extra == ()
+        assert session._slots[1].active_items == []
+        assert session._slots[1].last_single is None
+    finally:
+        session.close()
+
+
+def test_dual_stream_slot1_partial_avoids_slot0_cached_box_and_recoverable_error_clears_or_republishes(
+    monkeypatch, tmp_path,
+):
+    from concurrent.futures import Future
+    from core.translation.live_models import RecoverableLiveModelError
+
+    game = tmp_path / "DualStreaming.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+
+    slot1_partial_ready = Event()
+    release_slot1_error = Event()
+    slot0_crash_partial_ready = Event()
+    release_slot0_crash = Event()
+    slot0_empty_partial_ready = Event()
+    release_slot0_empty = Event()
+
+    class DualStreamingModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 5
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            if text == "Broken Slot 1 Choice":
+                assert on_partial is not None
+                on_partial("Đang dịch lựa chọn...")
+                slot1_partial_ready.set()
+                assert release_slot1_error.wait(3)
+                raise RecoverableLiveModelError("Malformed JSON on Slot 1")
+            if text == "Crash Slot 0 Line":
+                assert on_partial is not None
+                on_partial("Partial before crash...")
+                slot0_crash_partial_ready.set()
+                assert release_slot0_crash.wait(3)
+                raise RecoverableLiveModelError("Malformed JSON on Slot 0")
+            if text == "Empty Slot 0 Line":
+                assert on_partial is not None
+                on_partial("Partial before empty...")
+                slot0_empty_partial_ready.set()
+                assert release_slot0_empty.wait(3)
+                return "   "
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    models = DualStreamingModels()
+    target = Mock(pid=7, hwnd=1313)
+    target.bounds.return_value = (0, 0, 1000, 900)
+
+    session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        target,
+        lambda: models,
+        detector_factory=lambda: Mock(close=lambda: None),
+        game_path=resolved_game,
+        contextual=True,
+        dual_streams=True,
+    )
+
+    slot0_box = (160, 740, 840, 810)
+    pending_locate_futures: list[Future] = []
+
+    def fake_submit_locate(target_texts=None):
+        targets = session._active_locate_targets if target_texts is None else tuple(target_texts)
+        fut: Future = Future()
+        if targets == ("Main Dialogue Line",):
+            fut.set_result(
+                live_text_hook._LocateOutcome(
+                    size=(1000, 900),
+                    boxes=(slot0_box,),
+                    ocr_texts=("Main Dialogue Line",),
+                    rec_used=True,
+                    frame_captured=True,
+                )
+            )
+        else:
+            # Leave locate_future pending while Slot 1 emits its streaming partial!
+            pending_locate_futures.append(fut)
+        return fut
+
+    monkeypatch.setattr(session, "_submit_locate", fake_submit_locate)
+    session.start()
+
+    def send_ev(stream, text):
+        messages.put({
+            "pid": 7,
+            "hook": "Unity",
+            "stream": stream,
+            "label": stream,
+            "text": text,
+            "priority": 80,
+            "auto_select": False,
+        })
+
+    try:
+        send_ev("s_main", "Main Dialogue Line")
+        send_ev("s_sec", "Warmup Sec")
+        _wait_for(lambda: len(session.streams()) == 2)
+
+        session.select_stream("s_main")
+        main_sub = _wait_for(session.poll)
+        assert main_sub == live_text_hook.HookSubtitle(
+            "Main Dialogue Line", "Vi: Main Dialogue Line", (1000, 900), slot0_box, is_partial=False,
+        )
+        assert session._last_box == ((1000, 900), slot0_box)
+
+        # Select secondary stream (Warmup Sec finishes quickly when we resolve its locate future)
+        session.select_secondary_stream("s_sec")
+        _wait_for(lambda: len(pending_locate_futures) >= 1)
+        pending_locate_futures[-1].set_result(
+            live_text_hook._LocateOutcome(
+                size=(1000, 900),
+                boxes=(slot0_box, (200, 420, 500, 450)),
+                ocr_texts=("Main Dialogue Line", "Warmup Sec"),
+                rec_used=True,
+                frame_captured=True,
+            )
+        )
+        _wait_for(session.poll)
+
+        # 1. Send "Broken Slot 1 Choice" while locate_future stays unfinished:
+        #    Slot 1's streaming partial MUST NOT steal Slot 0's cached _last_box!
+        send_ev("s_sec", "Broken Slot 1 Choice")
+        assert slot1_partial_ready.wait(3)
+        partial_dual = _wait_for(session.poll)
+        assert partial_dual.is_partial is True
+        assert partial_dual.source == "Main Dialogue Line"
+        assert partial_dual.box == slot0_box
+        assert len(partial_dual.extra) == 1
+        assert partial_dual.extra[0].source == "Broken Slot 1 Choice"
+        assert partial_dual.extra[0].translation == "Đang dịch lựa chọn..."
+        assert partial_dual.extra[0].box is None
+
+        # 2. When Slot 1 raises RecoverableLiveModelError, surviving Slot 0 MUST be re-published
+        #    as is_partial=False (with extra == ()) so the polled Slot 1 partial is cleared!
+        release_slot1_error.set()
+        recovered_dual = _wait_for(session.poll)
+        assert recovered_dual == live_text_hook.HookSubtitle(
+            "Main Dialogue Line", "Vi: Main Dialogue Line", (1000, 900), slot0_box, is_partial=False, extra=(),
+        )
+        assert session._slots[1].active_items == []
+
+        # 3. When NO surviving items remain and RecoverableLiveModelError happens AFTER a partial was polled,
+        #    source_revision MUST increment so ControlPanel._poll_text_hook clears LiveOverlay!
+        session.clear()
+        send_ev("s_main", "Crash Slot 0 Line")
+        assert slot0_crash_partial_ready.wait(3)
+        polled_crash_partial = _wait_for(session.poll)
+        assert polled_crash_partial.is_partial is True
+        assert polled_crash_partial.box is None
+        rev_during_crash_partial = session.source_revision
+        release_slot0_crash.set()
+        _wait_for(lambda: session.source_revision > rev_during_crash_partial)
+        assert session.poll() is None
+
+        # 4. Similarly, when final translation is whitespace/empty AFTER a partial was already polled,
+        #    source_revision MUST increment so ControlPanel._poll_text_hook clears LiveOverlay!
+        count_before_empty = len(pending_locate_futures)
+        send_ev("s_main", "Empty Slot 0 Line")
+        assert slot0_empty_partial_ready.wait(3)
+        polled_empty_partial = _wait_for(session.poll)
+        assert polled_empty_partial.is_partial is True
+        rev_during_empty_partial = session.source_revision
+        _wait_for(lambda: len(pending_locate_futures) > count_before_empty)
+        pending_locate_futures[-1].set_result(
+            live_text_hook._LocateOutcome(
+                size=(1000, 900),
+                boxes=(None,),
+                ocr_texts=("",),
+                rec_used=True,
+                frame_captured=True,
+            )
+        )
+        release_slot0_empty.set()
+        _wait_for(lambda: session.source_revision > rev_during_empty_partial)
+        assert session.poll() is None
+    finally:
+        release_slot1_error.set()
+        release_slot0_crash.set()
+        release_slot0_empty.set()
+        for fut in pending_locate_futures:
+            if not fut.done():
+                fut.cancel()
+        session.close()
+
+
+def test_dual_streams_enabled_with_single_hook_game_or_one_hook_set_to_off_runs_single_stream_cleanly(
+    monkeypatch, tmp_path,
+):
+    # Part 1: 1-hook game (ATRI) with dual_streams=True still runs pure single-stream fast path
+    # when no 2nd stream exists / is selected.
+    cropped_shapes = []
+
+    @contextmanager
+    def fake_atri_capture(_hwnd):
+        yield SimpleNamespace(grab=lambda _region: np.full((900, 1000, 3), 25, dtype=np.uint8))
+
+    monkeypatch.setattr(live_text_hook, "open_window_capture", fake_atri_capture)
+
+    class AtriDetector:
+        def detect_text(self, frame, *, size="medium"):
+            cropped_shapes.append(frame.shape)
+            return [((160, 195, 790, 230), 0.95)]
+
+        def close(self):
+            pass
+
+    atri_game = tmp_path / "ATRI-MyDearMoments-.exe"
+    atri_game.touch()
+    (tmp_path / "data.xp3").touch()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: atri_game)
+    atri_msgs = Queue()
+
+    def atri_events():
+        while (line := atri_msgs.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    atri_helper = Mock(stdout=atri_events(), stdin=Mock(close=lambda: atri_msgs.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: atri_helper)
+    atri_models = Mock(last_token_count=3, prepare=Mock())
+    atri_models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    atri_target = Mock(pid=7, hwnd=101, bounds=Mock(return_value=(0, 0, 1000, 900)))
+
+    atri_session = live_text_hook.LiveTextHookSession(
+        tmp_path,
+        atri_target,
+        lambda: atri_models,
+        detector_factory=AtriDetector,
+        detector_size="tiny",
+        dual_streams=True,
+    )
+    atri_session.start()
+    try:
+        atri_msgs.put({"pid": 7, "hook": "EmbedKrkrZ", "stream": "krkr:main", "text": "一フックのみのゲーム。"})
+        res = _wait_for(atri_session.poll)
+        assert res == live_text_hook.HookSubtitle(
+            "一フックのみのゲーム。", "Vi: 一フックのみのゲーム。", (1000, 900), (160, 690, 790, 725),
+        )
+        assert atri_session.selected_stream == "krkr:main"
+        assert atri_session.selected_secondary_stream is None
+        assert cropped_shapes == [(360, 1000, 3)]
+    finally:
+        atri_session.close()
+
+    # Part 2: 2-hook game with dual_streams=True where user leaves either Hook 2 = Off OR Hook 1 = Off.
+    two_hook_dir = tmp_path / "two_hook_game"
+    two_hook_dir.mkdir()
+    game = two_hook_dir / "VisualNovel2Hooks.exe"
+    game.touch()
+    resolved_game = game.resolve()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: resolved_game)
+
+    msgs = Queue()
+
+    def events():
+        while (line := msgs.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: msgs.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+    models = Mock(last_token_count=2, prepare=Mock())
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    target = Mock(pid=19, hwnd=303, bounds=Mock(return_value=(0, 0, 1280, 720)))
+
+    session = live_text_hook.LiveTextHookSession(
+        two_hook_dir,
+        target,
+        lambda: models,
+        game_path=resolved_game,
+        dual_streams=True,
+    )
+    session.start()
+    try:
+        # Both streams emit with auto_select=True; Hook 1 auto-selects s_main, while Hook 2 stays None (Off)!
+        msgs.put({
+            "pid": 19, "hook": "Unity", "stream": "s_main", "label": "MainDialogue",
+            "text": "First main line", "auto_select": True, "priority": 98,
+        })
+        first = _wait_for(session.poll)
+        assert first == live_text_hook.HookSubtitle("First main line", "Vi: First main line")
+        assert session.selected_stream == "s_main"
+        assert session.selected_secondary_stream is None
+
+        msgs.put({
+            "pid": 19, "hook": "Unity", "stream": "s_choice", "label": "ChoiceText",
+            "text": "Unselected second hook", "auto_select": True, "priority": 96,
+        })
+        _wait_for(lambda: len(session.streams()) == 2)
+        assert session.selected_secondary_stream is None
+        assert models.translate.call_count == 1
+
+        # Now user selects s_choice on Hook 2, and turns Hook 1 OFF via select_stream(None).
+        session.select_secondary_stream("s_choice")
+        both = _wait_for(session.poll)
+        assert both.source == "First main line"
+        assert len(both.extra) == 1 and both.extra[0].source == "Unselected second hook"
+
+        session.select_stream(None)
+        assert session.selected_stream is None
+        assert session.selected_secondary_stream == "s_choice"
+        solo_slot1 = _wait_for(session.poll)
+        assert solo_slot1 == live_text_hook.HookSubtitle(
+            "Unselected second hook", "Vi: Unselected second hook",
+        )
+        assert solo_slot1.extra == ()
+
+        # Even if s_main (auto_select=True, priority=98) fires again, Hook 1 stays OFF and only Hook 2 runs!
+        translate_calls_before = models.translate.call_count
+        msgs.put({
+            "pid": 19, "hook": "Unity", "stream": "s_main", "label": "MainDialogue",
+            "text": "Ignored main line while Hook 1 is Off", "auto_select": True, "priority": 98,
+        })
+        msgs.put({
+            "pid": 19, "hook": "Unity", "stream": "s_choice", "label": "ChoiceText",
+            "text": "Second hook solo line", "auto_select": True, "priority": 96,
+        })
+        solo_next = _wait_for(session.poll)
+        assert solo_next == live_text_hook.HookSubtitle(
+            "Second hook solo line", "Vi: Second hook solo line",
+        )
+        assert solo_next.extra == ()
+        assert session.selected_stream is None
+        assert models.translate.call_count == translate_calls_before + 1
+    finally:
+        session.close()
+
+
+def test_atri_english_dialogue_on_kirikiri_tjs_translates_while_filtering_menu_tokens(
+    monkeypatch, tmp_path,
+):
+    dialogue = live_text_hook.AtriDialogue(7)
+    # UI menu tokens on ATRI must still be filtered out.
+    for token in ("START", "SAVE", "LOAD", "CONFIG", "AUTO", "SKIP", "LOG", "TITLE", "Q.SAVE", "12"):
+        assert dialogue.read({"pid": 7, "hook": "EmbedKrkrZ", "text": token}) is None
+        assert dialogue.read({"pid": 7, "hook": "Kirikiri", "text": token}) is None
+
+    # Real English dialogue lines (single-line, multiline, short replies, repeated copies) must be accepted!
+    en_line = "She smiles at Atri, and then quickly turns away, running off into\nthe distance."
+    assert dialogue.read({"pid": 7, "hook": "Kirikiri", "text": en_line}) == en_line
+    # Duplicate consecutive line is suppressed until speaker changes or clear() is called.
+    assert dialogue.read({"pid": 7, "hook": "Kirikiri", "text": en_line}) is None
+    assert dialogue.read({"pid": 7, "hook": "Kirikiri", "text": '"Yes!"', "speaker": "Atri"}) == '"Yes!"'
+    assert dialogue.read({"pid": 7, "hook": "EmbedKrkrZ", "text": "Good morning.Good morning."}) == "Good morning."
+
+    # Full end-to-end LiveTextHookSession on ATRI-MyDearMoments-.exe with English Kirikiri TJS stream:
+    game = tmp_path / "ATRI-MyDearMoments-.exe"
+    game.touch()
+    (tmp_path / "data.xp3").touch()
+    monkeypatch.setattr(live_text_hook, "_window_executable", lambda _pid: game)
+    messages = Queue()
+
+    def events():
+        while (line := messages.get(timeout=10)) is not None:
+            yield json.dumps(line) + "\n"
+
+    helper = Mock(stdout=events(), stdin=Mock(close=lambda: messages.put(None)))
+    monkeypatch.setattr(live_text_hook.subprocess, "Popen", lambda *_, **__: helper)
+    models = Mock(last_token_count=9, prepare=Mock())
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    target = Mock(pid=7, hwnd=101, bounds=Mock(return_value=(0, 0, 1280, 720)))
+
+    session = live_text_hook.LiveTextHookSession(tmp_path, target, lambda: models, dual_streams=True)
+    session.start()
+    try:
+        messages.put({
+            "pid": 7,
+            "hook": "Kirikiri",
+            "stream": "krkr:tjs_text",
+            "label": "Kirikiri · Lời thoại (krkr:tjs_text)",
+            "text": en_line,
+            "auto_select": True,
+            "priority": 100,
+        })
+        sub = _wait_for(session.poll)
+        assert sub == live_text_hook.HookSubtitle(en_line, f"Vi: {en_line}")
+        assert session.selected_stream == "krkr:tjs_text"
+    finally:
+        session.close()
+
+
+
+
+
+
+
+
+
 

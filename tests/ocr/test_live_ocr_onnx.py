@@ -489,3 +489,86 @@ def test_ctc_decoder_with_score_handles_probabilities_and_logits():
     assert fallback_result["rec_texts"] == ["CUSTOM", "CUSTOM"]
     assert fallback_result["rec_scores"] == [1.0, 1.0]
     assert fallback_result["det_scores"] == [None, None]
+
+
+def test_onnx_session_disables_intra_op_spinning_and_merges_short_boxes(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from core.ocr import live_ocr_onnx
+
+    recorded_opts = []
+
+    class FakeSessionOptions:
+        def __init__(self):
+            self.intra_op_num_threads = None
+            self.inter_op_num_threads = None
+            self.entries = {}
+
+        def add_session_config_entry(self, key, value):
+            self.entries[key] = value
+
+    def fake_inference_session(path, *, sess_options, providers):
+        recorded_opts.append((path, sess_options, providers))
+        return SimpleNamespace(path=path)
+
+    monkeypatch.setattr(live_ocr_onnx.ort, "SessionOptions", FakeSessionOptions)
+    monkeypatch.setattr(live_ocr_onnx.ort, "InferenceSession", fake_inference_session)
+    live_ocr_onnx._session(tmp_path)
+    assert len(recorded_opts) == 1
+    _path, opts, providers = recorded_opts[0]
+    assert opts.inter_op_num_threads == 1
+    assert opts.entries.get("session.intra_op.allow_spinning") == "0"
+    assert providers == ["CPUExecutionProvider"]
+
+    # Two short boxes (38px and 226px at height 48) both clamp to _REC_MIN_WIDTH=320 -> single batch!
+    batches = []
+    short_a = np.zeros((48, 38, 3), dtype=np.uint8)
+    short_b = np.zeros((48, 226, 3), dtype=np.uint8)
+    texts, scores = live_ocr_onnx._recognize_crops_with_scores(
+        [short_a, short_b],
+        lambda crops, widths: (batches.append((len(crops), list(widths))), [("A", 0.9), ("B", 0.95)])[1],
+    )
+    assert batches == [(2, [38, 226])]
+    assert texts == ["A", "B"]
+    assert scores == [0.9, 0.95]
+
+
+def test_onnx_hardware_ep_selection_fallback_and_dml_fixed_buckets(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from core.ocr import live_ocr_onnx
+
+    attempts = []
+
+    class FakeSessionOptions:
+        def __init__(self):
+            self.intra_op_num_threads = None
+            self.inter_op_num_threads = None
+            self.enable_mem_pattern = True
+            self.execution_mode = None
+            self.entries = {}
+
+        def add_session_config_entry(self, key, value):
+            self.entries[key] = value
+
+    def fake_session_fail_dml(path, *, sess_options, providers):
+        attempts.append((providers, sess_options.enable_mem_pattern))
+        if providers[0] == "DmlExecutionProvider":
+            raise RuntimeError("DX12 init error")
+        return SimpleNamespace(providers=providers)
+
+    monkeypatch.setattr(live_ocr_onnx.ort, "SessionOptions", FakeSessionOptions)
+    monkeypatch.setattr(live_ocr_onnx.ort, "get_available_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(live_ocr_onnx.ort, "InferenceSession", fake_session_fail_dml)
+
+    session = live_ocr_onnx._session(tmp_path)
+    assert attempts == [
+        (["DmlExecutionProvider", "CPUExecutionProvider"], False),
+        (["CPUExecutionProvider"], True),
+    ]
+    assert session.providers == ["CPUExecutionProvider"]
+
+    # DirectML width snapping rounds up to fixed discrete buckets to prevent shader recompilation.
+    assert live_ocr_onnx._snap_dml_width(320) == 320
+    assert live_ocr_onnx._snap_dml_width(352) == 480
+    assert live_ocr_onnx._snap_dml_width(512) == 640
+    assert live_ocr_onnx._snap_dml_width(704) == 960
+    assert live_ocr_onnx._snap_dml_width(3200) == 3200

@@ -119,21 +119,31 @@ class _WindowFrames:
         self._lock = Lock()
         self._latest = None
         self._closed = Event()
+        self._frame_ready = Event()
         self._started_at = monotonic()
         self._received_frame = False
 
     def on_frame_arrived(self, frame, _control):
         with self._lock:
             self._latest = frame.frame_buffer
+        self._frame_ready.set()
 
     def on_closed(self):
         self._closed.set()
+        self._frame_ready.set()
+
+    def wait_for_frame(self, timeout: float) -> bool:
+        """Wait until a new WGC frame arrives (or capture closes) up to timeout seconds."""
+        if self._closed.is_set():
+            return True
+        return self._frame_ready.wait(max(0.0, timeout))
 
     def grab(self, region, *, crop_box=None):
         if self._closed.is_set():
             raise RuntimeError("Windows stopped capturing the selected window.")
         with self._lock:
             frame, self._latest = self._latest, None
+            self._frame_ready.clear()
         if frame is not None and frame.shape[:2] == (region[3], region[2]):
             self._received_frame = True
             # The native frame owns a mapped texture. Return independent BGR pixels.

@@ -1,0 +1,1350 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+import frida
+import pytest
+
+from core.hook.auto_hook_store import is_valid_auto_hook_spec
+from core.hook.text_cleaner import clean_hook_event
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = ROOT_DIR / "core" / "hook" / "scripts"
+RUNTIME_JS = SCRIPTS_DIR / "runtime.js"
+AUTO_DISCOVER_JS = SCRIPTS_DIR / "auto_discover.js"
+
+
+def _strip_js_comments(source: str) -> str:
+    pattern = re.compile(
+        r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(/\*[\s\S]*?\*/|//[^\r\n]*)"""
+    )
+    return pattern.sub(lambda m: m.group(1) if m.group(1) is not None else "", source)
+
+
+def _wait_for_predicate(
+    predicate: Any,
+    timeout: float = 5.0,
+    interval: float = 0.02,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+def _align_up(value: int, alignment: int) -> int:
+    rem = value % alignment
+    return value if rem == 0 else value + (alignment - rem)
+
+
+def _build_pe64_pdata_test_dll(dll_path: Path) -> Path:
+    """Build a valid PE32+ (x64) DLL with real .pdata RUNTIME_FUNCTION & chained UNWIND_INFO.
+
+    Exports:
+      - RenderDirectW(const wchar_t* text) at RVA 0x1040..0x1088:
+          Primary .pdata block: [0x1040, 0x1058)
+          Chained .pdata block: [0x1058, 0x1088) with UNW_FLAG_CHAININFO (0x4) -> [0x1040, 0x1058)
+          Memory read instruction `movzx eax, word ptr [rcx]` sits at RVA 0x1064 (inside chained block!).
+      - RenderStructUtf32(void* ctx, void* wrapper) at RVA 0x10C0..0x1100:
+          Primary .pdata block: [0x10C0, 0x1100)
+          `rdx` points to `{ uint64_t flags; const uint32_t* utf32Ptr; }`.
+          Memory read instruction `mov eax, [rax]` sits at RVA 0x10DC (`+0x1C` past prologue).
+    """
+    assert struct.calcsize("P") == 8, "PE32+ test DLL builder requires 64-bit Python on Windows"
+
+    text_buf = bytearray(0x200)
+    for i in range(len(text_buf)):
+        text_buf[i] = 0xCC
+
+    # DllMain at RVA 0x1000 (+0x00): mov eax, 1; nop*20; ret
+    dll_main = b"\xb8\x01\x00\x00\x00" + (b"\x90" * 20) + b"\xc3"
+    text_buf[0x00 : 0x00 + len(dll_main)] = dll_main
+
+    # RenderDirectW at RVA 0x1040 (+0x40):
+    # +0x40 (RVA 0x1040): 48 83 EC 28       sub rsp, 0x28
+    # +0x44..+0x63      : 90 * 32           nop sled crossing into chained block [0x1058, 0x1088)
+    # +0x64 (RVA 0x1064): 0F B7 01          movzx eax, word ptr [rcx]  <-- faults PAGE_GUARD here!
+    # +0x67 (RVA 0x1067): 48 83 C4 28       add rsp, 0x28
+    # +0x6B (RVA 0x106B): C3                ret
+    render_direct_w = (
+        b"\x48\x83\xec\x28"
+        + (b"\x90" * 32)
+        + b"\x0f\xb7\x01"
+        + b"\x48\x83\xc4\x28"
+        + b"\xc3"
+    )
+    text_buf[0x40 : 0x40 + len(render_direct_w)] = render_direct_w
+
+    # RenderStructUtf32 at RVA 0x10C0 (+0xC0):
+    # +0xC0 (RVA 0x10C0): 48 83 EC 28       sub rsp, 0x28
+    # +0xC4..+0xD7      : 90 * 20           nop sled
+    # +0xD8 (RVA 0x10D8): 48 8B 42 08       mov rax, qword ptr [rdx + 8]
+    # +0xDC (RVA 0x10DC): 8B 00             mov eax, dword ptr [rax]   <-- faults PAGE_GUARD here!
+    # +0xDE (RVA 0x10DE): 48 83 C4 28       add rsp, 0x28
+    # +0xE2 (RVA 0x10E2): C3                ret
+    render_struct_utf32 = (
+        b"\x48\x83\xec\x28"
+        + (b"\x90" * 20)
+        + b"\x48\x8b\x42\x08"
+        + b"\x8b\x00"
+        + b"\x48\x83\xc4\x28"
+        + b"\xc3"
+    )
+    text_buf[0xC0 : 0xC0 + len(render_struct_utf32)] = render_struct_utf32
+
+    text_vsize = len(text_buf)
+    text_raw_size = _align_up(text_vsize, 0x200)
+    text_raw = bytes(text_buf).ljust(text_raw_size, b"\x00")
+    text_vspan = _align_up(text_vsize, 0x1000)
+
+    # .rdata layout at RVA 0x2000: Export Directory + UNWIND_INFO structs
+    rdata_rva = 0x1000 + text_vspan
+    exports = [
+        ("RenderDirectW", 0x1040),
+        ("RenderStructUtf32", 0x10C0),
+    ]
+    num_exports = len(exports)
+    eat_off = 40
+    ent_off = eat_off + num_exports * 4
+    eot_off = ent_off + num_exports * 4
+    strings_off = eot_off + _align_up(num_exports * 2, 4)
+
+    str_blob = bytearray()
+    dll_name_rva = rdata_rva + strings_off + len(str_blob)
+    str_blob.extend(dll_path.name.encode("ascii") + b"\x00")
+
+    name_rvas: list[int] = []
+    for sym_name, _rva in exports:
+        name_rvas.append(rdata_rva + strings_off + len(str_blob))
+        str_blob.extend(sym_name.encode("ascii") + b"\x00")
+
+    export_dir = struct.pack(
+        "<IIHHIIIIIII",
+        0,
+        0,
+        0,
+        0,
+        dll_name_rva,
+        1,
+        num_exports,
+        num_exports,
+        rdata_rva + eat_off,
+        rdata_rva + ent_off,
+        rdata_rva + eot_off,
+    )
+    eat_bytes = b"".join(struct.pack("<I", rva) for _name, rva in exports)
+    ent_bytes = b"".join(struct.pack("<I", rva) for rva in name_rvas)
+    eot_bytes = b"".join(struct.pack("<H", idx) for idx in range(num_exports)).ljust(
+        strings_off - eot_off, b"\x00"
+    )
+    export_blob = export_dir + eat_bytes + ent_bytes + eot_bytes + bytes(str_blob)
+    unwind_base_off = _align_up(len(export_blob), 8)
+    rdata_buf = bytearray(export_blob.ljust(unwind_base_off, b"\x00"))
+
+    # UNWIND_INFO #0 (primary for 0x1040..0x1058 and 0x10C0..0x1100):
+    # Version=1, Flags=0 -> byte0=0x01, SizeOfProlog=4, CountOfCodes=1, FrameReg=0
+    # Code[0]: CodeOffset=4, UnwindOp=2 (UWOP_ALLOC_SMALL), OpInfo=4 ((0x28 - 8)/8 = 4) -> 0x4204
+    # Pad to even CountOfCodes (2 USHORTs = 4 bytes)
+    unwind_primary_rva = rdata_rva + len(rdata_buf)
+    rdata_buf.extend(struct.pack("<BBBBHH", 0x01, 0x04, 0x01, 0x00, 0x4204, 0x0000))
+
+    # UNWIND_INFO #1 (chained for 0x1058..0x1088 -> parent [0x1040, 0x1058, unwind_primary_rva]):
+    # Version=1, Flags=UNW_FLAG_CHAININFO (0x4) -> byte0 = 1 | (4 << 3) = 0x21
+    # SizeOfProlog=0, CountOfCodes=1 (odd count to verify 4-byte alignment padding!), FrameReg=0
+    # Code[0]=0x0000, Pad=0x0000, followed by parent RUNTIME_FUNCTION (12 bytes)
+    unwind_chained_rva = rdata_rva + len(rdata_buf)
+    rdata_buf.extend(
+        struct.pack(
+            "<BBBBHHIII",
+            0x21,
+            0x00,
+            0x01,
+            0x00,
+            0x0000,
+            0x0000,
+            0x1040,
+            0x1058,
+            unwind_primary_rva,
+        )
+    )
+
+    rdata_vsize = len(rdata_buf)
+    rdata_raw_size = _align_up(rdata_vsize, 0x200)
+    rdata_raw = bytes(rdata_buf).ljust(rdata_raw_size, b"\x00")
+    rdata_vspan = _align_up(rdata_vsize, 0x1000)
+
+    # .pdata section at RVA 0x3000: sorted 12-byte RUNTIME_FUNCTION entries
+    pdata_rva = rdata_rva + rdata_vspan
+    pdata_payload = b"".join(
+        [
+            struct.pack("<III", 0x1040, 0x1058, unwind_primary_rva),
+            struct.pack("<III", 0x1058, 0x1088, unwind_chained_rva),
+            struct.pack("<III", 0x10C0, 0x1100, unwind_primary_rva),
+        ]
+    )
+    pdata_vsize = len(pdata_payload)
+    pdata_raw_size = _align_up(pdata_vsize, 0x200)
+    pdata_raw = pdata_payload.ljust(pdata_raw_size, b"\x00")
+    pdata_vspan = _align_up(pdata_vsize, 0x1000)
+
+    # .reloc section at RVA 0x4000
+    reloc_rva = pdata_rva + pdata_vspan
+    reloc_payload = struct.pack("<IIHH", 0x1000, 12, 0, 0)
+    reloc_vsize = len(reloc_payload)
+    reloc_raw_size = _align_up(reloc_vsize, 0x200)
+    reloc_raw = reloc_payload.ljust(reloc_raw_size, b"\x00")
+    reloc_vspan = _align_up(reloc_vsize, 0x1000)
+
+    size_of_headers = 0x400
+    text_file_ptr = size_of_headers
+    rdata_file_ptr = text_file_ptr + text_raw_size
+    pdata_file_ptr = rdata_file_ptr + rdata_raw_size
+    reloc_file_ptr = pdata_file_ptr + pdata_raw_size
+    size_of_image = reloc_rva + reloc_vspan
+
+    dos_header = bytearray(0x40)
+    dos_header[0:2] = b"MZ"
+    struct.pack_into("<I", dos_header, 0x3C, 0x40)
+
+    file_header = struct.pack(
+        "<HHIIIHH",
+        0x8664,
+        4,
+        0,
+        0,
+        0,
+        240,
+        0x2022,
+    )
+
+    opt_fixed = struct.pack(
+        "<HBBIIIIIQIIHHHHHHIIIIHHQQQQII",
+        0x020B,
+        14,
+        0,
+        text_raw_size,
+        rdata_raw_size + pdata_raw_size + reloc_raw_size,
+        0,
+        0x1000,
+        0x1000,
+        0x180000000,
+        0x1000,
+        0x200,
+        6,
+        0,
+        0,
+        0,
+        6,
+        0,
+        0,
+        size_of_image,
+        size_of_headers,
+        0,
+        2,
+        0x0160,
+        0x100000,
+        0x1000,
+        0x100000,
+        0x1000,
+        0,
+        16,
+    )
+
+    dirs = [(0, 0)] * 16
+    dirs[0] = (rdata_rva, len(export_blob))
+    dirs[3] = (pdata_rva, pdata_vsize)  # IMAGE_DIRECTORY_ENTRY_EXCEPTION (.pdata)
+    dirs[5] = (reloc_rva, reloc_vsize)
+    opt_dirs = b"".join(struct.pack("<II", rva, sz) for rva, sz in dirs)
+
+    sec_text = struct.pack(
+        "<8sIIIIIIHHI",
+        b".text\x00\x00\x00",
+        text_vsize,
+        0x1000,
+        text_raw_size,
+        text_file_ptr,
+        0,
+        0,
+        0,
+        0,
+        0x60000020,
+    )
+    sec_rdata = struct.pack(
+        "<8sIIIIIIHHI",
+        b".rdata\x00\x00",
+        rdata_vsize,
+        rdata_rva,
+        rdata_raw_size,
+        rdata_file_ptr,
+        0,
+        0,
+        0,
+        0,
+        0x40000040,
+    )
+    sec_pdata = struct.pack(
+        "<8sIIIIIIHHI",
+        b".pdata\x00\x00",
+        pdata_vsize,
+        pdata_rva,
+        pdata_raw_size,
+        pdata_file_ptr,
+        0,
+        0,
+        0,
+        0,
+        0x40000040,
+    )
+    sec_reloc = struct.pack(
+        "<8sIIIIIIHHI",
+        b".reloc\x00\x00",
+        reloc_vsize,
+        reloc_rva,
+        reloc_raw_size,
+        reloc_file_ptr,
+        0,
+        0,
+        0,
+        0,
+        0x42000040,
+    )
+
+    headers = (
+        bytes(dos_header)
+        + b"PE\x00\x00"
+        + file_header
+        + opt_fixed
+        + opt_dirs
+        + sec_text
+        + sec_rdata
+        + sec_pdata
+        + sec_reloc
+    )
+    assert len(headers) <= size_of_headers
+    pe_bytes = (
+        headers.ljust(size_of_headers, b"\x00")
+        + text_raw
+        + rdata_raw
+        + pdata_raw
+        + reloc_raw
+    )
+    dll_path.write_bytes(pe_bytes)
+    return dll_path
+
+
+def test_auto_discover_and_runtime_js_use_only_frida17_compatible_apis() -> None:
+    assert RUNTIME_JS.is_file(), f"Missing {RUNTIME_JS}"
+    assert AUTO_DISCOVER_JS.is_file(), f"Missing {AUTO_DISCOVER_JS}"
+
+    forbidden_patterns = [
+        (
+            "Module.findExportByName(non-null, ...)",
+            re.compile(r"\bModule\.findExportByName\s*\(\s*(?!null\b)"),
+        ),
+        ("Module.getExportByName(...)", re.compile(r"\bModule\.getExportByName\s*\(")),
+        ("Module.findBaseAddress(...)", re.compile(r"\bModule\.findBaseAddress\s*\(")),
+        ("Module.getBaseAddress(...)", re.compile(r"\bModule\.getBaseAddress\s*\(")),
+        ("Memory.read*(...)", re.compile(r"\bMemory\.read\w*\s*\(")),
+        ("Memory.write*(...)", re.compile(r"\bMemory\.write\w*\s*\(")),
+    ]
+
+    for js_path in (RUNTIME_JS, AUTO_DISCOVER_JS):
+        raw = js_path.read_text(encoding="utf-8")
+        assert raw.strip(), f"Empty script: {js_path}"
+        cleaned = _strip_js_comments(raw)
+        for label, regex in forbidden_patterns:
+            match = regex.search(cleaned)
+            assert match is None, (
+                f"Forbidden Frida <17 API {label} found in {js_path.name}: {match.group(0)!r}"
+            )
+
+
+def test_hook_package_exports_v2_symbols() -> None:
+    import core.hook as hook_pkg
+
+    expected_exports = (
+        "SavedHookConfig",
+        "load_game_hook_config",
+        "save_hook_config",
+        "has_pe_cli_header",
+        "find_chromium_renderer_pids",
+        "verify_child_process",
+        "EngineProfile",
+        "detect_engine",
+        "SafetyBlockError",
+        "preflight_check",
+    )
+    for sym in expected_exports:
+        assert hasattr(hook_pkg, sym), f"core.hook missing public symbol {sym!r}"
+
+
+def test_encode_discovery_patterns_generates_utf16le_utf8_utf32le_and_cp932() -> None:
+    from core.hook.worker import encode_discovery_samples
+
+    # 1. Trims outer quotes/brackets/whitespace, skips < 4 non-whitespace samples, deduplicates
+    cjk_patterns = encode_discovery_samples(
+        [
+            "   ",
+            "Hi",
+            "「あ！」",  # 2 chars inside quotes -> skipped
+            "  「おはよう！」  ",
+            "『おはよう！』",  # deduplicates to same normalized "おはよう！"
+        ]
+    )
+    assert [p["encoding"] for p in cjk_patterns] == [
+        "utf-16-le",
+        "utf-8",
+        "utf-32-le",
+        "cp932",
+    ]
+    for p in cjk_patterns:
+        expected_bytes = "おはよう！".encode(p["encoding"])
+        expected_hex = " ".join(f"{b:02x}" for b in expected_bytes)
+        assert p["hex"] == expected_hex
+        assert p["byteLen"] == len(expected_bytes)
+
+    # 2. Latin sample produces all 4 encodings cleanly
+    latin_patterns = encode_discovery_samples(['  “Good morning!”  '])
+    assert [p["encoding"] for p in latin_patterns] == [
+        "utf-16-le",
+        "utf-8",
+        "utf-32-le",
+        "cp932",
+    ]
+    for p in latin_patterns:
+        expected_bytes = "Good morning!".encode(p["encoding"])
+        assert p["hex"] == " ".join(f"{b:02x}" for b in expected_bytes)
+        assert p["byteLen"] == len(expected_bytes)
+
+    # 3. Non-CP932 Unicode (e.g. Vietnamese) skips cp932 gracefully without raising
+    vi_patterns = encode_discovery_samples(["[Xin chào buổi sáng]"])
+    assert [p["encoding"] for p in vi_patterns] == [
+        "utf-16-le",
+        "utf-8",
+        "utf-32-le",
+    ]
+
+    # 4. Caps at at most 3 distinct samples (3 * 4 = 12 patterns max)
+    many = encode_discovery_samples(
+        ["SampleAlpha", "SampleBravo", "SampleCharlie", "SampleDelta", "SampleEcho"]
+    )
+    assert len(many) == 12
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or struct.calcsize("P") != 8,
+    reason="Windows x64 Frida child-process MemoryAccessMonitor + .pdata test",
+)
+def test_auto_discover_js_finds_heap_string_monitors_max_16_pages_locks_pdata_rva_and_replays_spec(
+    tmp_path: Path,
+) -> None:
+    from core.hook.worker import encode_discovery_samples
+
+    assert RUNTIME_JS.is_file(), f"Missing {RUNTIME_JS}"
+    assert AUTO_DISCOVER_JS.is_file(), f"Missing {AUTO_DISCOVER_JS}"
+
+    dll_path = _build_pe64_pdata_test_dll(tmp_path / "MockNativeGame.dll")
+
+    u16_ints = list("おはよう！今日もいい天気ですね。".encode("utf-16-le") + b"\x00\x00")
+    u32_ints = list("世界のみなさん、こんにちは！".encode("utf-32-le") + b"\x00\x00\x00\x00")
+    replay_ints = list(
+        "【アトリ】「再接続しても０ミリ秒で捕捉！」".encode("utf-16-le") + b"\x00\x00"
+    )
+    init_json = json.dumps({"u16": u16_ints, "u32": u32_ints, "replay": replay_ints})
+
+    child_code = """
+import ctypes
+import json
+import struct
+import sys
+import time
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.LoadLibraryW.argtypes = [ctypes.c_wchar_p]
+k32.LoadLibraryW.restype = ctypes.c_void_p
+k32.FreeLibrary.argtypes = [ctypes.c_void_p]
+k32.FreeLibrary.restype = ctypes.c_int
+k32.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+k32.GetProcAddress.restype = ctypes.c_void_p
+k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+k32.VirtualAlloc.restype = ctypes.c_void_p
+k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+k32.VirtualFree.restype = ctypes.c_int
+
+class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", ctypes.c_ulong),
+        ("PartitionId", ctypes.c_ushort),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", ctypes.c_ulong),
+        ("Protect", ctypes.c_ulong),
+        ("Type", ctypes.c_ulong),
+    ]
+
+k32.VirtualQuery.argtypes = [ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t]
+k32.VirtualQuery.restype = ctypes.c_size_t
+
+def write_ints(addr: int, vals: list[int]) -> None:
+    arr = (ctypes.c_ubyte * len(vals)).from_address(addr)
+    for idx, v in enumerate(vals):
+        arr[idx] = v
+
+cfg = json.loads(sys.stdin.readline())
+dll_handle = k32.LoadLibraryW(sys.argv[1])
+assert dll_handle, "LoadLibraryW failed"
+
+render_w_addr = k32.GetProcAddress(dll_handle, b"RenderDirectW")
+render_u32_addr = k32.GetProcAddress(dll_handle, b"RenderStructUtf32")
+assert render_w_addr and render_u32_addr
+
+render_w = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(render_w_addr)
+render_u32 = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(render_u32_addr)
+
+# Allocate 20 distinct 4 KB RW pages containing the UTF-16LE sample to test MAX_MONITOR_PAGES=16 cap!
+pages_u16 = []
+for _ in range(20):
+    p = k32.VirtualAlloc(None, 0x1000, 0x3000, 0x04)
+    assert p
+    write_ints(p + 0x100, cfg["u16"])
+    pages_u16.append(p)
+
+# Allocate a dedicated RW page for UTF-32LE + wrapper struct { uint64_t flags; uint32_t* ptr; }
+page_u32 = k32.VirtualAlloc(None, 0x1000, 0x3000, 0x04)
+assert page_u32
+u32_str_addr = page_u32 + 0x200
+write_ints(u32_str_addr, cfg["u32"])
+wrapper_addr = page_u32 + 0x80
+ctypes.memmove(wrapper_addr, struct.pack("<QQ", 0x99887766, u32_str_addr), 16)
+
+replay_page = k32.VirtualAlloc(None, 0x1000, 0x3000, 0x04)
+assert replay_page
+write_ints(replay_page + 0x40, cfg["replay"])
+del cfg
+
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if cmd == "CALL_W_DISCOVER":
+        # Touch all 20 pages so whichever 16 pages were guarded triggers onAccess,
+        # then sleep 40ms for deferred setTimeout(..., 0) Interceptor.attach and call again!
+        for p in pages_u16:
+            render_w(p + 0x100)
+        time.sleep(0.04)
+        render_w(pages_u16[0] + 0x100)
+        sys.stdout.write("OK_W_DISCOVER\\n")
+        sys.stdout.flush()
+    elif cmd == "CHECK_GUARDS":
+        guarded = 0
+        mbi = MEMORY_BASIC_INFORMATION()
+        for p in pages_u16 + [page_u32]:
+            res = k32.VirtualQuery(p, ctypes.byref(mbi), ctypes.sizeof(mbi))
+            assert res > 0
+            if mbi.Protect & 0x100:
+                guarded += 1
+        sys.stdout.write(f"GUARDED:{guarded}\\n")
+        sys.stdout.flush()
+    elif cmd == "CALL_W_REPLAY":
+        render_w(replay_page + 0x40)
+        sys.stdout.write("OK_W_REPLAY\\n")
+        sys.stdout.flush()
+    elif cmd == "CALL_U32_DISCOVER":
+        render_u32(0x1234, wrapper_addr)
+        time.sleep(0.04)
+        render_u32(0x1234, wrapper_addr)
+        sys.stdout.write("OK_U32_DISCOVER\\n")
+        sys.stdout.flush()
+    elif cmd == "EXIT":
+        break
+
+for p in pages_u16 + [page_u32, replay_page]:
+    k32.VirtualFree(p, 0, 0x8000)
+k32.FreeLibrary(dll_handle)
+sys.stdout.write("BYE\\n")
+sys.stdout.flush()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_code, str(dll_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    session = None
+    script1 = None
+    script2 = None
+    try:
+        assert child.stdin is not None and child.stdout is not None
+        child.stdin.write(init_json + "\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "READY"
+
+        bundle_src = (
+            RUNTIME_JS.read_text(encoding="utf-8")
+            + "\n"
+            + AUTO_DISCOVER_JS.read_text(encoding="utf-8")
+        )
+
+        messages1: list[dict[str, Any]] = []
+        errors1: list[Any] = []
+        lock = threading.Lock()
+
+        def on_msg1(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send" and isinstance(message.get("payload"), dict):
+                with lock:
+                    messages1.append(message["payload"])
+            elif message.get("type") == "error":
+                with lock:
+                    errors1.append(message)
+
+        session = frida.attach(child.pid)
+        script1 = session.create_script(bundle_src)
+        script1.on("message", on_msg1)
+        script1.load()
+
+        # 1. Discover UTF-16LE across 20 matching pages -> capped at MAX_MONITOR_PAGES = 16!
+        patterns_u16 = encode_discovery_samples(["「おはよう！今日もいい天気ですね。」"])
+        scan_res = script1.exports_sync.discover_hooks(patterns_u16, 5000)
+        assert scan_res == {"ok": True, "pages": 16}
+
+        child.stdin.write("CALL_W_DISCOVER\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "OK_W_DISCOVER"
+
+        assert _wait_for_predicate(
+            lambda: any(m.get("type") == "auto_hook_found" for m in messages1)
+            and any(m.get("type") == "text_event" for m in messages1),
+            timeout=3.0,
+        ), f"Expected auto_hook_found + text_event, got messages={messages1}, errors={errors1}"
+        assert errors1 == []
+
+        # Verify ALL page guards were disabled immediately upon code hit!
+        child.stdin.write("CHECK_GUARDS\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "GUARDED:0"
+
+        found_msg = next(m for m in messages1 if m.get("type") == "auto_hook_found")
+        spec_w = found_msg["spec"]
+        assert is_valid_auto_hook_spec(spec_w), f"Invalid spec emitted: {spec_w!r}"
+        # Chained .pdata [0x1058, 0x1088) at fault RVA 0x1064 MUST unwrap to primary entry 0x1040!
+        assert spec_w.lower() == "auto:mocknativegame.dll+0x1040|rcx|utf-16-le"
+
+        text_ev1 = next(m for m in messages1 if m.get("type") == "text_event")
+        assert text_ev1["stream"] == spec_w
+        assert text_ev1["auto_select"] is True
+        assert text_ev1["priority"] == 94
+        cleaned1 = clean_hook_event(text_ev1, engine_id="unknown_native")
+        assert cleaned1 is not None
+        assert cleaned1.text == "おはよう！今日もいい天気ですね。"
+
+        # 2. Also test UTF-32LE + 1-level struct deref (`rdx+0x8`) discovery!
+        with lock:
+            messages1.clear()
+        patterns_u32 = encode_discovery_samples(["世界のみなさん、こんにちは！"])
+        scan_u32 = script1.exports_sync.discover_hooks(patterns_u32, 5000)
+        assert scan_u32["ok"] is True and scan_u32["pages"] >= 1
+
+        child.stdin.write("CALL_U32_DISCOVER\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "OK_U32_DISCOVER"
+
+        assert _wait_for_predicate(
+            lambda: any(m.get("type") == "auto_hook_found" for m in messages1)
+            and any(m.get("type") == "text_event" for m in messages1),
+            timeout=3.0,
+        ), f"Expected UTF-32LE auto_hook_found + text_event, got {messages1}, errors={errors1}"
+
+        found_u32 = next(m for m in messages1 if m.get("type") == "auto_hook_found")
+        spec_u32 = found_u32["spec"]
+        assert is_valid_auto_hook_spec(spec_u32)
+        assert spec_u32.lower() == "auto:mocknativegame.dll+0x10c0|rdx+0x8|utf-32-le"
+
+        ev_u32 = next(m for m in messages1 if m.get("type") == "text_event")
+        cleaned_u32 = clean_hook_event(ev_u32, engine_id="godot")
+        assert cleaned_u32 is not None
+        assert cleaned_u32.text == "世界のみなさん、こんにちは！"
+
+        # 3. Dispose script1 and replay `[spec_w]` on a fresh script2 load (0 ms startup replay!)
+        assert script1.exports_sync.dispose() is True
+        script1.unload()
+        script1 = None
+
+        messages2: list[dict[str, Any]] = []
+        errors2: list[Any] = []
+
+        def on_msg2(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send" and isinstance(message.get("payload"), dict):
+                with lock:
+                    messages2.append(message["payload"])
+            elif message.get("type") == "error":
+                with lock:
+                    errors2.append(message)
+
+        script2 = session.create_script(bundle_src)
+        script2.on("message", on_msg2)
+        script2.load()
+
+        applied = script2.exports_sync.apply_auto_hooks([spec_w, "invalid:spec"])
+        assert applied == 1
+
+        child.stdin.write("CALL_W_REPLAY\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "OK_W_REPLAY"
+
+        assert _wait_for_predicate(
+            lambda: any(m.get("type") == "text_event" for m in messages2),
+            timeout=3.0,
+        ), f"Expected replayed auto-hook text_event, got {messages2}, errors={errors2}"
+        assert errors2 == []
+
+        replay_ev = next(m for m in messages2 if m.get("type") == "text_event")
+        assert replay_ev["stream"] == spec_w
+        assert replay_ev["auto_select"] is True
+        assert replay_ev["priority"] == 94
+        cleaned_replay = clean_hook_event(replay_ev, engine_id="unknown_native")
+        assert cleaned_replay is not None
+        assert cleaned_replay.speaker == "アトリ"
+        assert cleaned_replay.text == "「再接続しても０ミリ秒で捕捉！」"
+
+        assert script2.exports_sync.dispose() is True
+        script2.unload()
+        script2 = None
+        session.detach()
+        session = None
+
+        child.stdin.write("EXIT\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "BYE"
+        assert child.wait(timeout=3.0) == 0
+    finally:
+        if script2 is not None:
+            try:
+                script2.exports_sync.dispose()
+            except Exception:
+                pass
+            try:
+                script2.unload()
+            except Exception:
+                pass
+        if script1 is not None:
+            try:
+                script1.exports_sync.dispose()
+            except Exception:
+                pass
+            try:
+                script1.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Frida MemoryAccessMonitor test")
+def test_auto_discover_js_auto_disables_monitor_on_timeout_and_dispose() -> None:
+    from core.hook.worker import encode_discovery_samples
+
+    assert RUNTIME_JS.is_file(), f"Missing {RUNTIME_JS}"
+    assert AUTO_DISCOVER_JS.is_file(), f"Missing {AUTO_DISCOVER_JS}"
+
+    timeout_ints = list("タイムアウト検証用の台詞です".encode("utf-16-le") + b"\x00\x00")
+    timeout_init_json = json.dumps({"u16": timeout_ints})
+
+    child_code = """
+import ctypes
+import json
+import sys
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+k32.VirtualAlloc.restype = ctypes.c_void_p
+k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+k32.VirtualFree.restype = ctypes.c_int
+
+class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", ctypes.c_ulong),
+        ("PartitionId", ctypes.c_ushort),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", ctypes.c_ulong),
+        ("Protect", ctypes.c_ulong),
+        ("Type", ctypes.c_ulong),
+    ]
+
+k32.VirtualQuery.argtypes = [ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t]
+k32.VirtualQuery.restype = ctypes.c_size_t
+
+def write_ints(addr: int, vals: list[int]) -> None:
+    arr = (ctypes.c_ubyte * len(vals)).from_address(addr)
+    for idx, v in enumerate(vals):
+        arr[idx] = v
+
+cfg = json.loads(sys.stdin.readline())
+p1 = k32.VirtualAlloc(None, 0x1000, 0x3000, 0x04)
+p2 = k32.VirtualAlloc(None, 0x1000, 0x3000, 0x04)
+assert p1 and p2
+write_ints(p1 + 0x80, cfg["u16"])
+write_ints(p2 + 0x180, cfg["u16"])
+del cfg
+
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if cmd == "CHECK_GUARDS":
+        guarded = 0
+        mbi = MEMORY_BASIC_INFORMATION()
+        for p in (p1, p2):
+            res = k32.VirtualQuery(p, ctypes.byref(mbi), ctypes.sizeof(mbi))
+            assert res > 0
+            if mbi.Protect & 0x100:
+                guarded += 1
+        sys.stdout.write(f"GUARDED:{guarded}\\n")
+        sys.stdout.flush()
+    elif cmd == "EXIT":
+        break
+
+k32.VirtualFree(p1, 0, 0x8000)
+k32.VirtualFree(p2, 0, 0x8000)
+sys.stdout.write("BYE\\n")
+sys.stdout.flush()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    session = None
+    script = None
+    try:
+        assert child.stdin is not None and child.stdout is not None
+        child.stdin.write(timeout_init_json + "\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "READY"
+
+        bundle_src = (
+            RUNTIME_JS.read_text(encoding="utf-8")
+            + "\n"
+            + AUTO_DISCOVER_JS.read_text(encoding="utf-8")
+        )
+        messages: list[dict[str, Any]] = []
+        lock = threading.Lock()
+
+        def on_msg(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send" and isinstance(message.get("payload"), dict):
+                with lock:
+                    messages.append(message["payload"])
+
+        session = frida.attach(child.pid)
+        script = session.create_script(bundle_src)
+        script.on("message", on_msg)
+        script.load()
+
+        # 0-match scan returns {ok: False, pages: 0} immediately
+        miss = script.exports_sync.discover_hooks(
+            encode_discovery_samples(["存在しない文字列パターン"]), 500
+        )
+        assert miss == {"ok": False, "pages": 0}
+
+        # 1. Timeout test (200 ms): guards arm on 2 pages, then clear automatically on timeout!
+        patterns = encode_discovery_samples(["タイムアウト検証用の台詞です"])
+        armed = script.exports_sync.discover_hooks(patterns, 200)
+        assert armed == {"ok": True, "pages": 2}
+
+        assert _wait_for_predicate(
+            lambda: any(m.get("type") == "auto_discover_timeout" for m in messages),
+            timeout=2.5,
+        ), f"Expected auto_discover_timeout, got {messages}"
+
+        child.stdin.write("CHECK_GUARDS\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "GUARDED:0"
+
+        # 2. Dispose test while active: guards arm on 2 pages, then clear immediately on dispose()!
+        with lock:
+            messages.clear()
+        armed2 = script.exports_sync.discover_hooks(patterns, 5000)
+        assert armed2 == {"ok": True, "pages": 2}
+
+        child.stdin.write("CHECK_GUARDS\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "GUARDED:2"
+
+        assert script.exports_sync.dispose() is True
+
+        child.stdin.write("CHECK_GUARDS\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "GUARDED:0"
+
+        script.unload()
+        script = None
+        session.detach()
+        session = None
+
+        child.stdin.write("EXIT\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "BYE"
+        assert child.wait(timeout=3.0) == 0
+    finally:
+        if script is not None:
+            try:
+                script.exports_sync.dispose()
+            except Exception:
+                pass
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or struct.calcsize("P") != 8,
+    reason="Windows x64 fallback prologue + CP932 + typewriter coalescing test",
+)
+def test_auto_discover_js_fallback_prologue_cp932_and_typewriter_coalescing() -> None:
+    from core.hook.worker import encode_discovery_samples
+
+    cp932_ints = list("新しい朝が来ました。".encode("cp932") + b"\x00")
+    step1_ints = list("お".encode("cp932") + b"\x00")
+    step2_ints = list("おは".encode("cp932") + b"\x00")
+    step3_ints = list("おはよう！".encode("cp932") + b"\x00")
+    init_json = json.dumps(
+        {
+            "cp932": cp932_ints,
+            "s1": step1_ints,
+            "s2": step2_ints,
+            "s3": step3_ints,
+        }
+    )
+
+    child_code = """
+import ctypes
+import json
+import sys
+import time
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+k32.VirtualAlloc.restype = ctypes.c_void_p
+k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+k32.VirtualFree.restype = ctypes.c_int
+
+def write_ints(addr: int, vals: list[int]) -> None:
+    arr = (ctypes.c_ubyte * len(vals)).from_address(addr)
+    for idx, v in enumerate(vals):
+        arr[idx] = v
+
+cfg = json.loads(sys.stdin.readline())
+
+# Anonymous RWX page (NO PE header / NO .pdata!) to test backward prologue scan + __MGL_AUTO_DISCOVER_TEST_CONFIG:
+# +0x00..+0x1F: 0xCC padding
+# +0x20       : 48 89 5C 24 08 (mov [rsp+8], rbx) + nop*20 + 0F B6 01 (movzx eax, byte ptr [rcx]) + 48 8B 5C 24 08 + C3
+code_page = k32.VirtualAlloc(None, 0x1000, 0x3000, 0x40)
+assert code_page
+ctypes.memset(code_page, 0xCC, 0x100)
+fn_bytes = (
+    b"\\x48\\x89\\x5c\\x24\\x08"
+    + (b"\\x90" * 20)
+    + b"\\x0f\\xb6\\x01"
+    + b"\\x48\\x8b\\x5c\\x24\\x08"
+    + b"\\xc3"
+)
+fn_addr = code_page + 0x20
+ctypes.memmove(fn_addr, fn_bytes, len(fn_bytes))
+draw_cp932 = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(fn_addr)
+
+data_page = k32.VirtualAlloc(None, 0x1000, 0x3000, 0x04)
+assert data_page
+write_ints(data_page + 0x100, cfg["cp932"])
+
+tw_page = k32.VirtualAlloc(None, 0x1000, 0x3000, 0x04)
+assert tw_page
+write_ints(tw_page + 0x00, cfg["s1"])
+write_ints(tw_page + 0x40, cfg["s2"])
+write_ints(tw_page + 0x80, cfg["s3"])
+del cfg
+
+sys.stdout.write(f"READY:{hex(code_page)}\\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if cmd == "DISCOVER":
+        draw_cp932(data_page + 0x100)
+        time.sleep(0.04)
+        draw_cp932(data_page + 0x100)
+        sys.stdout.write("OK_DISCOVER\\n")
+        sys.stdout.flush()
+    elif cmd == "TYPEWRITER":
+        # Progressive typewriter prefix calls + 60-FPS duplicate redraws
+        draw_cp932(tw_page + 0x00)
+        time.sleep(0.01)
+        draw_cp932(tw_page + 0x40)
+        draw_cp932(tw_page + 0x40)
+        time.sleep(0.01)
+        for _ in range(5):
+            draw_cp932(tw_page + 0x80)
+            time.sleep(0.01)
+        sys.stdout.write("OK_TYPEWRITER\\n")
+        sys.stdout.flush()
+    elif cmd == "EXIT":
+        break
+
+k32.VirtualFree(data_page, 0, 0x8000)
+k32.VirtualFree(tw_page, 0, 0x8000)
+k32.VirtualFree(code_page, 0, 0x8000)
+sys.stdout.write("BYE\\n")
+sys.stdout.flush()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    session = None
+    script = None
+    try:
+        assert child.stdin is not None and child.stdout is not None
+        child.stdin.write(init_json + "\n")
+        child.stdin.flush()
+        ready_line = child.stdout.readline().strip()
+        assert ready_line.startswith("READY:")
+        code_base_hex = ready_line.split(":", 1)[1]
+
+        test_cfg_prefix = (
+            "globalThis.__MGL_AUTO_DISCOVER_TEST_CONFIG = "
+            + json.dumps(
+                {
+                    "allowCodeRanges": [
+                        {
+                            "base": code_base_hex,
+                            "size": 4096,
+                            "moduleName": "CustomEngine.exe",
+                            "isPeModule": False,
+                        }
+                    ]
+                }
+            )
+            + ";\n"
+        )
+        bundle_src = (
+            test_cfg_prefix
+            + RUNTIME_JS.read_text(encoding="utf-8")
+            + "\n"
+            + AUTO_DISCOVER_JS.read_text(encoding="utf-8")
+        )
+
+        messages: list[dict[str, Any]] = []
+        errors: list[Any] = []
+        lock = threading.Lock()
+
+        def on_msg(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send" and isinstance(message.get("payload"), dict):
+                with lock:
+                    messages.append(message["payload"])
+            elif message.get("type") == "error":
+                with lock:
+                    errors.append(message)
+
+        session = frida.attach(child.pid)
+        script = session.create_script(bundle_src)
+        script.on("message", on_msg)
+        script.load()
+
+        patterns = encode_discovery_samples(["新しい朝が来ました。"])
+        res = script.exports_sync.discover_hooks(patterns, 5000)
+        assert res == {"ok": True, "pages": 1}
+
+        child.stdin.write("DISCOVER\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "OK_DISCOVER"
+
+        assert _wait_for_predicate(
+            lambda: any(m.get("type") == "auto_hook_found" for m in messages)
+            and any(m.get("type") == "text_event" for m in messages),
+            timeout=3.0,
+        ), f"Expected CP932 fallback discovery, got {messages}, errors={errors}"
+        assert errors == []
+
+        found = next(m for m in messages if m.get("type") == "auto_hook_found")
+        assert found["spec"] == "auto:CustomEngine.exe+0x20|rcx|cp932"
+        assert is_valid_auto_hook_spec(found["spec"])
+
+        ev1 = next(m for m in messages if m.get("type") == "text_event")
+        cleaned1 = clean_hook_event(ev1, engine_id="unknown_native")
+        assert cleaned1 is not None
+        assert cleaned1.text == "新しい朝が来ました。"
+
+        # Verify progressive typewriter coalescing + 60-FPS redraw deduplication
+        with lock:
+            messages.clear()
+        child.stdin.write("TYPEWRITER\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "OK_TYPEWRITER"
+
+        assert _wait_for_predicate(
+            lambda: any(m.get("type") == "text_event" for m in messages),
+            timeout=2.0,
+        )
+        time.sleep(0.18)
+        with lock:
+            tw_events = [
+                clean_hook_event(m, engine_id="unknown_native")
+                for m in messages
+                if m.get("type") == "text_event"
+            ]
+        tw_texts = [c.text for c in tw_events if c is not None]
+        assert tw_texts == ["おはよう！"]
+
+        assert script.exports_sync.dispose() is True
+        script.unload()
+        script = None
+        session.detach()
+        session = None
+
+        child.stdin.write("EXIT\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "BYE"
+        assert child.wait(timeout=3.0) == 0
+    finally:
+        if script is not None:
+            try:
+                script.exports_sync.dispose()
+            except Exception:
+                pass
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or struct.calcsize("P") != 8,
+    reason="Windows x64 large >128MB heap chunking and PAGE_NOCACHE resilience test",
+)
+def test_auto_discover_scans_chunked_large_rw_heap_and_skips_unguardable_nocache_pages() -> None:
+    from core.hook.worker import encode_discovery_samples
+
+    sample_line = "If you put your ear up to the right pipe, you can hear into any house."
+    utf16_bytes = sample_line.encode("utf-16-le") + b"\x00\x00"
+    init_json = json.dumps({"utf16Hex": utf16_bytes.hex()})
+
+    child_code = """
+import ctypes, json, sys, time
+
+cfg = json.loads(sys.stdin.readline())
+raw_buf = bytearray.fromhex(cfg["utf16Hex"])
+del cfg
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+k32.VirtualAlloc.restype = ctypes.c_void_p
+k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+k32.VirtualFree.restype = ctypes.c_int
+
+MEM_COMMIT_RESERVE = 0x3000
+PAGE_READWRITE = 0x04
+PAGE_READWRITE_NOCACHE = 0x204  # Listed as 'rw-' by Frida, but VirtualProtect(PAGE_GUARD) fails with ERROR_INVALID_PARAMETER!
+PAGE_EXECUTE_READWRITE = 0x40
+
+# 1. Allocate a 160 MB contiguous RW range (> 128 MB old MAX_SINGLE_RANGE_BYTES!)
+big_size = 160 * 1024 * 1024
+big_heap = k32.VirtualAlloc(None, big_size, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+assert big_heap, "Failed allocating 160 MB RW heap"
+
+# Place the string straddling the exact 64 MB chunk boundary so chunk overlap is required!
+boundary_offset = (64 * 1024 * 1024) - 14
+target_str_addr = big_heap + boundary_offset
+buf_arr = (ctypes.c_char * len(raw_buf)).from_buffer(raw_buf)
+ctypes.memmove(target_str_addr, buf_arr, len(raw_buf))
+
+# 2. Allocate a smaller 4 KB PAGE_READWRITE | PAGE_NOCACHE page with the SAME string (sorts ahead of 160 MB range!)
+nocache_page = k32.VirtualAlloc(None, 0x1000, MEM_COMMIT_RESERVE, PAGE_READWRITE_NOCACHE)
+assert nocache_page, "Failed allocating PAGE_NOCACHE RW page"
+ctypes.memmove(nocache_page + 0x100, buf_arr, len(raw_buf))
+
+# Wipe raw_buf in Python's small heap so ONLY nocache_page + big_heap contain the UTF-16LE bytes!
+for idx in range(len(raw_buf)):
+    raw_buf[idx] = 0
+del buf_arr, raw_buf
+
+# 3. Allocate executable reader stub at +0x20 preceded by 0xCC compiler inter-function padding
+code_page = k32.VirtualAlloc(None, 0x1000, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE)
+assert code_page
+ctypes.memset(code_page, 0xCC, 0x100)
+fn_code = b"\\x48\\x83\\xec\\x28" + (b"\\x90" * 20) + b"\\x0f\\xb7\\x01\\x48\\x83\\xc4\\x28\\xc3"
+ctypes.memmove(code_page + 0x20, fn_code, len(fn_code))
+read_fn = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(code_page + 0x20)
+
+sys.stdout.write(f"READY:{hex(code_page)}\\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if cmd == "READ":
+        read_fn(target_str_addr)
+        time.sleep(0.04)
+        read_fn(target_str_addr)
+        sys.stdout.write("OK_READ\\n")
+        sys.stdout.flush()
+    elif cmd == "EXIT":
+        break
+
+k32.VirtualFree(big_heap, 0, 0x8000)
+k32.VirtualFree(nocache_page, 0, 0x8000)
+k32.VirtualFree(code_page, 0, 0x8000)
+sys.stdout.write("BYE\\n")
+sys.stdout.flush()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    session = None
+    script = None
+    try:
+        assert child.stdin is not None and child.stdout is not None
+        child.stdin.write(init_json + "\n")
+        child.stdin.flush()
+        ready_line = child.stdout.readline().strip()
+        assert ready_line.startswith("READY:"), f"Child failed: {ready_line!r}, stderr={child.stderr.read() if child.stderr else ''}"
+        code_base_hex = ready_line.split(":", 1)[1]
+
+        # Do NOT pass scanRanges — exercise real Process.enumerateRanges('rw-') + >128MB chunking!
+        test_cfg_prefix = (
+            "globalThis.__MGL_AUTO_DISCOVER_TEST_CONFIG = "
+            + json.dumps(
+                {
+                    "allowCodeRanges": [
+                        {
+                            "base": code_base_hex,
+                            "size": 4096,
+                            "moduleName": "BigHeapGame.exe",
+                            "isPeModule": False,
+                        }
+                    ]
+                }
+            )
+            + ";\n"
+        )
+        bundle_src = (
+            test_cfg_prefix
+            + RUNTIME_JS.read_text(encoding="utf-8")
+            + "\n"
+            + AUTO_DISCOVER_JS.read_text(encoding="utf-8")
+        )
+
+        messages: list[dict[str, Any]] = []
+        errors: list[Any] = []
+        lock = threading.Lock()
+
+        def on_msg(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send" and isinstance(message.get("payload"), dict):
+                with lock:
+                    messages.append(message["payload"])
+            elif message.get("type") == "error":
+                with lock:
+                    errors.append(message)
+
+        session = frida.attach(child.pid)
+        script = session.create_script(bundle_src)
+        script.on("message", on_msg)
+        script.load()
+
+        patterns = encode_discovery_samples(["If you put your ear up to the right pipe"])
+        res = script.exports_sync.discover_hooks(patterns, 5000)
+        assert res["ok"] is True and res["pages"] >= 1, f"Expected resilient discovery on >128MB heap + NOCACHE page, got {res}"
+
+        child.stdin.write("READ\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "OK_READ"
+
+        assert _wait_for_predicate(
+            lambda: any(m.get("type") == "auto_hook_found" for m in messages)
+            and any(m.get("type") == "text_event" for m in messages),
+            timeout=3.0,
+        ), f"Expected auto_hook_found from 160MB boundary string, got {messages}, errors={errors}"
+        assert errors == []
+
+        ev = next(m for m in messages if m.get("type") == "text_event")
+        cleaned = clean_hook_event(ev, engine_id="unknown_native")
+        assert cleaned is not None
+        assert cleaned.text == sample_line
+
+        assert script.exports_sync.dispose() is True
+        script.unload()
+        script = None
+        session.detach()
+        session = None
+
+        child.stdin.write("EXIT\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "BYE"
+        assert child.wait(timeout=3.0) == 0
+    finally:
+        if script is not None:
+            try:
+                script.exports_sync.dispose()
+            except Exception:
+                pass
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3)

@@ -227,7 +227,7 @@ class _AddonChoice:
         if len(items) > 1:
             current = next((item.quant for item in items.values() if not item.optional), DEFAULT_QWEN_QUANT)
             self.quant = ttk.Combobox(
-                parent, width=9, values=tuple(items), state="readonly", style="Addon.TCombobox",
+                parent, width=11, values=tuple(items), state="readonly", style="Addon.TCombobox",
             )
             self.quant.set(current if current in items else next(iter(items)))
             self.quant.grid(row=row, column=1, sticky="e", padx=(4, 0))

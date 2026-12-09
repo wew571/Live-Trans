@@ -129,20 +129,234 @@ def test_cancel_releases_qwen_even_after_the_prepare_request_returns(panel, monk
 
 def test_dashboard_uses_live_trans_name_and_transparent_assets(panel):
     from core.config import APP_VERSION
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+    from core.live.system_monitor import SystemSnapshot
+    from core.settings.ocr_settings import PRESETS
 
-    dashboard, _, _ = panel
+    dashboard, _, overlay = panel
     assert dashboard.title() == f"Live Trans v{APP_VERSION}"
-    assert dashboard.logo_label.cget("text") == "Live Trans"
-    assert dashboard.sub_logo.cget("text") == f"Trình dịch Desktop · v{APP_VERSION}"
+    assert dashboard.system_title.cget("text") == "HỆ THỐNG"
     dashboard._change_language("EN")
-    assert dashboard.sub_logo.cget("text") == f"Desktop Translator · v{APP_VERSION}"
+    assert dashboard.system_title.cget("text") == "SYSTEM"
     dashboard._change_language("VI")
-    assert dashboard.sub_logo.cget("text") == f"Trình dịch Desktop · v{APP_VERSION}"
-    for widget in (dashboard.logo_label, dashboard.btn_pick_window, dashboard.btn_settings,
+    assert dashboard.system_title.cget("text") == "HỆ THỐNG"
+    for widget in (dashboard.btn_pick_window, dashboard.btn_settings,
                    dashboard.btn_setup, dashboard.btn_guide):
         im = widget.cget("image").cget("light_image")
         assert im.mode == "RGBA"
         assert im.getchannel("A").getextrema() == (0, 255)
+
+    # System monitor card renders CPU/GPU/VRAM/RAM + Token/s and toggles floating HUD overlay cleanly.
+    snap = SystemSnapshot(
+        cpu_percent=42.0, ram_used_gb=12.4, ram_total_gb=20.0, ram_percent=62.0,
+        gpu_percent=75.0, vram_used_gb=5.2, vram_total_gb=6.0, vram_percent=86.7,
+    )
+    dashboard._apply_system_snapshot(snap)
+    assert dashboard._sys_values["cpu"].cget("text") == "42%"
+    assert dashboard._sys_values["gpu"].cget("text") == "75%"
+    assert dashboard._sys_values["vram"].cget("text") == "5.2G"
+    assert dashboard._sys_values["ram"].cget("text") == "12.4G"
+
+    # Both Flash (2 top cards) and Ultra (3 top cards) keep the same compact sidebar with zero clipped values.
+    previous_settings = dashboard._ocr_settings
+    try:
+        sidebar_widths = []
+        for preset in ("Flash", "Ultra"):
+            dashboard._apply_ocr_settings(PRESETS[preset])
+            dashboard.update_idletasks()
+            dashboard.update()
+            sidebar_widths.append(dashboard.sidebar_frame.winfo_width())
+            card_right = dashboard.system_card.winfo_rootx() + dashboard.system_card.winfo_width()
+            for key in ("cpu", "gpu", "vram", "ram"):
+                bar = dashboard._sys_bars[key]
+                val = dashboard._sys_values[key]
+                assert bar.winfo_width() >= 50
+                assert val.winfo_width() >= val._label.winfo_reqwidth()
+                assert val.winfo_rootx() + val.winfo_width() <= card_right - 1
+        assert sidebar_widths[0] == sidebar_widths[1] <= 205
+    finally:
+        dashboard._apply_ocr_settings(previous_settings)
+
+    update = LiveUpdate(
+        (0, 0, 100, 50), (TranslatedLine((0, 0, 50, 20), "Hi", "Chào"),),
+        tokens_per_second=49.1, latency_ms=731.0,
+    )
+    previous_overlay = dashboard._live_overlay
+    dashboard._live_overlay = overlay
+    try:
+        # System overlay is enabled by default on startup and receives live speed + latency updates immediately.
+        assert dashboard._system_overlay is not None and dashboard._system_overlay.winfo_exists()
+        dashboard._render_live_update(update, (0, 0, 100, 50), record_history=False)
+        assert dashboard.system_speed_value.cget("text") == "49.1 t/s"
+        assert "49.1 tok/s (731 ms)" in dashboard._format_system_tooltip()
+        assert dashboard._system_overlay._labels["speed"].cget("text") == "49.1 t/s"
+        assert dashboard._system_overlay._labels["latency"].cget("text") == "731ms"
+
+        # Latency >= 1s formats compactly in seconds; Pivot latency updates even without tokens/s.
+        slow_update = LiveUpdate(
+            (0, 0, 100, 50), (TranslatedLine((0, 0, 50, 20), "Hi", "Chào"),),
+            tokens_per_second=21.5, latency_ms=1450.0,
+        )
+        dashboard._render_live_update(slow_update, (0, 0, 100, 50), record_history=False)
+        assert dashboard._system_overlay._labels["latency"].cget("text") == "1.45s"
+
+        pivot_update = LiveUpdate(
+            (0, 0, 100, 50), (TranslatedLine((0, 0, 50, 20), "Hi", "Chào"),),
+            tokens_per_second=None, latency_ms=145.0,
+        )
+        dashboard._render_live_update(pivot_update, (0, 0, 100, 50), record_history=False)
+        assert dashboard._system_overlay._labels["speed"].cget("text") == "— t/s"
+        assert dashboard._system_overlay._labels["latency"].cget("text") == "145ms"
+        assert dashboard.system_speed_value.cget("text") == "145ms"
+
+        dashboard._render_live_update(update, (0, 0, 100, 50), record_history=False)
+        dashboard.toggle_system_overlay()
+        assert dashboard._system_overlay is None
+        dashboard.toggle_system_overlay()
+        assert dashboard._system_overlay is not None and dashboard._system_overlay.winfo_exists()
+        assert dashboard._system_overlay._labels["speed"].cget("text") == "49.1 t/s"
+        assert dashboard._system_overlay._labels["latency"].cget("text") == "731ms"
+    finally:
+        dashboard._live_overlay = previous_overlay
+
+
+def test_system_overlay_remains_capturable_outside_desktop_ocr(panel, monkeypatch):
+    from frontend import ui
+
+    dashboard, session, _ = panel
+    calls = []
+    monkeypatch.setattr(ui, "set_capture_exclusion", lambda win, enabled=True: calls.append((win, enabled)))
+    try:
+        # 1. Idle: re-opening system overlay must NOT hide it from screenshots / screen recorders.
+        if dashboard._system_overlay is not None and dashboard._system_overlay.winfo_exists():
+            dashboard.toggle_system_overlay()
+        dashboard.toggle_system_overlay()
+        hud = dashboard._system_overlay
+        assert hud is not None and hud.winfo_exists()
+        assert calls == []
+
+        # 2. Window capture mode ("Dịch cửa sổ để quay"): still capturable by PrtSc / NVIDIA App / OBS.
+        target = Mock(title="Game Window")
+        target.bounds.return_value = (10, 20, 640, 480)
+        target.is_foreground.return_value = True
+        monkeypatch.setattr(dashboard, "_live_window", target)
+        monkeypatch.setattr(dashboard, "_create_window_live_session", Mock(return_value=session))
+        dashboard._set_live_capture_mode("window")
+        dashboard._start_live()
+        assert calls == []
+        dashboard._stop_live()
+
+        # 3. Desktop OCR mode: temporarily excluded while capturing desktop, restored when stopped.
+        dashboard._set_live_capture_mode("desktop")
+        dashboard._start_live()
+        assert (hud, True) in calls
+        calls.clear()
+        dashboard._stop_live()
+        assert (hud, False) in calls
+    finally:
+        dashboard._stop_live()
+        dashboard._set_live_capture_mode("desktop")
+        if dashboard._system_overlay is None or not dashboard._system_overlay.winfo_exists():
+            dashboard.toggle_system_overlay()
+
+
+def test_minimized_floating_widget_docks_under_system_overlay_and_reverts_when_closed(panel):
+    dashboard, _, _ = panel
+    previous_pos = dashboard._system_overlay_pos
+    try:
+        # 1. With system overlay OFF: minimizing uses normal standalone FloatingWidget.
+        if dashboard._system_overlay is not None and dashboard._system_overlay.winfo_exists():
+            dashboard.toggle_system_overlay()
+        dashboard.iconify()
+        dashboard.update()
+        floating = dashboard.floating_widget
+        assert floating is not None and floating.winfo_viewable()
+        assert floating.is_docked is False
+        assert floating._shell.cget("border_width") == 0
+
+        dashboard.restore_dashboard()
+        dashboard.update()
+
+        # 2. With system overlay ON: minimizing docks FloatingWidget flush under SystemOverlayWindow.
+        dashboard._system_overlay_pos = (120, 80)
+        dashboard.toggle_system_overlay()
+        hud = dashboard._system_overlay
+        assert hud is not None and hud.winfo_exists()
+
+        dashboard.iconify()
+        dashboard.update()
+        assert floating.winfo_viewable()
+        assert floating.is_docked is True
+        assert floating._shell.cget("border_width") == 1
+        assert floating._pos[0] == 120
+        assert floating._pos[1] > 80
+
+        # 3. Dragging top tier moves docked bottom tier along with it.
+        dashboard._set_system_overlay_position((260, 140))
+        assert floating._pos[0] == 260
+        assert floating._pos[1] == 140 + dashboard._floating_dock_offset_y
+
+        # 4. Dragging bottom tier moves top tier along with it.
+        dashboard._move_docked_overlay(310, 210)
+        assert dashboard._system_overlay_pos == (310, 210 - dashboard._floating_dock_offset_y)
+        assert floating._pos == (310, 210)
+
+        # 5. Closing system overlay while minimized keeps FloatingWidget visible in normal style at current spot.
+        dashboard.toggle_system_overlay()
+        assert dashboard._system_overlay is None
+        assert floating.winfo_viewable()
+        assert floating.is_docked is False
+        assert floating._shell.cget("border_width") == 0
+        assert floating._pos == (310, 210)
+
+        # 6. Near bottom screen edge: docked bottom tier flips above overlay so it stays visible.
+        screen_h = dashboard.winfo_screenheight()
+        dashboard._system_overlay_pos = (100, screen_h - 45)
+        dashboard.toggle_system_overlay()
+        assert floating.is_docked is True
+        assert floating._pos[1] < dashboard._system_overlay_pos[1]
+    finally:
+        dashboard._system_overlay_pos = previous_pos
+        if dashboard._system_overlay is None or not dashboard._system_overlay.winfo_exists():
+            dashboard.toggle_system_overlay()
+        else:
+            dashboard._set_system_overlay_position(previous_pos)
+            dashboard._system_overlay.move_to(*previous_pos)
+        dashboard.restore_dashboard()
+        dashboard.update()
+
+
+def test_settings_qwen_section_has_no_empty_gap_when_vision_disabled(panel, monkeypatch):
+    from core.settings.ocr_settings import PRESETS
+    from frontend.settings import ocr_settings_window
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    previous = dashboard._ocr_settings
+    monkeypatch.setattr(dashboard, "_ocr_settings", PRESETS["Ultra"])
+    try:
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        dialog.advanced_button.invoke()
+        dialog.update_idletasks()
+        dialog.update()
+        toggles = dialog.thinking_checkbox.master
+        gap_off = dialog.active_rule_label.winfo_y() - (toggles.winfo_y() + toggles.winfo_height())
+        assert 0 <= gap_off <= 24
+        assert not dialog.vision_fast_checkbox.winfo_manager()
+
+        dialog.vision_checkbox.select()
+        dialog._update_selection()
+        dialog.update_idletasks()
+        dialog.update()
+        assert dialog.vision_fast_checkbox.winfo_manager()
+        gap_on = dialog.active_rule_label.winfo_y() - (
+            dialog.vision_fast_checkbox.winfo_y() + dialog.vision_fast_checkbox.winfo_height()
+        )
+        assert 0 <= gap_on <= 24
+        dialog.destroy()
+    finally:
+        dashboard._ocr_settings = previous
 
 
 def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
@@ -1036,7 +1250,9 @@ def test_advanced_direct_flow_retains_context_and_marks_a_custom_preset(panel, t
     dialog.context_text.set("5200")
     dialog.save_button.invoke()
     assert not dialog.winfo_exists()
-    assert OCRSettings.load(tmp_path) == OCRSettings(rec="medium", flow="direct", qwen_context=5200)
+    assert OCRSettings.load(tmp_path) == OCRSettings(
+        rec="medium", flow="direct", qwen_context=5200, qwen_quant="UD-Q5_K_XL",
+    )
 
 
 def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path, monkeypatch):
@@ -1234,7 +1450,7 @@ def test_flash_and_medium_lock_their_flow_while_allowing_ocr_edits(panel, tmp_pa
 
 @pytest.mark.parametrize("index, model, label", [
     (2, "2b", "Qwen3.5-2B Q4_K_M"),
-    (3, "4b", "Qwen3.5-4B Q4_K_M"),
+    (3, "4b", "Qwen3.5-4B UD-Q5_K_XL"),
     (4, "9b", "Qwen3.5-9B Q4_K_M"),
     (5, "27b", "Qwen3.8-27B Q4_K_M"),
 ])
@@ -4679,8 +4895,7 @@ def test_desktop_live_excludes_native_settings_rules_and_guide_windows_and_handl
             setattr(dashboard, attr, None)
 
 
-def test_overlay_strips_cjk_ivs_and_zero_width_format_chars_without_tofu_or_empty_boxes():
-    import tkinter as tk
+def test_overlay_strips_cjk_ivs_and_zero_width_format_chars_without_tofu_or_empty_boxes(gui):
     from core.live.live_translation import TranslatedLine
     from frontend.live import live_overlay
     from frontend.live.live_overlay import LiveOverlay, _split_font_runs
@@ -4691,9 +4906,8 @@ def test_overlay_strips_cjk_ivs_and_zero_width_format_chars_without_tofu_or_empt
     assert runs_with_ivs[0][0] == "禰豆子"
     assert live_overlay._strip_invisible_render_chars("A\u200b\u2060\ufe00\U000e01efB") == "AB"
 
-    root = tk.Tk()
-    root.withdraw()
-    overlay = LiveOverlay(root)
+    dashboard, *_ = gui
+    overlay = LiveOverlay(dashboard)
     try:
         overlay.prepare((0, 0, 200, 80))
         overlay.render((0, 0, 200, 80), (TranslatedLine((10, 10, 120, 40), "src", "\u200b\u2060\ufe0f"),))
@@ -4701,10 +4915,6 @@ def test_overlay_strips_cjk_ivs_and_zero_width_format_chars_without_tofu_or_empt
         assert overlay.last_frame is None
     finally:
         overlay.close()
-        root.destroy()
-        del overlay, root
-        import gc
-        gc.collect()
 
 
 def test_speaker_box_selection_restores_capture_exclusion_for_settings_and_speaker_boxes_dialogs(
@@ -4883,6 +5093,934 @@ def test_guide_content_includes_beginner_temperature_chapter_in_vi_and_en(panel)
             dashboard._guide_window.destroy()
         dashboard._guide_window = None
         dashboard._change_language("VI")
+
+
+def test_text_hook_speaker_picker_excludes_active_dialogue_stream_and_switches_modes(panel, monkeypatch):
+    dashboard, _, overlay = panel
+    nameplate = SimpleNamespace(id="unity:tmp|0x100", label="TMP_Text", preview="アトリ")
+    dialogue = SimpleNamespace(id="unity:tmp|0x200", label="TMP_Text", preview="「おはよう！」")
+    hud = SimpleNamespace(id="unity:ui|0x300", label="UI.Text", preview="DAY 12")
+
+    hook = Mock(selected_stream=dialogue.id, selected_speaker_stream=None)
+    hook.streams.return_value = (nameplate, dialogue, hud)
+
+    def select_dialogue(stream_id):
+        hook.selected_stream = stream_id
+        if hook.selected_speaker_stream == stream_id:
+            hook.selected_speaker_stream = None
+
+    hook.select_stream.side_effect = select_dialogue
+    hook.select_speaker_stream.side_effect = lambda stream_id: setattr(hook, "selected_speaker_stream", stream_id)
+
+    dashboard.hook_switch.toggle()
+    dashboard._live_overlay = overlay
+    try:
+        card_rows = dashboard.hook_stream_card.pack_slaves()
+        assert len(card_rows) == 3
+        assert dashboard.hook_stream_picker.master is card_rows[0]
+        assert dashboard.hook_speaker_picker.master is card_rows[1]
+        assert dashboard.btn_discover_hook.master is card_rows[1]
+        assert card_rows[2] is dashboard.hook_stream_preview
+        assert dashboard.hook_speaker_picker.cget("state") == "disabled"
+        assert dashboard.btn_discover_hook.cget("state") == "disabled"
+        assert dashboard.hook_speaker_picker.get() == "Tên: Tự động"
+        assert dashboard.btn_discover_hook.cget("text") == "Tự dò bằng OCR"
+
+        monkeypatch.setattr(dashboard, "_hook_session", hook)
+        dashboard._sync_hook_stream_controls()
+        assert dashboard.hook_speaker_picker.cget("state") == "normal"
+        assert dashboard.btn_discover_hook.cget("state") == "normal"
+        assert dashboard.hook_speaker_picker.cget("values") == [
+            "Tên: Tự động",
+            "Tên: Không dùng",
+            "Tên: 1. TMP_Text",
+            "Tên: 3. UI.Text",
+        ]
+        assert dashboard.hook_speaker_picker.get() == "Tên: Tự động"
+
+        overlay.clear.reset_mock()
+        dashboard._select_hook_speaker_stream("Tên: Không dùng")
+        hook.select_speaker_stream.assert_called_once_with("")
+        assert dashboard.hook_speaker_picker.get() == "Tên: Không dùng"
+        overlay.clear.assert_called_once()
+        assert dashboard._status[0] == "status_hook_waiting"
+
+        dashboard._select_hook_speaker_stream("Tên: 1. TMP_Text")
+        assert hook.select_speaker_stream.call_args.args == (nameplate.id,)
+        assert dashboard.hook_speaker_picker.get() == "Tên: 1. TMP_Text"
+
+        dashboard._change_language("EN")
+        assert dashboard.btn_discover_hook.cget("text") == "Auto-find (OCR)"
+        assert dashboard.hook_speaker_picker.cget("values") == [
+            "Name: Auto",
+            "Name: Off",
+            "Name: 1. TMP_Text",
+            "Name: 3. UI.Text",
+        ]
+        assert dashboard.hook_speaker_picker.get() == "Name: 1. TMP_Text"
+
+        dashboard._change_language("VI")
+        assert dashboard.btn_discover_hook.cget("text") == "Tự dò bằng OCR"
+        assert dashboard.hook_speaker_picker.get() == "Tên: 1. TMP_Text"
+
+        # Switching active dialogue stream onto stream #1 excludes #1 from speaker options and resets speaker to Auto.
+        first_dialogue_label = dashboard.hook_stream_picker.cget("values")[0]
+        dashboard._preview_hook_stream(first_dialogue_label)
+        dashboard.btn_use_hook_stream.invoke()
+        hook.select_stream.assert_called_once_with(nameplate.id)
+        assert dashboard.hook_speaker_picker.cget("values") == [
+            "Tên: Tự động",
+            "Tên: Không dùng",
+            "Tên: 2. TMP_Text",
+            "Tên: 3. UI.Text",
+        ]
+        assert dashboard.hook_speaker_picker.get() == "Tên: Tự động"
+
+        dashboard._select_hook_speaker_stream("Tên: 3. UI.Text")
+        assert hook.select_speaker_stream.call_args.args == (hud.id,)
+        dashboard._select_hook_speaker_stream("Tên: Tự động")
+        assert hook.select_speaker_stream.call_args.args == (None,)
+        assert dashboard.hook_speaker_picker.get() == "Tên: Tự động"
+
+        dashboard._stop_live()
+        hook.close.assert_called_once()
+        assert dashboard.hook_speaker_picker.cget("state") == "disabled"
+        assert dashboard.btn_discover_hook.cget("state") == "disabled"
+    finally:
+        dashboard._change_language("VI")
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+
+
+def test_text_hook_ocr_discover_button_triggers_discovery_and_renders_hook_notices(panel, monkeypatch, tmp_path):
+    from collections import deque
+    from core.live import live_text_hook
+    from core.settings.ocr_settings import OCRSettings
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    game = tmp_path / "custom_engine.exe"
+    game.write_bytes(b"MZ")
+    target = Mock(pid=4242)
+    target.bounds.return_value = (40, 50, 800, 600)
+    target.is_foreground.return_value = True
+
+    notices = deque()
+    hook = Mock(selected_stream=None, selected_speaker_stream=None, source_revision=0, token_count=0)
+    hook.streams.return_value = ()
+    hook.poll.return_value = None
+    hook.poll_hook_notice.side_effect = lambda: notices.popleft() if notices else None
+    make_session = Mock(return_value=hook)
+
+    ready_models = {("det", "tiny")}
+    monkeypatch.setattr(ui, "ocr_model_ready", lambda _root, role, size: (role, size) in ready_models)
+    monkeypatch.setattr(live_text_hook, "find_game_window", Mock(return_value=target))
+    monkeypatch.setattr(live_text_hook, "_window_executable", Mock(return_value=game))
+    monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_session)
+    monkeypatch.setattr(dashboard, "_hook_game_path", game)
+    monkeypatch.setattr(dashboard, "_hook_game_window", target)
+    monkeypatch.setattr(
+        dashboard,
+        "_ocr_settings",
+        OCRSettings(flow="direct", qwen_vision=True, det="medium", rec="medium"),
+    )
+
+    dashboard.hook_switch.toggle()
+    try:
+        # 1. Qwen Vision setup with only Tiny Det installed (no Rec model) still starts Text Hook cleanly.
+        dashboard.btn_scan.invoke()
+        assert dashboard._hook_session is hook
+        assert make_session.call_args.kwargs["ocr_probe_factory"] is None
+        assert dashboard.btn_discover_hook.cget("state") == "normal"
+
+        # Clicking Auto-find when probe factory is missing drains immediate non-fatal missing-Rec notice.
+        missing_msg = "Cần cài thêm PP-OCRv6 Small Rec trong Quản lý mô hình để dùng Tự dò bằng OCR."
+
+        def fail_missing_rec():
+            notices.append(("discover_missing_ocr", missing_msg))
+            return False
+
+        hook.discover_hooks_via_ocr.side_effect = fail_missing_rec
+        dashboard.btn_discover_hook.invoke()
+        hook.discover_hooks_via_ocr.assert_called_once_with()
+        assert dashboard.status_label.cget("text") == missing_msg
+        assert "Lỗi" not in dashboard.status_label.cget("text")
+        assert dashboard.status_label.cget("text_color") == "#f9e2af"
+        assert dashboard._hook_session is hook
+
+        # 2. Restart with Small Rec installed -> ocr_probe_factory is built with ready (det="tiny", rec="small").
+        dashboard.btn_scan.invoke()
+        assert dashboard._hook_session is None
+        ready_models.add(("rec", "small"))
+        make_session.reset_mock()
+        hook.close.reset_mock()
+        dashboard.btn_scan.invoke()
+        probe_factory = make_session.call_args.kwargs["ocr_probe_factory"]
+        assert callable(probe_factory)
+        probe_settings = probe_factory.keywords["ocr_settings"]
+        assert (probe_settings.det, probe_settings.rec, probe_settings.qwen_vision) == ("tiny", "small", False)
+        assert probe_factory.keywords["request_timeout"] == 8
+
+        # Clicking Auto-find when discovery starts sets status_hook_discovering.
+        hook.discover_hooks_via_ocr.reset_mock()
+        hook.discover_hooks_via_ocr.side_effect = None
+        hook.discover_hooks_via_ocr.return_value = True
+        dashboard.btn_discover_hook.invoke()
+        hook.discover_hooks_via_ocr.assert_called_once_with()
+        assert dashboard._status[0] == "status_hook_discovering"
+        assert dashboard.status_label.cget("text") == "Đang chụp câu thoại mẫu để tự dò hàm Hook..."
+        assert dashboard.status_label.cget("text_color") == "#f9e2af"
+
+        # 3. _poll_text_hook renders non-fatal worker notices with right colors and never stops the session.
+        for code, msg, expected_color in [
+            ("discovering", "Đang quét RAM tìm hàm thoại bằng OCR...", "#f9e2af"),
+            ("watchdog_no_stream", "Chưa thấy luồng chữ tự động — hãy bấm Tự dò bằng OCR.", "#f9e2af"),
+            ("discover_empty", "Chưa bắt được hàm thoại trong cửa sổ 5 giây.", "#f9e2af"),
+            ("discovered", "Đã khóa thành công hàm thoại mới trong RAM!", "#a6e3a1"),
+        ]:
+            notices.append((code, msg))
+            dashboard._poll_live()
+            assert dashboard.status_label.cget("text") == msg
+            assert dashboard.status_label.cget("text_color") == expected_color
+            assert dashboard._hook_session is hook
+            # Subsequent empty poll tick keeps the notice visible instead of resetting to waiting.
+            dashboard._poll_live()
+            assert dashboard.status_label.cget("text") == msg
+        hook.close.assert_not_called()
+
+        # 4. Fixed-signature monkeypatched LiveTextHookSession without ocr_probe_factory still starts without TypeError.
+        dashboard.btn_scan.invoke()
+        called_fixed = []
+
+        def legacy_factory(
+            root, win, models_factory, *, detector_factory=None, detector_size="small",
+            game_path=None, contextual=False, history_turns=2, rules="", game_script=None,
+        ):
+            called_fixed.append((root, win, game_path))
+            return hook
+
+        monkeypatch.setattr(live_text_hook, "LiveTextHookSession", legacy_factory)
+        dashboard.btn_scan.invoke()
+        assert len(called_fixed) == 1
+        assert dashboard._hook_session is hook
+    finally:
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+
+
+def test_hook_ocr_probe_factory_enforces_minimum_small_rec_and_tiny_det(monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend import ui
+    from frontend.ui import ControlPanel
+
+    ready_models: set[tuple[str, str]] = set()
+    monkeypatch.setattr(ui, "ocr_model_ready", lambda _root, role, size: (role, size) in ready_models)
+
+    # 1. Even when user settings select Tiny Rec, probe factory upgrades Rec to Small when Small is installed.
+    ready_models.update({("det", "tiny"), ("det", "medium"), ("rec", "tiny"), ("rec", "small")})
+    probe = ControlPanel._build_hook_ocr_probe_factory(
+        OCRSettings(det="medium", rec="tiny", flow="direct", qwen_vision=True),
+    )
+    assert callable(probe)
+    probe_settings = probe.keywords["ocr_settings"]
+    assert (probe_settings.det, probe_settings.rec, probe_settings.qwen_vision) == ("tiny", "small", False)
+    assert probe.keywords["request_timeout"] == 8
+
+    # 2. If Small Rec is absent and Medium Rec is installed alongside Tiny Rec, Medium Rec beats Tiny Rec.
+    ready_models.clear()
+    ready_models.update({("det", "tiny"), ("rec", "tiny"), ("rec", "medium")})
+    probe = ControlPanel._build_hook_ocr_probe_factory(OCRSettings(det="small", rec="tiny"))
+    assert callable(probe)
+    probe_settings = probe.keywords["ocr_settings"]
+    assert (probe_settings.det, probe_settings.rec) == ("tiny", "medium")
+
+    # 3. Explicit Medium Rec in user settings stays Medium when installed, while Det still prefers Tiny.
+    ready_models.clear()
+    ready_models.update({("det", "tiny"), ("det", "medium"), ("rec", "small"), ("rec", "medium")})
+    probe = ControlPanel._build_hook_ocr_probe_factory(OCRSettings(det="medium", rec="medium"))
+    assert callable(probe)
+    probe_settings = probe.keywords["ocr_settings"]
+    assert (probe_settings.det, probe_settings.rec) == ("tiny", "medium")
+
+    # 4. Graceful fallback to Tiny Rec only when neither Small nor Medium Rec is installed on disk.
+    ready_models.clear()
+    ready_models.update({("det", "tiny"), ("rec", "tiny")})
+    probe = ControlPanel._build_hook_ocr_probe_factory(OCRSettings(det="tiny", rec="tiny"))
+    assert callable(probe)
+    assert probe.keywords["ocr_settings"].rec == "tiny"
+
+    # 5. Returns None when no Rec model is installed.
+    ready_models.clear()
+    ready_models.add(("det", "tiny"))
+    assert ControlPanel._build_hook_ocr_probe_factory(OCRSettings(det="tiny", rec="small")) is None
+
+
+def test_text_hook_secondary_stream_picker_visibility_hot_toggle_and_mutual_exclusion(
+    panel, monkeypatch, tmp_path,
+):
+    from dataclasses import replace
+    from core.live import live_text_hook
+    from core.settings.ocr_settings import OCRSettings
+    from frontend import ui
+
+    dashboard, _, overlay = panel
+    game = tmp_path / "umamusume.exe"
+    game.write_bytes(b"MZ")
+    target = Mock(pid=7777)
+    target.bounds.return_value = (20, 30, 1024, 808)
+    target.is_foreground.return_value = True
+
+    s_main = SimpleNamespace(id="unity:tmp|0x101", label="TMP_Dialogue", preview="All of those options...")
+    s_choice = SimpleNamespace(id="unity:tmp|0x202", label="TMP_Choice", preview="The Realm of Magic!")
+    s_speaker = SimpleNamespace(id="unity:tmp|0x303", label="TMP_Speaker", preview="Silence Suzuka")
+    s_hud = SimpleNamespace(id="unity:ui|0x404", label="UI_TurnCounter", preview="13 turn(s) left")
+
+    hook = Mock(
+        selected_stream=s_main.id,
+        selected_secondary_stream=None,
+        selected_speaker_stream=None,
+        source_revision=1,
+        token_count=0,
+    )
+    hook.streams.return_value = (s_main, s_choice, s_speaker, s_hud)
+    hook.poll.return_value = None
+    hook.poll_hook_notice.return_value = None
+
+    def select_primary(stream_id):
+        hook.selected_stream = stream_id
+        if hook.selected_secondary_stream == stream_id:
+            hook.selected_secondary_stream = None
+        if hook.selected_speaker_stream == stream_id:
+            hook.selected_speaker_stream = None
+
+    def select_secondary(stream_id):
+        hook.selected_secondary_stream = stream_id or None
+        if hook.selected_secondary_stream and hook.selected_speaker_stream == hook.selected_secondary_stream:
+            hook.selected_speaker_stream = None
+
+    def select_speaker(stream_id):
+        hook.selected_speaker_stream = stream_id
+
+    def configure_dual(enabled):
+        if not enabled:
+            hook.selected_secondary_stream = None
+
+    hook.select_stream.side_effect = select_primary
+    hook.select_secondary_stream.side_effect = select_secondary
+    hook.select_speaker_stream.side_effect = select_speaker
+    hook.configure_dual_streams.side_effect = configure_dual
+    make_session = Mock(return_value=hook)
+
+    monkeypatch.setattr(ui, "ocr_model_ready", lambda _root, role, size: (role, size) == ("det", "tiny"))
+    monkeypatch.setattr(live_text_hook, "find_game_window", Mock(return_value=target))
+    monkeypatch.setattr(live_text_hook, "_window_executable", Mock(return_value=game))
+    monkeypatch.setattr(live_text_hook, "LiveTextHookSession", make_session)
+    monkeypatch.setattr(dashboard, "_hook_game_path", game)
+    monkeypatch.setattr(dashboard, "_hook_game_window", target)
+    dashboard._apply_ocr_settings(OCRSettings(flow="direct", text_hook_dual_streams=False))
+
+    dashboard.hook_switch.toggle()
+    try:
+        # Hidden when text_hook_dual_streams is False.
+        assert not dashboard._hook_secondary_row.winfo_manager()
+        assert len(dashboard.hook_stream_card.pack_slaves()) == 3
+
+        dashboard.btn_scan.invoke()
+        assert dashboard._hook_session is hook
+        assert make_session.call_args.kwargs["dual_streams"] is False
+        assert not dashboard._hook_secondary_row.winfo_manager()
+
+        # Hot-toggle text_hook_dual_streams -> True while Text Hook session is live.
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, text_hook_dual_streams=True))
+        assert dashboard._hook_session is hook
+        hook.close.assert_not_called()
+        hook.configure_dual_streams.assert_called_once_with(True)
+
+        card_rows = dashboard.hook_stream_card.pack_slaves()
+        assert len(card_rows) == 4
+        assert dashboard.hook_stream_picker.master is card_rows[0]
+        assert dashboard.hook_secondary_stream_picker.master is card_rows[1]
+        assert dashboard.hook_speaker_picker.master is card_rows[2]
+        assert card_rows[3] is dashboard.hook_stream_preview
+        assert dashboard.hook_secondary_stream_picker.cget("state") == "normal"
+        assert dashboard.hook_secondary_stream_picker.get() == "Luồng 2: Không dùng"
+        assert dashboard.hook_secondary_stream_picker.cget("values") == [
+            "Luồng 2: Không dùng",
+            "Luồng 2: 2. TMP_Choice",
+            "Luồng 2: 3. TMP_Speaker",
+            "Luồng 2: 4. UI_TurnCounter",
+        ]
+
+        # Selecting Stream 2 calls select_secondary_stream and excludes Stream 2 from Speaker options.
+        overlay.clear.reset_mock()
+        dashboard._select_hook_secondary_stream("Luồng 2: 2. TMP_Choice")
+        hook.select_secondary_stream.assert_called_once_with(s_choice.id)
+        overlay.clear.assert_called_once()
+        assert dashboard._status[0] == "status_hook_waiting"
+        assert dashboard.hook_secondary_stream_picker.get() == "Luồng 2: 2. TMP_Choice"
+        assert dashboard.hook_speaker_picker.cget("values") == [
+            "Tên: Tự động",
+            "Tên: Không dùng",
+            "Tên: 3. TMP_Speaker",
+            "Tên: 4. UI_TurnCounter",
+        ]
+
+        # Selecting Speaker stream excludes Speaker stream from Stream 2 options while keeping Stream 2 choice.
+        dashboard._select_hook_speaker_stream("Tên: 3. TMP_Speaker")
+        assert dashboard.hook_secondary_stream_picker.cget("values") == [
+            "Luồng 2: Không dùng",
+            "Luồng 2: 2. TMP_Choice",
+            "Luồng 2: 4. UI_TurnCounter",
+        ]
+        assert dashboard.hook_secondary_stream_picker.get() == "Luồng 2: 2. TMP_Choice"
+
+        # Language switch VI <-> EN updates Stream 2 picker labels cleanly.
+        dashboard._change_language("EN")
+        assert dashboard.hook_secondary_stream_picker.cget("values") == [
+            "Stream 2: Off",
+            "Stream 2: 2. TMP_Choice",
+            "Stream 2: 4. UI_TurnCounter",
+        ]
+        assert dashboard.hook_secondary_stream_picker.get() == "Stream 2: 2. TMP_Choice"
+
+        dashboard._change_language("VI")
+        assert dashboard.hook_secondary_stream_picker.get() == "Luồng 2: 2. TMP_Choice"
+
+        # Error from select_secondary_stream surfaces status_hook_error without crashing.
+        hook.select_secondary_stream.side_effect = ValueError("Stream unavailable")
+        dashboard._select_hook_secondary_stream("Luồng 2: 4. UI_TurnCounter")
+        assert dashboard._status[0] == "status_hook_error"
+        assert dashboard.hook_secondary_stream_picker.get() == "Luồng 2: 2. TMP_Choice"
+        hook.select_secondary_stream.side_effect = select_secondary
+
+        # Hot-toggling text_hook_dual_streams -> False hides row, clears stale 2nd-stream overlay, and restores speaker list.
+        dashboard._hook_pair = SimpleNamespace(source="a", translation="b")
+        overlay.clear.reset_mock()
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, text_hook_dual_streams=False))
+        hook.configure_dual_streams.assert_called_with(False)
+        assert dashboard._hook_pair is None
+        overlay.clear.assert_called_once()
+        assert not dashboard._hook_secondary_row.winfo_manager()
+        assert len(dashboard.hook_stream_card.pack_slaves()) == 3
+        assert "Tên: 2. TMP_Choice" in dashboard.hook_speaker_picker.cget("values")
+    finally:
+        dashboard._change_language("VI")
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, text_hook_dual_streams=False))
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+
+
+def test_poll_text_hook_multi_box_rendering_stacked_fallbacks_and_history_dedup(panel):
+    import inspect
+    from dataclasses import replace
+    from core.live import live_text_hook
+
+    def make_sub(source, translation, size=None, box=None, *, is_partial=False, extra=()):
+        if "extra" in inspect.signature(live_text_hook.HookSubtitle).parameters:
+            return live_text_hook.HookSubtitle(
+                source, translation, size, box, is_partial=is_partial, extra=extra,
+            )
+        return SimpleNamespace(
+            source=source, translation=translation, size=size, box=box,
+            is_partial=is_partial, extra=extra,
+        )
+
+    dashboard, _, overlay = panel
+    hook = Mock(
+        selected_stream="s_main",
+        selected_secondary_stream="s_choice",
+        selected_speaker_stream=None,
+        source_revision=1,
+        token_count=42,
+    )
+    hook.streams.return_value = ()
+    hook.poll_hook_notice.return_value = None
+    hook_target = Mock()
+    hook_target.bounds.return_value = (40, 50, 1024, 808)
+    hook_target.is_foreground.return_value = True
+
+    dashboard._hook_session = hook
+    dashboard._hook_target = hook_target
+    dashboard._hook_region = (40, 50, 1024, 808)
+    dashboard._hook_revision = 1
+    dashboard._hook_pair = None
+    dashboard._live_overlay = overlay
+
+    try:
+        # 1. Single-stream same-revision typewriter box refinement (partial/missing box -> full box) does NOT double-log.
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, text_hook_dual_streams=False))
+        hook.poll.return_value = make_sub(
+            "The triathlon is starting soon.",
+            "Cuộc thi ba môn phối hợp sắp bắt đầu.",
+            size=(1024, 808),
+            box=(160, 700, 310, 728),
+        )
+        dashboard._poll_live()
+        _, (line0,) = overlay.render.call_args.args
+        assert line0.box == (160, 700, 310, 728)
+        assert line0.cover_source is True and line0.compact_background is False
+        assert dashboard.history_box.get("1.0", "end").count("Cuộc thi ba môn phối hợp sắp bắt đầu.") == 1
+
+        # 260 ms later at the SAME source_revision=1, refined 2-line bounding box arrives.
+        hook.poll.return_value = make_sub(
+            "The triathlon is starting soon.",
+            "Cuộc thi ba môn phối hợp sắp bắt đầu.",
+            size=(1024, 808),
+            box=(160, 700, 573, 760),
+        )
+        dashboard._poll_live()
+        _, (line0_refined,) = overlay.render.call_args.args
+        assert line0_refined.box == (160, 700, 573, 760)
+        assert line0_refined.cover_source is True
+        assert dashboard.history_box.get("1.0", "end").count("Cuộc thi ba môn phối hợp sắp bắt đầu.") == 1
+
+        # 2. Multi-box rendering (main dialogue + 2 choices in extra) with 1-to-1 cover_source boxes.
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, text_hook_dual_streams=True))
+        hook.source_revision = 2
+        c1 = make_sub("The Realm of Magic!", "Vương quốc Phép thuật!", (1024, 808), (167, 519, 356, 545))
+        c2 = make_sub("The Wild Savanna!", "Thảo nguyên Hoang dã!", (1024, 808), (164, 630, 338, 656))
+        hook.poll.return_value = make_sub(
+            "All of those options sound unique.",
+            "Tất cả lựa chọn đó đều thật độc đáo.",
+            (1024, 808),
+            (160, 720, 573, 775),
+            extra=(c1, c2),
+        )
+        dashboard._poll_live()
+        region, lines = overlay.render.call_args.args
+        assert region == (40, 50, 1024, 808)
+        assert len(lines) == 3
+        assert [(ln.box, ln.translation, ln.cover_source, ln.compact_background) for ln in lines] == [
+            ((160, 720, 573, 775), "Tất cả lựa chọn đó đều thật độc đáo.", True, False),
+            ((167, 519, 356, 545), "Vương quốc Phép thuật!", True, False),
+            ((164, 630, 338, 656), "Thảo nguyên Hoang dã!", True, False),
+        ]
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Tất cả lựa chọn đó đều thật độc đáo.") == 1
+        assert history.count("Vương quốc Phép thuật!") == 1
+        assert history.count("Thảo nguyên Hoang dã!") == 1
+
+        # 3. Next revision updates Slot 0 while Slot 1 choices stay active -> only new Slot 0 line is logged.
+        hook.source_revision = 3
+        hook.poll.return_value = make_sub(
+            "Which one will you pick?",
+            "Bạn sẽ chọn hướng nào?",
+            (1024, 808),
+            (160, 720, 520, 755),
+            extra=(c1, c2),
+        )
+        dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Bạn sẽ chọn hướng nào?") == 1
+        assert history.count("Vương quốc Phép thuật!") == 1
+        assert history.count("Thảo nguyên Hoang dã!") == 1
+
+        # 4. Choices clear on Turn 4, then Choice 1 re-appears on Turn 5 -> Choice 1 IS logged fresh on Turn 5.
+        hook.source_revision = 4
+        hook.poll.return_value = make_sub("Let's depart!", "Xuất phát thôi!", (1024, 808), (160, 720, 400, 752))
+        dashboard._poll_live()
+        hook.source_revision = 5
+        hook.poll.return_value = c1
+        dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Xuất phát thôi!") == 1
+        assert history.count("Vương quốc Phép thuật!") == 2
+
+        # 5. Multiple unlocated items (box=None) receive stacked non-overlapping fallback bars.
+        hook_target.bounds.return_value = (50, 60, 800, 600)
+        hook.source_revision = 6
+        hook.poll.return_value = make_sub(
+            "Fallback line 1",
+            "Dòng dự phòng 1",
+            box=None,
+            extra=(
+                make_sub("Fallback line 2", "Dòng dự phòng 2", box=None),
+                make_sub("Fallback line 3", "Dòng dự phòng 3", box=None),
+            ),
+        )
+        dashboard._poll_live()
+        _, fb_lines = overlay.render.call_args.args
+        assert len(fb_lines) == 3
+        assert fb_lines[0].box == (50, 480, 750, 540)
+        assert all(not ln.cover_source and ln.compact_background for ln in fb_lines)
+        assert fb_lines[1].box[3] <= fb_lines[0].box[1]
+        assert fb_lines[2].box[3] <= fb_lines[1].box[1]
+        assert fb_lines[2].box[1] >= 0
+    finally:
+        dashboard._stop_live()
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, text_hook_dual_streams=False))
+
+
+def test_text_hook_secondary_stream_and_speaker_picker_reselecting_same_option_is_noop(panel):
+    from dataclasses import replace
+
+    dashboard, _, overlay = panel
+    previous_settings = dashboard._ocr_settings
+    s_main = SimpleNamespace(id="unity:tmp|0x101", label="TMP_Dialogue", preview="Main")
+    s_choice = SimpleNamespace(id="unity:tmp|0x202", label="TMP_Choice", preview="Choice")
+    s_speaker = SimpleNamespace(id="unity:tmp|0x303", label="TMP_Speaker", preview="Speaker")
+
+    hook = Mock(
+        selected_stream=s_main.id,
+        selected_secondary_stream=None,
+        selected_speaker_stream=None,
+        source_revision=1,
+        token_count=0,
+    )
+    hook.streams.return_value = (s_main, s_choice, s_speaker)
+    hook.select_secondary_stream.side_effect = lambda sid: setattr(hook, "selected_secondary_stream", sid or None)
+    hook.select_speaker_stream.side_effect = lambda sid: setattr(hook, "selected_speaker_stream", sid)
+
+    dashboard._apply_ocr_settings(replace(previous_settings, text_hook_dual_streams=True))
+    dashboard.hook_switch.toggle()
+    dashboard._hook_session = hook
+    dashboard._live_overlay = overlay
+    try:
+        dashboard._sync_hook_stream_controls()
+        active_pair = SimpleNamespace(source="テスト再選択", translation="Thử chọn lại")
+        dashboard._hook_pair = active_pair
+        dashboard._set_status("status_live_running", "#a6e3a1")
+        overlay.clear.reset_mock()
+
+        # Re-selecting "Luồng 2: Không dùng" when selected_secondary_stream is None or "" is a no-op.
+        for empty_val in (None, ""):
+            hook.selected_secondary_stream = empty_val
+            dashboard._select_hook_secondary_stream("Luồng 2: Không dùng")
+            hook.select_secondary_stream.assert_not_called()
+            overlay.clear.assert_not_called()
+            assert dashboard._hook_pair is active_pair
+            assert dashboard._status[0] == "status_live_running"
+
+        # Selecting Stream 2 changes state; re-selecting that same Stream 2 option is a no-op.
+        dashboard._select_hook_secondary_stream("Luồng 2: 2. TMP_Choice")
+        hook.select_secondary_stream.assert_called_once_with(s_choice.id)
+        hook.select_secondary_stream.reset_mock()
+        dashboard._hook_pair = active_pair
+        dashboard._set_status("status_live_running", "#a6e3a1")
+        overlay.clear.reset_mock()
+
+        dashboard._select_hook_secondary_stream("Luồng 2: 2. TMP_Choice")
+        hook.select_secondary_stream.assert_not_called()
+        overlay.clear.assert_not_called()
+        assert dashboard._hook_pair is active_pair
+        assert dashboard._status[0] == "status_live_running"
+
+        # Re-selecting "Tên: Tự động" (None), "Tên: Không dùng" (""), and an active speaker stream are all no-ops.
+        dashboard._select_hook_speaker_stream("Tên: Tự động")
+        hook.select_speaker_stream.assert_not_called()
+        overlay.clear.assert_not_called()
+        assert dashboard._hook_pair is active_pair
+        assert dashboard._status[0] == "status_live_running"
+
+        for speaker_label, expected_id in [
+            ("Tên: Không dùng", ""),
+            ("Tên: 3. TMP_Speaker", s_speaker.id),
+        ]:
+            dashboard._select_hook_speaker_stream(speaker_label)
+            hook.select_speaker_stream.assert_called_once_with(expected_id)
+            hook.select_speaker_stream.reset_mock()
+            dashboard._hook_pair = active_pair
+            dashboard._set_status("status_live_running", "#a6e3a1")
+            overlay.clear.reset_mock()
+
+            dashboard._select_hook_speaker_stream(speaker_label)
+            hook.select_speaker_stream.assert_not_called()
+            overlay.clear.assert_not_called()
+            assert dashboard._hook_pair is active_pair
+            assert dashboard._status[0] == "status_live_running"
+    finally:
+        dashboard._hook_session = None
+        dashboard._stop_live()
+        dashboard._apply_ocr_settings(previous_settings)
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+
+
+def test_text_hook_secondary_stream_switch_preserves_retained_slot0_history_dedup(panel):
+    from dataclasses import replace
+    from core.live import live_text_hook
+
+    dashboard, _, overlay = panel
+    previous_settings = dashboard._ocr_settings
+    s_main = SimpleNamespace(id="unity:tmp|0x101", label="TMP_Dialogue", preview="Main")
+    s_choice_b = SimpleNamespace(id="unity:tmp|0x202", label="TMP_ChoiceB", preview="Choice B")
+    s_choice_c = SimpleNamespace(id="unity:tmp|0x303", label="TMP_ChoiceC", preview="Choice C")
+
+    hook = Mock(
+        selected_stream=s_main.id,
+        selected_secondary_stream=s_choice_b.id,
+        selected_speaker_stream=None,
+        source_revision=1,
+        token_count=10,
+    )
+    hook.streams.return_value = (s_main, s_choice_b, s_choice_c)
+    hook.poll_hook_notice.return_value = None
+    hook.select_secondary_stream.side_effect = lambda sid: setattr(hook, "selected_secondary_stream", sid or None)
+
+    hook_target = Mock()
+    hook_target.bounds.return_value = (40, 50, 1024, 808)
+    hook_target.is_foreground.return_value = True
+
+    dashboard._apply_ocr_settings(replace(previous_settings, text_hook_dual_streams=True))
+    dashboard.hook_switch.toggle()
+    dashboard._hook_session = hook
+    dashboard._hook_target = hook_target
+    dashboard._hook_region = (40, 50, 1024, 808)
+    dashboard._hook_revision = 1
+    dashboard._hook_pair = None
+    dashboard._live_overlay = overlay
+    try:
+        dashboard._sync_hook_stream_controls()
+        choice_b1 = live_text_hook.HookSubtitle(
+            "Choice B1 unique", "Lựa chọn B1 duy nhất", (1024, 808), (160, 520, 360, 548),
+        )
+        choice_c1 = live_text_hook.HookSubtitle(
+            "Choice C1 unique", "Lựa chọn C1 duy nhất", (1024, 808), (160, 560, 360, 588),
+        )
+        hook.poll.return_value = live_text_hook.HookSubtitle(
+            "Retained main line alpha",
+            "Câu chính giữ lại alpha",
+            (1024, 808),
+            (160, 720, 580, 760),
+            extra=(choice_b1,),
+        )
+        dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Câu chính giữ lại alpha") == 1
+        assert history.count("Lựa chọn B1 duy nhất") == 1
+        assert dashboard._status[0] == "status_live_running"
+
+        # Switch Stream 2 from Stream B to Stream C -> Slot 0 stays retained and re-emits at revision 2.
+        dashboard._select_hook_secondary_stream("Luồng 2: 3. TMP_ChoiceC")
+        status_after_switch = dashboard._status[0]
+        hook.source_revision = 2
+        hook.poll.return_value = live_text_hook.HookSubtitle(
+            "Retained main line alpha",
+            "Câu chính giữ lại alpha",
+            (1024, 808),
+            (160, 720, 580, 760),
+            extra=(choice_c1,),
+        )
+        dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Câu chính giữ lại alpha") == 1
+        assert history.count("Lựa chọn C1 duy nhất") == 1
+        assert status_after_switch == "status_live_running"
+
+        # Turn Stream 2 Off -> Slot 0 stays retained and re-emits alone at revision 3 without duplicating history.
+        dashboard._select_hook_secondary_stream("Luồng 2: Không dùng")
+        hook.source_revision = 3
+        hook.poll.return_value = live_text_hook.HookSubtitle(
+            "Retained main line alpha",
+            "Câu chính giữ lại alpha",
+            (1024, 808),
+            (160, 720, 580, 760),
+        )
+        dashboard._poll_live()
+        history = dashboard.history_box.get("1.0", "end")
+        assert history.count("Câu chính giữ lại alpha") == 1
+    finally:
+        dashboard._hook_session = None
+        dashboard._stop_live()
+        dashboard._apply_ocr_settings(previous_settings)
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+
+
+def test_text_hook_secondary_stream_hot_disable_with_single_active_line_does_not_double_log(panel):
+    from dataclasses import replace
+    from core.live import live_text_hook
+
+    dashboard, _, overlay = panel
+    previous_settings = dashboard._ocr_settings
+
+    hook = Mock(
+        selected_stream="s_main",
+        selected_secondary_stream="s_choice",
+        selected_speaker_stream=None,
+        source_revision=1,
+        token_count=12,
+    )
+    hook.streams.return_value = ()
+    hook.poll_hook_notice.return_value = None
+    hook_target = Mock()
+    hook_target.bounds.return_value = (40, 50, 1024, 808)
+    hook_target.is_foreground.return_value = True
+
+    def configure_dual(enabled):
+        if not enabled:
+            hook.selected_secondary_stream = None
+            hook.source_revision += 1
+
+    hook.configure_dual_streams.side_effect = configure_dual
+
+    dashboard._apply_ocr_settings(replace(previous_settings, text_hook_dual_streams=True))
+    dashboard.hook_switch.toggle()
+    dashboard._hook_session = hook
+    dashboard._hook_target = hook_target
+    dashboard._hook_region = (40, 50, 1024, 808)
+    dashboard._hook_revision = 1
+    dashboard._hook_pair = None
+    dashboard._live_overlay = overlay
+    try:
+        solo_sub = live_text_hook.HookSubtitle(
+            "Solo line before dual disable",
+            "Câu đơn trước khi tắt luồng kép",
+            (1024, 808),
+            (160, 720, 560, 756),
+        )
+        hook.poll.return_value = solo_sub
+        dashboard._poll_live()
+        assert dashboard.history_box.get("1.0", "end").count("Câu đơn trước khi tắt luồng kép") == 1
+
+        # Hot-toggling text_hook_dual_streams True -> False increments source_revision to drop an in-flight
+        # Slot 1 turn and re-publishes Slot 0's 1 surviving line: must NOT double-log Slot 0!
+        dashboard._apply_ocr_settings(replace(dashboard._ocr_settings, text_hook_dual_streams=False))
+        assert hook.source_revision == 2
+        hook.poll.return_value = solo_sub
+        dashboard._poll_live()
+        assert dashboard.history_box.get("1.0", "end").count("Câu đơn trước khi tắt luồng kép") == 1
+
+        # Subsequent genuine single-stream repeat on revision 3 still logs normally once dual state has settled.
+        hook.source_revision = 3
+        hook.poll.return_value = solo_sub
+        dashboard._poll_live()
+        assert dashboard.history_box.get("1.0", "end").count("Câu đơn trước khi tắt luồng kép") == 2
+    finally:
+        dashboard._hook_session = None
+        dashboard._stop_live()
+        dashboard._apply_ocr_settings(previous_settings)
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+
+
+def test_native_ocr_settings_window_text_hook_dual_streams_switch_theme_and_save(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings, PRESETS
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.ocr_settings_window import (
+        OCRSettingsWindow, _PRESET_APPEARANCES, _static_text_color,
+    )
+
+    dashboard, _, _ = panel
+    inventory = Mock(return_value=[])
+    monkeypatch.setattr(ocr_settings_window, "model_items", inventory)
+    saved = []
+    win = None
+    win_reopened = None
+    try:
+        win = OCRSettingsWindow(dashboard, tmp_path, PRESETS["Flash"], "EN", saved.append)
+        assert hasattr(win, "text_hook_dual_streams_switch")
+        assert OCRSettingsWindow._widget_within(win.text_hook_dual_streams_switch, win.advanced_scroll)
+        assert win.text_hook_dual_streams_switch.cget("text") == "Dual Text Hook streams (2 parallel streams)"
+        assert bool(win.text_hook_dual_streams_switch.get()) is False
+
+        # Toggling text_hook_dual_streams alone is pipeline-invariant (no model_items recheck on toggle or save)
+        inventory.reset_mock()
+        win.text_hook_dual_streams_switch.toggle()
+        assert win._selection().text_hook_dual_streams is True
+        win._save()
+
+        inventory.assert_not_called()
+        assert len(saved) == 1
+        assert saved[0].text_hook_dual_streams is True
+        assert OCRSettings.load(tmp_path).text_hook_dual_streams is True
+
+        # Reopen with saved True state and verify VI localization + preset theme color sync
+        win_reopened = OCRSettingsWindow(dashboard, tmp_path, saved[0], "VI", Mock())
+        assert win_reopened.text_hook_dual_streams_switch.cget("text") == "Đa luồng Text Hook (2 luồng chữ song song)"
+        assert bool(win_reopened.text_hook_dual_streams_switch.get()) is True
+
+        win_reopened._choose_preset(3)  # Ultra
+        ultra_theme = _PRESET_APPEARANCES["Ultra"]
+        assert win_reopened.text_hook_dual_streams_switch.cget("progress_color") == ultra_theme.selected
+        assert win_reopened.text_hook_dual_streams_switch.cget("text_color") == _static_text_color(ultra_theme)
+    finally:
+        for dialog in (win_reopened, win):
+            if dialog is not None and dialog.winfo_exists():
+                dialog.destroy()
+
+
+def test_dual_hook_ui_handles_single_hook_game_and_disabling_either_hook_independently(panel):
+    from dataclasses import replace
+    from core.live import live_text_hook
+
+    dashboard, _, overlay = panel
+    previous_settings = dashboard._ocr_settings
+    s_main = SimpleNamespace(id="unity:tmp|0x101", label="TMP_Dialogue", preview="Main line")
+    s_choice = SimpleNamespace(id="unity:tmp|0x202", label="TMP_Choice", preview="Choice line")
+
+    hook = Mock(
+        selected_stream=s_main.id,
+        selected_secondary_stream=None,
+        selected_speaker_stream=None,
+        source_revision=1,
+        token_count=4,
+    )
+    hook.streams.return_value = (s_main,)
+    hook.poll_hook_notice.return_value = None
+    hook.select_stream.side_effect = lambda sid: setattr(hook, "selected_stream", sid or None)
+    hook.select_secondary_stream.side_effect = lambda sid: setattr(hook, "selected_secondary_stream", sid or None)
+    hook_target = Mock()
+    hook_target.bounds.return_value = (40, 50, 1024, 808)
+    hook_target.is_foreground.return_value = True
+
+    dashboard._apply_ocr_settings(replace(previous_settings, text_hook_dual_streams=True))
+    dashboard.hook_switch.toggle()
+    dashboard._hook_session = hook
+    dashboard._hook_target = hook_target
+    dashboard._hook_region = (40, 50, 1024, 808)
+    dashboard._hook_revision = 1
+    dashboard._hook_pair = None
+    dashboard._live_overlay = overlay
+    try:
+        # 1. Game only supports/emits 1 hook while dual_streams=True:
+        #    Stream 2 picker stays "Luồng 2: Không dùng" and disabled, while Hook 1 runs & logs as single-stream!
+        dashboard._sync_hook_stream_controls()
+        assert dashboard.hook_secondary_stream_picker.get() == "Luồng 2: Không dùng"
+        assert dashboard.hook_secondary_stream_picker.cget("state") == "disabled"
+
+        repeat_sub = live_text_hook.HookSubtitle(
+            "Single hook game line", "Dòng game 1 hook", (1024, 808), (160, 720, 560, 756),
+        )
+        hook.poll.return_value = repeat_sub
+        dashboard._poll_live()
+        hook.source_revision = 2
+        hook.poll.return_value = repeat_sub
+        dashboard._poll_live()
+        # Because only 1 stream is active, consecutive revisions log normally just like single-stream mode!
+        assert dashboard.history_box.get("1.0", "end").count("Dòng game 1 hook") == 2
+
+        # 2. Game emits a 2nd hook stream -> Stream 2 picker unlocks, still defaulting to "Luồng 2: Không dùng".
+        hook.streams.return_value = (s_main, s_choice)
+        dashboard._sync_hook_stream_controls()
+        assert dashboard.hook_secondary_stream_picker.cget("state") == "normal"
+        assert dashboard.hook_secondary_stream_picker.get() == "Luồng 2: Không dùng"
+        assert "Không dùng" in dashboard.hook_stream_picker.cget("values")
+
+        # 3. User enables Stream 2 (s_choice) and sets Primary Hook 1 to "Không dùng" -> only Stream 2 runs!
+        dashboard._select_hook_secondary_stream("Luồng 2: 2. TMP_Choice")
+        assert hook.selected_secondary_stream == s_choice.id
+        dashboard._preview_hook_stream("Không dùng")
+        assert dashboard.btn_use_hook_stream.cget("state") == "normal"
+        dashboard._use_hook_stream()
+        hook.select_stream.assert_called_once_with(None)
+        assert hook.selected_stream is None
+        assert dashboard.hook_stream_picker.get() == "Không dùng"
+
+        # Polling while waiting for next line must stay "status_hook_waiting" (NOT "status_hook_pick_stream"!)
+        hook.poll.return_value = None
+        dashboard._set_status("status_hook_waiting", "#f9e2af")
+        dashboard._poll_live()
+        assert dashboard._status[0] == "status_hook_waiting"
+    finally:
+        dashboard._hook_session = None
+        dashboard._stop_live()
+        dashboard._apply_ocr_settings(previous_settings)
+        if dashboard.hook_switch.get():
+            dashboard.hook_switch.toggle()
+
+
+
 
 
 

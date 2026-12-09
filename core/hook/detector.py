@@ -1,0 +1,941 @@
+"""Zero-touch passive game engine classifier, PE import/CLI probe, and Chromium renderer finder."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+from typing import BinaryIO, Literal
+
+__all__ = [
+    "EngineId",
+    "EngineProfile",
+    "detect_engine",
+    "find_chromium_renderer_pids",
+    "has_pe_cli_header",
+    "has_win32_text_or_dynamic_imports",
+]
+
+EngineId = Literal[
+    "renpy",
+    "kirikiri",
+    "artemis",
+    "rgss",
+    "unity",
+    "dotnet",
+    "webview",
+    "unreal",
+    "godot",
+    "unknown_gdi",
+    "unknown_native",
+]
+
+
+@dataclass(frozen=True)
+class EngineProfile:
+    engine_id: EngineId
+    display_name: str
+    scripts: tuple[str, ...]
+    unsupported_reason: str | None = None
+    use_child_renderer: bool = False
+
+
+_LIBRARY_ROOTS = frozenset(
+    {
+        "common",
+        "steamapps",
+        "games",
+        "program files",
+        "program files (x86)",
+    }
+)
+
+_TEXT_IMPORT_DLLS = frozenset(
+    {
+        "gdi32.dll",
+        "user32.dll",
+        "usp10.dll",
+        "dwrite.dll",
+        "gdiplus.dll",
+    }
+)
+
+_DYNAMIC_LOADER_DLLS = frozenset(
+    {
+        "kernel32.dll",
+        "kernelbase.dll",
+    }
+)
+
+_DYNAMIC_LOADER_APIS = frozenset(
+    {
+        b"LoadLibraryA",
+        b"LoadLibraryW",
+        b"LoadLibraryExA",
+        b"LoadLibraryExW",
+        b"GetProcAddress",
+    }
+)
+
+_UNITY_PROFILE = EngineProfile("unity", "Unity", ("unity.js", "auto_discover.js"), None, False)
+_UNREAL_PROFILE = EngineProfile(
+    "unreal", "Unreal Engine", ("unreal.js", "auto_discover.js"), None, False
+)
+_GODOT_PROFILE = EngineProfile("godot", "Godot", ("godot.js", "auto_discover.js"), None, False)
+_GODOT_DOTNET_PROFILE = EngineProfile(
+    "godot", "Godot", ("godot.js", "dotnet.js", "auto_discover.js"), None, False
+)
+_WEBVIEW_PROFILE = EngineProfile(
+    "webview", "NW.js / Electron", ("webview.js", "auto_discover.js"), None, True
+)
+_RENPY_PROFILE = EngineProfile("renpy", "Ren'Py", ("renpy.js",), None, False)
+_ARTEMIS_PROFILE = EngineProfile("artemis", "Artemis", ("artemis.js", "win32_gdi.js"), None, False)
+_RGSS_PROFILE = EngineProfile("rgss", "RPG Maker (RGSS)", ("rgss.js",), None, False)
+_KIRIKIRI_PROFILE = EngineProfile(
+    "kirikiri", "Kirikiri", ("kirikiri.js", "win32_gdi.js"), None, False
+)
+_DOTNET_PROFILE = EngineProfile(
+    "dotnet",
+    ".NET / MonoGame",
+    ("dotnet.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_UNKNOWN_GDI_PROFILE = EngineProfile(
+    "unknown_gdi", "Win32 GDI Fallback", ("win32_gdi.js", "auto_discover.js"), None, False
+)
+_UNKNOWN_NATIVE_PROFILE = EngineProfile(
+    "unknown_native", "Unknown Native", ("auto_discover.js",), None, False
+)
+
+_DOTNET_MARKER_FILES = (
+    "coreclr.dll",
+    "hostfxr.dll",
+    "MonoGame.Framework.dll",
+    "FNA.dll",
+    "Microsoft.Xna.Framework.dll",
+)
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TH32CS_SNAPPROCESS = 0x00000002
+_PROCESS_COMMAND_LINE_INFORMATION = 60
+_ERROR_INSUFFICIENT_BUFFER = 122
+_STATUS_BUFFER_OVERFLOW = 0x80000005
+_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+_STATUS_BUFFER_TOO_SMALL = 0xC0000023
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+_RENDERER_FLAG_RE = re.compile(r"""(?:^|[\s"'])--type=renderer(?=$|[\s"'])""", re.IGNORECASE)
+_EXTENSION_FLAG_RE = re.compile(r"""(?:^|[\s"'])--extension-process(?=$|[\s"'])""", re.IGNORECASE)
+_EXCLUDED_CHROMIUM_TYPE_RE = re.compile(
+    r"""(?:^|[\s"'])--type=(?:gpu-process|utility|crashpad-handler|broker)(?=$|[\s"'])""",
+    re.IGNORECASE,
+)
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+def _configure_win32_process_apis() -> tuple[ctypes.WinDLL | None, ctypes.WinDLL | None]:
+    if sys.platform != "win32":
+        return None, None
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    nt = ctypes.WinDLL("ntdll")
+
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    nt.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE,
+        wintypes.ULONG,
+        wintypes.LPVOID,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    nt.NtQueryInformationProcess.restype = ctypes.c_long
+
+    return k32, nt
+
+
+kernel32, ntdll = _configure_win32_process_apis()
+
+
+def _read_exact(fh: BinaryIO, offset: int, size: int) -> bytes | None:
+    if offset < 0 or size < 0:
+        return None
+    fh.seek(offset)
+    chunk = fh.read(size)
+    return chunk if len(chunk) == size else None
+
+
+def _read_cstring(fh: BinaryIO, offset: int, max_len: int = 256) -> bytes | None:
+    if offset < 0:
+        return None
+    fh.seek(offset)
+    chunk = fh.read(max_len)
+    if not chunk:
+        return None
+    nul = chunk.find(b"\x00")
+    if nul == -1:
+        return None
+    return chunk[:nul]
+
+
+def _rva_to_offset(sections: list[tuple[int, int, int, int]], rva: int) -> int | None:
+    if rva <= 0:
+        return None
+    for virtual_address, span, raw_size, raw_ptr in sections:
+        if virtual_address <= rva < virtual_address + span:
+            delta = rva - virtual_address
+            if delta >= raw_size:
+                return None
+            return raw_ptr + delta
+    return None
+
+
+def _imports_dynamic_loader_api(
+    fh: BinaryIO,
+    sections: list[tuple[int, int, int, int]],
+    oft_rva: int,
+    ft_rva: int,
+    *,
+    pe32_plus: bool,
+) -> bool:
+    thunk_rvas: list[int] = []
+    if oft_rva:
+        thunk_rvas.append(oft_rva)
+    if ft_rva and ft_rva != oft_rva:
+        thunk_rvas.append(ft_rva)
+
+    thunk_size = 8 if pe32_plus else 4
+    thunk_fmt = "<Q" if pe32_plus else "<I"
+    ordinal_flag = 0x8000000000000000 if pe32_plus else 0x80000000
+
+    for thunk_rva in thunk_rvas:
+        thunk_off = _rva_to_offset(sections, thunk_rva)
+        if thunk_off is None:
+            continue
+        for step in range(16384):
+            raw_thunk = _read_exact(fh, thunk_off + step * thunk_size, thunk_size)
+            if raw_thunk is None:
+                break
+            (entry,) = struct.unpack(thunk_fmt, raw_thunk)
+            if entry == 0:
+                break
+            if entry & ordinal_flag or entry > 0x7FFFFFFF:
+                continue
+            hn_off = _rva_to_offset(sections, int(entry))
+            if hn_off is None:
+                continue
+            symbol = _read_cstring(fh, hn_off + 2)
+            if symbol in _DYNAMIC_LOADER_APIS:
+                return True
+    return False
+
+
+def has_win32_text_or_dynamic_imports(pe_path: Path) -> bool:
+    """Return True if a PE32/PE32+ image imports Win32 text DLLs or dynamic loader APIs."""
+    path = Path(pe_path)
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            dos = _read_exact(fh, 0, 0x40)
+            if dos is None or dos[:2] != b"MZ":
+                return False
+            (pe_off,) = struct.unpack_from("<I", dos, 0x3C)
+            nt_head = _read_exact(fh, pe_off, 24)
+            if nt_head is None or nt_head[:4] != b"PE\x00\x00":
+                return False
+
+            _, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", nt_head, 4)
+            if num_sections == 0 or num_sections > 1024 or opt_size < 112:
+                return False
+
+            opt_off = pe_off + 24
+            opt = _read_exact(fh, opt_off, opt_size)
+            if opt is None:
+                return False
+
+            (magic,) = struct.unpack_from("<H", opt, 0)
+            if magic == 0x010B:
+                pe32_plus = False
+                rva_count_off = 92
+                import_dir_off = 104
+            elif magic == 0x020B:
+                pe32_plus = True
+                rva_count_off = 108
+                import_dir_off = 120
+            else:
+                return False
+
+            if opt_size < import_dir_off + 8:
+                return False
+            (num_rva_and_sizes,) = struct.unpack_from("<I", opt, rva_count_off)
+            if num_rva_and_sizes < 2:
+                return False
+
+            import_rva, import_size = struct.unpack_from("<II", opt, import_dir_off)
+            if import_rva == 0 or import_size == 0:
+                return False
+
+            sec_table = _read_exact(fh, opt_off + opt_size, num_sections * 40)
+            if sec_table is None:
+                return False
+
+            sections: list[tuple[int, int, int, int]] = []
+            for idx in range(num_sections):
+                virtual_size, virtual_address, raw_size, raw_ptr = struct.unpack_from(
+                    "<IIII", sec_table, idx * 40 + 8
+                )
+                span = max(virtual_size, raw_size)
+                if span > 0:
+                    sections.append((virtual_address, span, raw_size, raw_ptr))
+
+            desc_off = _rva_to_offset(sections, import_rva)
+            if desc_off is None:
+                return False
+
+            for idx in range(4096):
+                raw_desc = _read_exact(fh, desc_off + idx * 20, 20)
+                if raw_desc is None:
+                    break
+                oft_rva, _, _, name_rva, ft_rva = struct.unpack("<IIIII", raw_desc)
+                if oft_rva == 0 and name_rva == 0 and ft_rva == 0:
+                    break
+                if name_rva == 0:
+                    continue
+                name_off = _rva_to_offset(sections, name_rva)
+                if name_off is None:
+                    continue
+                raw_name = _read_cstring(fh, name_off)
+                if not raw_name:
+                    continue
+                dll_name = raw_name.decode("ascii", errors="ignore").lower()
+                if dll_name in _TEXT_IMPORT_DLLS or dll_name.startswith("freetype"):
+                    return True
+                if dll_name in _DYNAMIC_LOADER_DLLS and _imports_dynamic_loader_api(
+                    fh, sections, oft_rva, ft_rva, pe32_plus=pe32_plus
+                ):
+                    return True
+    except (OSError, struct.error, ValueError):
+        return False
+    return False
+
+
+def has_pe_cli_header(pe_path: Path) -> bool:
+    """Return True if a PE32/PE32+ image carries a valid CLR/CLI (COR20) Data Directory #14."""
+    path = Path(pe_path)
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            dos = _read_exact(fh, 0, 0x40)
+            if dos is None or dos[:2] != b"MZ":
+                return False
+            (pe_off,) = struct.unpack_from("<I", dos, 0x3C)
+            nt_head = _read_exact(fh, pe_off, 24)
+            if nt_head is None or nt_head[:4] != b"PE\x00\x00":
+                return False
+
+            _, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", nt_head, 4)
+            if num_sections == 0 or num_sections > 1024 or opt_size < 112:
+                return False
+
+            opt_off = pe_off + 24
+            opt = _read_exact(fh, opt_off, opt_size)
+            if opt is None:
+                return False
+
+            (magic,) = struct.unpack_from("<H", opt, 0)
+            if magic == 0x010B:
+                rva_count_off = 92
+                cli_dir_off = 208
+            elif magic == 0x020B:
+                rva_count_off = 108
+                cli_dir_off = 224
+            else:
+                return False
+
+            if opt_size < cli_dir_off + 8:
+                return False
+            (num_rva_and_sizes,) = struct.unpack_from("<I", opt, rva_count_off)
+            if num_rva_and_sizes <= 14:
+                return False
+
+            cli_rva, cli_size = struct.unpack_from("<II", opt, cli_dir_off)
+            if cli_rva == 0 or cli_size < 72:
+                return False
+
+            sec_table = _read_exact(fh, opt_off + opt_size, num_sections * 40)
+            if sec_table is None:
+                return False
+
+            sections: list[tuple[int, int, int, int]] = []
+            for idx in range(num_sections):
+                virtual_size, virtual_address, raw_size, raw_ptr = struct.unpack_from(
+                    "<IIII", sec_table, idx * 40 + 8
+                )
+                span = max(virtual_size, raw_size)
+                if span > 0:
+                    sections.append((virtual_address, span, raw_size, raw_ptr))
+
+            cli_off = _rva_to_offset(sections, cli_rva)
+            if cli_off is None or _rva_to_offset(sections, cli_rva + 71) is None:
+                return False
+            if _read_exact(fh, cli_off, 72) is None:
+                return False
+            return True
+    except (OSError, struct.error, ValueError):
+        return False
+
+
+def _is_usable_root(path: Path) -> bool:
+    if path == path.parent:
+        return False
+    return path.name.lower() not in _LIBRARY_ROOTS
+
+
+def _iter_entries(directory: Path) -> list[Path]:
+    try:
+        return sorted(directory.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+
+
+def _add_unique(roots: list[Path], candidate: Path) -> None:
+    if _is_usable_root(candidate) and candidate not in roots:
+        roots.append(candidate)
+
+
+def _resolve_candidate_roots(game_exe: Path) -> list[Path]:
+    game_dir = game_exe.parent
+    roots: list[Path] = [game_dir]
+
+    cur = game_dir
+    for _ in range(5):
+        if not _is_usable_root(cur):
+            break
+        cur_name = cur.name.lower()
+        parent = cur.parent
+        parent_usable = _is_usable_root(parent)
+        parent_name = parent.name.lower() if parent_usable else ""
+
+        if (cur_name.startswith("py") or cur_name.startswith("win")) and parent_name == "lib":
+            _add_unique(roots, parent.parent)
+        elif cur_name == "binaries":
+            if parent_name == "engine":
+                _add_unique(roots, parent.parent)
+            elif parent_usable:
+                _add_unique(roots, parent)
+                outer = parent.parent
+                if _is_usable_root(outer) and (
+                    (outer / "Engine" / "Binaries").is_dir() or (outer / "renpy").is_dir()
+                ):
+                    _add_unique(roots, outer)
+
+        cur = parent
+    return roots
+
+
+def _has_file_matching(directory: Path, predicate: Callable[[str], bool]) -> bool:
+    for entry in _iter_entries(directory):
+        try:
+            if entry.is_file() and predicate(entry.name.lower()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_unity(game_exe: Path, game_dir: Path) -> bool:
+    if (game_dir / "UnityPlayer.dll").is_file() or (game_dir / "GameAssembly.dll").is_file():
+        return True
+    return (game_dir / f"{game_exe.stem}_Data" / "Managed").is_dir()
+
+
+def _has_pak_files(paks_dir: Path) -> bool:
+    return paks_dir.is_dir() and _has_file_matching(paks_dir, lambda n: n.endswith(".pak"))
+
+
+def _root_has_unreal_paks(root: Path) -> bool:
+    if _has_pak_files(root / "Content" / "Paks"):
+        return True
+    for child in _iter_entries(root):
+        try:
+            if child.is_dir() and child.name.lower() != "engine":
+                if _has_pak_files(child / "Content" / "Paks"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_unreal(roots: list[Path], game_dir: Path) -> bool:
+    for root in roots:
+        if (root / "Engine" / "Binaries").is_dir() and _root_has_unreal_paks(root):
+            return True
+    if _has_pak_files(game_dir / "Content" / "Paks") and _is_usable_root(game_dir.parent):
+        if (game_dir.parent / "Engine" / "Binaries").is_dir():
+            return True
+    return False
+
+
+def _has_gdpc_magic(pck_path: Path) -> bool:
+    try:
+        with pck_path.open("rb") as fh:
+            return fh.read(4) == b"GDPC"
+    except OSError:
+        return False
+
+
+def _is_godot(game_exe: Path, game_dir: Path) -> bool:
+    stem_pck = game_dir / f"{game_exe.stem}.pck"
+    checked: set[Path] = set()
+    if stem_pck.is_file():
+        checked.add(stem_pck)
+        if _has_gdpc_magic(stem_pck):
+            return True
+    for entry in _iter_entries(game_dir):
+        if entry in checked:
+            continue
+        try:
+            if entry.is_file() and entry.name.lower().endswith(".pck") and _has_gdpc_magic(entry):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_renpy_python_dll(lower_name: str) -> bool:
+    return lower_name == "python27.dll" or (
+        lower_name.startswith("python3") and lower_name.endswith(".dll")
+    )
+
+
+def _is_renpy(roots: list[Path]) -> bool:
+    renpy_exts = (".rpa", ".rpy", ".rpyc")
+    for root in roots:
+        if (root / "renpy").is_dir():
+            return True
+        game_sub = root / "game"
+        if game_sub.is_dir():
+            if _has_file_matching(game_sub, lambda n: n.endswith(renpy_exts)):
+                return True
+            for sub in _iter_entries(game_sub):
+                try:
+                    if sub.is_dir() and _has_file_matching(sub, lambda n: n.endswith(renpy_exts)):
+                        return True
+                except OSError:
+                    continue
+        lib_sub = root / "lib"
+        if lib_sub.is_dir():
+            if _has_file_matching(lib_sub, _is_renpy_python_dll):
+                return True
+            for sub in _iter_entries(lib_sub):
+                try:
+                    if sub.is_dir() and _has_file_matching(sub, _is_renpy_python_dll):
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
+def _is_artemis(roots: list[Path]) -> bool:
+    for root in roots:
+        if (root / "root.pfs").is_file():
+            return True
+        if _has_file_matching(root, lambda n: n.endswith(".pfs") or n.endswith(".pfs.000")):
+            return True
+    return False
+
+
+def _is_rgss_dll(lower_name: str) -> bool:
+    return lower_name.endswith(".dll") and lower_name.startswith(("rgss1", "rgss2", "rgss3"))
+
+
+def _is_rgss(roots: list[Path]) -> bool:
+    rgss_archives = (".rgssad", ".rgss2a", ".rgss3a")
+    for root in roots:
+        if _has_file_matching(root, lambda n: n.endswith(rgss_archives)):
+            return True
+        if _has_file_matching(root, _is_rgss_dll):
+            return True
+        sys_dir = root / "System"
+        if sys_dir.is_dir() and _has_file_matching(sys_dir, _is_rgss_dll):
+            return True
+    return False
+
+
+def _is_kirikiri_plugin(lower_name: str) -> bool:
+    if lower_name.startswith("tp_stub."):
+        return True
+    return lower_name.endswith(".dll") and lower_name.startswith(("krkr", "tvp"))
+
+
+def _is_kirikiri(roots: list[Path]) -> bool:
+    for root in roots:
+        if _has_file_matching(root, lambda n: n.endswith(".xp3")):
+            return True
+        if _has_file_matching(root, _is_kirikiri_plugin):
+            return True
+        plugin_dir = root / "plugin"
+        if plugin_dir.is_dir() and _has_file_matching(plugin_dir, _is_kirikiri_plugin):
+            return True
+    return False
+
+
+def _is_godot_dotnet(game_dir: Path) -> bool:
+    if (
+        (game_dir / "coreclr.dll").is_file()
+        or (game_dir / "hostfxr.dll").is_file()
+        or (game_dir / "MonoBleedingEdge").is_dir()
+        or (game_dir / "GodotSharp").is_dir()
+    ):
+        return True
+    if _has_file_matching(game_dir, lambda n: "godotsharp" in n and n.endswith(".dll")):
+        return True
+    for entry in _iter_entries(game_dir):
+        try:
+            if not entry.is_dir() or not entry.name.lower().startswith("data_"):
+                continue
+            if (
+                (entry / "coreclr.dll").is_file()
+                or (entry / "hostfxr.dll").is_file()
+                or (entry / "MonoBleedingEdge").is_dir()
+                or (entry / "GodotSharp").exists()
+            ):
+                return True
+            if _has_file_matching(entry, lambda n: "godotsharp" in n):
+                return True
+            for sub in _iter_entries(entry):
+                try:
+                    if sub.is_dir() and (
+                        "godotsharp" in sub.name.lower()
+                        or _has_file_matching(sub, lambda n: "godotsharp" in n)
+                    ):
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return False
+
+
+def _is_webview(roots: list[Path]) -> bool:
+    for root in roots:
+        if (root / "nw.dll").is_file() or (root / "nw_elf.dll").is_file():
+            return True
+        if (root / "nw.pak").is_file() and (root / "icudtl.dat").is_file():
+            return True
+        has_chromium_base = (
+            (root / "v8_context_snapshot.bin").is_file()
+            or (root / "chrome_100_percent.pak").is_file()
+        )
+        if has_chromium_base and (
+            (root / "resources" / "app.asar").exists()
+            or (root / "resources" / "app").is_dir()
+            or (root / "LICENSE.electron.txt").is_file()
+            or ((root / "locales").is_dir() and (root / "resources.pak").is_file())
+            or ((root / "ffmpeg.dll").is_file() and (root / "resources.pak").is_file())
+        ):
+            return True
+    return False
+
+
+def _is_dotnet(exe_path: Path, game_dir: Path, roots: list[Path]) -> bool:
+    runtimeconfig_name = f"{exe_path.stem}.runtimeconfig.json"
+    for root in roots:
+        if (root / runtimeconfig_name).is_file():
+            return True
+        if any((root / marker).is_file() for marker in _DOTNET_MARKER_FILES):
+            return True
+    if has_pe_cli_header(exe_path):
+        return True
+    if has_pe_cli_header(game_dir / f"{exe_path.stem}.dll"):
+        return True
+    return False
+
+
+def _collect_descendant_pids(root_pid: int) -> list[int]:
+    if kernel32 is None:
+        return []
+
+    ctypes.set_last_error(0)
+    snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if snapshot in (None, 0, -1, _INVALID_HANDLE_VALUE):
+        return []
+
+    children_by_parent: dict[int, list[int]] = {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        entry_ptr = ctypes.pointer(entry)
+        if kernel32.Process32FirstW(snapshot, entry_ptr):
+            while True:
+                proc_pid = int(entry.th32ProcessID)
+                parent_pid = int(entry.th32ParentProcessID)
+                if proc_pid > 0 and proc_pid != parent_pid:
+                    children_by_parent.setdefault(parent_pid, []).append(proc_pid)
+                if not kernel32.Process32NextW(snapshot, entry_ptr):
+                    break
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+    visited: set[int] = {root_pid}
+    queue: deque[int] = deque([root_pid])
+    descendants: list[int] = []
+    while queue:
+        current = queue.popleft()
+        for child_pid in children_by_parent.get(current, ()):
+            if child_pid not in visited:
+                visited.add(child_pid)
+                descendants.append(child_pid)
+                queue.append(child_pid)
+    return descendants
+
+
+def _query_handle_image_path(handle: int) -> Path | None:
+    if kernel32 is None:
+        return None
+    capacity = 4096
+    while True:
+        buf = ctypes.create_unicode_buffer(capacity)
+        size = wintypes.DWORD(capacity)
+        ctypes.set_last_error(0)
+        try:
+            ok = kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.pointer(size))
+        except OSError as exc:
+            err = getattr(exc, "winerror", None) or ctypes.get_last_error()
+            ok = 0
+        else:
+            err = ctypes.get_last_error() if not ok else 0
+
+        if ok:
+            raw_path = buf.value[: size.value] if size.value else buf.value
+            if not raw_path:
+                return None
+            try:
+                return Path(raw_path).resolve()
+            except OSError:
+                return None
+        if err == _ERROR_INSUFFICIENT_BUFFER and capacity < 32768:
+            capacity *= 2
+            continue
+        return None
+
+
+def _query_handle_command_line(handle: int) -> str | None:
+    if ntdll is None:
+        return None
+    buf_size = 2048
+    for _ in range(3):
+        raw_buf = ctypes.create_string_buffer(buf_size)
+        ret_len = wintypes.ULONG(0)
+        try:
+            status = ntdll.NtQueryInformationProcess(
+                handle,
+                _PROCESS_COMMAND_LINE_INFORMATION,
+                raw_buf,
+                buf_size,
+                ctypes.pointer(ret_len),
+            )
+        except OSError:
+            return None
+
+        u_status = int(status) & 0xFFFFFFFF
+        if u_status == 0:
+            if buf_size < ctypes.sizeof(_UNICODE_STRING):
+                return None
+            us = _UNICODE_STRING.from_buffer(raw_buf)
+            byte_len = int(us.Length)
+            if byte_len == 0 or not us.Buffer:
+                return ""
+            char_count = byte_len // ctypes.sizeof(ctypes.c_wchar)
+            if char_count <= 0:
+                return ""
+            buf_addr = ctypes.addressof(raw_buf)
+            str_addr = int(us.Buffer)
+            if buf_addr <= str_addr < buf_addr + buf_size:
+                max_chars = (buf_addr + buf_size - str_addr) // ctypes.sizeof(ctypes.c_wchar)
+                char_count = min(char_count, max_chars)
+            try:
+                return ctypes.wstring_at(str_addr, char_count)
+            except (OSError, ValueError):
+                return None
+
+        if u_status in (
+            _STATUS_INFO_LENGTH_MISMATCH,
+            _STATUS_BUFFER_TOO_SMALL,
+            _STATUS_BUFFER_OVERFLOW,
+        ):
+            needed = int(ret_len.value)
+            next_size = max(needed + 64, buf_size * 2)
+            if next_size > 1_048_576:
+                return None
+            buf_size = next_size
+            continue
+        return None
+    return None
+
+
+def find_chromium_renderer_pids(browser_pid: int, game_exe: Path) -> list[int]:
+    """Find Chromium `--type=renderer` descendant PIDs inside game_exe's folder, or `[browser_pid]`."""
+    if (
+        isinstance(browser_pid, bool)
+        or not isinstance(browser_pid, int)
+        or browser_pid <= 0
+        or browser_pid > 0xFFFFFFFF
+    ):
+        return []
+    if kernel32 is None or ntdll is None:
+        return [int(browser_pid)]
+
+    try:
+        allowed_root = Path(game_exe).resolve().parent
+    except OSError:
+        allowed_root = Path(game_exe).absolute().parent
+    root_norm = Path(os.path.normcase(str(allowed_root)))
+
+    descendants = _collect_descendant_pids(int(browser_pid))
+    primary_renderers: list[int] = []
+    extension_renderers: list[int] = []
+
+    for child_pid in descendants:
+        ctypes.set_last_error(0)
+        try:
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(child_pid))
+        except OSError:
+            handle = None
+        if not handle:
+            continue
+
+        raw_handle = int(handle)
+        try:
+            img_path = _query_handle_image_path(raw_handle)
+            if img_path is None:
+                continue
+            img_norm = Path(os.path.normcase(str(img_path)))
+            if img_norm == root_norm or not img_norm.is_relative_to(root_norm):
+                continue
+
+            cmd_line = _query_handle_command_line(raw_handle)
+            if not cmd_line:
+                continue
+            if _EXCLUDED_CHROMIUM_TYPE_RE.search(cmd_line):
+                continue
+            if not _RENDERER_FLAG_RE.search(cmd_line):
+                continue
+
+            if _EXTENSION_FLAG_RE.search(cmd_line):
+                extension_renderers.append(child_pid)
+            else:
+                primary_renderers.append(child_pid)
+        finally:
+            kernel32.CloseHandle(raw_handle)
+
+    candidates = primary_renderers + extension_renderers
+    return candidates if candidates else [int(browser_pid)]
+
+
+def detect_engine(game_exe: Path) -> EngineProfile:
+    """Classify a Windows game executable using zero-touch passive disk & PE inspection."""
+    try:
+        exe_path = Path(game_exe).resolve()
+    except OSError:
+        exe_path = Path(game_exe).absolute()
+    game_dir = exe_path.parent
+    roots = _resolve_candidate_roots(exe_path)
+
+    # 1. Modern v2 engines
+    if _is_unity(exe_path, game_dir):
+        return _UNITY_PROFILE
+    if _is_unreal(roots, game_dir):
+        return _UNREAL_PROFILE
+    if _is_godot(exe_path, game_dir):
+        if _is_godot_dotnet(game_dir):
+            return _GODOT_DOTNET_PROFILE
+        return _GODOT_PROFILE
+    if _is_webview(roots):
+        return _WEBVIEW_PROFILE
+
+    # 2. v1 classic engines
+    if _is_renpy(roots):
+        return _RENPY_PROFILE
+    if _is_artemis(roots):
+        return _ARTEMIS_PROFILE
+    if _is_rgss(roots):
+        return _RGSS_PROFILE
+    if _is_kirikiri(roots):
+        return _KIRIKIRI_PROFILE
+
+    # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
+    if _is_dotnet(exe_path, game_dir, roots):
+        return _DOTNET_PROFILE
+
+    # 4. Unknown game: probe PE imports on executable and up to 16 sibling DLLs
+    if has_win32_text_or_dynamic_imports(exe_path):
+        return _UNKNOWN_GDI_PROFILE
+
+    dlls: list[Path] = []
+    for entry in _iter_entries(game_dir):
+        try:
+            if entry.is_file() and entry.name.lower().endswith(".dll"):
+                dlls.append(entry)
+                if len(dlls) == 16:
+                    break
+        except OSError:
+            continue
+
+    if any(has_win32_text_or_dynamic_imports(dll) for dll in dlls):
+        return _UNKNOWN_GDI_PROFILE
+
+    return _UNKNOWN_NATIVE_PROFILE

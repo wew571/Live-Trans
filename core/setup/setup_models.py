@@ -22,11 +22,14 @@ from zipfile import ZipFile, is_zipfile
 from core.translation.live_ct2_assets import CT2_ASSETS, ct2_checkpoint_ready, install_ct2_checkpoint
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, JA_MODEL_KEYS, OCR_SIZES,
-    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE,
+    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, QWEN_BACKEND_CUDA, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE,
     OCRSettings, ocr_model_key,
 )
 from core.translation.qwen_assets import (
-    DEFAULT_QWEN_QUANT, QwenAsset, qwen_asset, qwen_projector, qwen_projector_variants, qwen_quant_options,
+    DEFAULT_QWEN_QUANT, QwenAsset, qwen_asset, qwen_dflash_asset, qwen_dflash_variants,
+    qwen_eagle3_asset, qwen_eagle3_v1_asset, qwen_eagle3_v1_variants,
+    qwen_eagle3_v2_asset, qwen_eagle3_v2_variants,
+    qwen_light_projector, qwen_projector, qwen_projector_variants, qwen_quant_options,
 )
 from core.setup.setup_environment import read_setup_environment
 from core.setup.setup_types import DownloadCertificateError, DownloadInterrupted, InstallationItem, Progress
@@ -46,12 +49,22 @@ QWEN_2B_MODEL_KEY = "live-translate-qwen-2b"
 QWEN_9B_MODEL_KEY = "live-translate-qwen-9b"
 QWEN_27B_MODEL_KEY = "live-translate-qwen-27b"
 QWEN_RUNTIME_KEY = "live-qwen-runtime"
-_QWEN_RUNTIME_RELEASE = "b12621"
+QWEN_CUDA_RUNTIME_KEY = "live-qwen-cuda-runtime"
+_QWEN_RUNTIME_RELEASE = "b13024"
 _QWEN_RUNTIME_ZIP = f"llama-{_QWEN_RUNTIME_RELEASE}-bin-win-vulkan-x64.zip"
 _QWEN_RUNTIME_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{_QWEN_RUNTIME_RELEASE}/{_QWEN_RUNTIME_ZIP}"
+_QWEN_CUDA_ZIP = f"llama-{_QWEN_RUNTIME_RELEASE}-bin-win-cuda-12.4-x64.zip"
+_QWEN_CUDA_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{_QWEN_RUNTIME_RELEASE}/{_QWEN_CUDA_ZIP}"
+_QWEN_CUDART_ZIP = "cudart-llama-bin-win-cuda-12.4-x64.zip"
+_QWEN_CUDART_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{_QWEN_RUNTIME_RELEASE}/{_QWEN_CUDART_ZIP}"
 _RUNTIME_REQUIRED = {
     "llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "llama.dll",
     "ggml-base.dll", "ggml-vulkan.dll", "ggml.dll", "mtmd.dll",
+}
+_CUDA_RUNTIME_REQUIRED = {
+    "llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "llama.dll",
+    "ggml-base.dll", "ggml-cuda.dll", "ggml.dll", "mtmd.dll",
+    "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll",
 }
 _OPTIONAL_MODEL_KEYS = {
     JA_MODEL_KEYS["nllb"],
@@ -123,7 +136,9 @@ _QWEN_VARIANTS = {
     QWEN_9B: (QWEN_9B_MODEL_KEY, "Qwen3.5-9B"),
     QWEN_27B: (QWEN_27B_MODEL_KEY, "Qwen3.8-27B"),
 }
-_QWEN_RUNTIME_ASSET = _RemoteFile(38871144, "38c58fe8b3eb5bfb892d02e9b67349a1ee8eb5d1bf81c0fb4894a2d7ebaf1e4d")
+_QWEN_RUNTIME_ASSET = _RemoteFile(38680276, "7eca536aa65ffae82f83f9a5880ba1d72366c239e43fb3a99be3938e3adf591f")
+_QWEN_CUDA_ASSET = _RemoteFile(375835910, "47555ce07319915e0507e4773ca40620c09b728c11d9d283e83362502a97b59f")
+_QWEN_CUDART_ASSET = _RemoteFile(391443627, "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -314,6 +329,11 @@ def qwen_model_path(root: Path, variant: str = QWEN_4B, quant: str = DEFAULT_QWE
 
 
 def qwen_mmproj_path(root: Path, variant: str) -> Path:
+    light = qwen_light_projector(variant)
+    if light is not None:
+        light_path = root / "model" / light.filename
+        if _gguf_ready(light_path, light):
+            return light_path
     return root / "model" / qwen_projector(variant).filename
 
 
@@ -321,12 +341,53 @@ def qwen_mmproj_key(variant: str) -> str:
     return f"live-qwen-mmproj-{variant}"
 
 
+def qwen_dflash_key(variant: str) -> str:
+    return f"live-qwen-dflash-{variant}"
+
+
+def qwen_dflash_path(root: Path, variant: str) -> Path | None:
+    asset = qwen_dflash_asset(variant)
+    return (root / "model" / asset.filename) if asset is not None else None
+
+
+def qwen_eagle3_v1_key(variant: str) -> str:
+    return f"live-qwen-eagle3-v1-{variant}"
+
+
+def qwen_eagle3_v2_key(variant: str) -> str:
+    return f"live-qwen-eagle3-v2-{variant}"
+
+
+def qwen_eagle3_v1_path(root: Path, variant: str) -> Path | None:
+    asset = qwen_eagle3_v1_asset(variant)
+    return (root / "model" / asset.filename) if asset is not None else None
+
+
+def qwen_eagle3_v2_path(root: Path, variant: str) -> Path | None:
+    asset = qwen_eagle3_v2_asset(variant)
+    return (root / "model" / asset.filename) if asset is not None else None
+
+
+def qwen_eagle3_path(root: Path, variant: str) -> Path | None:
+    asset = qwen_eagle3_asset(variant)
+    return (root / "model" / asset.filename) if asset is not None else None
+
+
 def qwen_server_path(root: Path) -> Path:
     return root / "models" / "live-qwen-runtime" / f"{_QWEN_RUNTIME_RELEASE}-vulkan" / "llama-server.exe"
 
 
+def qwen_cuda_server_path(root: Path) -> Path:
+    return root / "models" / "live-qwen-runtime" / f"{_QWEN_RUNTIME_RELEASE}-cuda" / "llama-server.exe"
+
+
 def _qwen_runtime_archive(root: Path) -> Path:
     return qwen_server_path(root).parent.parent / _QWEN_RUNTIME_ZIP
+
+
+def _qwen_cuda_archives(root: Path) -> tuple[Path, Path]:
+    base = qwen_cuda_server_path(root).parent.parent
+    return base / _QWEN_CUDA_ZIP, base / _QWEN_CUDART_ZIP
 
 
 def _gguf_ready(path: Path, asset: QwenAsset) -> bool:
@@ -339,12 +400,11 @@ def _gguf_ready(path: Path, asset: QwenAsset) -> bool:
         return False
 
 
-def _qwen_runtime_ready(root: Path) -> bool:
-    directory = qwen_server_path(root).parent
+def _qwen_runtime_dir_ready(directory: Path, required: set[str]) -> bool:
     try:
         files = json.loads((directory / "installed.json").read_text(encoding="utf-8"))
         return (
-            isinstance(files, dict) and _RUNTIME_REQUIRED.issubset(files)
+            isinstance(files, dict) and required.issubset(files)
             and all(
                 _FILENAME.fullmatch(name) and name not in {".", ".."}
                 and type(size) is int and size > 0 and _same_size(directory / name, size)
@@ -355,6 +415,14 @@ def _qwen_runtime_ready(root: Path) -> bool:
         return False
 
 
+def _qwen_runtime_ready(root: Path) -> bool:
+    return _qwen_runtime_dir_ready(qwen_server_path(root).parent, _RUNTIME_REQUIRED)
+
+
+def qwen_cuda_runtime_ready(root: Path) -> bool:
+    return _qwen_runtime_dir_ready(qwen_cuda_server_path(root).parent, _CUDA_RUNTIME_REQUIRED)
+
+
 def _install_gguf(path: Path, asset: QwenAsset, progress: Progress) -> None:
     if not _gguf_ready(path, asset):
         _download({}, asset.url, asset, path, lambda amount: progress(amount, asset.size))
@@ -362,24 +430,22 @@ def _install_gguf(path: Path, asset: QwenAsset, progress: Progress) -> None:
             raise RuntimeError("The verified Qwen file is not a complete GGUF file.")
 
 
-def _install_qwen_runtime(root: Path, progress: Progress) -> None:
-    if _qwen_runtime_ready(root):
-        return
-    archive = _qwen_runtime_archive(root)
-    asset = _QWEN_RUNTIME_ASSET
-    _download({}, _QWEN_RUNTIME_URL, asset, archive, lambda amount: progress(amount, asset.size))
-    directory = qwen_server_path(root).parent
-    with TemporaryDirectory(dir=directory.parent, prefix="extract-") as temporary, ZipFile(archive) as bundle:
+def _extract_runtime_archives(archives: tuple[Path, ...], directory: Path, required: set[str]) -> None:
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory.parent, prefix="extract-") as temporary:
         stage = Path(temporary)
-        files = {}
-        for member in bundle.infolist():
-            name = member.filename
-            if not _FILENAME.fullmatch(name) or not (name.endswith(".dll") or name == "llama-server.exe"):
-                continue
-            with bundle.open(member) as source, (stage / name).open("xb") as destination:
-                copyfileobj(source, destination)
-            files[name] = member.file_size
-        if not _RUNTIME_REQUIRED.issubset(files):
+        files: dict[str, int] = {}
+        for archive in archives:
+            with ZipFile(archive) as bundle:
+                for member in bundle.infolist():
+                    name = member.filename
+                    if not _FILENAME.fullmatch(name) or not (name.endswith(".dll") or name == "llama-server.exe"):
+                        continue
+                    target = stage / name
+                    with bundle.open(member) as source, target.open("wb") as destination:
+                        copyfileobj(source, destination)
+                    files[name] = member.file_size
+        if not required.issubset(files):
             raise RuntimeError("The llama.cpp archive is missing files required by its server.")
         (stage / "installed.json").write_text(json.dumps(files), encoding="utf-8")
         directory.mkdir(exist_ok=True)
@@ -388,6 +454,33 @@ def _install_qwen_runtime(root: Path, progress: Progress) -> None:
         for name in files:
             (stage / name).replace(directory / name)
         (stage / manifest.name).replace(manifest)
+
+
+def _install_qwen_runtime(root: Path, progress: Progress) -> None:
+    if _qwen_runtime_ready(root):
+        return
+    archive = _qwen_runtime_archive(root)
+    asset = _QWEN_RUNTIME_ASSET
+    _download({}, _QWEN_RUNTIME_URL, asset, archive, lambda amount: progress(amount, asset.size))
+    _extract_runtime_archives((archive,), qwen_server_path(root).parent, _RUNTIME_REQUIRED)
+
+
+def _install_qwen_cuda_runtime(root: Path, progress: Progress) -> None:
+    if qwen_cuda_runtime_ready(root):
+        return
+    llama_archive, cudart_archive = _qwen_cuda_archives(root)
+    total_size = _QWEN_CUDA_ASSET.size + _QWEN_CUDART_ASSET.size
+    _download(
+        {}, _QWEN_CUDA_URL, _QWEN_CUDA_ASSET, llama_archive,
+        lambda amount: progress(amount, total_size),
+    )
+    _download(
+        {}, _QWEN_CUDART_URL, _QWEN_CUDART_ASSET, cudart_archive,
+        lambda amount: progress(_QWEN_CUDA_ASSET.size + amount, total_size),
+    )
+    _extract_runtime_archives(
+        (llama_archive, cudart_archive), qwen_cuda_server_path(root).parent, _CUDA_RUNTIME_REQUIRED,
+    )
 
 
 def model_items(
@@ -408,7 +501,8 @@ def model_items(
         selected.update((ocr_model_key("det", settings.det), ocr_model_key("rec", settings.rec)))
     if settings.flow == FLOW_DIRECT:
         qwen_asset(settings.qwen_model, settings.qwen_quant)
-        selected.update((_qwen_model_key(settings.qwen_model, settings.qwen_quant), QWEN_RUNTIME_KEY))
+        runtime_key = QWEN_CUDA_RUNTIME_KEY if settings.qwen_backend == QWEN_BACKEND_CUDA else QWEN_RUNTIME_KEY
+        selected.update((_qwen_model_key(settings.qwen_model, settings.qwen_quant), runtime_key))
         if vision:
             selected.add(qwen_mmproj_key(settings.qwen_model))
     else:
@@ -459,10 +553,52 @@ def model_items(
             partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
             optional=key not in selected,
         ))
+    for variant in qwen_dflash_variants():
+        key = qwen_dflash_key(variant)
+        if key not in selected and not include_optional:
+            continue
+        asset = qwen_dflash_asset(variant)
+        path = qwen_dflash_path(root, variant)
+        if asset is not None and path is not None:
+            items.append(InstallationItem(
+                key, f"DFlash (Qwen {variant.upper()})", "model",
+                partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
+                optional=key not in selected,
+            ))
+    for variant in qwen_eagle3_v1_variants():
+        key = qwen_eagle3_v1_key(variant)
+        if key not in selected and not include_optional:
+            continue
+        asset = qwen_eagle3_v1_asset(variant)
+        path = qwen_eagle3_v1_path(root, variant)
+        if asset is not None and path is not None:
+            items.append(InstallationItem(
+                key, f"Live EAGLE 3 v1 (Qwen {variant.upper()})", "model",
+                partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
+                optional=key not in selected,
+            ))
+    for variant in qwen_eagle3_v2_variants():
+        key = qwen_eagle3_v2_key(variant)
+        if key not in selected and not include_optional:
+            continue
+        asset = qwen_eagle3_v2_asset(variant)
+        path = qwen_eagle3_v2_path(root, variant)
+        if asset is not None and path is not None:
+            items.append(InstallationItem(
+                key, f"Live EAGLE 3 v2 (Qwen {variant.upper()})", "model",
+                partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
+                optional=key not in selected,
+            ))
     if QWEN_RUNTIME_KEY in selected or include_optional:
         items.append(InstallationItem(
             QWEN_RUNTIME_KEY, "llama.cpp Vulkan (Qwen)", "model", partial(_qwen_runtime_ready, root),
             partial(_install_qwen_runtime, root), optional=QWEN_RUNTIME_KEY not in selected,
+        ))
+    if QWEN_CUDA_RUNTIME_KEY in selected or include_optional:
+        items.append(InstallationItem(
+            QWEN_CUDA_RUNTIME_KEY, "llama.cpp CUDA 12 (Qwen · NVIDIA)", "model",
+            partial(qwen_cuda_runtime_ready, root),
+            partial(_install_qwen_cuda_runtime, root), optional=QWEN_CUDA_RUNTIME_KEY not in selected,
         ))
     return items
 

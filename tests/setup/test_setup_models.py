@@ -64,8 +64,9 @@ def test_startup_lists_addons_separately_from_required_models(tmp_path, monkeypa
     items = model_items(tmp_path, include_optional=True)
     assert {item.key for item in items if item.optional and not isinstance(item, QwenModelItem)} == {
         "translate-ja-en-nllb", "translate-ja-vi-nllb-custom", "live-ocr-medium-det", "live-ocr-medium-rec",
-        "live-ocr-tiny-det", "live-ocr-tiny-rec", "live-qwen-runtime", "live-qwen-mmproj-2b",
-        "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
+        "live-ocr-tiny-det", "live-ocr-tiny-rec", "live-qwen-runtime", "live-qwen-cuda-runtime",
+        "live-qwen-mmproj-2b", "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
+        "live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b",
     }
     assert all(item.optional for item in items if isinstance(item, QwenModelItem))
     assert {item.key for item in items if not item.optional} == {
@@ -82,7 +83,7 @@ def test_direct_inventory_requires_qwen_and_its_runtime_instead_of_pivot_models(
     settings_path = OCRSettings._path(tmp_path)
     legacy = json.loads(settings_path.read_text(encoding="utf-8"))
     settings_path.write_text(json.dumps(legacy | {"qwen_backend": "cuda-python"}), encoding="utf-8")
-    direct = {"live-ocr-medium-det", "live-ocr-medium-rec", "live-translate-qwen", "live-qwen-runtime"}
+    direct = {"live-ocr-medium-det", "live-ocr-medium-rec", "live-translate-qwen-ud-q5_k_xl", "live-qwen-runtime"}
     assert {item.key for item in model_items(tmp_path)} == direct
     startup = model_items(tmp_path, include_optional=True)
     assert {item.key for item in startup if not item.optional} == direct
@@ -94,9 +95,11 @@ def test_qwen_quant_catalog_exposes_supported_files_and_legacy_default(tmp_path)
 
     quants = setup_models.qwen_quant_options
     assert quants("2b") == ("IQ3_XS", "IQ4_XS", "IQ4_NL", "Q4_K_M", "Q6_K", "Q8_0")
+    assert quants("4b") == ("IQ3_XS", "IQ4_XS", "IQ4_NL", "Q4_K_M", "UD-Q5_K_XL", "Q6_K", "Q8_0")
     assert quants("27b") == ("IQ4_XS", "Q4_K_M", "Q6_K", "Q8_0")
     assert setup_models.qwen_model_path(tmp_path, "2b") == tmp_path / "model/Qwen3.5-2B-Q4_K_M.gguf"
     assert setup_models.qwen_model_path(tmp_path, "2b", "IQ3_XS") == tmp_path / "model/Qwen3.5-2B-IQ3_XS.gguf"
+    assert setup_models.qwen_model_path(tmp_path, "4b", "UD-Q5_K_XL") == tmp_path / "model/Qwen3.5-4B-UD-Q5_K_XL.gguf"
     with pytest.raises(ValueError, match="IQ3_XS"):
         setup_models.qwen_model_path(tmp_path, "27b", "IQ3_XS")
 
@@ -150,7 +153,7 @@ def test_direct_inventory_selects_only_requested_qwen_variant(tmp_path, variant,
     from core.settings.ocr_settings import PRESETS
     from core.setup.setup_models import QwenModelItem, model_items, qwen_model_path
 
-    settings = replace(PRESETS["Ultra"], qwen_model=variant)
+    settings = replace(PRESETS["Ultra"], qwen_model=variant, qwen_quant="Q4_K_M")
     selected = model_items(tmp_path, settings)
     assert {item.key for item in selected if item.key.startswith("live-translate-qwen")} == {key}
     assert not {"translate-ja-en", "live-translate-en-vi"} & {item.key for item in selected}
@@ -160,7 +163,7 @@ def test_direct_inventory_selects_only_requested_qwen_variant(tmp_path, variant,
         "live-translate-qwen", "live-translate-qwen-2b",
         "live-translate-qwen-9b", "live-translate-qwen-27b",
     }
-    assert len(qwen) == 22
+    assert len(qwen) == 23
     assert not qwen[key].optional
     assert all(item.optional for other, item in qwen.items() if other != key)
     assert qwen_model_path(tmp_path, variant) == tmp_path / "model" / filename
@@ -189,6 +192,50 @@ def test_qwen_runtime_installs_from_verified_zip_and_detects_missing_dll(tmp_pat
     assert not (setup_models.qwen_server_path(tmp_path).parent.parent / "outside.exe").exists()
     setup_models.qwen_server_path(tmp_path).with_name("ggml-vulkan.dll").unlink()
     assert not runtime.is_ready()
+
+
+def test_qwen_cuda_runtime_installs_both_zips_and_is_required_when_cuda_selected(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from zipfile import ZipFile
+
+    from core.settings.ocr_settings import PRESETS, QWEN_BACKEND_CUDA
+    from core.setup import setup_models
+
+    llama_zip, cudart_zip = setup_models._qwen_cuda_archives(tmp_path)
+    llama_zip.parent.mkdir(parents=True)
+    llama_files = {
+        "llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "llama.dll",
+        "ggml-base.dll", "ggml-cuda.dll", "ggml.dll", "mtmd.dll",
+    }
+    cudart_files = {"cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"}
+    with ZipFile(llama_zip, "w") as bundle:
+        for name in llama_files:
+            bundle.writestr(name, b"cuda binary")
+    with ZipFile(cudart_zip, "w") as bundle:
+        for name in cudart_files:
+            bundle.writestr(name, b"cudart binary")
+
+    monkeypatch.setattr(
+        setup_models, "_QWEN_CUDA_ASSET",
+        setup_models._RemoteFile(llama_zip.stat().st_size, sha256(llama_zip.read_bytes()).hexdigest()),
+    )
+    monkeypatch.setattr(
+        setup_models, "_QWEN_CUDART_ASSET",
+        setup_models._RemoteFile(cudart_zip.stat().st_size, sha256(cudart_zip.read_bytes()).hexdigest()),
+    )
+
+    cuda_settings = replace(PRESETS["Ultra"], qwen_backend=QWEN_BACKEND_CUDA)
+    required_keys = {item.key for item in setup_models.model_items(tmp_path, cuda_settings)}
+    assert setup_models.QWEN_CUDA_RUNTIME_KEY in required_keys
+    assert setup_models.QWEN_RUNTIME_KEY not in required_keys
+
+    inventory = {item.key: item for item in setup_models.model_items(tmp_path, cuda_settings, include_optional=True)}
+    cuda_item = inventory[setup_models.QWEN_CUDA_RUNTIME_KEY]
+    assert not cuda_item.is_ready()
+    cuda_item.install(lambda _c, _t: None)
+    assert cuda_item.is_ready()
+    setup_models.qwen_cuda_server_path(tmp_path).with_name("cudart64_12.dll").unlink()
+    assert not cuda_item.is_ready()
 
 
 def test_missing_saved_addons_fall_back_without_overwriting_saved_selection(tmp_path, monkeypatch):

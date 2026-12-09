@@ -26,7 +26,9 @@ from core.settings.ocr_settings import (
     supports_qwen_vision,
     valid_history_turns,
 )
-from core.setup.setup_models import qwen_quant_options
+from core.setup.setup_models import (
+    qwen_dflash_path, qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_quant_options,
+)
 from frontend.live.game_dictionary_window import SCRIPT_LABELS, SPEAKER_BOX_LABELS
 from frontend.settings.ocr_settings_window import (
     _LABELS, _PRESET_APPEARANCES, _QWEN_MODEL_NAMES, _call_with_appearance, selection_status,
@@ -38,7 +40,7 @@ from frontend.windows_shell import place_window_beside, raise_settings_window
 def _preset_fields(settings):
     return {
         "det": settings.det, "rec": settings.rec, "ja_model": settings.ja_model,
-        "flow": settings.flow, "qwen_model": settings.qwen_model,
+        "flow": settings.flow, "qwen_model": settings.qwen_model, "qwen_quant": settings.qwen_quant,
     }
 
 
@@ -109,7 +111,10 @@ class WebSettingsSession:
                 "qwen_quant": self._original.qwen_quant,
                 "qwen_thinking": self._original.qwen_thinking,
                 "qwen_vision": self._original.qwen_vision,
+                "qwen_vision_fast": self._original.qwen_vision_fast,
                 "qwen_temperature": self._original.qwen_temperature,
+                "qwen_backend": self._original.qwen_backend,
+                "qwen_speculative": self._original.qwen_speculative,
                 "animation_enabled": self._original.animation_enabled,
                 "settings_interface": self._original.settings_interface,
                 "crop_count": self._original.crop_count,
@@ -121,6 +126,7 @@ class WebSettingsSession:
                 "overlay_font_scale": self._original.overlay_font_scale,
                 "overlay_bg_opacity": self._original.overlay_bg_opacity,
                 "overlay_text_outline": self._original.overlay_text_outline,
+                "text_hook_dual_streams": self._original.text_hook_dual_streams,
                 "rule_name": self._rule_name(),
             },
             "presets": [{"name": name, **_preset_fields(preset)} for name, preset in PRESETS.items()],
@@ -130,7 +136,17 @@ class WebSettingsSession:
             "qwen_vision_models": [variant for variant in _QWEN_MODEL_NAMES if supports_qwen_vision(variant)],
             "qwen_option_labels": {
                 key: self._texts[f"qwen_{key}"]
-                for key in ("quant", "temperature", "temperature_hint", "thinking", "vision", "vision_hint")
+                for key in (
+                    "quant", "temperature", "temperature_hint", "thinking", "vision", "vision_hint",
+                    "backend", "backend_auto", "backend_cuda", "backend_vulkan",
+                    "speculative", "spec_none", "spec_dflash", "spec_eagle3_v1", "spec_eagle3_v2",
+                    "spec_missing", "spec_4b_only", "vision_fast",
+                )
+            },
+            "qwen_speculative_ready": {
+                "dflash": (p := qwen_dflash_path(self._root, "4b")) is not None and p.is_file(),
+                "eagle3_v1": (p := qwen_eagle3_v1_path(self._root, "4b")) is not None and p.is_file(),
+                "eagle3_v2": (p := qwen_eagle3_v2_path(self._root, "4b")) is not None and p.is_file(),
             },
             "crop_labels": {
                 "count": self._texts["crop_count"], "history": self._texts["history_turns"],
@@ -147,6 +163,7 @@ class WebSettingsSession:
                 "bg_opacity": self._texts["overlay_bg_opacity"],
                 "text_outline": self._texts["overlay_text_outline"],
             },
+            "text_hook_dual_streams_label": self._texts["text_hook_dual_streams"],
             "overlay_font_scale_min": OVERLAY_FONT_SCALE_MIN,
             "overlay_font_scale_max": OVERLAY_FONT_SCALE_MAX,
             "overlay_bg_opacity_min": OVERLAY_BG_OPACITY_MIN,
@@ -190,10 +207,16 @@ class WebSettingsSession:
             thinking = draft.get("qwen_thinking", self._original.qwen_thinking)
             vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(variant)
             vision = draft.get("qwen_vision", vision_supported and self._original.qwen_vision)
+            raw_vision_fast = draft.get("qwen_vision_fast", self._original.qwen_vision_fast if vision else False)
+            if type(raw_vision_fast) is not bool:
+                raise ValueError("Invalid vision fast flag")
+            backend = draft.get("qwen_backend", self._original.qwen_backend)
+            speculative = draft.get("qwen_speculative", self._original.qwen_speculative)
             temperature = normalize_qwen_temperature(
                 draft.get("qwen_temperature", self._original.qwen_temperature),
             )
             game_script_enabled = draft.get("game_script_enabled", self._original.game_script_enabled)
+            vision_fast = bool(vision is True and raw_vision_fast and not game_script_enabled)
             if vision is True:
                 game_dictionary_enabled = False
             elif "game_dictionary_enabled" in draft:
@@ -208,7 +231,10 @@ class WebSettingsSession:
                 self._original, det=draft["det"], rec=draft["rec"], ja_model=draft["ja_model"],
                 flow=flow, qwen_context=context, qwen_rule=self._selected_rule, qwen_model=variant,
                 qwen_quant=quant, qwen_thinking=thinking, qwen_vision=vision,
+                qwen_vision_fast=vision_fast,
                 qwen_temperature=temperature,
+                qwen_backend=backend,
+                qwen_speculative=speculative,
                 animation_enabled=draft.get("animation_enabled", self._original.animation_enabled),
                 settings_interface=draft.get("settings_interface", self._original.settings_interface),
                 crop_count=draft.get("crop_count", self._original.crop_count),
@@ -220,6 +246,7 @@ class WebSettingsSession:
                 overlay_font_scale=draft.get("overlay_font_scale", self._original.overlay_font_scale),
                 overlay_bg_opacity=draft.get("overlay_bg_opacity", self._original.overlay_bg_opacity),
                 overlay_text_outline=draft.get("overlay_text_outline", self._original.overlay_text_outline),
+                text_hook_dual_streams=draft.get("text_hook_dual_streams", self._original.text_hook_dual_streams),
             )
         except (KeyError, TypeError, ValueError):
             return {"ok": False, "message": self._texts["error"], "preset": None}

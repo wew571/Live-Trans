@@ -1,0 +1,626 @@
+"""Payload decoding, engine tag stripping, deduplication, and dialogue scoring for Frida hooks."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from itertools import groupby
+import re
+import struct
+from typing import Any
+
+from core.live.live_text_processing import strip_lone_surrogates
+
+
+_JAPANESE_RE = re.compile(r"[\u3041-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
+_KANA_RE = re.compile(r"[\u3041-\u309f\u30a1-\u30fa]")
+_KANJI_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff]+")
+
+_LINE_BREAK_RE = re.compile(r"[ \t]*(?:\\r\\n|\\n|\\?[\r\n]+)[ \t]*")
+_REPEATED_QUOTE_RE = re.compile(r"(「[^「」]+」|『[^『』]+』)(?:\1)+")
+_SENTENCE_BREAK_RE = re.compile(r"(?<=[。！？])(?=[^。！？!?」』])")
+_SIMPLIFIED_CHINESE_RE = re.compile(
+    r"[这们说还无时复觉书语发见对岁进过边为从么东车长门问间闻风飞马鸟鱼爱现实样开关动话请谢认识让给经欢买卖亲热电气头脸]"
+)
+
+_RENPY_TAG_INNER = (
+    r"(?:"
+    r"(?:color|size|font|cps|a|alpha|outlinecolor)=[^{}]+"
+    r"|/(?:color|size|font|cps|a|alpha|outlinecolor)"
+    r"|(?:space|vspace|image)=[^{}]+"
+    r"|(?:nw|w|p)(?:=[^{}]*)?"
+    r"|/?(?:b|i|u|s)"
+    r"|plain|fast"
+    r")"
+)
+_RENPY_TOKEN_RE = re.compile(r"(\{\{)|\{" + _RENPY_TAG_INNER + r"\}", re.IGNORECASE)
+
+_KIRIKIRI_R_RE = re.compile(r"\[r\]", re.IGNORECASE)
+_KIRIKIRI_TAG_RE = re.compile(
+    r"\[(?:"
+    r"ruby\s+(?:[^\]]*\s)?text=(?:\"[^\"]*\"|'[^']*'|[^\]\s]+)(?:\s+[^\]]*)?"
+    r"|wait\s+(?:[^\]]*\s)?time=[^\]]+"
+    r"|font\s+[^\]]+"
+    r"|resetfont|l|p|cm|er|np"
+    r")\]",
+    re.IGNORECASE,
+)
+
+_RGSS_CODE_RE = re.compile(r"\\(?:[cis]\[\d+\]|[.|!^><$])", re.IGNORECASE)
+
+_TMP_SIMPLE_TAGS = (
+    r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
+)
+_TMP_PARAM_TAGS = (
+    r"color|size|alpha|mark|cspace|mspace|line-height|line-indent|margin|pos|space"
+    r"|voffset|width|indent|align|font|font-weight|material|sprite|link|gradient"
+    r"|rotate|scale|style"
+)
+_TMP_TAG_RE = re.compile(
+    r"<#[0-9a-fA-F]{3,8}>"
+    r"|</(?:" + _TMP_SIMPLE_TAGS + r"|" + _TMP_PARAM_TAGS + r")\s*>"
+    r"|<(?:(?:" + _TMP_SIMPLE_TAGS + r")(?:\s*/?|=[^<>]*|\s+[A-Za-z_:][\w:.-]*\s*=[^<>]*)"
+    r"|(?:" + _TMP_PARAM_TAGS + r")(?:\s+[^<>]*|=[^<>]*)?/?)>",
+    re.IGNORECASE,
+)
+
+_STARDEW_PORTRAIT_CMD_RE = re.compile(r"\$(?:h|s|u|l|a|e|k|q|r)(?=$|[\s#$^])")
+_STARDEW_PAGE_BREAK_RE = re.compile(
+    r"[ \t]*(?:(?:#\$e#|#?\$b(?:#|(?=$|[\s#$^])))[ \t]*)+"
+)
+
+_GODOT_LB_SENTINEL = "\ufdd0"
+_GODOT_RB_SENTINEL = "\ufdd1"
+_GODOT_LB_RE = re.compile(r"\[lb\]", re.IGNORECASE)
+_GODOT_RB_RE = re.compile(r"\[rb\]", re.IGNORECASE)
+_GODOT_IMG_RE = re.compile(r"\[img(?:\s+[^\]]*|=[^\]]*)?\].*?\[/img\]", re.IGNORECASE | re.DOTALL)
+_GODOT_BBCODE_RE = re.compile(
+    r"\[/?(?:b|i|u|s|code|center|left|right|fill|indent|ul|ol|p|br)\]"
+    r"|\[(?:p|ul|ol)(?:\s+[A-Za-z_]\w*\s*=[^\]]*)+\]"
+    r"|\[/?(?:"
+    r"color|bgcolor|fgcolor|font|font_size|outline_size|outline_color"
+    r"|url|hint|wave|tornado|shake|fade|rainbow|pulse|cell|table"
+    r"|dropcap|opentype_features"
+    r")(?:=[^\]]*|\s+[^\]]*)?\]",
+    re.IGNORECASE,
+)
+
+_BRACKETED_SPEAKER_RE = re.compile(r"^【([^【】。！？\r\n]{1,24})】[ \t\r\n]*(.+)$", re.DOTALL)
+
+_ASCII_PUNCT_OR_DIGITS_RE = re.compile(r"^[0-9\s!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~]+$")
+_HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]+(?:\s+0x[0-9a-fA-F]+)*$", re.IGNORECASE)
+_FPS_TELEMETRY_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?\s*(?:fps|ms|hz)|fps\s*[:=]?\s*\d+(?:\.\d+)?|\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)$",
+    re.IGNORECASE,
+)
+_WINDOWS_PATH_RE = re.compile(
+    r"^(?:[A-Za-z]:[\\/][^\r\n「」『』]+|\\\\[^\s\\/]+[\\/][^\r\n「」『』]+)$"
+)
+_ASSET_EXTENSIONS = (
+    r"png|jpe?g|bmp|gif|webp|tga|dds|psd|svg|ico"
+    r"|avi|mp4|webm|ogv|wmv|mpe?g|mov"
+    r"|ttf|otf|ttc|woff2?"
+    r"|ogg|wav|mp3|flac|opus|m4a|aac|wma|midi?|pcm"
+    r"|xp3|pfs|ast|ks|tjs|asd|scn|psb|rpym?c?|rpa"
+    r"|rgss(?:ad|[23]a)|rxdata|rvdata2?"
+    r"|json|ya?ml|xml|ini|cfg|conf|toml|csv|tsv|txt|log"
+    r"|dat|bin|pak|arc|nsa|sar|cpk|pck|vfs|ypf|int|hg3|cst"
+    r"|luac?|js|py[cod]?|dll|exe|so|pdb|hlsl|glsl|shader|fx|save?"
+)
+_ASSET_OR_SCRIPT_FILE_RE = re.compile(
+    r"^[\w.\-/\\]*[\w\-]\.(?:" + _ASSET_EXTENSIONS + r")$",
+    re.IGNORECASE,
+)
+_POSIX_ASSET_PATH_RE = re.compile(
+    r"^(?:\.\.?[\\/][A-Za-z0-9_.\-/\\]+|/[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+|[A-Za-z0-9_.\-]+(?:[\\/][A-Za-z0-9_.\-]+){2,})$"
+)
+_ASCII_IDENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_LOWER_CAMEL_OR_HUNGARIAN_RE = re.compile(r"^[a-z]+[A-Z][A-Za-z0-9]*$")
+_PASCAL_IDENT_RE = re.compile(r"^[A-Z][a-z]{2,}[A-Z][A-Za-z0-9]*$")
+
+_UI_UPPER_TOKENS = frozenset(
+    {
+        "SAVE",
+        "LOAD",
+        "AUTO",
+        "SKIP",
+        "CONFIG",
+        "TITLE",
+        "LOG",
+        "BACK",
+        "START",
+        "EXIT",
+        "QUIT",
+        "MENU",
+        "SYSTEM",
+        "OPTION",
+        "OPTIONS",
+        "PREFS",
+        "HISTORY",
+        "GALLERY",
+        "EXTRA",
+        "CG",
+        "BGM",
+        "SE",
+        "VOICE",
+        "YES",
+        "NO",
+        "OK",
+        "CANCEL",
+        "CLOSE",
+        "RETURN",
+        "NEXT",
+        "PREV",
+        "NEW GAME",
+        "CONTINUE",
+    }
+)
+_UI_LOWER_TOKENS = frozenset(token.casefold() for token in _UI_UPPER_TOKENS)
+_SENTENCE_PUNCT_CHARS = frozenset("。！？…‥!?")
+_DIALOGUE_QUOTE_PAIRS = (("「", "」"), ("『", "』"), ("“", "”"))
+_DIALOGUE_QUOTE_CHARS = frozenset("「」『』“”")
+
+
+@dataclass(frozen=True)
+class CleanedHookEvent:
+    stream: str
+    hook: str
+    label: str
+    speaker: str
+    text: str
+    auto_select: bool
+    priority: int
+
+
+def _sanitize_decoded(text: str) -> str:
+    return strip_lone_surrogates(text).replace("\x00", "")
+
+
+def _decode_utf16le(data: bytes) -> str:
+    if data.startswith(b"\xff\xfe"):
+        data = data[2:]
+    try:
+        return _sanitize_decoded(data.decode("utf-16-le", errors="surrogatepass"))
+    except UnicodeDecodeError:
+        if len(data) % 2 == 1 and data[-1] == 0:
+            return _sanitize_decoded(data[:-1].decode("utf-16-le", errors="surrogatepass"))
+        return _sanitize_decoded(data.decode("utf-16-le", errors="replace"))
+
+
+def _decode_utf16(data: bytes) -> str:
+    if data.startswith(b"\xfe\xff"):
+        body = data[2:]
+        try:
+            return _sanitize_decoded(body.decode("utf-16-be", errors="surrogatepass"))
+        except UnicodeDecodeError:
+            return _sanitize_decoded(body.decode("utf-16-be", errors="replace"))
+    return _decode_utf16le(data)
+
+
+def _decode_utf8_lenient(data: bytes) -> str:
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    try:
+        return _sanitize_decoded(data.decode("utf-8", errors="surrogatepass"))
+    except UnicodeDecodeError:
+        return _sanitize_decoded(data.decode("utf-8", errors="replace"))
+
+
+def _decode_utf32le(data: bytes) -> str:
+    aligned_len = (len(data) // 4) * 4
+    if aligned_len <= 0:
+        return ""
+    chars: list[str] = []
+    for idx, (cp,) in enumerate(struct.iter_unpack("<I", memoryview(data)[:aligned_len])):
+        if cp == 0:
+            break
+        if idx == 0 and cp == 0x0000FEFF:
+            continue
+        if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+            continue
+        chars.append(chr(cp))
+    return _sanitize_decoded("".join(chars))
+
+
+def _has_interior_utf16le_nuls(data: bytes) -> bool:
+    if len(data) < 4 or len(data) % 2 != 0:
+        return False
+    end = len(data)
+    while end >= 2 and data[end - 2] == 0 and data[end - 1] == 0:
+        end -= 2
+    trimmed = data[:end]
+    if len(trimmed) < 4:
+        return False
+    interior_ascii_le = 0
+    for idx in range(0, len(trimmed), 2):
+        lo = trimmed[idx]
+        hi = trimmed[idx + 1]
+        if lo == 0 and hi != 0:
+            return False
+        if lo != 0 and hi == 0 and idx < len(trimmed) - 2:
+            interior_ascii_le += 1
+    return interior_ascii_le >= 1
+
+
+def _has_utf16le_nul_signal(data: bytes) -> bool:
+    if len(data) < 2 or len(data) % 2 != 0:
+        return False
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    if any(data[idx] != 0 and data[idx + 1] == 0 for idx in range(0, len(data), 2)):
+        return True
+    return len(data) >= 4 and data.endswith(b"\x00\x00") and any(b != 0 for b in data[:-2])
+
+
+def _has_control_or_pua_mojibake(decoded: str) -> bool:
+    body = decoded.rstrip("\x00")
+    if "\x00" in body:
+        return True
+    for ch in body:
+        code = ord(ch)
+        if (
+            (0x01 <= code <= 0x08)
+            or (0x0B <= code <= 0x0C)
+            or (0x0E <= code <= 0x1F)
+            or (0x7F <= code <= 0x9F)
+            or (0xE000 <= code <= 0xF8FF)
+        ):
+            return True
+    return False
+
+
+def decode_payload(raw_bytes: bytes, encoding: str = "auto") -> str:
+    data = bytes(raw_bytes)
+    if not data:
+        return ""
+    norm_enc = (encoding or "auto").strip().lower().replace("_", "-")
+    if norm_enc in ("utf-32-le", "utf32le", "utf-32le", "utf-32", "utf32"):
+        return _decode_utf32le(data)
+    if norm_enc in ("utf-16-le", "utf16le", "utf-16le"):
+        return _decode_utf16le(data)
+    if norm_enc in ("utf-16", "utf16"):
+        return _decode_utf16(data)
+    if norm_enc in ("utf-8", "utf8", "utf-8-sig"):
+        return _decode_utf8_lenient(data)
+    if norm_enc in ("cp932", "shift-jis", "sjis", "ms932"):
+        return _sanitize_decoded(data.decode("cp932", errors="replace"))
+
+    # "auto" mode
+    if data.startswith(b"\xef\xbb\xbf"):
+        try:
+            decoded_bom_utf8 = data[3:].decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            decoded_bom_utf8 = None
+        if decoded_bom_utf8 is not None and not _has_control_or_pua_mojibake(decoded_bom_utf8):
+            return _sanitize_decoded(decoded_bom_utf8)
+
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")) or _has_interior_utf16le_nuls(data):
+        return _decode_utf16(data)
+
+    try:
+        decoded_utf8 = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        decoded_utf8 = None
+    if decoded_utf8 is not None and not _has_control_or_pua_mojibake(decoded_utf8):
+        return _sanitize_decoded(decoded_utf8)
+
+    try:
+        decoded_cp932 = data.decode("cp932", errors="strict")
+    except UnicodeDecodeError:
+        decoded_cp932 = None
+    if decoded_cp932 is not None and not _has_control_or_pua_mojibake(decoded_cp932):
+        return _sanitize_decoded(decoded_cp932)
+
+    if len(data) % 2 == 0 and _has_utf16le_nul_signal(data):
+        return _decode_utf16le(data)
+
+    return _sanitize_decoded(data.decode("utf-8", errors="replace"))
+
+
+def _strip_renpy_tags(text: str) -> str:
+    return _RENPY_TOKEN_RE.sub(lambda match: "{" if match.group(1) else "", text)
+
+
+def _strip_stardew_commands(text: str) -> str:
+    cleaned = _STARDEW_PORTRAIT_CMD_RE.sub("", text)
+
+    def _replace_break(match: re.Match[str]) -> str:
+        start, end = match.start(), match.end()
+        if start == 0 or end == len(cleaned):
+            return ""
+        if cleaned[start - 1] in "\r\n" or cleaned[end] in "\r\n":
+            return ""
+        return " "
+
+    return _STARDEW_PAGE_BREAK_RE.sub(_replace_break, cleaned)
+
+
+def _strip_godot_tags(text: str) -> str:
+    out = _GODOT_LB_RE.sub(_GODOT_LB_SENTINEL, text)
+    out = _GODOT_RB_RE.sub(_GODOT_RB_SENTINEL, out)
+    out = _GODOT_IMG_RE.sub("", out)
+    out = _GODOT_BBCODE_RE.sub("", out)
+    return out.replace(_GODOT_LB_SENTINEL, "[").replace(_GODOT_RB_SENTINEL, "]")
+
+
+def strip_engine_tags(text: str, engine_id: str) -> str:
+    if not text:
+        return ""
+    eid = (engine_id or "auto").strip().lower()
+    if eid == "renpy":
+        return _strip_renpy_tags(text)
+    if eid == "auto":
+        if any(match.group(1) is None for match in _RENPY_TOKEN_RE.finditer(text)):
+            return _strip_renpy_tags(text)
+        return text
+    if eid in ("kirikiri", "kirikiriz", "krkr", "krkrz"):
+        converted = _KIRIKIRI_R_RE.sub("\n", text)
+        return _KIRIKIRI_TAG_RE.sub("", converted)
+    if eid in ("rgss", "rgss1", "rgss2", "rgss3"):
+        return _RGSS_CODE_RE.sub("", text)
+    if eid == "webview":
+        return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
+    if eid in ("unity", "unreal"):
+        return _TMP_TAG_RE.sub("", text)
+    if eid == "dotnet":
+        return _strip_stardew_commands(_TMP_TAG_RE.sub("", text))
+    if eid == "godot":
+        return _strip_godot_tags(text)
+    return text
+
+
+def _clean_unquoted_sentences(text: str) -> str:
+    if text.startswith(("「", "『")) or '"' in text:
+        return text
+    runs = [
+        (sentence, sum(1 for _ in copies))
+        for sentence, copies in groupby(part.strip() for part in _SENTENCE_BREAK_RE.split(text) if part.strip())
+    ]
+    if not any(count > 1 for _, count in runs):
+        return text
+    japanese_end = max((i + 1 for i, (sentence, _) in enumerate(runs) if _KANA_RE.search(sentence)), default=0)
+    variants = runs[japanese_end:]
+    if (
+        japanese_end
+        and variants
+        and any(count > 1 for _, count in runs[:japanese_end])
+        and all(count > 1 for _, count in variants)
+        and _SIMPLIFIED_CHINESE_RE.search(variants[0][0])
+    ):
+        runs = runs[:japanese_end]
+    return "".join(sentence for sentence, _ in runs)
+
+
+def _collapse_uniform_char_stutter(text: str) -> str:
+    if len(text) < 6:
+        return text
+    runs: list[tuple[str, int]] = [(ch, sum(1 for _ in grp)) for ch, grp in groupby(text)]
+    non_nl_runs = [(ch, cnt) for ch, cnt in runs if ch not in ("\r", "\n")]
+    if len(non_nl_runs) < 2:
+        return text
+    letter_runs = [(ch, cnt) for ch, cnt in non_nl_runs if ch.isalnum()]
+    if len(letter_runs) < 2 or not all(cnt >= 2 for _, cnt in letter_runs):
+        return text
+    non_space_runs = [(ch, cnt) for ch, cnt in non_nl_runs if not ch.isspace()]
+    single_punct = sum(1 for _, cnt in non_space_runs if cnt == 1)
+    if single_punct > 1 or (single_punct == 1 and len(letter_runs) < 5):
+        return text
+
+    chosen_k = 0
+    for k in (4, 3, 2):
+        divisible_letters = sum(1 for _, cnt in letter_runs if cnt % k == 0)
+        if k >= 3:
+            if len(letter_runs) >= 3 and divisible_letters * 4 >= len(letter_runs) * 3:
+                chosen_k = k
+                break
+            if len(letter_runs) == 2 and divisible_letters == 2 and all(cnt >= k for _, cnt in letter_runs):
+                if len(non_space_runs) >= 3 or all(_KANJI_RE.fullmatch(ch) for ch, _ in letter_runs):
+                    chosen_k = k
+                    break
+        else:
+            if len(letter_runs) >= 5 and divisible_letters * 5 >= len(letter_runs) * 4:
+                chosen_k = 2
+                break
+
+    if chosen_k < 2:
+        return text
+
+    out: list[str] = []
+    for ch, cnt in runs:
+        if ch in ("\r", "\n"):
+            out.append(ch * cnt)
+        else:
+            out.append(ch * max(1, (cnt + chosen_k // 2) // chosen_k))
+    return "".join(out)
+
+
+def deduplicate_repeated_text(text: str) -> str:
+    if not text:
+        return ""
+    destuttered = _collapse_uniform_char_stutter(text)
+    original = destuttered.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not original:
+        return ""
+    flattened = _LINE_BREAK_RE.sub("", destuttered).strip()
+    candidate = flattened
+
+    def _valid_period(s: str, period: int) -> bool:
+        if not (2 <= period < len(s)):
+            return False
+        if period == 2 and all(_KANA_RE.fullmatch(ch) for ch in s[:2]):
+            return False
+        return True
+
+    prefix, quote, variants = candidate.partition('"')
+    prefix_clean = prefix.strip()
+    if quote and variants.endswith('"') and _JAPANESE_RE.search(prefix_clean):
+        repeat = (prefix_clean + prefix_clean).find(prefix_clean, 1)
+        if _valid_period(prefix_clean, repeat):
+            candidate = prefix_clean[:repeat]
+    else:
+        repeat = (candidate + candidate).find(candidate, 1)
+        if _valid_period(candidate, repeat):
+            candidate = candidate[:repeat]
+
+    candidate = _REPEATED_QUOTE_RE.sub(r"\1", candidate)
+    candidate = _clean_unquoted_sentences(candidate)
+    return original if candidate == flattened else candidate
+
+
+def split_speaker_and_dialogue(speaker: str, text: str) -> tuple[str, str]:
+    clean_speaker = speaker.strip()
+    clean_text = text.strip()
+    if clean_speaker:
+        return clean_speaker, clean_text
+    match = _BRACKETED_SPEAKER_RE.match(clean_text)
+    if match is not None:
+        extracted_speaker = match.group(1).strip()
+        remaining_dialogue = match.group(2).strip()
+        if extracted_speaker and remaining_dialogue:
+            return extracted_speaker, remaining_dialogue
+    return "", clean_text
+
+
+def _is_ascii_programmatic_identifier(s: str) -> bool:
+    if not s.isascii() or not _ASCII_IDENT_TOKEN_RE.fullmatch(s):
+        return False
+    if "_" in s or any(ch.isdigit() for ch in s):
+        return True
+    if _LOWER_CAMEL_OR_HUNGARIAN_RE.fullmatch(s):
+        return True
+    if _PASCAL_IDENT_RE.fullmatch(s):
+        return True
+    return False
+
+
+def is_technical_noise(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return True
+    if not any(ch.isalnum() for ch in s):
+        return True
+    if _ASCII_PUNCT_OR_DIGITS_RE.fullmatch(s):
+        return True
+    if _HEX_ADDR_RE.fullmatch(s):
+        return True
+    if _FPS_TELEMETRY_RE.fullmatch(s):
+        return True
+    if _WINDOWS_PATH_RE.fullmatch(s):
+        return True
+    if _ASSET_OR_SCRIPT_FILE_RE.fullmatch(s):
+        return True
+    if _POSIX_ASSET_PATH_RE.fullmatch(s):
+        return True
+    if _is_ascii_programmatic_identifier(s):
+        return True
+    return False
+
+
+def score_dialogue_priority(text: str, *, is_vm_primary: bool = False) -> int:
+    if is_vm_primary:
+        return 100
+    s = text.strip()
+    if not s or is_technical_noise(s):
+        return 0
+
+    if s in _UI_UPPER_TOKENS or (s.isascii() and s.isupper() and len(s) <= 16):
+        return 5
+
+    score = 15
+
+    if any(open_q in s and close_q in s for open_q, close_q in _DIALOGUE_QUOTE_PAIRS):
+        score += 22
+    elif any(ch in _DIALOGUE_QUOTE_CHARS for ch in s):
+        score += 16
+    elif s.count('"') >= 2:
+        score += 6
+
+    if _KANA_RE.search(s):
+        score += 24
+    elif _KANJI_RE.search(s):
+        score += 16
+    else:
+        words = _LATIN_WORD_RE.findall(s)
+        if len(words) >= 4:
+            score += 20
+        elif len(words) >= 2:
+            score += 12
+
+    if any(ch in _SENTENCE_PUNCT_CHARS for ch in s):
+        score += 15
+
+    length = len(s)
+    if 8 <= length <= 160:
+        score += 18
+    elif 4 <= length <= 200:
+        score += 14
+    elif 2 <= length < 4:
+        score += 4
+    elif 200 < length <= 500:
+        score += 8
+    elif length > 500:
+        score -= 10
+
+    if s.casefold() in _UI_LOWER_TOKENS:
+        score -= 20
+
+    return max(0, min(89, score))
+
+
+def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHookEvent | None:
+    if not isinstance(payload, Mapping):
+        return None
+    raw_stream = payload.get("stream")
+    if not isinstance(raw_stream, str):
+        return None
+    stream = raw_stream.strip()
+    if not stream:
+        return None
+
+    raw_text_field = payload.get("text")
+    if isinstance(raw_text_field, str) and (raw_text_field or not payload.get("rawHex")):
+        raw_text = _sanitize_decoded(raw_text_field)
+    else:
+        raw_hex = payload.get("rawHex")
+        if not isinstance(raw_hex, str) or not raw_hex.strip():
+            return None
+        try:
+            raw_bytes = bytes.fromhex(raw_hex)
+        except ValueError:
+            return None
+        encoding = str(payload.get("encoding") or "auto")
+        raw_text = decode_payload(raw_bytes, encoding)
+
+    stripped_text = strip_engine_tags(raw_text, engine_id)
+    deduped_text = deduplicate_repeated_text(stripped_text)
+
+    raw_speaker = str(payload.get("speaker") or "")
+    cleaned_speaker_input = strip_engine_tags(_sanitize_decoded(raw_speaker), engine_id)
+    speaker, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
+
+    if is_technical_noise(cleaned_text):
+        return None
+
+    raw_auto = (
+        payload.get("auto_select")
+        if "auto_select" in payload
+        else payload.get("autoSelect", False)
+    )
+    auto_select = bool(raw_auto)
+    raw_priority = payload.get("priority")
+    if isinstance(raw_priority, int) and not isinstance(raw_priority, bool) and raw_priority > 0:
+        priority = int(raw_priority)
+    else:
+        priority = score_dialogue_priority(cleaned_text, is_vm_primary=auto_select)
+
+    hook = str(payload.get("hook") or "").strip() or engine_id
+    label = str(payload.get("label") or "").strip() or f"{hook} ({stream})"
+
+    return CleanedHookEvent(
+        stream=stream,
+        hook=hook,
+        label=label,
+        speaker=speaker,
+        text=cleaned_text,
+        auto_select=auto_select,
+        priority=priority,
+    )

@@ -15,7 +15,7 @@ from queue import Queue
 import site
 import sys
 from threading import Event, Lock, Thread
-from time import monotonic, sleep
+from time import monotonic, perf_counter, sleep
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -73,13 +73,13 @@ except ImportError:
         pass
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, FLOW_PIVOT, HISTORY_TURNS_MAX, OCR_SIZES, QWEN_4B,
-    QWEN_CONTEXT_DEFAULT, QWEN_TEMPERATURE_DEFAULT, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE, OCRSettings,
-    normalize_qwen_temperature, ocr_model_key,
+    QWEN_BACKEND_AUTO, QWEN_CONTEXT_DEFAULT, QWEN_TEMPERATURE_DEFAULT, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE,
+    OCRSettings, normalize_qwen_temperature, ocr_model_key,
 )
 from core.translation.qwen_assets import DEFAULT_QWEN_QUANT
 from core.setup.setup_models import resolve_model
 
-_STREAM_MIN_INTERVAL = 0.06
+_STREAM_MIN_INTERVAL = 0.032
 _FILE_TYPE_PIPE = 3
 _ERROR_BROKEN_PIPE = 109
 _ERROR_PIPE_NOT_CONNECTED = 233
@@ -354,7 +354,10 @@ def _load_translation(request, resources):
         qwen_quant=request.get("qwen_quant", DEFAULT_QWEN_QUANT),
         qwen_thinking=request.get("qwen_thinking", False),
         qwen_vision=request.get("qwen_vision", False),
+        qwen_vision_fast=bool(request.get("qwen_vision_fast", False)) and bool(request.get("qwen_vision", False)),
         qwen_temperature=request.get("qwen_temperature", QWEN_TEMPERATURE_DEFAULT),
+        qwen_backend=request.get("qwen_backend", QWEN_BACKEND_AUTO),
+        qwen_speculative=request.get("qwen_speculative", False),
     )
     if settings.flow == FLOW_NLLB_VINAI:
         return load_translator(direct_japanese=True)
@@ -362,14 +365,35 @@ def _load_translation(request, resources):
         return load_translator(settings.ja_model)
 
     from core.translation.live_qwen import QwenTranslator
-    from core.setup.setup_models import qwen_mmproj_path, qwen_model_path, qwen_server_path
+    from core.setup.setup_models import (
+        qwen_cuda_server_path, qwen_dflash_path, qwen_eagle3_path,
+        qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_mmproj_path,
+        qwen_model_path, qwen_server_path,
+    )
 
     model_path = qwen_model_path(_ROOT, settings.qwen_model, settings.qwen_quant)
     options = {"rules": request.get("qwen_rules", ""), "thinking": settings.qwen_thinking}
     if settings.qwen_vision:
         options["mmproj_path"] = qwen_mmproj_path(_ROOT, settings.qwen_model)
-    if "temperature" in inspect.signature(QwenTranslator).parameters:
+    params = inspect.signature(QwenTranslator).parameters
+    if "temperature" in params:
         options["temperature"] = settings.qwen_temperature
+    if "backend" in params:
+        options["backend"] = settings.qwen_backend
+    if "cuda_server_path" in params:
+        options["cuda_server_path"] = qwen_cuda_server_path(_ROOT)
+    if "dflash_path" in params:
+        options["dflash_path"] = qwen_dflash_path(_ROOT, settings.qwen_model)
+    if "eagle3_path" in params:
+        options["eagle3_path"] = qwen_eagle3_path(_ROOT, settings.qwen_model)
+    if "eagle3_v1_path" in params:
+        options["eagle3_v1_path"] = qwen_eagle3_v1_path(_ROOT, settings.qwen_model)
+    if "eagle3_v2_path" in params:
+        options["eagle3_v2_path"] = qwen_eagle3_v2_path(_ROOT, settings.qwen_model)
+    if "speculative" in params:
+        options["speculative"] = settings.qwen_speculative
+    if "vision_fast" in params:
+        options["vision_fast"] = settings.qwen_vision_fast
     translator = QwenTranslator(model_path, qwen_server_path(_ROOT), settings.qwen_context, **options)
     resources.callback(translator.close)
     return translator
@@ -525,6 +549,8 @@ def _serve(input_stream, output_stream, resources):
             try:
                 operation = request.get("op")
                 token_count = None
+                tokens_per_second = None
+                latency_ms = None
                 if operation == "prepare":
                     flow = request.get("flow", FLOW_PIVOT)
                     if binary or flow not in (FLOW_PIVOT, FLOW_DIRECT, FLOW_NLLB_VINAI):
@@ -643,6 +669,7 @@ def _serve(input_stream, output_stream, resources):
                         ))
                     translator.report_phase = report_phase
                     streaming = request.get("stream") is True
+                    t_start = perf_counter()
                     result = run_qwen_call(
                         request_id,
                         translator,
@@ -657,9 +684,20 @@ def _serve(input_stream, output_stream, resources):
                             ),
                         ),
                     )
+                    elapsed_ms = round((perf_counter() - t_start) * 1000.0, 1)
                     if not _is_image_translation(result):
                         raise ValueError("The image translator must return the source and translation")
                     token_count = getattr(translator, "last_token_count", None)
+                    timings = getattr(translator, "last_timings", None) or {}
+                    tps = timings.get("predicted_per_second")
+                    if isinstance(tps, (int, float)) and tps > 0:
+                        tokens_per_second = round(float(tps), 1)
+                    pred_ms = timings.get("predicted_ms")
+                    prompt_ms = timings.get("prompt_ms")
+                    if isinstance(pred_ms, (int, float)):
+                        latency_ms = round(float(pred_ms) + (float(prompt_ms) if isinstance(prompt_ms, (int, float)) else 0.0), 1)
+                    else:
+                        latency_ms = elapsed_ms
                 elif operation == "translate":
                     texts = request.get("texts")
                     if binary or not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
@@ -681,6 +719,7 @@ def _serve(input_stream, output_stream, resources):
                     if not direct:
                         report_phase("translating")
                     context = request.get("context")
+                    t_start = perf_counter()
                     if context is not None and direct:
                         if len(texts) != 1:
                             raise ValueError("Contextual translation expects one input")
@@ -718,14 +757,29 @@ def _serve(input_stream, output_stream, resources):
                         )
                     else:
                         result = translator(texts)
+                    elapsed_ms = round((perf_counter() - t_start) * 1000.0, 1)
                     if not _is_translation_batch(result, len(texts)):
                         raise ValueError("The live translator must return one string per input")
                     token_count = getattr(translator, "last_token_count", None)
+                    timings = getattr(translator, "last_timings", None) or {}
+                    tps = timings.get("predicted_per_second")
+                    if isinstance(tps, (int, float)) and tps > 0:
+                        tokens_per_second = round(float(tps), 1)
+                    pred_ms = timings.get("predicted_ms")
+                    prompt_ms = timings.get("prompt_ms")
+                    if isinstance(pred_ms, (int, float)):
+                        latency_ms = round(float(pred_ms) + (float(prompt_ms) if isinstance(prompt_ms, (int, float)) else 0.0), 1)
+                    else:
+                        latency_ms = elapsed_ms
                 else:
                     raise ValueError("Unknown live inference request")
                 reply = {"ok": True, "result": result}
                 if token_count is not None:
                     reply["token_count"] = token_count
+                if tokens_per_second is not None:
+                    reply["tokens_per_second"] = tokens_per_second
+                if latency_ms is not None:
+                    reply["latency_ms"] = latency_ms
                 send_packet(reply)
             except BrokenPipeError:
                 return

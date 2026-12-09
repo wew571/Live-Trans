@@ -20,12 +20,15 @@ def _asset(source: str, filename: str, size: int, checksum: str) -> QwenAsset:
 
 _SOAI_2B = "SoAIHQ/Qwen3.5-2B-GGUF/resolve/377fa65bb36aa83414de1ab3b40f6f15b0324cdc"
 _GGML_4B = "ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c"
+_UNSLOTH_4B = "unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523"
 _UNSLOTH_9B = "unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5"
 _GGML_27B = "ggml-org/Qwen3.8-27B-GGUF/resolve/c1869413dece09109e55b7dcc2c77ef382b0d0bd"
 _BARTOWSKI_2B = "bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/7d26695454df6de5fbcce2e58681e62dae06ce43"
 _BARTOWSKI_4B = "bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/4168f45a16a1290d65a4ec0fa312ae917a4c15d6"
 _BARTOWSKI_9B = "bartowski/Qwen_Qwen3.5-9B-GGUF/resolve/182be2fd6c7bc44887d88a91cb03ff009cc9f549"
 _MRADERMACHER_27B = "mradermacher/Qwen3.8-27B-i1-GGUF/resolve/9eb2d6dbd01fca8d0b97a37b02f4dd8b7b94f69d"
+_DFLASH_4B = "EntityDeletr/Qwen3.5-4B-DFlash-GGUF/resolve/c2e6879b70f5870f389f850934b144fbdb51c8e4"
+_EAGLE3_4B = "wew571/Qwen3.5-4B-Eagle3-Live-Trans/resolve/ac4e319c8169bf109ba63f9fd9b311983ca202f5"
 
 _MODELS = {
     "2b": {
@@ -49,8 +52,10 @@ _MODELS = {
                          "628124c61a806897d3f28dcd416be6daff94f62f731eb900d4381875eac9e412"),
         "IQ4_NL": _asset(_BARTOWSKI_4B, "Qwen_Qwen3.5-4B-IQ4_NL.gguf", 2775541728,
                          "f007c3dbf67df668354d37ae13d87fd5789059704977959187e8342aec03b66f"),
-        "Q4_K_M": _asset(_GGML_4B, "Qwen3.5-4B-Q4_K_M.gguf", 3032091584,
-                         "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14"),
+        "Q4_K_M": _asset(_UNSLOTH_4B, "Qwen3.5-4B-Q4_K_M.gguf", 2740937888,
+                         "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"),
+        "UD-Q5_K_XL": _asset(_UNSLOTH_4B, "Qwen3.5-4B-UD-Q5_K_XL.gguf", 3250869408,
+                             "b4c36a8e14a80c21bcab5a067ce342b2e70e28f60b4aa95ad12203fa17b87426"),
         "Q6_K": _asset(_BARTOWSKI_4B, "Qwen_Qwen3.5-4B-Q6_K.gguf", 3805358048,
                        "5a5bc7a3f9375b395e9f81fb69109038cf160c84606b8192f13cbb8355ca59f2"),
         "Q8_0": _asset(_GGML_4B, "Qwen3.5-4B-Q8_0.gguf", 4482403264,
@@ -91,6 +96,23 @@ _PROJECTORS = {
     "27b": _asset(_GGML_27B, "mmproj-Qwen3.8-27B-BF16.gguf", 931145888,
                   "de2a49866988ea272c43dc2a43ee2662c25725a717ca5b9059ea420a97f53fe8"),
 }
+_LIGHT_PROJECTORS = {
+    "4b": _asset(_GGML_4B, "mmproj-Qwen3.5-4B-Q8_0.gguf", 366894560,
+                 "5a5ba634d46f9888599963bfc52194eadf099e1efdbee46d71957d911cf62654"),
+}
+_DFLASH_MODELS = {
+    "4b": _asset(_DFLASH_4B, "Qwen3.5-4B-DFlash.gguf", 454200928,
+                 "a46bda8d229760ff330de40a02d948e4d1811c4419a774321588e4355707762b"),
+}
+_EAGLE3_V1_MODELS = {
+    "4b": _asset(_EAGLE3_4B, "Qwen3.5-4B-Eagle3-Live-Trans-v1-Q4_K_M.gguf", 144954944,
+                 "5b2cb6e5a5dafe5ef84f818e55a6b0e271438a2450287a1e474b233dd786f454"),
+}
+_EAGLE3_V2_MODELS = {
+    "4b": _asset(_EAGLE3_4B, "Qwen3.5-4B-Eagle3-Live-Trans-v2-Q4_K_M.gguf", 187141696,
+                 "593bc83e580dd25d996dbba0e21f1495165998fd49588797b03cec607be6252d"),
+}
+_EAGLE3_MODELS = _EAGLE3_V2_MODELS
 
 
 def qwen_quant_options(variant: str) -> tuple[str, ...]:
@@ -113,3 +135,39 @@ def qwen_projector(variant: str) -> QwenAsset:
         return _PROJECTORS[variant]
     except (KeyError, TypeError):
         raise ValueError(f"Qwen Vision is unavailable for {variant}.") from None
+
+
+def qwen_light_projector(variant: str) -> QwenAsset | None:
+    return _LIGHT_PROJECTORS.get(variant)
+
+
+def qwen_dflash_variants() -> tuple[str, ...]:
+    return tuple(_DFLASH_MODELS)
+
+
+def qwen_dflash_asset(variant: str) -> QwenAsset | None:
+    return _DFLASH_MODELS.get(variant)
+
+
+def qwen_eagle3_v1_variants() -> tuple[str, ...]:
+    return tuple(_EAGLE3_V1_MODELS)
+
+
+def qwen_eagle3_v1_asset(variant: str) -> QwenAsset | None:
+    return _EAGLE3_V1_MODELS.get(variant)
+
+
+def qwen_eagle3_v2_variants() -> tuple[str, ...]:
+    return tuple(_EAGLE3_V2_MODELS)
+
+
+def qwen_eagle3_v2_asset(variant: str) -> QwenAsset | None:
+    return _EAGLE3_V2_MODELS.get(variant)
+
+
+def qwen_eagle3_variants() -> tuple[str, ...]:
+    return tuple(_EAGLE3_MODELS)
+
+
+def qwen_eagle3_asset(variant: str) -> QwenAsset | None:
+    return _EAGLE3_MODELS.get(variant)

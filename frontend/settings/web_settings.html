@@ -502,6 +502,22 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
               <label class="field"><span class="tier-text" id="qwen-quant-label"></span>
                 <select id="qwen-quant"></select>
               </label>
+              <label class="field"><span class="tier-text" id="qwen-backend-label"></span>
+                <select id="qwen-backend">
+                  <option value="auto"></option>
+                  <option value="vulkan"></option>
+                  <option value="cuda"></option>
+                </select>
+              </label>
+              <label class="field"><span class="tier-text" id="qwen-speculative-label"></span>
+                <select id="qwen-speculative">
+                  <option value="none"></option>
+                  <option value="dflash"></option>
+                  <option value="eagle3_v1"></option>
+                  <option value="eagle3_v2"></option>
+                </select>
+              </label>
+              <p class="settings-note" id="qwen-speculative-hint" hidden></p>
               <div class="interface-row">
                 <label class="tier-text" for="qwen-temperature" id="qwen-temperature-label"></label>
                 <div class="opacity-controls">
@@ -515,6 +531,9 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
                 <label><input id="qwen-vision" type="checkbox" aria-describedby="qwen-vision-hint"><span class="tier-text" id="qwen-vision-label"></span></label>
               </div>
               <p class="settings-note" id="qwen-vision-hint" hidden></p>
+              <div class="qwen-toggles">
+                <label id="qwen-vision-fast-row" hidden><input id="qwen-vision-fast" type="checkbox"><span class="tier-text" id="qwen-vision-fast-label"></span></label>
+              </div>
               <p class="rule-current"><span id="rule-label">Quy tắc chung</span> · <span class="tier-text" id="active-rule"></span></p>
               <p class="settings-note" id="rule-hint">Áp dụng cho tất cả vùng khi dùng Qwen. Bấm Lưu để áp dụng.</p>
               <button class="settings-action" id="manage-rules" type="button"><span class="tier-text">Quản lý quy tắc</span></button>
@@ -532,6 +551,11 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
               <input id="game-script-enabled" type="checkbox" role="switch">
             </label>
             <button class="settings-action" id="manage-script" type="button" hidden><span class="tier-text">Kịch bản</span></button>
+          </div>
+          <div class="settings-subset" id="text-hook-dual-row">
+            <label class="animation-row"><span class="tier-text" id="text-hook-dual-streams-label">Đa luồng Text Hook (2 luồng chữ song song)</span>
+              <input id="text-hook-dual-streams" type="checkbox" role="switch">
+            </label>
           </div>
         </details>
         <div id="app-updates" hidden>
@@ -569,9 +593,11 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     const dictionaryEnabled = $('#game-dictionary-enabled'), manageDictionary = $('#manage-dictionary');
     const manageSpeakerBoxes = $('#manage-speaker-boxes');
     const scriptEnabled = $('#game-script-enabled'), manageScript = $('#manage-script');
-    const quant = $('#qwen-quant');
+    const textHookDualStreams = $('#text-hook-dual-streams');
+    const quant = $('#qwen-quant'), backend = $('#qwen-backend');
     const temperature = $('#qwen-temperature'), temperatureValue = $('#qwen-temperature-value');
     const thinking = $('#qwen-thinking'), vision = $('#qwen-vision');
+    const speculative = $('#qwen-speculative'), visionFast = $('#qwen-vision-fast');
     const animation = $('#animation-enabled');
     const settingsInterface = $('#settings-interface');
     const cropCount = $('#crop-count'), historyTurns = $('#history-turns'), delay = $('#post-translation-delay');
@@ -619,7 +645,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       det:det.value, rec:rec.value, ja_model:jaModel.value, flow:flow.value, qwen_model:qwenModel,
       qwen_context:context.value,
       qwen_temperature:Number(Number(temperature.value).toFixed(1)),
-      qwen_quant:quant.value, qwen_thinking:thinking.checked, qwen_vision:vision.checked,
+      qwen_quant:quant.value, qwen_backend:backend.value,
+      qwen_thinking:thinking.checked, qwen_vision:vision.checked,
+      qwen_speculative:speculative.value,
+      qwen_vision_fast:vision.checked && visionFast.checked && !scriptEnabled.checked,
       animation_enabled:animation.checked, settings_interface:settingsInterface.value,
       crop_count:Number(cropCount.value), history_turns:historyTurns.value === '' ? null : historyTurns.valueAsNumber,
       post_translation_delay_ms:delay.value, translation_color:translationColor,
@@ -627,7 +656,8 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       overlay_bg_opacity:Number(overlayBgOpacity.value),
       overlay_text_outline:overlayTextOutline.checked,
       game_dictionary_enabled:dictionaryEnabled.checked,
-      game_script_enabled:scriptEnabled.checked
+      game_script_enabled:scriptEnabled.checked,
+      text_hook_dual_streams:textHookDualStreams.checked
     });
     function sameRoute(p, d) { return p.flow === d.flow && (d.flow === 'nllb-vinai' || (d.flow === 'direct' ? p.qwen_model === d.qwen_model : p.ja_model === d.ja_model)); }
     function match(d) { return boot.presets.find(p => p.det === d.det && p.rec === d.rec && sameRoute(p, d)); }
@@ -643,6 +673,21 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       if (!visionSupported) vision.checked = false;
       vision.disabled = busy || !visionSupported;
       $('#qwen-vision-hint').hidden = visionSupported;
+      const specMode = speculative.value || 'none';
+      const specHint = $('#qwen-speculative-hint');
+      if (hasQwen() && specMode !== 'none') {
+        if (qwenModel !== '4b' || vision.checked || thinking.checked) {
+          specHint.textContent = boot.qwen_option_labels.spec_4b_only;
+          specHint.hidden = false;
+        } else if (boot.qwen_speculative_ready && !boot.qwen_speculative_ready[specMode]) {
+          specHint.textContent = boot.qwen_option_labels.spec_missing;
+          specHint.hidden = false;
+        } else {
+          specHint.hidden = true;
+        }
+      } else {
+        specHint.hidden = true;
+      }
     }
     function renderFields() {
       $('#pivot-fields').hidden = flow.value !== 'pivot'; $('#qwen-fields').hidden = !hasQwen();
@@ -650,10 +695,17 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('#animation-row').hidden = settingsInterface.value === 'minimal';
       settingsInterface.disabled = animation.disabled = cropCount.disabled = historyTurns.disabled = delay.disabled = busy;
       overlayFontScale.disabled = overlayBgOpacity.disabled = overlayTextOutline.disabled = busy;
-      det.disabled = rec.disabled = quant.disabled = temperature.disabled = thinking.disabled = busy;
-      dictionaryEnabled.disabled = scriptEnabled.disabled = manageDictionary.disabled = manageSpeakerBoxes.disabled = manageScript.disabled = busy;
+      det.disabled = rec.disabled = quant.disabled = backend.disabled = temperature.disabled = thinking.disabled = speculative.disabled = busy;
+      dictionaryEnabled.disabled = scriptEnabled.disabled = textHookDualStreams.disabled = manageDictionary.disabled = manageSpeakerBoxes.disabled = manageScript.disabled = busy;
       syncQwenOptions();
       const usingVision = hasQwen() && vision.checked;
+      $('#qwen-vision-fast-row').hidden = !usingVision;
+      if (!usingVision || scriptEnabled.checked) {
+        if (!usingVision) visionFast.checked = false;
+        visionFast.disabled = true;
+      } else {
+        visionFast.disabled = busy;
+      }
       $('#det-field').hidden = usingVision;
       $('#rec-field').hidden = usingVision;
       if (usingVision && dictionaryEnabled.checked) {
@@ -683,7 +735,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     [det, rec, flow, jaModel, vision].forEach(field => field.addEventListener('change', changed)); context.addEventListener('input', changed);
     historyTurns.addEventListener('input', validate);
     delay.addEventListener('input', validate);
-    [cropCount, thinking, overlayFontScale, overlayTextOutline].forEach(field => field.addEventListener('change', validate));
+    [cropCount, thinking, backend, speculative, visionFast, overlayFontScale, overlayTextOutline, textHookDualStreams].forEach(field => field.addEventListener('change', validate));
     overlayBgOpacity.addEventListener('input', () => {
       overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;
       validate();
@@ -753,6 +805,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       }
       syncDictionaryButton();
       syncScriptButton();
+      renderFields();
       renderSummary();
       validate();
     });
@@ -808,11 +861,24 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       const s = data.settings; det.value = s.det; rec.value = s.rec; flow.value = s.flow; jaModel.value = s.ja_model;
       qwenModel = s.qwen_model; context.value = s.qwen_context; context.min = data.context_min; context.max = data.context_max; ruleName = s.rule_name;
       $('#qwen-quant-label').textContent = data.qwen_option_labels.quant;
+      $('#qwen-backend-label').textContent = data.qwen_option_labels.backend;
+      backend.options[0].textContent = data.qwen_option_labels.backend_auto;
+      backend.options[1].textContent = data.qwen_option_labels.backend_vulkan;
+      backend.options[2].textContent = data.qwen_option_labels.backend_cuda;
+      backend.value = s.qwen_backend || 'auto';
       $('#qwen-temperature-label').textContent = data.qwen_option_labels.temperature;
       $('#qwen-temperature-hint').textContent = data.qwen_option_labels.temperature_hint;
       $('#qwen-thinking-label').textContent = data.qwen_option_labels.thinking;
       $('#qwen-vision-label').textContent = data.qwen_option_labels.vision;
       $('#qwen-vision-hint').textContent = data.qwen_option_labels.vision_hint;
+      $('#qwen-speculative-label').textContent = data.qwen_option_labels.speculative;
+      speculative.replaceChildren(
+        new Option(data.qwen_option_labels.spec_none, 'none'),
+        new Option(data.qwen_option_labels.spec_dflash, 'dflash'),
+        new Option(data.qwen_option_labels.spec_eagle3_v1, 'eagle3_v1'),
+        new Option(data.qwen_option_labels.spec_eagle3_v2, 'eagle3_v2'),
+      );
+      $('#qwen-vision-fast-label').textContent = data.qwen_option_labels.vision_fast;
       temperature.min = data.qwen_temperature_min;
       temperature.max = data.qwen_temperature_max;
       temperature.step = data.qwen_temperature_step;
@@ -820,6 +886,8 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       temperatureValue.textContent = temperature.value;
       thinking.checked = s.qwen_thinking;
       vision.checked = s.qwen_vision;
+      speculative.value = s.qwen_speculative === true ? 'eagle3_v2' : (s.qwen_speculative || 'none');
+      visionFast.checked = s.qwen_vision_fast === true;
       syncQwenOptions(s.qwen_quant);
       $('#interface-label').textContent = T === labels.EN ? 'Interface' : 'Giao diện';
       settingsInterface.options[0].textContent = T === labels.EN ? 'Minimal' : 'Tối giản';
@@ -842,6 +910,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       overlayBgOpacity.value = s.overlay_bg_opacity;
       overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;
       overlayTextOutline.checked = s.overlay_text_outline !== false;
+      if (data.text_hook_dual_streams_label) {
+        $('#text-hook-dual-streams-label').textContent = data.text_hook_dual_streams_label;
+      }
+      textHookDualStreams.checked = s.text_hook_dual_streams === true;
       $('#delay-label').textContent = data.delay_label;
       $('#delay-hint').textContent = data.delay_hint;
       delay.max = data.delay_max; delay.value = s.post_translation_delay_ms;
@@ -868,7 +940,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       if (!boot) return; const preset = boot.presets[st.index];
       det.value = preset.det; rec.value = preset.rec; flow.value = preset.flow;
       locked = preset.name === 'Flash' || preset.name === 'Medium';
-      if (preset.flow === 'direct') qwenModel = preset.qwen_model;
+      if (preset.flow === 'direct') { qwenModel = preset.qwen_model; syncQwenOptions(preset.qwen_quant); }
       else if (preset.flow === 'pivot') jaModel.value = preset.ja_model;
       renderFields(); renderSummary(); validate();
     }

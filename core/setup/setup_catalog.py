@@ -22,7 +22,12 @@ from core.translation.live_ct2_assets import (
     CT2_ASSETS, ct2_bundle_url, ct2_checkpoint_files, ct2_checkpoint_path, ct2_download_size, ct2_downloaded_bytes,
 )
 from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, OCR_SIZES, PRESETS, TEXT_HOOK_DET_SIZE, ocr_model_key
-from core.translation.qwen_assets import QwenAsset, qwen_asset, qwen_projector, qwen_projector_variants
+from core.translation.qwen_assets import (
+    QwenAsset, qwen_asset, qwen_dflash_asset, qwen_dflash_variants,
+    qwen_eagle3_v1_asset, qwen_eagle3_v1_variants,
+    qwen_eagle3_v2_asset, qwen_eagle3_v2_variants,
+    qwen_projector, qwen_projector_variants,
+)
 from core.setup.setup_environment import read_setup_environment
 from core.setup.setup_types import InstallationItem
 
@@ -47,8 +52,13 @@ _NLLB_GROUP = "Dịch thuật · NLLB"
 _QWEN_GROUPS = {
     preset.qwen_model: f"Qwen · {name}" for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
 }
+_QWEN_RUNTIME_GROUP = "Bộ chạy Qwen"
+_QWEN_ACCEL_GROUP = "Tăng tốc Qwen"
 _MODEL_GROUP_ORDER = {
-    group: rank for rank, group in enumerate((_FLASH_GROUP, _OCR_GROUP, _NLLB_GROUP, *_QWEN_GROUPS.values()))
+    group: rank for rank, group in enumerate((
+        _FLASH_GROUP, _OCR_GROUP, _NLLB_GROUP, *_QWEN_GROUPS.values(),
+        _QWEN_RUNTIME_GROUP, _QWEN_ACCEL_GROUP,
+    ))
 }
 _LIVE_OCR_PACKAGES = {"numpy", "opencv-contrib-python", "pyyaml", "pyclipper"}
 VC_REDIST_X64_KEY = "system:vc-redist-x64"
@@ -194,11 +204,12 @@ def _removable_files(root: Path, key: str, paths, *, protect_selection=True, blo
 
 def _gguf_resource(
     root: Path, item: InstallationItem, path: Path, asset: QwenAsset, group: str, description: str,
+    *, section: Literal["models", "runtimes"] = "models",
 ) -> SetupResource:
     version = asset.url.split("/resolve/", 1)[1].split("/", 1)[0]
     part = models._download_partial_path(path, asset)
     return SetupResource(
-        item, "models", group, item.label, description,
+        item, section, group, item.label, description,
         expected_version=version, download_size=asset.size, source=asset.url, _location=path,
         _version=partial(_recorded_version, item, version), _partial=partial(_partial_bytes, (part,)),
         _local_files=partial(_removable_files, root, item.key, (path, part)),
@@ -349,6 +360,48 @@ def _runtime_resource(root: Path, item: InstallationItem) -> SetupResource:
     )
 
 
+def _cuda_runtime_resource(root: Path, item: InstallationItem) -> SetupResource:
+    version = models._QWEN_RUNTIME_RELEASE
+    path = models.qwen_cuda_server_path(root).parent
+    llama_archive, cudart_archive = models._qwen_cuda_archives(root)
+    llama_asset = models._QWEN_CUDA_ASSET
+    cudart_asset = models._QWEN_CUDART_ASSET
+    llama_part = models._download_partial_path(llama_archive, llama_asset)
+    cudart_part = models._download_partial_path(cudart_archive, cudart_asset)
+    total_size = llama_asset.size + cudart_asset.size
+
+    def downloaded_bytes():
+        done = 0
+        done += llama_asset.size if models._same_size(llama_archive, llama_asset.size) else (_partial_bytes((llama_part,)) or 0)
+        done += cudart_asset.size if models._same_size(cudart_archive, cudart_asset.size) else (_partial_bytes((cudart_part,)) or 0)
+        return done or None
+
+    def local_files():
+        if not _ready(item):
+            return ()
+        manifest = path / "installed.json"
+        try:
+            names = json.loads(manifest.read_text(encoding="utf-8"))
+            installed = [
+                path / name for name in names
+                if models._FILENAME.fullmatch(name) and (name.endswith(".dll") or name == "llama-server.exe")
+            ]
+        except (OSError, ValueError, TypeError):
+            return ()
+        return _removable_files(
+            root, item.key,
+            (manifest, *installed, llama_archive, cudart_archive, llama_part, cudart_part),
+        )
+
+    return SetupResource(
+        item, "runtimes", "Bộ chạy Qwen", item.label,
+        "Chạy Qwen qua llama.cpp CUDA 12 cho GPU NVIDIA (tối ưu tốc độ prefill & giải mã).",
+        expected_version=version, download_size=total_size,
+        source=models._QWEN_CUDA_URL, _location=path, _version=partial(_recorded_version, item, version),
+        _partial=downloaded_bytes, _local_files=local_files,
+    )
+
+
 def _ct2_browse_url(bundle_source: str | None, asset) -> str:
     if not bundle_source:
         return f"https://huggingface.co/{asset.repository}/tree/{asset.revision}"
@@ -361,6 +414,9 @@ def _ct2_browse_url(bundle_source: str | None, asset) -> str:
 def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
     specs = models._model_specs(root)
     projectors = {models.qwen_mmproj_key(variant): variant for variant in qwen_projector_variants()}
+    dflash_models = {models.qwen_dflash_key(variant): variant for variant in qwen_dflash_variants()}
+    eagle3_v1_models = {models.qwen_eagle3_v1_key(variant): variant for variant in qwen_eagle3_v1_variants()}
+    eagle3_v2_models = {models.qwen_eagle3_v2_key(variant): variant for variant in qwen_eagle3_v2_variants()}
     resources = []
     for item in items:
         if isinstance(item, models.QwenModelItem):
@@ -373,7 +429,34 @@ def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
             variant = projectors[item.key]
             resource = _gguf_resource(
                 root, item, models.qwen_mmproj_path(root, variant), qwen_projector(variant),
-                _QWEN_GROUPS[variant], "Bộ chiếu ảnh dùng cùng phiên bản Qwen tương ứng trên Vulkan.",
+                _QWEN_GROUPS[variant], "Bộ chiếu ảnh dùng cùng phiên bản Qwen tương ứng trên Vulkan/CUDA.",
+            )
+        elif item.key in dflash_models:
+            variant = dflash_models[item.key]
+            asset = qwen_dflash_asset(variant)
+            path = models.qwen_dflash_path(root, variant)
+            resource = _gguf_resource(
+                root, item, path, asset, _QWEN_ACCEL_GROUP,
+                "Tùy chọn · Model nháp DFlash (+2.2 GiB VRAM, cần GPU ≥ 8 GB; tăng tốc tiếng Anh/Code, chưa tối ưu cho dịch tiếng Việt).",
+                section="runtimes",
+            )
+        elif item.key in eagle3_v1_models:
+            variant = eagle3_v1_models[item.key]
+            asset = qwen_eagle3_v1_asset(variant)
+            path = models.qwen_eagle3_v1_path(root, variant)
+            resource = _gguf_resource(
+                root, item, path, asset, _QWEN_ACCEL_GROUP,
+                "Tùy chọn · Model nháp Live EAGLE 3 v1 chuyên dịch Nhật/Anh → Việt cho Qwen 4B (~138 MiB, chạy gọn trên GPU 6 GB).",
+                section="runtimes",
+            )
+        elif item.key in eagle3_v2_models:
+            variant = eagle3_v2_models[item.key]
+            asset = qwen_eagle3_v2_asset(variant)
+            path = models.qwen_eagle3_v2_path(root, variant)
+            resource = _gguf_resource(
+                root, item, path, asset, _QWEN_ACCEL_GROUP,
+                "Tùy chọn · Model nháp Live EAGLE 3 v2 thế hệ mới cho Qwen 4B (~178 MiB, nhanh hơn v1 10–21% trên Vulkan 6 GB, khuyến nghị cho UD-Q5_K_XL).",
+                section="runtimes",
             )
         elif item.key in CT2_ASSETS:
             asset = CT2_ASSETS[item.key]
@@ -394,6 +477,8 @@ def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
             )
         elif item.key in specs:
             resource = _hf_resource(root, item, specs[item.key])
+        elif item.key == models.QWEN_CUDA_RUNTIME_KEY:
+            resource = _cuda_runtime_resource(root, item)
         else:
             resource = _runtime_resource(root, item)
         resources.append(resource)

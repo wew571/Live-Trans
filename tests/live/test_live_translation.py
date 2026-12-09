@@ -1929,4 +1929,189 @@ def test_configure_temperature_followed_by_configure_live_preserves_same_frame_h
         session.close()
 
 
+def test_contextual_union_capture_crop_box_remaps_coordinates_and_invokes_on_update():
+    from contextlib import nullcontext
+    from threading import Event
+    from core.live.live_translation import LiveTranslationSession, WindowCrop
+
+    region = (0, 0, 200, 100)
+    speaker_crop = WindowCrop(0.1, 0.2, 0.3, 0.4)   # (20, 20, 60, 40)
+    dialogue_crop = WindowCrop(0.2, 0.6, 0.8, 0.9)  # (40, 60, 160, 90)
+    # Union box: (20, 20, 160, 90) -> width=140, height=70
+    full_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    full_frame[20:40, 20:60] = 50
+    full_frame[60:90, 40:160] = 120
+    captured_crop_boxes = []
+    wakeup_event = Event()
+
+    class UnionScene:
+        def grab(self, _region, *, crop_box=None):
+            captured_crop_boxes.append(crop_box)
+            if crop_box is None:
+                return full_frame.copy()
+            x1, y1, x2, y2 = crop_box
+            return np.ascontiguousarray(full_frame[y1:y2, x1:x2])
+
+        def ocr(self, tile):
+            val = int(tile[0, 0, 0])
+            if val == 50:
+                return [((2, 2, 20, 12), "アリス")]
+            if val == 120:
+                return [((5, 5, 80, 20), "おはようございます")]
+            return []
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, **kwargs):
+            return "Alice" if role == "speaker" else f"[{speaker}] Chào buổi sáng."
+
+        def close(self):
+            pass
+
+    scene = UnionScene()
+    session = LiveTranslationSession(
+        lambda: scene,
+        capture_factory=lambda: nullcontext(scene),
+        group_dialogue=True,
+        frame_crops=((speaker_crop, "speaker", ""), (dialogue_crop, "dialogue", "")),
+        history_turns=2,
+        on_update=wakeup_event.set,
+    )
+    try:
+        assert session._capture_crop_box((200, 100)) == (20, 20, 160, 90)
+        session.start(region)
+        deadline = time.monotonic() + 3
+        final_lines = ()
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None and len(update.lines) == 2:
+                final_lines = update.lines
+                break
+            time.sleep(0.01)
+        assert wakeup_event.is_set()
+        assert captured_crop_boxes and all(box == (20, 20, 160, 90) for box in captured_crop_boxes)
+        assert len(final_lines) == 2
+        # Coordinates must be mapped back to full region space!
+        assert final_lines[0].box == (22, 22, 40, 32)
+        assert final_lines[0].translation == "Alice"
+        assert final_lines[1].box == (45, 65, 120, 80)
+        assert final_lines[1].translation == "[Alice] Chào buổi sáng."
+    finally:
+        session.close()
+
+
+def test_window_frames_event_wakes_capture_immediately():
+    from threading import Thread
+    from types import SimpleNamespace
+    from core.window_capture import _WindowFrames
+
+    frames = _WindowFrames()
+    assert frames.wait_for_frame(0.005) is False
+
+    def deliver():
+        time.sleep(0.015)
+        buf = np.zeros((10, 20, 4), dtype=np.uint8)
+        frames.on_frame_arrived(SimpleNamespace(frame_buffer=buf), None)
+
+    t0 = time.perf_counter()
+    Thread(target=deliver, daemon=True).start()
+    assert frames.wait_for_frame(0.5) is True
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert elapsed_ms < 250
+    grabbed = frames.grab((0, 0, 20, 10))
+    assert grabbed is not None and grabbed.shape == (10, 20, 3)
+    assert frames.wait_for_frame(0.005) is False
+
+
+def test_ocr_publishes_speed_and_latency_for_direct_and_pivot_modes():
+    from contextlib import nullcontext
+
+    region = (0, 0, 120, 60)
+    frame = np.full((60, 120, 3), 240, dtype=np.uint8)
+    frame[15:40, 15:105] = 20
+
+    class DirectScene:
+        def __init__(self):
+            self.last_token_count = 42
+            self.last_tokens_per_second = 48.6
+            self.last_latency_ms = 365.0
+
+        def grab(self, _region, **_kwargs):
+            return frame.copy()
+
+        def ocr(self, _tile):
+            return [((15, 15, 105, 40), "おはよう")]
+
+        def translate_contextual(self, text, **_kwargs):
+            return "Chào buổi sáng"
+
+        def close(self):
+            pass
+
+    direct = DirectScene()
+    session = LiveTranslationSession(
+        lambda: direct,
+        capture_factory=lambda: nullcontext(direct),
+        group_dialogue=True,
+        history_turns=2,
+        post_translation_delay_ms=0,
+    )
+    try:
+        session.start(region)
+        deadline = time.monotonic() + 3
+        got = None
+        while time.monotonic() < deadline:
+            upd = session.poll()
+            if upd is not None and upd.lines and not upd.is_partial:
+                got = upd
+                break
+            time.sleep(0.01)
+        assert got is not None
+        assert got.tokens_per_second == 48.6
+        assert got.latency_ms == 365.0
+    finally:
+        session.close()
+
+    class PivotScene:
+        def __init__(self):
+            self.last_token_count = None
+            self.last_tokens_per_second = None
+            self.last_latency_ms = 142.5
+
+        def grab(self, _region, **_kwargs):
+            return frame.copy()
+
+        def ocr(self, _tile):
+            return [((15, 15, 105, 40), "ありがとう")]
+
+        def translate(self, texts, **_kwargs):
+            return ["Cảm ơn" for _ in texts]
+
+        def close(self):
+            pass
+
+    pivot = PivotScene()
+    pivot_session = LiveTranslationSession(
+        lambda: pivot,
+        capture_factory=lambda: nullcontext(pivot),
+        group_dialogue=False,
+        post_translation_delay_ms=0,
+    )
+    try:
+        pivot_session.start(region)
+        deadline = time.monotonic() + 3
+        got = None
+        while time.monotonic() < deadline:
+            upd = pivot_session.poll()
+            if upd is not None and upd.lines and not upd.is_partial:
+                got = upd
+                break
+            time.sleep(0.01)
+        assert got is not None
+        assert got.tokens_per_second is None
+        assert got.latency_ms == 142.5
+    finally:
+        pivot_session.close()
+
+
+
+
 

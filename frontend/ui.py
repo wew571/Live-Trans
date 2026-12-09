@@ -19,7 +19,8 @@ from core.game.live_game_dictionary import (
 )
 from core.game.live_game_script import GameScript, list_game_scripts, path_game_id, script_path
 from core.live.live_text_processing import canonical_live_key
-from core.live.live_translation import LiveUpdate, TranslatedLine, WindowCrop
+from core.live.live_translation import LiveUpdate, TranslatedLine, WindowCrop, _supported_kwargs
+from core.live.system_monitor import SystemMonitor, SystemSnapshot
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL, TEXT_HOOK_DET_SIZE,
 )
@@ -61,6 +62,9 @@ _MODEL_STARTUP_PHASES = {"starting", "loading_ocr", "loading_qwen", "loading_tra
 LANG_TEXTS = {
     "VI": {
         "sub_logo": "Trình dịch Desktop",
+        "system_title": "HỆ THỐNG",
+        "system_overlay_btn": "Overlay",
+        "system_speed": "Token/s",
         "btn_area": " Chọn vùng",
         "btn_clear": " Xóa đè",
         "btn_settings": " Cài đặt",
@@ -80,7 +84,15 @@ LANG_TEXTS = {
         "status_hook_error": "Lỗi Text Hook",
         "hook_pick_running_game": "Chọn cửa sổ game",
         "hook_pick_stream": "Chọn luồng chữ",
+        "hook_primary_off": "Không dùng",
         "hook_use_stream": "Dịch luồng này",
+        "hook_secondary_off": "Luồng 2: Không dùng",
+        "hook_secondary_prefix": "Luồng 2",
+        "hook_speaker_auto": "Tên: Tự động",
+        "hook_speaker_off": "Tên: Không dùng",
+        "hook_speaker_prefix": "Tên",
+        "hook_discover_ocr": "Tự dò bằng OCR",
+        "status_hook_discovering": "Đang chụp câu thoại mẫu để tự dò hàm Hook...",
         "hook_stream_waiting": "Hiện lời thoại trong game để tìm luồng chữ.",
         "hook_stream_idle": "Bắt đầu Text Hook để tìm luồng chữ trong game.",
         "area_fullscreen": "Vùng: Toàn màn hình",
@@ -122,6 +134,9 @@ LANG_TEXTS = {
     },
     "EN": {
         "sub_logo": "Desktop Translator",
+        "system_title": "SYSTEM",
+        "system_overlay_btn": "Overlay",
+        "system_speed": "Token/s",
         "btn_area": " Select Area",
         "btn_clear": " Clear Overlay",
         "btn_settings": " Settings",
@@ -141,7 +156,15 @@ LANG_TEXTS = {
         "status_hook_error": "Text Hook error",
         "hook_pick_running_game": "Choose game window",
         "hook_pick_stream": "Choose text stream",
+        "hook_primary_off": "Off",
         "hook_use_stream": "Translate stream",
+        "hook_secondary_off": "Stream 2: Off",
+        "hook_secondary_prefix": "Stream 2",
+        "hook_speaker_auto": "Name: Auto",
+        "hook_speaker_off": "Name: Off",
+        "hook_speaker_prefix": "Name",
+        "hook_discover_ocr": "Auto-find (OCR)",
+        "status_hook_discovering": "Capturing sample dialogue for OCR hook discovery...",
         "hook_stream_waiting": "Display dialogue in the game to find text streams.",
         "hook_stream_idle": "Start Text Hook to find text streams in the game.",
         "area_fullscreen": "Area: Fullscreen",
@@ -186,29 +209,39 @@ LANG_TEXTS = {
 
 class FloatingWidget(ctk.CTkToplevel):
     """Thanh công cụ nổi nhỏ gọn ở góc màn hình khi thu nhỏ ứng dụng chính."""
+    _STANDALONE_SIZE = (275, 40)
+    _DOCKED_SIZE = (275, 36)
+
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
+        self._is_docked = False
+        self._on_docked_drag = None
+        self._standalone_pos: tuple[int, int] = (10, 10)
+        self._pos: tuple[int, int] = self._standalone_pos
+        self._drag_offset_x = 0
+        self._drag_offset_y = 0
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         self.configure(fg_color="#181825")
-        
-        self.geometry("275x40+10+10")
 
-        # Logic kéo thả (Drag and Drop) widget nổi trên màn hình
-        self.bind("<Button-1>", self._start_drag)
-        self.bind("<B1-Motion>", self._on_drag)
+        self.geometry(f"{self._STANDALONE_SIZE[0]}x{self._STANDALONE_SIZE[1]}+{self._pos[0]}+{self._pos[1]}")
+
+        self._shell = ctk.CTkFrame(
+            self, fg_color="#181825", corner_radius=0, border_width=0, border_color="#181825",
+        )
+        self._shell.pack(fill="both", expand=True)
 
         # Chấm tròn hiển thị trạng thái hoạt động (Xanh/Cam)
         self.status_dot = ctk.CTkLabel(
-            self, text="●", font=ctk.CTkFont(size=14), text_color="#a6e3a1"
+            self._shell, text="●", font=ctk.CTkFont(size=14), text_color="#a6e3a1"
         )
         self.status_dot.pack(side="left", padx=(10, 5))
 
         # Khởi tạo nhãn trạng thái dựa trên ngôn ngữ hiện tại của cha
         initial_status = self.parent.status_label.cget("text").splitlines()[0]
         self.status_text = ctk.CTkLabel(
-            self, text="", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            self._shell, text="", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             text_color="#cdd6f4"
         )
         self.status_text.pack(side="left", padx=2)
@@ -216,7 +249,7 @@ class FloatingWidget(ctk.CTkToplevel):
 
         # Nút khôi phục lại giao diện lớn
         self.btn_restore = ctk.CTkButton(
-            self,
+            self._shell,
             image=ctk.CTkImage(
                 light_image=Image.open(os.path.join(ASSETS_DIR, "open_icon.png")),
                 dark_image=Image.open(os.path.join(ASSETS_DIR, "open_icon.png")),
@@ -231,7 +264,7 @@ class FloatingWidget(ctk.CTkToplevel):
 
         # Nút chọn vùng quét trực tiếp trên widget nổi
         self.btn_area = ctk.CTkButton(
-            self,
+            self._shell,
             image=ctk.CTkImage(
                 light_image=Image.open(os.path.join(ASSETS_DIR, "zone.png")),
                 dark_image=Image.open(os.path.join(ASSETS_DIR, "zone.png")),
@@ -249,7 +282,7 @@ class FloatingWidget(ctk.CTkToplevel):
 
         # Nút dịch nhanh trực tiếp trên widget nổi
         self.btn_quick_scan = ctk.CTkButton(
-            self,
+            self._shell,
             image=ctk.CTkImage(
                 light_image=Image.open(os.path.join(ASSETS_DIR, "translate_icon.png")),
                 dark_image=Image.open(os.path.join(ASSETS_DIR, "translate_icon.png")),
@@ -265,14 +298,65 @@ class FloatingWidget(ctk.CTkToplevel):
         )
         self.btn_quick_scan.pack(side="right", padx=2)
 
+        # Logic kéo thả (Drag and Drop) trên nền và nhãn trạng thái
+        for widget in (self, self._shell, self.status_dot, self.status_text):
+            widget.bind("<Button-1>", self._start_drag)
+            widget.bind("<B1-Motion>", self._on_drag)
+
+    @property
+    def is_docked(self) -> bool:
+        return self._is_docked
+
+    def set_docked(
+        self,
+        docked: bool,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        on_drag=None,
+        keep_position: bool = False,
+    ) -> None:
+        self._is_docked = bool(docked)
+        self._on_docked_drag = on_drag if self._is_docked else None
+        if self._is_docked:
+            self.configure(fg_color="#11111b")
+            self._shell.configure(corner_radius=8, border_width=1, border_color="#313244")
+            try:
+                self.attributes("-alpha", 0.88)
+            except Exception:
+                pass
+            nx = self._pos[0] if x is None else int(x)
+            ny = self._pos[1] if y is None else int(y)
+            self._pos = (nx, ny)
+            w, h = self._DOCKED_SIZE
+            self.geometry(f"{w}x{h}+{nx}+{ny}")
+        else:
+            self.configure(fg_color="#181825")
+            self._shell.configure(corner_radius=0, border_width=0, border_color="#181825")
+            try:
+                self.attributes("-alpha", 1.0)
+            except Exception:
+                pass
+            if keep_position:
+                self._standalone_pos = self._pos
+            else:
+                self._pos = self._standalone_pos
+            w, h = self._STANDALONE_SIZE
+            self.geometry(f"{w}x{h}+{self._pos[0]}+{self._pos[1]}")
+
     def _start_drag(self, event):
-        self._drag_start_x = event.x
-        self._drag_start_y = event.y
+        self._drag_offset_x = event.x_root - self._pos[0]
+        self._drag_offset_y = event.y_root - self._pos[1]
 
     def _on_drag(self, event):
-        x = self.winfo_x() - self._drag_start_x + event.x
-        y = self.winfo_y() - self._drag_start_y + event.y
-        self.geometry(f"+{x}+{y}")
+        nx = event.x_root - self._drag_offset_x
+        ny = event.y_root - self._drag_offset_y
+        if self._is_docked and self._on_docked_drag is not None:
+            self._on_docked_drag(nx, ny)
+            return
+        self._pos = (nx, ny)
+        self._standalone_pos = self._pos
+        self.geometry(f"+{nx}+{ny}")
 
     def update_status(self, text, color_hex):
         self.status_text.configure(text=text if len(text) < 27 else f"{text[:24]}…")
@@ -288,8 +372,156 @@ class FloatingWidget(ctk.CTkToplevel):
             self.btn_area.pack(before=self.btn_quick_scan, side="right", padx=2)
 
 
+def _metric_color(percent: float | None) -> str:
+    if percent is None:
+        return "#585b70"
+    if percent >= 85.0:
+        return "#f38ba8"
+    if percent >= 70.0:
+        return "#f9e2af"
+    return "#a6e3a1"
+
+
+def _latency_color(latency_ms: float | None) -> str:
+    if latency_ms is None:
+        return "#7f849c"
+    if latency_ms >= 2000.0:
+        return "#f38ba8"
+    if latency_ms >= 800.0:
+        return "#f9e2af"
+    return "#a6e3a1"
+
+
+def _format_latency(latency_ms: float | None) -> str:
+    if latency_ms is None:
+        return "— ms"
+    if latency_ms >= 1000.0:
+        return f"{latency_ms / 1000.0:.2f}s"
+    return f"{latency_ms:.0f}ms"
+
+
+class SystemOverlayWindow(ctk.CTkToplevel):
+    """Thanh HUD nổi hiển thị thông số CPU / GPU / VRAM / RAM / Token/s / Độ trễ đè lên game."""
+
+    def __init__(self, parent, *, position: tuple[int, int] = (10, 10), on_close=None, on_move=None):
+        super().__init__(parent)
+        self._on_close = on_close
+        self._on_move = on_move
+        self._pos: tuple[int, int] = (int(position[0]), int(position[1]))
+        self._drag_x = 0
+        self._drag_y = 0
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        try:
+            self.attributes("-alpha", 0.88)
+        except Exception:
+            pass
+        self.configure(fg_color="#11111b")
+        self.geometry(f"+{self._pos[0]}+{self._pos[1]}")
+
+        shell = ctk.CTkFrame(
+            self, fg_color="#181825", corner_radius=8, border_width=1, border_color="#313244",
+        )
+        shell.pack(fill="both", expand=True)
+        self._labels: dict[str, ctk.CTkLabel] = {}
+        font = ctk.CTkFont(family="Consolas", size=11, weight="bold")
+        for idx, (key, initial) in enumerate((
+            ("cpu", "CPU --"),
+            ("gpu", "GPU --"),
+            ("vram", "VRAM --"),
+            ("ram", "RAM --"),
+            ("speed", "-- t/s"),
+            ("latency", "-- ms"),
+        )):
+            if idx > 0:
+                sep = ctk.CTkLabel(shell, text="·", height=18, font=font, text_color="#585b70")
+                sep.pack(side="left", padx=2, pady=3)
+                sep.bind("<Button-1>", self._start_drag)
+                sep.bind("<B1-Motion>", self._on_drag)
+            lbl = ctk.CTkLabel(shell, text=initial, height=18, font=font, text_color="#cdd6f4")
+            lbl.pack(side="left", padx=(8 if idx == 0 else 2, 2), pady=3)
+            lbl.bind("<Button-1>", self._start_drag)
+            lbl.bind("<B1-Motion>", self._on_drag)
+            self._labels[key] = lbl
+
+        btn_close = ctk.CTkButton(
+            shell, text="×", width=20, height=20, corner_radius=5,
+            fg_color="transparent", hover_color="#313244", text_color="#9399b2",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._handle_close,
+        )
+        btn_close.pack(side="right", padx=(4, 5), pady=3)
+        shell.bind("<Button-1>", self._start_drag)
+        shell.bind("<B1-Motion>", self._on_drag)
+        self.update_idletasks()
+
+    def move_to(self, x: int, y: int) -> None:
+        self._pos = (int(x), int(y))
+        self.geometry(f"+{self._pos[0]}+{self._pos[1]}")
+
+    def _start_drag(self, event):
+        self._drag_x = event.x_root - self._pos[0]
+        self._drag_y = event.y_root - self._pos[1]
+
+    def _on_drag(self, event):
+        x = event.x_root - self._drag_x
+        y = event.y_root - self._drag_y
+        self.move_to(x, y)
+        if self._on_move is not None:
+            self._on_move((x, y))
+
+    def _handle_close(self):
+        if self._on_close is not None:
+            self._on_close()
+        else:
+            self.destroy()
+
+    def update_metrics(
+        self,
+        snap: SystemSnapshot,
+        tokens_per_second: float | None,
+        latency_ms: float | None = None,
+    ) -> None:
+        if not self.winfo_exists():
+            return
+        if snap.cpu_percent is not None:
+            self._labels["cpu"].configure(
+                text=f"CPU {snap.cpu_percent:.0f}%", text_color=_metric_color(snap.cpu_percent),
+            )
+        else:
+            self._labels["cpu"].configure(text="CPU —", text_color="#585b70")
+        if snap.gpu_percent is not None:
+            self._labels["gpu"].configure(
+                text=f"GPU {snap.gpu_percent:.0f}%", text_color=_metric_color(snap.gpu_percent),
+            )
+        else:
+            self._labels["gpu"].configure(text="GPU —", text_color="#585b70")
+        if snap.vram_used_gb is not None and snap.vram_total_gb is not None:
+            self._labels["vram"].configure(
+                text=f"VRAM {snap.vram_used_gb:.1f}/{snap.vram_total_gb:.0f}G",
+                text_color=_metric_color(snap.vram_percent),
+            )
+        else:
+            self._labels["vram"].configure(text="VRAM —", text_color="#585b70")
+        if snap.ram_used_gb is not None and snap.ram_total_gb is not None:
+            self._labels["ram"].configure(
+                text=f"RAM {snap.ram_used_gb:.1f}/{snap.ram_total_gb:.0f}G",
+                text_color=_metric_color(snap.ram_percent),
+            )
+        else:
+            self._labels["ram"].configure(text="RAM —", text_color="#585b70")
+        if tokens_per_second is not None and tokens_per_second > 0:
+            self._labels["speed"].configure(text=f"{tokens_per_second:.1f} t/s", text_color="#89b4fa")
+        else:
+            self._labels["speed"].configure(text="— t/s", text_color="#7f849c")
+        self._labels["latency"].configure(
+            text=_format_latency(latency_ms),
+            text_color=_latency_color(latency_ms),
+        )
+
+
 class ControlPanel(ctk.CTk):
-    def __init__(self, *, live_session_factory=None, live_overlay_factory=LiveOverlay):
+    def __init__(self, *, live_session_factory=None, live_overlay_factory=LiveOverlay, system_monitor=None):
         configure_runtime()
         set_process_app_id()
         super().__init__()
@@ -314,6 +546,14 @@ class ControlPanel(ctk.CTk):
         self._ocr_settings = available_model_settings(_ROOT)
         self._active_qwen_context = self._ocr_settings.qwen_context
         self._token_count = 0
+        self._tokens_per_second: float | None = None
+        self._last_latency_ms: float | None = None
+        self._system_monitor = system_monitor if system_monitor is not None else SystemMonitor()
+        self._system_snapshot = SystemSnapshot()
+        self._system_overlay: SystemOverlayWindow | None = None
+        self._system_overlay_pos: tuple[int, int] = (10, 10)
+        self._floating_dock_offset_y: int = 28
+        self._system_poll_id = None
         self._settings_window = None
         self._dictionary_window = None
         self._script_window = None
@@ -367,6 +607,12 @@ class ControlPanel(ctk.CTk):
         self._hook_game_window = None
         self._hook_stream_choice = None
         self._hook_stream_ids = {}
+        self._hook_secondary_ids: dict[str, str | None] = {}
+        self._hook_speaker_ids: dict[str, str | None] = {}
+        self._hook_active_canon_pairs: set[tuple[str, str]] = set()
+        self._hook_logged_revision: int | None = None
+        self._hook_logged_boxes: tuple[tuple[int, int, int, int], ...] = ()
+        self._hook_logged_dual = False
         from core.live.live_text_hook import load_game_path
 
         self._hook_game_path = load_game_path(_ROOT)
@@ -387,7 +633,11 @@ class ControlPanel(ctk.CTk):
         except (ValueError, OSError, KeyError) as error:
             _LOG.warning("Could not register live translation hotkey: %s", error)
             self._translation_hotkey = None
-        self._poll_id = self.after(33, self._poll_activity)
+        self._live_wakeup_pending = False
+        self._poll_id = self.after(16, self._poll_activity)
+        self._system_poll_id = self.after(50, self._poll_system_metrics)
+        if "btn_system_overlay" in self.__dict__:
+            self.toggle_system_overlay()
         self.after_idle(self._app_updates.check_automatically)
 
     def _create_live_session(self, *, capture_factory=None, frame_crop=None):
@@ -425,6 +675,7 @@ class ControlPanel(ctk.CTk):
             prepare_models=True,
             game_dictionary=dictionary,
             game_script=script,
+            on_update=getattr(self, "_notify_live_update", None),
         )
 
     def _configure_live_session(self, crops=None):
@@ -874,6 +1125,7 @@ class ControlPanel(ctk.CTk):
         delay_changed = settings.post_translation_delay_ms != previous.post_translation_delay_ms
         rules_changed = settings.crop_rule_slots != previous.crop_rule_slots
         temp_changed = settings.qwen_temperature != previous.qwen_temperature
+        dual_hook_changed = settings.text_hook_dual_streams != previous.text_hook_dual_streams
         hook = self._hook_session
         pipeline_settings = replace(settings, crop_rule_slots=previous.crop_rule_slots) if hook is not None else settings
         pipeline_changed = not pipeline_settings.same_pipeline_as(previous)
@@ -902,6 +1154,14 @@ class ControlPanel(ctk.CTk):
                     hook.configure_context(history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings))
                 if script_changed:
                     self._configure_hook_script(hook, settings)
+                if dual_hook_changed:
+                    configure_dual = getattr(hook, "configure_dual_streams", None)
+                    if callable(configure_dual):
+                        configure_dual(settings.text_hook_dual_streams)
+                    if not settings.text_hook_dual_streams:
+                        self._hook_pair = None
+                        if self._live_overlay is not None:
+                            self._live_overlay.clear()
             else:
                 if settings.flow == FLOW_DIRECT and temp_changed and self._live_session is not None:
                     self._live_session.configure_temperature(settings.qwen_temperature)
@@ -919,6 +1179,8 @@ class ControlPanel(ctk.CTk):
         ):
             self._apply_overlay_appearance(settings)
         self._update_area_label()
+        if dual_hook_changed:
+            self._sync_capture_widgets()
         if resume_live:
             self._start_live()
 
@@ -1004,8 +1266,19 @@ class ControlPanel(ctk.CTk):
         if not self._closing:
             self._ui_actions.put(action)
 
+    def _notify_live_update(self):
+        if self._closing or self._live_wakeup_pending:
+            return
+        self._live_wakeup_pending = True
+        self.post_ui(self._flush_live_update)
+
+    def _flush_live_update(self):
+        self._live_wakeup_pending = False
+        if not self._closing:
+            self._poll_live()
+
     def _poll_activity(self):
-        self._poll_id = self.after(33, self._poll_activity)
+        self._poll_id = self.after(16, self._poll_activity)
         while not self._closing:
             try:
                 action = self._ui_actions.get_nowait()
@@ -1016,30 +1289,75 @@ class ControlPanel(ctk.CTk):
             self._poll_live()
 
     def _build_ui(self):
-        self.grid_columnconfigure(0, weight=1, minsize=190)
-        self.grid_columnconfigure(1, weight=2)
+        self.grid_columnconfigure(0, weight=0, minsize=196)
+        self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
         # ── 1. SIDEBAR PANEL (Bên trái) ──────────────────────────────────────
-        self.sidebar_frame = ctk.CTkFrame(self, fg_color="#181825", corner_radius=0)
+        self.sidebar_frame = ctk.CTkFrame(self, width=196, fg_color="#181825", corner_radius=0)
         self.sidebar_frame.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
-        
-        with Image.open(ASSETS_DIR / "live-trans-logo.png") as asset:
-            logo = ctk.CTkImage(asset.copy(), size=(round(40 * asset.width / asset.height), 40))
-        self.logo_label = ctk.CTkLabel(
-            self.sidebar_frame, text=APP_NAME, image=logo, compound="left", padx=0,
-            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
-            text_color="#89b4fa"
+
+        # Thẻ theo dõi hệ thống gọn thay thế cụm Logo trùng tiêu đề cửa sổ
+        self.system_card = ctk.CTkFrame(
+            self.sidebar_frame, width=1, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244",
         )
-        self.logo_label.pack(padx=20, pady=(25, 2), anchor="w")
-        
-        # Nhãn dịch vụ phụ trợ kèm phiên bản hiện tại
-        self.sub_logo = ctk.CTkLabel(
-            self.sidebar_frame, text=self._sub_logo_text(),
-            font=ctk.CTkFont(family="Segoe UI", size=10),
-            text_color="#9399b2"
+        self.system_card.pack(padx=12, pady=(8, 6), fill="x")
+        sys_head = ctk.CTkFrame(self.system_card, width=1, fg_color="transparent")
+        sys_head.pack(fill="x", padx=7, pady=(4, 2))
+        self.system_title = ctk.CTkLabel(
+            sys_head, text=LANG_TEXTS[self.current_lang]["system_title"], height=16,
+            font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"), text_color="#7f849c",
         )
-        self.sub_logo.pack(padx=20, pady=(0, 10), anchor="w")
+        self.system_title.pack(side="left")
+        self.btn_system_overlay = ctk.CTkButton(
+            sys_head, text=LANG_TEXTS[self.current_lang]["system_overlay_btn"],
+            width=48, height=16, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
+            fg_color="#313244", hover_color="#45475a", text_color="#cdd6f4",
+            command=self.toggle_system_overlay,
+        )
+        self.btn_system_overlay.pack(side="right")
+
+        self._sys_bars: dict[str, ctk.CTkProgressBar] = {}
+        self._sys_values: dict[str, ctk.CTkLabel] = {}
+        label_font = ctk.CTkFont(family="Segoe UI", size=9, weight="bold")
+        value_font = ctk.CTkFont(family="Consolas", size=9, weight="bold")
+        for metric_key, metric_label in (("cpu", "CPU"), ("gpu", "GPU"), ("vram", "VRAM"), ("ram", "RAM")):
+            row = ctk.CTkFrame(self.system_card, width=1, fg_color="transparent")
+            row.pack(fill="x", padx=7, pady=1)
+            row.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(
+                row, text=metric_label, width=31, height=13, anchor="w", font=label_font, text_color="#a6adc8",
+            ).grid(row=0, column=0, sticky="w")
+            bar = ctk.CTkProgressBar(row, width=40, height=4, fg_color="#38394e", progress_color="#a6e3a1")
+            bar.set(0.0)
+            bar.grid(row=0, column=1, sticky="ew", padx=(4, 4))
+            val = ctk.CTkLabel(row, text="—", width=34, height=13, anchor="e", font=value_font, text_color="#7f849c")
+            val.grid(row=0, column=2, sticky="e")
+            self._sys_bars[metric_key] = bar
+            self._sys_values[metric_key] = val
+
+        ctk.CTkFrame(self.system_card, width=1, height=1, fg_color="#313244").pack(fill="x", padx=7, pady=(2, 2))
+        speed_row = ctk.CTkFrame(self.system_card, width=1, fg_color="transparent")
+        speed_row.pack(fill="x", padx=7, pady=(0, 4))
+        self.system_speed_label = ctk.CTkLabel(
+            speed_row, text=LANG_TEXTS[self.current_lang]["system_speed"], height=15,
+            font=label_font, text_color="#7f849c",
+        )
+        self.system_speed_label.pack(side="left")
+        self.system_speed_value = ctk.CTkLabel(
+            speed_row, text="—", height=15, anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"), text_color="#7f849c",
+        )
+        self.system_speed_value.pack(side="right")
+
+        self.system_tooltip = ctk.CTkLabel(
+            self, fg_color="#11111b", text_color="#cdd6f4", corner_radius=6,
+            font=("Consolas", 10), padx=8, pady=5, justify="left",
+        )
+        for widget in (self.system_card, *self._sys_bars.values(), *self._sys_values.values(), self.system_speed_value):
+            widget.bind("<Enter>", self._show_system_tooltip)
+            widget.bind("<Leave>", self._hide_system_tooltip)
 
         # Nút chuyển đổi ngôn ngữ Việt - Anh
         self.lang_switch = ctk.CTkSegmentedButton(
@@ -1051,7 +1369,7 @@ class ControlPanel(ctk.CTk):
             selected_color="#89b4fa",
             unselected_color="#313244",
         )
-        self.lang_switch.pack(padx=15, pady=(0, 15), fill="x")
+        self.lang_switch.pack(padx=15, pady=(0, 8), fill="x")
         self.lang_switch.set(self.current_lang)
 
         self.btn_scan = ctk.CTkButton(
@@ -1067,10 +1385,10 @@ class ControlPanel(ctk.CTk):
             fg_color="#a6e3a1",
             text_color="#11111b",
             hover_color="#94e2d5",
-            height=40,
+            height=38,
             command=self.trigger_scan,
         )
-        self.btn_scan.pack(pady=10, padx=15, fill="x")
+        self.btn_scan.pack(pady=(2, 6), padx=15, fill="x")
 
         self.btn_pick_game = ctk.CTkButton(
             self.sidebar_frame, text=LANG_TEXTS[self.current_lang]["btn_pick_game"],
@@ -1172,7 +1490,7 @@ class ControlPanel(ctk.CTk):
             height=28,
             command=self.quit_all,
         )
-        self.btn_quit.pack(side="bottom", pady=20, padx=15, fill="x")
+        self.btn_quit.pack(side="bottom", pady=(6, 12), padx=15, fill="x")
 
 
         # ── 2. MAIN PANEL (Bên phải) ───────────────────────────────────────
@@ -1292,6 +1610,26 @@ class ControlPanel(ctk.CTk):
             command=self._preview_hook_stream, values=[], state="disabled",
         )
         self.hook_stream_picker.pack(side="left", fill="x", expand=True)
+        self._hook_secondary_row = ctk.CTkFrame(self.hook_stream_card, fg_color="transparent")
+        self.hook_secondary_stream_picker = ctk.CTkOptionMenu(
+            self._hook_secondary_row, height=26, font=("Segoe UI", 11), dynamic_resizing=False,
+            command=self._select_hook_secondary_stream, values=[], state="disabled",
+        )
+        self.hook_secondary_stream_picker.pack(fill="x", expand=True)
+        stream_aux_controls = ctk.CTkFrame(self.hook_stream_card, fg_color="transparent")
+        self._hook_aux_row = stream_aux_controls
+        stream_aux_controls.pack(fill="x", padx=10, pady=(4, 0))
+        self.hook_speaker_picker = ctk.CTkOptionMenu(
+            stream_aux_controls, width=180, height=26, font=("Segoe UI", 11), dynamic_resizing=False,
+            command=self._select_hook_speaker_stream, values=[], state="disabled",
+        )
+        self.hook_speaker_picker.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.btn_discover_hook = ctk.CTkButton(
+            stream_aux_controls, width=124, height=26, font=("Segoe UI", 11), fg_color="#313244",
+            hover_color="#45475a", text=LANG_TEXTS[self.current_lang]["hook_discover_ocr"],
+            command=self._trigger_hook_ocr_discovery, state="disabled",
+        )
+        self.btn_discover_hook.pack(side="right")
         self.hook_stream_preview = ctk.CTkLabel(
             self.hook_stream_card, anchor="w", justify="left", height=25,
             wraplength=395, font=("Segoe UI", 11), text_color="#a6adc8",
@@ -1355,6 +1693,177 @@ class ControlPanel(ctk.CTk):
 
     def _hide_token_tooltip(self, _event=None):
         self.token_tooltip.place_forget()
+
+    def _show_system_tooltip(self, _event=None):
+        self.system_tooltip.configure(text=self._format_system_tooltip())
+        self.system_tooltip.place(in_=self.system_card, relx=1.0, rely=0.0, x=6, y=0, anchor="nw")
+        self.system_tooltip.lift()
+
+    def _hide_system_tooltip(self, _event=None):
+        self.system_tooltip.place_forget()
+
+    def _format_system_tooltip(self) -> str:
+        snap = self._system_snapshot
+        cpu = f"{snap.cpu_percent:.0f}%" if snap.cpu_percent is not None else "—"
+        gpu = f"{snap.gpu_percent:.0f}%" if snap.gpu_percent is not None else "—"
+        vram = (
+            f"{snap.vram_used_gb:.2f} / {snap.vram_total_gb:.2f} GB ({snap.vram_percent:.0f}%)"
+            if snap.vram_used_gb is not None and snap.vram_total_gb is not None and snap.vram_percent is not None
+            else "—"
+        )
+        ram = (
+            f"{snap.ram_used_gb:.1f} / {snap.ram_total_gb:.1f} GB ({snap.ram_percent:.0f}%)"
+            if snap.ram_used_gb is not None and snap.ram_total_gb is not None and snap.ram_percent is not None
+            else "—"
+        )
+        if self._tokens_per_second is not None and self._tokens_per_second > 0:
+            speed = f"{self._tokens_per_second:.1f} tok/s"
+            if self._last_latency_ms is not None:
+                speed += f" ({self._last_latency_ms:.0f} ms)"
+        elif self._last_latency_ms is not None:
+            speed = f"{self._last_latency_ms:.0f} ms"
+        else:
+            speed = "—"
+        return f"CPU: {cpu}  ·  GPU: {gpu}\nVRAM: {vram}\nRAM: {ram}\nToken/s: {speed}"
+
+    def _apply_system_snapshot(self, snap: SystemSnapshot) -> None:
+        self._system_snapshot = snap
+
+        def _set_row(key: str, percent: float | None, text: str) -> None:
+            color = _metric_color(percent)
+            self._sys_bars[key].configure(progress_color=color)
+            self._sys_bars[key].set(0.0 if percent is None else min(1.0, max(0.0, percent / 100.0)))
+            self._sys_values[key].configure(text=text, text_color=color if percent is not None else "#7f849c")
+
+        def _fmt_gb(gb: float | None) -> str:
+            if gb is None:
+                return "—"
+            return f"{gb:.0f}G" if gb >= 100 else f"{gb:.1f}G"
+
+        _set_row("cpu", snap.cpu_percent, f"{snap.cpu_percent:.0f}%" if snap.cpu_percent is not None else "—")
+        _set_row("gpu", snap.gpu_percent, f"{snap.gpu_percent:.0f}%" if snap.gpu_percent is not None else "—")
+        _set_row("vram", snap.vram_percent, _fmt_gb(snap.vram_used_gb))
+        _set_row("ram", snap.ram_percent, _fmt_gb(snap.ram_used_gb))
+        if self._system_overlay is not None and self._system_overlay.winfo_exists():
+            self._system_overlay.update_metrics(snap, self._tokens_per_second, self._last_latency_ms)
+
+    def _update_speed_meter(self, tokens_per_second: float | None, latency_ms: float | None = None) -> None:
+        valid_tps = (
+            float(tokens_per_second)
+            if isinstance(tokens_per_second, (int, float)) and not isinstance(tokens_per_second, bool) and tokens_per_second > 0
+            else None
+        )
+        valid_lat = (
+            float(latency_ms)
+            if isinstance(latency_ms, (int, float)) and not isinstance(latency_ms, bool) and latency_ms >= 0
+            else None
+        )
+        self._tokens_per_second = valid_tps
+        self._last_latency_ms = valid_lat
+        if valid_tps is not None:
+            self.system_speed_value.configure(text=f"{valid_tps:.1f} t/s", text_color="#89b4fa")
+        elif valid_lat is not None:
+            self.system_speed_value.configure(text=_format_latency(valid_lat), text_color=_latency_color(valid_lat))
+        else:
+            self.system_speed_value.configure(text="—", text_color="#7f849c")
+        if self._system_overlay is not None and self._system_overlay.winfo_exists():
+            self._system_overlay.update_metrics(self._system_snapshot, self._tokens_per_second, self._last_latency_ms)
+
+    def _poll_system_metrics(self) -> None:
+        if self._closing or "_sys_bars" not in self.__dict__:
+            return
+        self._system_poll_id = None
+        overlay_active = self._system_overlay is not None and self._system_overlay.winfo_exists()
+        try:
+            window_visible = self.state() != "withdrawn"
+        except Exception:
+            window_visible = False
+        if overlay_active or window_visible:
+            try:
+                snap = self._system_monitor.sample()
+            except Exception:
+                snap = SystemSnapshot()
+            self._apply_system_snapshot(snap)
+        if not self._closing:
+            self._system_poll_id = self.after(1000, self._poll_system_metrics)
+
+    def _set_system_overlay_position(self, position: tuple[int, int]) -> None:
+        self._system_overlay_pos = (int(position[0]), int(position[1]))
+        if self.floating_widget is not None and self.floating_widget.winfo_exists() and self.floating_widget.is_docked:
+            self._sync_floating_dock()
+
+    def _move_docked_overlay(self, floating_x: int, floating_y: int) -> None:
+        overlay = self._system_overlay
+        if overlay is None or not overlay.winfo_exists():
+            return
+        nx = int(floating_x)
+        ny = int(floating_y) - self._floating_dock_offset_y
+        self._system_overlay_pos = (nx, ny)
+        overlay.move_to(nx, ny)
+        self._sync_floating_dock(preserve_side=True)
+
+    def _sync_floating_dock(self, *, keep_current_pos: bool = False, preserve_side: bool = False) -> None:
+        floating = self.floating_widget
+        if floating is None or not floating.winfo_exists():
+            return
+        overlay = self._system_overlay
+        if overlay is not None and overlay.winfo_exists():
+            overlay.update_idletasks()
+            ox, oy = self._system_overlay_pos
+            oh = max(overlay.winfo_height(), overlay.winfo_reqheight(), 26)
+            dock_h = FloatingWidget._DOCKED_SIZE[1]
+            if preserve_side:
+                offset_y = self._floating_dock_offset_y
+            else:
+                try:
+                    screen_h = self.winfo_screenheight()
+                except Exception:
+                    screen_h = 1080
+                below_offset = oh + 1
+                if oy + below_offset + dock_h > screen_h - 44:
+                    offset_y = -(dock_h + 1)
+                else:
+                    offset_y = below_offset
+                self._floating_dock_offset_y = offset_y
+            dock_y = max(0, oy + offset_y) if offset_y < 0 else oy + offset_y
+            floating.set_docked(True, x=ox, y=dock_y, on_drag=self._move_docked_overlay)
+        else:
+            floating.set_docked(False, keep_position=keep_current_pos)
+
+    def _sync_system_overlay_button(self) -> None:
+        active = self._system_overlay is not None and self._system_overlay.winfo_exists()
+        self.btn_system_overlay.configure(
+            fg_color="#89b4fa" if active else "#313244",
+            hover_color="#b4befe" if active else "#45475a",
+            text_color="#11111b" if active else "#cdd6f4",
+        )
+
+    def toggle_system_overlay(self) -> None:
+        if self._system_overlay is not None and self._system_overlay.winfo_exists():
+            if self._system_overlay in self._excluded_controls:
+                self._excluded_controls.remove(self._system_overlay)
+            self._system_overlay.destroy()
+            self._system_overlay = None
+            floating_visible = (
+                self.floating_widget is not None
+                and self.floating_widget.winfo_exists()
+                and self.floating_widget.state() == "normal"
+            )
+            self._sync_floating_dock(keep_current_pos=floating_visible)
+            self._sync_system_overlay_button()
+            return
+        self._system_overlay = SystemOverlayWindow(
+            self,
+            position=self._system_overlay_pos,
+            on_close=self.toggle_system_overlay,
+            on_move=self._set_system_overlay_position,
+        )
+        self._system_overlay.update_metrics(self._system_snapshot, self._tokens_per_second, self._last_latency_ms)
+        if not self._exclude_auxiliary_window(self._system_overlay):
+            self._system_overlay = None
+        else:
+            self._sync_floating_dock()
+        self._sync_system_overlay_button()
 
     @staticmethod
     def _crop_screen_region(crop, source):
@@ -1445,6 +1954,7 @@ class ControlPanel(ctk.CTk):
                 self.restore_dashboard()
             elif self.floating_widget:
                 self.floating_widget.deiconify()
+                self._sync_floating_dock()
             if on_picker_state is not None:
                 on_picker_state(False)
             if was_live and not preview:
@@ -1565,7 +2075,9 @@ class ControlPanel(ctk.CTk):
         self.current_lang = lang_code
         texts = LANG_TEXTS[lang_code]
 
-        self.sub_logo.configure(text=self._sub_logo_text(lang_code))
+        self.system_title.configure(text=texts["system_title"])
+        self.btn_system_overlay.configure(text=texts["system_overlay_btn"])
+        self.system_speed_label.configure(text=texts["system_speed"])
         self.btn_area.configure(text=texts["btn_area"])
         self.btn_clear.configure(text=texts["btn_clear"])
         self.btn_settings.configure(text=texts["btn_settings"])
@@ -1604,6 +2116,7 @@ class ControlPanel(ctk.CTk):
                 self.floating_widget = FloatingWidget(self)
             else:
                 self.floating_widget.deiconify()
+            self._sync_floating_dock()
             if (self._live_region is not None or self._once_request_id is not None) and (
                 self._live_capture_mode == "desktop"
             ):
@@ -1852,6 +2365,9 @@ class ControlPanel(ctk.CTk):
                 text=texts["hook_pick_running_game"], state="disabled" if active else "normal",
             )
             self.btn_use_hook_stream.configure(text=texts["hook_use_stream"])
+            self.btn_discover_hook.configure(
+                text=texts["hook_discover_ocr"], state="normal" if active else "disabled",
+            )
             self.btn_clear_context.configure(state="normal" if active else "disabled")
             self._sync_hook_stream_controls()
             if not self.hook_stream_card.winfo_manager():
@@ -1861,6 +2377,7 @@ class ControlPanel(ctk.CTk):
             if not self.btn_pick_game.winfo_manager():
                 self.btn_pick_game.pack(before=self.btn_clear, pady=5, padx=15, fill="x")
         else:
+            self.btn_discover_hook.configure(text=texts["hook_discover_ocr"], state="disabled")
             self.btn_clear_context.configure(state="normal")
             self.hook_stream_card.pack_forget()
             self.btn_pick_game.pack_forget()
@@ -1873,13 +2390,29 @@ class ControlPanel(ctk.CTk):
         session = self._hook_session
         streams = session.streams() if session is not None else ()
         selected = session.selected_stream if session is not None else None
-        ids = {
-            f"{index}. {' '.join(stream.label.split())[:48]}": stream.id
-            for index, stream in enumerate(streams, start=1)
-        }
+        dual_enabled = bool(self._ocr_settings.text_hook_dual_streams)
+        raw_secondary = getattr(session, "selected_secondary_stream", None) if session is not None else None
+        current_secondary = (
+            raw_secondary
+            if (dual_enabled and isinstance(raw_secondary, str) and raw_secondary and raw_secondary != selected)
+            else None
+        )
+        raw_speaker = getattr(session, "selected_speaker_stream", None) if session is not None else None
+        current_speaker = raw_speaker if (raw_speaker is None or isinstance(raw_speaker, str)) else None
+        ids: dict[str, str] = {}
+        for index, stream in enumerate(streams, start=1):
+            if dual_enabled and current_secondary is not None and stream.id == current_secondary:
+                continue
+            ids[f"{index}. {' '.join(stream.label.split())[:48]}"] = stream.id
+        if dual_enabled and streams:
+            ids[texts["hook_primary_off"]] = ""
         previews = {stream.id: stream.preview for stream in streams}
-        if self._hook_stream_choice not in previews:
-            self._hook_stream_choice = selected
+        valid_primary_choices = set(ids.values())
+        if self._hook_stream_choice not in valid_primary_choices:
+            if selected is None and dual_enabled and current_secondary is not None and "" in valid_primary_choices:
+                self._hook_stream_choice = ""
+            else:
+                self._hook_stream_choice = selected
         choice = self._hook_stream_choice
         if ids != self._hook_stream_ids:
             self._hook_stream_ids = ids
@@ -1889,16 +2422,179 @@ class ControlPanel(ctk.CTk):
             self.hook_stream_picker.set(label)
         if choice in previews:
             preview = previews[choice][:240]
+        elif dual_enabled and choice == "" and current_secondary in previews:
+            preview = previews[current_secondary][:240]
         elif not streams:
             preview = texts["hook_stream_waiting" if session is not None else "hook_stream_idle"]
         else:
             preview = texts["status_hook_pick_stream"]
         if self.hook_stream_preview.cget("text") != preview:
             self.hook_stream_preview.configure(text=preview)
-        use_state = "normal" if choice in previews and choice != selected else "disabled"
+        can_disable_primary = dual_enabled and choice == "" and selected is not None
+        use_state = (
+            "normal"
+            if ((choice in previews and choice != selected) or can_disable_primary)
+            else "disabled"
+        )
         if self.btn_use_hook_stream.cget("state") != use_state:
             self.btn_use_hook_stream.configure(state=use_state)
+        if dual_enabled:
+            if not self._hook_secondary_row.winfo_manager():
+                self._hook_secondary_row.pack(before=self._hook_aux_row, fill="x", padx=10, pady=(4, 0))
+        else:
+            self._hook_secondary_row.pack_forget()
+        secondary_ids: dict[str, str | None] = {
+            texts["hook_secondary_off"]: None,
+        }
+        for index, stream in enumerate(streams, start=1):
+            if stream.id == selected:
+                continue
+            if isinstance(current_speaker, str) and current_speaker and stream.id == current_speaker:
+                continue
+            sec_label = f"{texts['hook_secondary_prefix']}: {index}. {' '.join(stream.label.split())[:42]}"
+            secondary_ids[sec_label] = stream.id
+        secondary_state = (
+            "normal"
+            if (session is not None and (len(secondary_ids) > 1 or current_secondary is not None))
+            else "disabled"
+        )
+        if (
+            secondary_ids != self._hook_secondary_ids
+            or self.hook_secondary_stream_picker.cget("state") != secondary_state
+        ):
+            self._hook_secondary_ids = secondary_ids
+            self.hook_secondary_stream_picker.configure(values=list(secondary_ids), state=secondary_state)
+        secondary_label = next(
+            (lbl for lbl, sid in secondary_ids.items() if sid == current_secondary),
+            texts["hook_secondary_off"],
+        )
+        if self.hook_secondary_stream_picker.get() != secondary_label:
+            self.hook_secondary_stream_picker.set(secondary_label)
+        speaker_ids: dict[str, str | None] = {
+            texts["hook_speaker_auto"]: None,
+            texts["hook_speaker_off"]: "",
+        }
+        for index, stream in enumerate(streams, start=1):
+            if stream.id == selected:
+                continue
+            if current_secondary is not None and stream.id == current_secondary:
+                continue
+            speaker_label = f"{texts['hook_speaker_prefix']}: {index}. {' '.join(stream.label.split())[:36]}"
+            speaker_ids[speaker_label] = stream.id
+        speaker_state = "normal" if session is not None else "disabled"
+        if speaker_ids != self._hook_speaker_ids or self.hook_speaker_picker.cget("state") != speaker_state:
+            self._hook_speaker_ids = speaker_ids
+            self.hook_speaker_picker.configure(values=list(speaker_ids), state=speaker_state)
+        speaker_label = next(
+            (lbl for lbl, sid in speaker_ids.items() if sid == current_speaker),
+            texts["hook_speaker_auto"],
+        )
+        if self.hook_speaker_picker.get() != speaker_label:
+            self.hook_speaker_picker.set(speaker_label)
+        discover_text = texts["hook_discover_ocr"]
+        if (
+            self.btn_discover_hook.cget("text") != discover_text
+            or self.btn_discover_hook.cget("state") != speaker_state
+        ):
+            self.btn_discover_hook.configure(text=discover_text, state=speaker_state)
         return bool(streams)
+
+    def _select_hook_secondary_stream(self, label):
+        session = self._hook_session
+        if session is None or label not in self._hook_secondary_ids:
+            return
+        choice = self._hook_secondary_ids[label]
+        _UNSET = object()
+        current = getattr(session, "selected_secondary_stream", _UNSET)
+        if current is not _UNSET and (choice or None) == (current or None):
+            return
+        select_secondary = getattr(session, "select_secondary_stream", None)
+        if not callable(select_secondary):
+            return
+        speaker_before = getattr(session, "selected_speaker_stream", _UNSET)
+        try:
+            select_secondary(choice)
+        except (OSError, ValueError) as error:
+            self._set_status("status_hook_error", "#f38ba8", str(error))
+            self._sync_hook_stream_controls()
+            return
+        speaker_after = getattr(session, "selected_speaker_stream", _UNSET)
+        if speaker_before is not _UNSET and speaker_after != speaker_before:
+            self._reset_hook_subtitle()
+            self._sync_hook_stream_controls()
+            self._set_status("status_hook_waiting", "#f9e2af")
+            return
+        self._hook_pair = None
+        if self._live_overlay is not None:
+            self._live_overlay.clear()
+        self._sync_hook_stream_controls()
+        if self._status[0] != "status_live_running":
+            self._set_status("status_hook_waiting", "#f9e2af")
+
+    def _select_hook_speaker_stream(self, label):
+        session = self._hook_session
+        if session is None or label not in self._hook_speaker_ids:
+            return
+        choice = self._hook_speaker_ids[label]
+        _UNSET = object()
+        current = getattr(session, "selected_speaker_stream", _UNSET)
+        if current is not _UNSET and choice == current:
+            return
+        select_speaker = getattr(session, "select_speaker_stream", None)
+        if not callable(select_speaker):
+            return
+        try:
+            select_speaker(choice)
+        except (OSError, ValueError) as error:
+            self._set_status("status_hook_error", "#f38ba8", str(error))
+            self._sync_hook_stream_controls()
+            return
+        self._reset_hook_subtitle()
+        self._sync_hook_stream_controls()
+        self._set_status("status_hook_waiting", "#f9e2af")
+
+    def _drain_hook_notices(self, session=None) -> bool:
+        session = self._hook_session if session is None else session
+        if session is None:
+            return False
+        poll_notice = getattr(session, "poll_hook_notice", None)
+        if not callable(poll_notice):
+            return False
+        shown = False
+        for _ in range(16):
+            notice = poll_notice()
+            if not (
+                isinstance(notice, tuple)
+                and len(notice) == 2
+                and isinstance(notice[0], str)
+                and isinstance(notice[1], str)
+            ):
+                break
+            notice_code, notice_msg = notice
+            clean_msg = " ".join(notice_msg.split())[:230]
+            if not clean_msg:
+                continue
+            color = "#a6e3a1" if notice_code == "discovered" else "#f9e2af"
+            self._set_status(clean_msg, color)
+            shown = True
+        return shown
+
+    def _trigger_hook_ocr_discovery(self):
+        session = self._hook_session
+        if session is None:
+            return
+        discover = getattr(session, "discover_hooks_via_ocr", None)
+        if not callable(discover):
+            return
+        try:
+            started = discover()
+        except (OSError, RuntimeError, ValueError) as error:
+            self._set_status("status_hook_error", "#f38ba8", str(error))
+            return
+        if started:
+            self._set_status("status_hook_discovering", "#f9e2af")
+        else:
+            self._drain_hook_notices(session)
 
     def _preview_hook_stream(self, label):
         self._hook_stream_choice = self._hook_stream_ids.get(label)
@@ -1907,13 +2603,30 @@ class ControlPanel(ctk.CTk):
     def _use_hook_stream(self):
         session = self._hook_session
         choice = self._hook_stream_choice
-        if session is None or choice is None or choice == session.selected_stream:
+        if session is None or choice is None:
             return
+        disabling_primary = choice == ""
+        if disabling_primary:
+            if not self._ocr_settings.text_hook_dual_streams or session.selected_stream is None:
+                return
+            target_id = None
+        else:
+            if choice == session.selected_stream:
+                return
+            target_id = choice
         try:
-            session.select_stream(choice)
+            session.select_stream(target_id)
         except (OSError, ValueError) as error:
             self._set_status("status_hook_error", "#f38ba8", str(error))
             self._sync_hook_stream_controls()
+            return
+        if disabling_primary and getattr(session, "selected_secondary_stream", None):
+            self._hook_pair = None
+            if self._live_overlay is not None:
+                self._live_overlay.clear()
+            self._sync_hook_stream_controls()
+            if self._status[0] != "status_live_running":
+                self._set_status("status_hook_waiting", "#f9e2af")
             return
         self._reset_hook_subtitle()
         self._sync_hook_stream_controls()
@@ -1923,6 +2636,10 @@ class ControlPanel(ctk.CTk):
         self._last_live_pairs.clear()
         self._last_canon_pairs.clear()
         self._recent_live_history.clear()
+        self._hook_active_canon_pairs.clear()
+        self._hook_logged_revision = None
+        self._hook_logged_boxes = ()
+        self._hook_logged_dual = False
 
     def _reset_hook_subtitle(self):
         self._hook_pair = None
@@ -2050,6 +2767,23 @@ class ControlPanel(ctk.CTk):
                 return rules
         return ""
 
+    @staticmethod
+    def _build_hook_ocr_probe_factory(settings):
+        from core.translation.live_models import LiveModelClient
+
+        det_candidates = tuple(dict.fromkeys((TEXT_HOOK_DET_SIZE, settings.det, "small", "medium")))
+        preferred_rec = settings.rec if settings.rec != "tiny" else "small"
+        rec_candidates = tuple(dict.fromkeys((preferred_rec, "small", "medium", "tiny")))
+        ready_det = next((d for d in det_candidates if d and ocr_model_ready(_ROOT, "det", d)), None)
+        ready_rec = next((r for r in rec_candidates if r and ocr_model_ready(_ROOT, "rec", r)), None)
+        if ready_det is None or ready_rec is None:
+            return None
+        return partial(
+            LiveModelClient,
+            ocr_settings=replace(settings, det=ready_det, rec=ready_rec, qwen_vision=False),
+            request_timeout=8,
+        )
+
     def _start_text_hook(self):
         from core.translation.live_models import LiveModelClient
         from core.live.live_text_hook import HookError, LiveTextHookSession, _window_executable, find_game_window
@@ -2080,12 +2814,18 @@ class ControlPanel(ctk.CTk):
             settings = replace(self._ocr_settings, qwen_context=self._active_qwen_context, qwen_vision=False)
             models = partial(LiveModelClient, ocr_settings=settings)
             detector = partial(LiveModelClient, ocr_settings=settings, request_timeout=4)
+            probe_factory = self._build_hook_ocr_probe_factory(settings)
+            probe_kwargs = _supported_kwargs(
+                LiveTextHookSession,
+                ocr_probe_factory=probe_factory,
+                dual_streams=settings.text_hook_dual_streams,
+            )
             script = self._active_hook_script(settings, target)
             self._hook_session = LiveTextHookSession(
                 _ROOT, target, models, detector_factory=detector, detector_size=TEXT_HOOK_DET_SIZE,
                 game_path=self._hook_game_path, contextual=settings.flow == FLOW_DIRECT,
                 history_turns=settings.history_turns, rules=self._hook_dialogue_rules(settings),
-                game_script=script,
+                game_script=script, **probe_kwargs,
             )
             self._hook_session.start()
         except HookError as error:
@@ -2113,7 +2853,15 @@ class ControlPanel(ctk.CTk):
             subtitle = self._hook_session.poll()
             has_streams = self._sync_hook_stream_controls()
             if self._status[0] in ("status_hook_waiting", "status_hook_pick_stream"):
-                needs_stream = has_streams and self._hook_session.selected_stream is None
+                secondary_selected = bool(
+                    self._ocr_settings.text_hook_dual_streams
+                    and getattr(self._hook_session, "selected_secondary_stream", None)
+                )
+                needs_stream = (
+                    has_streams
+                    and self._hook_session.selected_stream is None
+                    and not secondary_selected
+                )
                 waiting = "status_hook_pick_stream" if needs_stream else "status_hook_waiting"
                 if waiting != self._status[0]:
                     self._set_status(waiting, "#f9e2af")
@@ -2139,19 +2887,50 @@ class ControlPanel(ctk.CTk):
             if not subtitle_is_partial:
                 self._hook_pair = subtitle
             self._set_status("status_live_running", "#a6e3a1")
+        self._drain_hook_notices()
         line = subtitle if subtitle is not None else (self._hook_pair if resized else None)
         if line is not None:
             _, _, width, height = self._hook_region
-            detected = line.box if line.size == (width, height) else None
+            raw_extra = getattr(line, "extra", ())
+            extra = tuple(raw_extra) if isinstance(raw_extra, (tuple, list)) else ()
+            items = (line, *extra)
             margin = width // 16
-            box = detected or (margin, height * 4 // 5, width - margin, height * 9 // 10)
-            translated = TranslatedLine(box, line.source, line.translation,
-                                        compact_background=detected is None, cover_source=detected is not None)
+            base_top = height * 4 // 5
+            base_bottom = height * 9 // 10
+            band_h = max(28, base_bottom - base_top)
+            fallback_count = 0
+            translated_lines = []
+            for item in items:
+                detected = item.box if item.box is not None and item.size == (width, height) else None
+                if detected is not None:
+                    box = detected
+                elif fallback_count == 0:
+                    box = (margin, base_top, width - margin, base_bottom)
+                    fallback_count += 1
+                else:
+                    shift = fallback_count * (band_h + 8)
+                    top = max(0, base_top - shift)
+                    bottom = min(height, top + band_h)
+                    box = (margin, top, width - margin, bottom)
+                    fallback_count += 1
+                translated_lines.append(
+                    TranslatedLine(
+                        box,
+                        item.source,
+                        item.translation,
+                        compact_background=detected is None,
+                        cover_source=detected is not None,
+                    )
+                )
+            raw_tps = getattr(self._hook_session, "tokens_per_second", None)
+            raw_lat = getattr(self._hook_session, "latency_ms", None)
             update = LiveUpdate(
                 self._hook_region,
-                (translated,),
+                tuple(translated_lines),
                 token_count=self._hook_session.token_count,
                 is_partial=subtitle_is_partial,
+                tokens_per_second=raw_tps if isinstance(raw_tps, (int, float)) and not isinstance(raw_tps, bool) else None,
+                latency_ms=raw_lat if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) else None,
             )
             self._render_live_update(update, self._hook_region, record_history=subtitle is not None)
 
@@ -2166,6 +2945,12 @@ class ControlPanel(ctk.CTk):
         self._hook_pair = None
         self._hook_revision = 0
         self._hook_stream_choice = None
+        self._hook_secondary_ids = {}
+        self._hook_speaker_ids = {}
+        self._hook_active_canon_pairs.clear()
+        self._hook_logged_revision = None
+        self._hook_logged_boxes = ()
+        self._hook_logged_dual = False
 
     def _start_live(self, *, reset_context=True):
         if self._once_request_id is not None:
@@ -2234,6 +3019,7 @@ class ControlPanel(ctk.CTk):
                 if self.floating_widget:
                     self._exclude_control(self.floating_widget)
                 for aux in (
+                    self._system_overlay,
                     self._dictionary_window,
                     self._script_window,
                     self._speaker_boxes_window,
@@ -2473,11 +3259,43 @@ class ControlPanel(ctk.CTk):
         token_count = getattr(update, "token_count", None)
         if token_count is not None and token_count != self._token_count:
             self._update_token_meter(token_count)
+        tps = getattr(update, "tokens_per_second", None)
+        lat = getattr(update, "latency_ms", None)
+        has_tps = isinstance(tps, (int, float)) and not isinstance(tps, bool)
+        has_lat = isinstance(lat, (int, float)) and not isinstance(lat, bool)
+        if has_tps or has_lat:
+            self._update_speed_meter(
+                tps if has_tps else None,
+                lat if has_lat else None,
+            )
         self._rendered_lines = update.lines
         self._live_overlay.render(region, update.lines)
         if getattr(update, "is_partial", False) is True or not record_history:
             return
         is_hook = self._hook_session is not None
+        current_boxes = tuple(getattr(line, "box", None) for line in update.lines) if is_hook else ()
+        same_rev_hook_dedup = (
+            is_hook
+            and self._hook_revision == self._hook_logged_revision
+            and (
+                self._hook_logged_dual
+                or current_boxes != self._hook_logged_boxes
+                or any(getattr(line, "cover_source", False) for line in update.lines)
+            )
+        )
+        both_hook_slots_active = bool(
+            is_hook
+            and self._ocr_settings.text_hook_dual_streams
+            and getattr(self._hook_session, "selected_stream", None)
+            and getattr(self._hook_session, "selected_secondary_stream", None)
+        )
+        dedup_active_hook = is_hook and (
+            same_rev_hook_dedup
+            or len(update.lines) > 1
+            or len(self._hook_active_canon_pairs) > 1
+            or both_hook_slots_active
+            or self._hook_logged_dual
+        )
         current_canon_pairs: set[tuple[str, str]] = set()
         pairs = set()
         seen_in_update = set()
@@ -2496,6 +3314,8 @@ class ControlPanel(ctk.CTk):
                 and getattr(line, "role", "dialogue") != "speaker"
                 and len(canonical_key) >= 6
             )
+            if dedup_active_hook and dedup_key in self._hook_active_canon_pairs:
+                continue
             if not is_hook and dedup_key in self._last_canon_pairs:
                 if use_recent_window and dedup_key in self._recent_live_history:
                     self._recent_live_history.remove(dedup_key)
@@ -2509,6 +3329,11 @@ class ControlPanel(ctk.CTk):
                     self._recent_live_history.append(dedup_key)
         self._last_live_pairs = pairs
         self._last_canon_pairs = current_canon_pairs
+        if is_hook:
+            self._hook_active_canon_pairs = current_canon_pairs
+            self._hook_logged_revision = self._hook_revision
+            self._hook_logged_boxes = current_boxes
+            self._hook_logged_dual = both_hook_slots_active
 
     def _track_live_window(self):
         region = self._live_window.bounds()
@@ -2563,6 +3388,13 @@ class ControlPanel(ctk.CTk):
             return
         self._closing = True
         self.after_cancel(self._poll_id)
+        if self._system_poll_id is not None:
+            self.after_cancel(self._system_poll_id)
+            self._system_poll_id = None
+        if self._system_overlay is not None and self._system_overlay.winfo_exists():
+            self._system_overlay.destroy()
+            self._system_overlay = None
+        self._system_monitor.close()
         if self._translation_hotkey is not None:
             keyboard.remove_hotkey(self._translation_hotkey)
         if self._picker is not None:

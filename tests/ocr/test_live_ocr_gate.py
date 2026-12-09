@@ -220,3 +220,34 @@ def test_text_stroke_signature_edge_cases_and_shape_mismatch():
     resized = np.zeros((80, 300, 3), dtype=np.uint8)
     assert sig.recall(resized) == 0.0
     assert sig.should_cancel(resized, 0.10) is True
+
+
+def test_crop_ocr_gate_stroke_edge_fast_settles_over_moving_background():
+    assert "cv2" not in vars(live_ocr_gate)
+    gate = CropOcrGate(max_wait=0.12)
+    empty_bg = _render_dialogue_strip(phase=0, draw_glyphs=False)
+    gate.mark_recognized(empty_bg)
+
+    # New dialogue appears at t=0.0 over moving background (phase=3), then same static text
+    # at t=0.03 over moved background (phase=12): settles immediately at 30ms instead of 120ms!
+    frame1 = _render_dialogue_strip(phase=3, draw_glyphs=True)
+    frame2 = _render_dialogue_strip(phase=12, draw_glyphs=True)
+    assert gate._different(frame1, frame2) is True
+    assert gate.observe(frame1, 0.00) is False
+    assert gate.observe(frame2, 0.03) is True
+
+    # Once recognized, moving background behind unchanged text must NOT fast-trigger at 30ms!
+    gate.mark_recognized(frame2)
+    frame3 = _render_dialogue_strip(phase=18, draw_glyphs=True)
+    frame4 = _render_dialogue_strip(phase=21, draw_glyphs=True)
+    assert gate.observe(frame3, 0.10) is False
+    assert gate.observe(frame4, 0.13) is False
+
+    # Typewriter effect (adding a new character) must NOT settle early!
+    gate_type = CropOcrGate(max_wait=0.12)
+    gate_type.mark_recognized(empty_bg)
+    partial = frame1.copy()
+    partial[28:58, 250:] = empty_bg[28:58, 250:]
+    assert gate_type.observe(partial, 0.00) is False
+    assert gate_type.observe(frame1, 0.03) is False
+    assert gate_type.observe(frame2, 0.06) is True

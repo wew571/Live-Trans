@@ -1,6 +1,5 @@
 """Read and translate text streams from a selected Windows game."""
 
-import hashlib
 import json
 import logging
 import os
@@ -10,26 +9,50 @@ import sys
 from collections import OrderedDict, deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from itertools import groupby
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Condition, Event, Lock, Thread
-from time import monotonic
+from time import monotonic, perf_counter
 
 import numpy as np
 from pywintypes import error as Win32Error
 
 from core.config import config_dir
 from core.game.live_game_script import GameScript
+from core.hook.auto_hook_store import (
+    MAX_AUTO_HOOKS,
+    SavedHookConfig,
+    is_valid_auto_hook_spec,
+    legacy_stream_config_path,
+    load_game_hook_config,
+    load_hook_config,
+    save_hook_config,
+    stream_config_path,
+)
 from core.translation.live_models import (
     LiveRequestCancelled,
     RecoverableLiveModelError,
     cancel_inflight_request,
     capture_inflight_request,
 )
-from core.live.live_text_processing import normalize_live_text, read_cached_translation, remember_translation
-from core.live.live_translation import Box, _supported_kwargs, _vision_text_regions
+from core.live import live_perf
+from core.live.live_text_processing import (
+    canonical_live_key,
+    normalize_live_text,
+    read_cached_translation,
+    remember_translation,
+    strip_lone_surrogates,
+)
+from core.live.live_translation import (
+    Box,
+    _group_dialogue_lines_with_members,
+    _join_line_fragments_with_members,
+    _supported_kwargs,
+    _vision_text_regions,
+)
 from core.settings.ocr_settings import normalize_qwen_temperature, valid_history_turns
 from core.window_capture import list_windows, open_window_capture
 from core.window_capture import window_executable as _window_executable
@@ -40,6 +63,14 @@ _JAPANESE = re.compile(r"[\u3041-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
 _ATRI_LINE_BREAK = re.compile(r"[ \t]*(?:\\r\\n|\\n|\\?[\r\n]+)[ \t]*")
 _ATRI_REPEATED_QUOTE = re.compile(r"(「[^「」]+」)(?:\1)+")
 _ATRI_SENTENCE_BREAK = re.compile(r"(?<=[。！？])(?=[^」』])")
+_ATRI_UI_MENU_TOKEN_RE = re.compile(
+    r"^(?:SAVE|LOAD|AUTO|SKIP|LOG|BACK|CONFIG|SYSTEM|TITLE|Q\.SAVE|Q\.LOAD|START|EXIT|\d+)$",
+    re.IGNORECASE,
+)
+_LEADING_ELLIPSIS_RE = re.compile(
+    r"^([\s\u3000]*[「『（(“\"'«]?[\s\u3000]*)(?:[.…‥・⋯]{2,}|ー{2,})[\s\u3000]*"
+)
+_OPENING_QUOTE_PREFIX_RE = re.compile(r'^([\s\u3000]*["“«\'「『（(][\s\u3000]*)(.*)$', re.DOTALL)
 _KANA = re.compile(r"[\u3041-\u309f\u30a1-\u30fa]")
 _SIMPLIFIED_CHINESE = re.compile(r"[这们说还无时复觉书语发见对岁进过边为从]")
 _MAX_STREAMS = 128
@@ -49,6 +80,23 @@ _CAPTURE_POLL_STEP_SECONDS = 0.015
 _MAX_CAPTURE_POLLS = 6
 _DETECTOR_COOLDOWN_SECONDS = 2.0
 _MAX_DETECTOR_ERRORS = 3
+_SPEAKER_PAIR_WINDOW_SECONDS = 0.60
+_LATE_SPEAKER_CATCHUP_SECONDS = 0.08
+_MAX_SPEAKER_LENGTH = 40
+_MAX_OCR_DISCOVERY_SAMPLES = 3
+_MIN_OCR_SAMPLE_CHARS = 4
+_MAX_BURST_ITEMS = 4
+_BURST_GATHER_SECONDS = 0.045
+_BURST_EXTEND_STEP_SECONDS = 0.030
+_BURST_MAX_WINDOW_SECONDS = 0.110
+_CROSS_SLOT_DEDUP_SECONDS = 1.50
+_STALE_SLOT_AGE_SECONDS = 0.15
+_TYPEWRITER_RELOCATE_DELAY_SECONDS = 0.26
+_TYPEWRITER_PARTIAL_OCR_RATIO = 0.72
+_ANCHOR_MIN_DET_SCORE = 0.45
+_ANCHOR_MIN_SIMILARITY = 0.42
+_MAX_ANCHOR_CANDIDATES = 12
+_KEEP = object()
 _LOG = logging.getLogger(__name__)
 _SHUTDOWNS_LOCK = Lock()
 _HELPER_SHUTDOWNS: dict[int, set[Event]] = {}
@@ -99,23 +147,16 @@ def _write_setting(path: Path, value: str) -> None:
 
 
 def _stream_setting(root: Path, game: Path) -> Path:
-    canonical_path = os.path.normcase(str(game))
-    key = hashlib.sha256(canonical_path.encode("utf-8")).hexdigest()
-    return config_dir(root) / "text-hook" / "streams" / f"{key}.json"
+    return stream_config_path(root, game)
 
 
 def _legacy_stream_setting(root: Path, game: Path) -> Path:
-    canonical_path = os.path.normcase(str(game))
-    key = hashlib.sha256(canonical_path.encode("utf-8")).hexdigest()
-    return root / "models/text-hook/streams" / f"{key}.json"
+    return legacy_stream_config_path(root, game)
 
 
 def _load_stream_setting(path: Path) -> str | None:
-    try:
-        stream = json.loads(path.read_text(encoding="utf-8"))
-        return stream if isinstance(stream, str) and stream else None
-    except (OSError, ValueError):
-        return None
+    cfg = load_hook_config(path)
+    return cfg.dialogue_stream if cfg is not None else None
 
 
 def supports_text_hook(path: Path) -> bool:
@@ -159,35 +200,57 @@ class AtriDialogue:
         self._pid = pid
         self.clear()
 
-    def read(self, event):
-        if event.get("pid") != self._pid or event.get("hook") != "EmbedKrkrZ":
+    def read(self, event, *, speaker: str | None = None):
+        if event.get("pid") != self._pid or event.get("hook") not in ("EmbedKrkrZ", "Kirikiri"):
             return None
         raw = event.get("text")
         if not isinstance(raw, str):
             return None
         original = raw.strip()
-        # The same ATRI line can arrive with layout breaks in only some copies.
-        flattened = _ATRI_LINE_BREAK.sub("", raw).strip()
-        text = flattened
-        # ATRI batches repeated Japanese dialogue followed by quoted language variants.
-        prefix, quote, variants = text.partition('"')
-        if quote and variants.endswith('"') and _JAPANESE.search(prefix):
-            repeat = (prefix + prefix).find(prefix, 1)
-            if 0 < repeat < len(prefix):
-                text = prefix[:repeat]
+        if _JAPANESE.search(raw):
+            # The same ATRI line can arrive with layout breaks in only some copies.
+            flattened = _ATRI_LINE_BREAK.sub("", raw).strip()
+            text = flattened
+            # ATRI batches repeated Japanese dialogue followed by quoted language variants.
+            prefix, quote, variants = text.partition('"')
+            if quote and variants.endswith('"') and _JAPANESE.search(prefix):
+                repeat = (prefix + prefix).find(prefix, 1)
+                if 0 < repeat < len(prefix):
+                    text = prefix[:repeat]
+            else:
+                repeat = (text + text).find(text, 1)
+                if 1 < repeat < len(text) and not (
+                    repeat == 2
+                    and len(text) == 4
+                    and _KANA.fullmatch(text[0])
+                    and _KANA.fullmatch(text[1])
+                ):
+                    text = text[:repeat]
+            text = _ATRI_REPEATED_QUOTE.sub(r"\1", text)
+            text = _clean_unquoted_sentences(text)
+            if not _JAPANESE.search(text):
+                return None
         else:
+            flattened = re.sub(r"\s+", " ", _ATRI_LINE_BREAK.sub(" ", raw)).strip()
+            text = flattened
             repeat = (text + text).find(text, 1)
-            if 0 < repeat < len(text):
-                text = text[:repeat]
-        text = _ATRI_REPEATED_QUOTE.sub(r"\1", text)
-        text = _clean_unquoted_sentences(text)
-        if not _JAPANESE.search(text) or text == self._previous:
+            if 1 < repeat < len(text):
+                text = text[:repeat].strip()
+            if not _has_alnum_content(text) or _ATRI_UI_MENU_TOKEN_RE.fullmatch(text) is not None:
+                return None
+        resolved_speaker = _event_speaker(event) if speaker is None else speaker
+        prev_key = (resolved_speaker, text)
+        if prev_key == self._previous:
             return None
-        self._previous = text
+        self._previous = prev_key
         return original if text == flattened else text
 
     def clear(self):
         self._previous = None
+
+    def update_speaker(self, speaker: str) -> None:
+        if self._previous is not None:
+            self._previous = (speaker, self._previous[1])
 
 
 def dialogue_box(detections, width, height):
@@ -204,6 +267,86 @@ def dialogue_box(detections, width, height):
     return max(blocks, key=lambda box: (box[2] - box[0], box[3] - box[1]), default=None)
 
 
+def _event_speaker(event) -> str:
+    raw = event.get("speaker")
+    if isinstance(raw, str) and raw.strip():
+        return normalize_live_text(raw, False, minimum_alnum=1)
+    return ""
+
+
+def _is_fallback_stream_id(stream_id: str | None) -> bool:
+    return isinstance(stream_id, str) and stream_id.startswith(("krkr:glyph|", "gdi:"))
+
+
+def _has_alnum_content(value: str) -> bool:
+    return isinstance(value, str) and any(ch.isalnum() for ch in value)
+
+
+def _strip_leading_ellipsis(source: str) -> str:
+    return _LEADING_ELLIPSIS_RE.sub(r"\1", source, count=1)
+
+
+def _prepend_ellipsis_to_translation(translated: str) -> str:
+    stripped = translated.strip()
+    if not stripped:
+        return translated
+    match = _OPENING_QUOTE_PREFIX_RE.match(stripped)
+    if match is not None:
+        open_q, rest = match.group(1), match.group(2)
+        if rest.startswith(("...", "…", "‥")):
+            return stripped
+        return f"{open_q}...{rest}"
+    if stripped.startswith(("...", "…", "‥")):
+        return stripped
+    return f"...{stripped}"
+
+
+def _extract_ocr_discovery_samples(ocr_items) -> list[str]:
+    if not ocr_items:
+        return []
+    candidates: list[tuple[float, int, int, str]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(ocr_items):
+        text: str | None = None
+        score = 1.0
+        if isinstance(item, str):
+            text = item
+        elif isinstance(item, dict):
+            raw_text = item.get("text")
+            if isinstance(raw_text, str):
+                text = raw_text
+            raw_score = item.get("score")
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                score = float(raw_score)
+        elif isinstance(item, (tuple, list)):
+            if len(item) >= 3 and isinstance(item[1], str):
+                text = item[1]
+                if isinstance(item[2], (int, float)) and not isinstance(item[2], bool):
+                    score = float(item[2])
+            elif len(item) == 2:
+                first, second = item
+                if isinstance(second, str):
+                    text = second
+                elif isinstance(first, str):
+                    text = first
+                    if isinstance(second, (int, float)) and not isinstance(second, bool):
+                        score = float(second)
+            elif len(item) == 1 and isinstance(item[0], str):
+                text = item[0]
+        if not isinstance(text, str):
+            continue
+        cleaned = normalize_live_text(text, False, minimum_alnum=1)
+        if not cleaned or cleaned in seen:
+            continue
+        non_space_len = sum(not ch.isspace() for ch in cleaned)
+        if non_space_len < _MIN_OCR_SAMPLE_CHARS:
+            continue
+        seen.add(cleaned)
+        candidates.append((score, non_space_len, -index, cleaned))
+    candidates.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
+    return [entry[3] for entry in candidates[:_MAX_OCR_DISCOVERY_SAMPLES]]
+
+
 @dataclass(frozen=True)
 class HookStream:
     id: str
@@ -218,6 +361,125 @@ class HookSubtitle:
     size: tuple[int, int] | None = None
     box: Box | None = None
     is_partial: bool = False
+    extra: tuple["HookSubtitle", ...] = ()
+
+
+@dataclass(frozen=True)
+class _CandidateBlock:
+    box: Box
+    member_boxes: tuple[Box, ...]
+    rows: tuple[tuple[Box, tuple[Box, ...]], ...] = ()
+
+
+@dataclass(frozen=True)
+class _LocateOutcome:
+    size: tuple[int, int] | None
+    boxes: tuple[Box | None, ...]
+    ocr_texts: tuple[str, ...]
+    rec_used: bool
+    frame_captured: bool
+    is_legacy_atri: bool = False
+
+
+@dataclass(frozen=True)
+class _ActiveSlotItem:
+    source: str
+    speaker: str
+    translation: str
+    canon_key: str
+    size: tuple[int, int] | None = None
+    box: Box | None = None
+    matched_ocr: str = ""
+
+
+@dataclass
+class _SlotState:
+    pending_items: list[tuple[str, str]] = field(default_factory=list)
+    active_items: list[_ActiveSlotItem] = field(default_factory=list)
+    last_single: tuple[str, str] | None = None
+    shadow_active_hit: tuple[str, str, float] | None = None
+    dirty: bool = False
+    gathering: bool = False
+    gather_started_at: float = 0.0
+    gather_deadline: float = 0.0
+    last_queued_pc: float = 0.0
+    updated_at_pc: float = 0.0
+
+    def clear(self) -> None:
+        self.pending_items.clear()
+        self.active_items.clear()
+        self.last_single = None
+        self.shadow_active_hit = None
+        self.dirty = False
+        self.gathering = False
+        self.gather_started_at = 0.0
+        self.gather_deadline = 0.0
+        self.last_queued_pc = 0.0
+        self.updated_at_pc = 0.0
+
+
+@dataclass
+class _PendingTranslateTask:
+    slot_index: int
+    text: str
+    speaker: str
+    history: tuple[tuple[str, str, str], ...]
+    cache_key: object
+    from_script: bool
+    cache_hit: bool
+    translated: str | None
+
+
+def _normalize_anchor_text(text: str) -> str:
+    return "".join(ch.lower() for ch in strip_lone_surrogates(text) if ch.isalnum())
+
+
+def _anchor_text_similarity(source_text: str, block_text: str) -> float:
+    norm_src = _normalize_anchor_text(source_text)
+    norm_ocr = _normalize_anchor_text(block_text)
+    if not norm_src or not norm_ocr:
+        return 0.0
+    seq_ratio = SequenceMatcher(None, norm_src, norm_ocr).ratio()
+    prefix_score = 0.0
+    if len(norm_ocr) >= 4 and len(norm_src) > len(norm_ocr):
+        head_len = min(len(norm_src), len(norm_ocr) + 4)
+        if (
+            norm_src.startswith(norm_ocr)
+            or norm_ocr in norm_src
+            or SequenceMatcher(None, norm_src[:head_len], norm_ocr).ratio() >= 0.78
+        ):
+            prefix_score = 0.55 + 0.40 * min(1.0, len(norm_ocr) / len(norm_src))
+    elif len(norm_src) >= 6 and len(norm_ocr) > len(norm_src) and norm_src in norm_ocr:
+        prefix_score = 0.55 + 0.40 * min(1.0, len(norm_src) / len(norm_ocr))
+    return max(seq_ratio, prefix_score)
+
+
+def _build_combined_subtitle(
+    items: list[_ActiveSlotItem] | tuple[_ActiveSlotItem, ...],
+    *,
+    is_partial: bool = False,
+) -> HookSubtitle | None:
+    if not items:
+        return None
+    head = items[0]
+    extra = tuple(
+        HookSubtitle(
+            it.source,
+            it.translation,
+            it.size,
+            it.box,
+            is_partial=False,
+        )
+        for it in items[1:]
+    )
+    return HookSubtitle(
+        head.source,
+        head.translation,
+        head.size,
+        head.box,
+        is_partial=is_partial,
+        extra=extra,
+    )
 
 
 class LiveTextHookSession:
@@ -225,7 +487,8 @@ class LiveTextHookSession:
 
     def __init__(self, root, target, models_factory, *, detector_factory=None, detector_size="small",
                  game_path=None, contextual=False, history_turns=2, rules="",
-                 game_script: GameScript | None = None):
+                 game_script: GameScript | None = None, ocr_probe_factory=None,
+                 dual_streams: bool = False):
         if not valid_history_turns(history_turns):
             raise ValueError("Invalid live translation history length.")
         self._root = root
@@ -234,14 +497,32 @@ class LiveTextHookSession:
         self._models_factory = models_factory
         self._detector_factory = detector_factory
         self._detector_size = detector_size
+        self._ocr_probe_factory = ocr_probe_factory
+        self._dual_streams = bool(dual_streams)
         self._condition = Condition()
         self._dialogue = None
         self._stream_path = None
         self._saved_stream = None
         self._selected_stream = None
+        self._saved_secondary_stream: str | None = None
+        self._selected_secondary_stream: str | None = None
+        self._saved_speaker_stream: str | None = None
+        self._selected_speaker_stream: str | None = None
+        self._saved_auto_hooks: tuple[str, ...] = ()
+        self._paired_speaker_text: str = ""
+        self._paired_speaker_at: float = 0.0
+        self._last_dialogue_queued_at: float = 0.0
+        self._manual_stream_selected = False
+        self._primary_disabled = False
         self._stream_events = OrderedDict()
         self._streams = {}
+        self._stream_priorities: dict[str, int] = {}
+        self._stream_order: dict[str, int] = {}
+        self._next_stream_order = 0
         self._previous = None
+        self._previous_speaker: str = ""
+        self._slots = (_SlotState(), _SlotState())
+        self._active_locate_targets: tuple[str, ...] = ()
         self._cache = OrderedDict()
         self._contextual = contextual
         self._rules = rules
@@ -249,11 +530,18 @@ class LiveTextHookSession:
         self._qwen_temperature: float | None = None
         self._history = deque(maxlen=history_turns)
         self._helper = None
+        self._helper_stdin_lock = Lock()
+        self._discovering_ocr = False
+        self._hook_notices: deque[tuple[str, str]] = deque(maxlen=16)
         self._models = None
         self._inflight_models = None
         self._detector = None
         self._detector_errors = 0
         self._detector_retry_at = 0.0
+        self._anchor_rec = None
+        self._anchor_rec_errors = 0
+        self._anchor_rec_retry_at = 0.0
+        self._anchor_rec_disabled = False
         self._capture_stack = None
         self._capture = None
         self._last_capture_frame = None
@@ -261,11 +549,14 @@ class LiveTextHookSession:
         self._locate_executor = None
         self._preload_models = False
         self._pending = self._result = self._error = None
+        self._pending_speaker: str = ""
         self._closed = False
         self._stop = Event()
         self._revision = 0
         self._published_revision = None
         self.token_count = 0
+        self.tokens_per_second: float | None = None
+        self.latency_ms: float | None = None
 
     def start(self):
         Thread(target=self._read, name="text-hook-reader", daemon=True).start()
@@ -282,20 +573,27 @@ class LiveTextHookSession:
             if not supports_text_hook(game) or (self._game_path is not None and game != self._game_path):
                 raise RuntimeError("The process no longer matches the selected game executable.")
             stream_path = _stream_setting(self._root, game)
-            saved_stream = _load_stream_setting(stream_path)
-            if saved_stream is None and not stream_path.is_file():
-                saved_stream = _load_stream_setting(_legacy_stream_setting(self._root, game))
+            saved_config = load_game_hook_config(self._root, game)
             with self._condition:
                 if self._closed:
                     return
                 self._stream_path = stream_path
-                self._saved_stream = saved_stream
+                self._saved_stream = saved_config.dialogue_stream
+                self._saved_secondary_stream = saved_config.secondary_dialogue_stream
+                self._saved_speaker_stream = saved_config.speaker_stream
+                self._saved_auto_hooks = saved_config.auto_hooks
+                if saved_config.speaker_stream == "":
+                    self._selected_speaker_stream = ""
                 if _is_atri(game):
                     self._dialogue = AtriDialogue(self._target.pid)
-                if (self._saved_stream is not None or self._dialogue is not None) and not self._has_script_entries():
+                if (
+                    self._saved_stream is not None
+                    or (self._dual_streams and self._saved_secondary_stream is not None)
+                    or self._dialogue is not None
+                ) and not self._has_script_entries():
                     self._preload_models = True
                     self._condition.notify_all()
-                worker = self._root / "third_party/lunahook/worker.py"
+                worker = self._root / "core/hook/worker.py"
                 self._helper = helper = subprocess.Popen(
                     [sys.executable, "-I", str(worker), str(self._root),
                      str(self._target.pid), str(game)],
@@ -309,6 +607,88 @@ class LiveTextHookSession:
                         raise ValueError("Invalid Text Hook response.")
                     if event.get("error"):
                         raise RuntimeError(event["error"])
+                    if isinstance(event.get("status"), str) and "text" not in event:
+                        if event.get("pid") not in (None, self._target.pid):
+                            continue
+                        inflight = (None, None)
+                        with self._condition:
+                            if self._closed:
+                                return
+                            status_code = event["status"]
+                            msg = str(event.get("message") or "").strip()
+                            auto_hook = event.get("auto_hook")
+                            if (
+                                status_code == "discovered"
+                                and isinstance(auto_hook, str)
+                                and is_valid_auto_hook_spec(auto_hook)
+                            ):
+                                if auto_hook in self._saved_auto_hooks:
+                                    next_hooks = self._saved_auto_hooks[:MAX_AUTO_HOOKS]
+                                else:
+                                    next_hooks = (*self._saved_auto_hooks, auto_hook)[-MAX_AUTO_HOOKS:]
+                                self._saved_auto_hooks = next_hooks
+                                secondary_collided = (
+                                    self._selected_secondary_stream == auto_hook
+                                    or self._saved_secondary_stream == auto_hook
+                                )
+                                if self._selected_secondary_stream == auto_hook:
+                                    self._selected_secondary_stream = None
+                                    self._slots[1].clear()
+                                next_secondary = (
+                                    None
+                                    if self._saved_secondary_stream == auto_hook
+                                    else self._saved_secondary_stream
+                                )
+                                speaker_collided = (
+                                    self._selected_speaker_stream == auto_hook
+                                    or self._saved_speaker_stream == auto_hook
+                                )
+                                if self._selected_speaker_stream == auto_hook:
+                                    self._selected_speaker_stream = None
+                                    self._paired_speaker_text = ""
+                                    self._paired_speaker_at = 0.0
+                                next_speaker = (
+                                    None
+                                    if self._saved_speaker_stream == auto_hook
+                                    else self._saved_speaker_stream
+                                )
+                                with suppress(OSError):
+                                    self._save_stream_config_locked(
+                                        dialogue_stream=auto_hook,
+                                        secondary_stream=next_secondary,
+                                        speaker_stream=next_speaker,
+                                        auto_hooks=next_hooks,
+                                    )
+                                self._saved_stream = auto_hook
+                                self._saved_secondary_stream = next_secondary
+                                self._saved_speaker_stream = next_speaker
+                                self._manual_stream_selected = False
+                                self._primary_disabled = False
+                                if self._selected_stream != auto_hook:
+                                    if auto_hook in self._streams:
+                                        self._selected_stream = auto_hook
+                                        self._clear_slot0_and_context_locked()
+                                        if auto_hook in self._stream_events:
+                                            self._queue_event(
+                                                self._stream_events[auto_hook],
+                                                record_dialogue_time=True,
+                                            )
+                                    else:
+                                        self._selected_stream = None
+                                        self._clear_slot0_and_context_locked()
+                                    inflight = self._capture_inflight(self._inflight_models)
+                                elif speaker_collided or secondary_collided:
+                                    self._clear_slot0_and_context_locked()
+                                    if auto_hook in self._stream_events:
+                                        self._queue_event(
+                                            self._stream_events[auto_hook],
+                                            record_dialogue_time=True,
+                                        )
+                                    inflight = self._capture_inflight(self._inflight_models)
+                            if msg:
+                                self._hook_notices.append((status_code, msg))
+                        self._invoke_cancel(*inflight)
+                        continue
                     inflight = (None, None)
                     with self._condition:
                         if self._closed:
@@ -330,77 +710,728 @@ class LiveTextHookSession:
         if not preview:
             return False
         if stream_id not in self._streams and len(self._streams) >= _MAX_STREAMS:
-            oldest = next(key for key in self._stream_events if key != self._selected_stream)
+            oldest = next(
+                (
+                    key for key in self._stream_events
+                    if key != self._selected_stream
+                    and key != self._selected_secondary_stream
+                    and key != self._selected_speaker_stream
+                ),
+                next(iter(self._stream_events)),
+            )
             self._streams.pop(oldest)
             self._stream_events.pop(oldest)
+            self._stream_priorities.pop(oldest, None)
+            self._stream_order.pop(oldest, None)
+        if stream_id not in self._streams:
+            self._stream_order[stream_id] = self._next_stream_order
+            self._next_stream_order += 1
+        raw_priority = event.get("priority")
+        priority = raw_priority if isinstance(raw_priority, int) and not isinstance(raw_priority, bool) else 0
+        self._stream_priorities[stream_id] = max(self._stream_priorities.get(stream_id, 0), priority)
         label = event.get("label") or event.get("hook")
         self._streams[stream_id] = HookStream(
             stream_id, label if isinstance(label, str) else stream_id, preview[:_MAX_PREVIEW_LENGTH],
         )
         self._stream_events[stream_id] = event
         self._stream_events.move_to_end(stream_id)
+        if (
+            self._selected_speaker_stream is None
+            and isinstance(self._saved_speaker_stream, str)
+            and self._saved_speaker_stream
+            and stream_id == self._saved_speaker_stream
+            and stream_id != self._selected_stream
+            and stream_id != self._saved_stream
+            and stream_id != self._selected_secondary_stream
+            and not (self._dual_streams and stream_id == self._saved_secondary_stream)
+        ):
+            self._selected_speaker_stream = stream_id
+        if (
+            isinstance(self._selected_speaker_stream, str)
+            and self._selected_speaker_stream
+            and stream_id == self._selected_speaker_stream
+        ):
+            sp = normalize_live_text(raw, False, minimum_alnum=1)[:_MAX_SPEAKER_LENGTH]
+            if sp:
+                now = monotonic()
+                self._paired_speaker_text = sp
+                self._paired_speaker_at = now
+                if (
+                    self._previous
+                    and self._previous_speaker == ""
+                    and (now - self._last_dialogue_queued_at) <= _LATE_SPEAKER_CATCHUP_SECONDS
+                ):
+                    return self._requeue_late_speaker_locked(sp)
+            return False
+        is_primary_auto = event.get("auto_select") is True and priority >= 95
+        saved_allows_auto = self._saved_stream is None or (
+            is_primary_auto and _is_fallback_stream_id(self._saved_stream)
+        )
+        allow_primary_auto = (
+            not self._primary_disabled
+            and stream_id != self._selected_secondary_stream
+            and not (
+                self._dual_streams
+                and self._selected_secondary_stream is not None
+                and self._saved_stream is None
+            )
+        )
         if self._selected_stream is None:
-            if stream_id == self._saved_stream:
+            if not self._primary_disabled and stream_id == self._saved_stream:
                 self._selected_stream = stream_id
-            elif self._saved_stream is None and self._dialogue is not None:
-                dialogue = self._dialogue.read(event)
+                if self._selected_secondary_stream == stream_id:
+                    self._selected_secondary_stream = None
+                    self._slots[1].clear()
+            elif allow_primary_auto and is_primary_auto and saved_allows_auto:
+                self._selected_stream = stream_id
+                if self._selected_secondary_stream == stream_id:
+                    self._selected_secondary_stream = None
+                    self._slots[1].clear()
+                with suppress(OSError):
+                    self._save_stream(stream_id)
+                return self._queue_event(event, record_dialogue_time=True, gather=True)
+            elif allow_primary_auto and self._saved_stream is None and self._dialogue is not None:
+                speaker = self._resolve_effective_speaker_locked(event)
+                dialogue = self._dialogue.read(event, speaker=speaker)
                 if dialogue:
                     self._selected_stream = stream_id
+                    if self._selected_secondary_stream == stream_id:
+                        self._selected_secondary_stream = None
+                        self._slots[1].clear()
                     # A read-only configuration must not stop the default ATRI stream.
                     with suppress(OSError):
                         self._save_stream(stream_id)
-                    return self._queue_text(dialogue)
+                    return self._queue_text(dialogue, speaker, record_dialogue_time=True, gather=True)
                 return False
+            elif allow_primary_auto and self._saved_stream is None and event.get("auto_select") is True:
+                self._selected_stream = stream_id
+                if self._selected_secondary_stream == stream_id:
+                    self._selected_secondary_stream = None
+                    self._slots[1].clear()
+                with suppress(OSError):
+                    self._save_stream(stream_id)
+                return self._queue_event(event, record_dialogue_time=True, gather=True)
+        elif (
+            allow_primary_auto
+            and self._selected_stream != stream_id
+            and not self._manual_stream_selected
+            and _is_fallback_stream_id(self._selected_stream)
+            and is_primary_auto
+        ):
+            self._selected_stream = stream_id
+            if self._selected_secondary_stream == stream_id:
+                self._selected_secondary_stream = None
+                self._slots[1].clear()
+            self._clear_slot0_and_context_locked()
+            with suppress(OSError):
+                self._save_stream(stream_id)
+            return self._queue_event(event, record_dialogue_time=True, gather=True)
         if self._selected_stream == stream_id:
-            return self._queue_event(event)
+            return self._queue_event(event, record_dialogue_time=True, gather=True)
+        if (
+            self._dual_streams
+            and self._selected_secondary_stream is None
+            and isinstance(self._saved_secondary_stream, str)
+            and self._saved_secondary_stream
+            and stream_id == self._saved_secondary_stream
+            and stream_id != self._selected_stream
+            and stream_id != self._saved_stream
+            and stream_id != self._selected_speaker_stream
+        ):
+            self._selected_secondary_stream = stream_id
+        if self._dual_streams and self._selected_secondary_stream == stream_id:
+            return self._queue_slot_event_locked(1, event, record_dialogue_time=False, gather=True)
         return False
 
-    def _queue_event(self, event):
-        if self._dialogue is not None and event.get("hook") == "EmbedKrkrZ":
-            text = self._dialogue.read(event)
-        else:
-            text = event["text"]
-        if text:
-            return self._queue_text(text)
-        return False
+    def _resolve_effective_speaker_locked(self, event) -> str:
+        if self._selected_speaker_stream == "":
+            return ""
+        if isinstance(self._selected_speaker_stream, str) and self._selected_speaker_stream:
+            if (
+                self._paired_speaker_text
+                and (monotonic() - self._paired_speaker_at) <= _SPEAKER_PAIR_WINDOW_SECONDS
+            ):
+                return self._paired_speaker_text
+            return ""
+        return _event_speaker(event)
 
-    def _queue_text(self, text):
-        normalized = normalize_live_text(text, True, minimum_alnum=1)
-        if not normalized or normalized == self._previous:
+    def _requeue_late_speaker_locked(self, speaker: str) -> bool:
+        if not self._previous:
             return False
-        self._previous = normalized
+        slot0 = self._slots[0]
+        norm_sp = normalize_live_text(speaker, False, minimum_alnum=1) if isinstance(speaker, str) and speaker else ""
+        if not norm_sp:
+            return False
+        if self._dialogue is not None:
+            self._dialogue.update_speaker(norm_sp)
+        if (
+            slot0.gathering
+            and slot0.dirty
+            and len(slot0.pending_items) == 1
+            and slot0.pending_items[0] == (self._previous, "")
+        ):
+            slot0.pending_items[0] = (self._previous, norm_sp)
+            slot0.last_single = (self._previous, norm_sp)
+            self._previous_speaker = norm_sp
+            self._pending_speaker = norm_sp
+            return False
+        if (
+            self._contextual
+            and self._history
+            and self._published_revision == self._revision
+            and self._history[-1][:2] == ("", self._previous)
+        ):
+            self._history.pop()
+            self._published_revision = None
+        return self._queue_slot_text_locked(0, self._previous, norm_sp, gather=False)
+
+    def _queue_event(self, event, *, record_dialogue_time: bool = False, gather: bool = False):
+        return self._queue_slot_event_locked(0, event, record_dialogue_time=record_dialogue_time, gather=gather)
+
+    def _queue_slot_event_locked(
+        self,
+        slot_index: int,
+        event,
+        *,
+        record_dialogue_time: bool = False,
+        gather: bool = False,
+    ) -> bool:
+        speaker = self._resolve_effective_speaker_locked(event) if slot_index == 0 else ""
+        if slot_index == 0 and self._dialogue is not None and event.get("hook") in ("EmbedKrkrZ", "Kirikiri"):
+            text = self._dialogue.read(event, speaker=speaker)
+        else:
+            text = event.get("text")
+        if isinstance(text, str) and text:
+            return self._queue_slot_text_locked(
+                slot_index, text, speaker, record_dialogue_time=record_dialogue_time, gather=gather,
+            )
+        return False
+
+    def _queue_text(self, text, speaker="", *, record_dialogue_time: bool = False, gather: bool = False):
+        return self._queue_slot_text_locked(
+            0, text, speaker, record_dialogue_time=record_dialogue_time, gather=gather,
+        )
+
+    def _has_secondary_active_locked(self) -> bool:
+        return bool(self._dual_streams and self._selected_secondary_stream)
+
+    def _is_dual_active_locked(self) -> bool:
+        return bool(
+            self._dual_streams
+            and (self._selected_stream or self._slots[0].active_items or self._slots[0].pending_items)
+            and (self._selected_secondary_stream or self._slots[1].active_items or self._slots[1].pending_items)
+        )
+
+    def _is_cross_slot_duplicate_locked(
+        self,
+        slot_index: int,
+        canon_key: str,
+        norm_speaker: str,
+        now_pc: float,
+    ) -> bool:
+        if not self._is_dual_active_locked() or not canon_key:
+            return False
+        other = self._slots[1 - slot_index]
+        if other.pending_items and (now_pc - other.last_queued_pc) <= _CROSS_SLOT_DEDUP_SECONDS:
+            if any(canonical_live_key(p_text) == canon_key for p_text, _ in other.pending_items):
+                if slot_index == 0 and norm_speaker and other.gathering:
+                    other.pending_items = [
+                        pair for pair in other.pending_items if canonical_live_key(pair[0]) != canon_key
+                    ]
+                    if not other.pending_items:
+                        other.dirty = False
+                        other.gathering = False
+                        other.last_single = None
+                    return False
+                return True
+        if other.active_items and (now_pc - other.updated_at_pc) <= _CROSS_SLOT_DEDUP_SECONDS:
+            if any(it.canon_key == canon_key for it in other.active_items):
+                return True
+        return False
+
+    def _queue_slot_text_locked(
+        self,
+        slot_index: int,
+        text: str,
+        speaker: str = "",
+        *,
+        record_dialogue_time: bool = False,
+        gather: bool = False,
+    ) -> bool:
+        normalized = normalize_live_text(text, True, minimum_alnum=1)
+        norm_speaker = (
+            normalize_live_text(speaker, False, minimum_alnum=1)
+            if slot_index == 0 and isinstance(speaker, str) and speaker
+            else ""
+        )
+        if not normalized:
+            return False
+        now_pc = perf_counter()
+        canon_key = canonical_live_key(normalized)
+        if self._is_cross_slot_duplicate_locked(slot_index, canon_key, norm_speaker, now_pc):
+            return False
+
+        use_burst_gather = gather and not (
+            self._dialogue is not None and not self._has_secondary_active_locked()
+        )
+        slot = self._slots[slot_index]
+
+        if use_burst_gather and slot.gathering and slot.dirty:
+            for idx, (prev_text, prev_sp) in enumerate(slot.pending_items):
+                if prev_text == normalized:
+                    if prev_sp == norm_speaker:
+                        return False
+                    slot.pending_items[idx] = (normalized, norm_speaker)
+                    slot.last_queued_pc = now_pc
+                    if len(slot.pending_items) == 1:
+                        slot.last_single = (normalized, norm_speaker)
+                        if slot_index == 0:
+                            self._previous = normalized
+                            self._previous_speaker = norm_speaker
+                            self._pending = normalized
+                            self._pending_speaker = norm_speaker
+                    return False
+                if normalized.startswith(prev_text):
+                    slot.pending_items[idx] = (normalized, norm_speaker)
+                    slot.gather_deadline = min(
+                        slot.gather_started_at + _BURST_MAX_WINDOW_SECONDS,
+                        max(slot.gather_deadline, now_pc + _BURST_EXTEND_STEP_SECONDS),
+                    )
+                    slot.last_queued_pc = now_pc
+                    if record_dialogue_time and slot_index == 0:
+                        self._last_dialogue_queued_at = monotonic()
+                    if len(slot.pending_items) == 1:
+                        slot.last_single = (normalized, norm_speaker)
+                        if slot_index == 0:
+                            self._previous = normalized
+                            self._previous_speaker = norm_speaker
+                            self._pending = normalized
+                            self._pending_speaker = norm_speaker
+                    return False
+                if prev_text.startswith(normalized) and prev_sp == norm_speaker:
+                    return False
+
+            if len(slot.pending_items) < _MAX_BURST_ITEMS:
+                slot.pending_items.append((normalized, norm_speaker))
+                slot.last_single = None
+                slot.gather_deadline = min(
+                    slot.gather_started_at + _BURST_MAX_WINDOW_SECONDS,
+                    max(slot.gather_deadline, now_pc + _BURST_EXTEND_STEP_SECONDS),
+                )
+                slot.last_queued_pc = now_pc
+                if slot_index == 0:
+                    self._previous = None
+                    self._previous_speaker = ""
+            return False
+
+        if slot.last_single == (normalized, norm_speaker):
+            return False
+
+        if (
+            not slot.pending_items
+            and len(slot.active_items) > 1
+            and any((it.source, it.speaker) == (normalized, norm_speaker) for it in slot.active_items)
+        ):
+            slot.shadow_active_hit = (normalized, norm_speaker, now_pc)
+            return False
+
+        prev_shadow, slot.shadow_active_hit = slot.shadow_active_hit, None
+        if record_dialogue_time and slot_index == 0:
+            self._last_dialogue_queued_at = monotonic()
+        if (
+            use_burst_gather
+            and prev_shadow is not None
+            and (now_pc - prev_shadow[2]) <= _BURST_EXTEND_STEP_SECONDS
+            and prev_shadow[:2] != (normalized, norm_speaker)
+        ):
+            slot.pending_items = [prev_shadow[:2], (normalized, norm_speaker)]
+            slot.last_single = None
+        else:
+            slot.pending_items = [(normalized, norm_speaker)]
+            slot.last_single = (normalized, norm_speaker)
+        slot.dirty = True
+        slot.last_queued_pc = now_pc
+        if use_burst_gather:
+            slot.gathering = True
+            slot.gather_started_at = now_pc
+            slot.gather_deadline = now_pc + _BURST_GATHER_SECONDS
+        else:
+            slot.gathering = False
+            slot.gather_started_at = now_pc
+            slot.gather_deadline = now_pc
+        if slot_index == 0:
+            if len(slot.pending_items) == 1:
+                self._previous = normalized
+                self._previous_speaker = norm_speaker
+                self._pending = normalized
+                self._pending_speaker = norm_speaker
+            else:
+                self._previous = None
+                self._previous_speaker = ""
+                self._pending = None
+                self._pending_speaker = ""
         self._revision += 1
-        self._pending = normalized
         self._result = None
         self._condition.notify_all()
         return True
 
     def streams(self) -> tuple[HookStream, ...]:
         with self._condition:
-            return tuple(self._streams.values())
+            return tuple(
+                sorted(
+                    self._streams.values(),
+                    key=lambda s: (-self._stream_priorities.get(s.id, 0), self._stream_order.get(s.id, 0)),
+                )
+            )
 
     @property
     def selected_stream(self) -> str | None:
         with self._condition:
             return self._selected_stream
 
-    def select_stream(self, stream_id: str) -> None:
+    @property
+    def selected_secondary_stream(self) -> str | None:
+        with self._condition:
+            return self._selected_secondary_stream if self._dual_streams else None
+
+    @property
+    def selected_speaker_stream(self) -> str | None:
+        with self._condition:
+            return self._selected_speaker_stream
+
+    def _deactivate_secondary_slot_locked(self):
+        slot0, slot1 = self._slots
+        had_slot1 = bool(slot1.active_items or slot1.pending_items or slot1.dirty)
+        self._selected_secondary_stream = None
+        slot1.clear()
+        if slot0.dirty or slot0.pending_items:
+            slot0.dirty = True
+            slot0.gathering = False
+            self._revision += 1
+            self._result = None
+            self._condition.notify_all()
+            return self._capture_inflight(self._inflight_models)
+        inflight = self._capture_inflight(self._inflight_models)
+        if had_slot1 or inflight[0] is not None:
+            self._revision += 1
+        self._result = _build_combined_subtitle(slot0.active_items, is_partial=False)
+        self._condition.notify_all()
+        return inflight
+
+    def select_stream(self, stream_id: str | None) -> None:
         inflight = (None, None)
         with self._condition:
-            if self._closed or stream_id not in self._streams:
+            if self._closed:
                 raise ValueError("The selected text stream is unavailable.")
-            if stream_id != self._saved_stream:
-                self._save_stream(stream_id)
-            if stream_id != self._selected_stream:
-                self._selected_stream = stream_id
-                self._clear_context()
-                self._queue_event(self._stream_events[stream_id])
+            if stream_id is not None and not isinstance(stream_id, str):
+                raise ValueError("The selected text stream is unavailable.")
+            next_primary = stream_id if isinstance(stream_id, str) and stream_id else None
+            if next_primary is None:
+                self._manual_stream_selected = True
+                self._primary_disabled = True
+                if self._saved_stream is not None:
+                    self._save_stream_config_locked(dialogue_stream=None)
+                if (
+                    self._selected_stream is not None
+                    or self._slots[0].active_items
+                    or self._slots[0].pending_items
+                ):
+                    self._selected_stream = None
+                    self._clear_slot0_and_context_locked()
+                    self._condition.notify_all()
+                    inflight = self._capture_inflight(self._inflight_models)
+            else:
+                if next_primary not in self._streams:
+                    raise ValueError("The selected text stream is unavailable.")
+                self._manual_stream_selected = True
+                self._primary_disabled = False
+                secondary_collided = (
+                    next_primary == self._selected_secondary_stream
+                    or next_primary == self._saved_secondary_stream
+                )
+                next_secondary = None if secondary_collided else self._saved_secondary_stream
+                speaker_collided = (
+                    next_primary == self._selected_speaker_stream
+                    or next_primary == self._saved_speaker_stream
+                )
+                next_speaker = None if speaker_collided else self._saved_speaker_stream
+                if (
+                    next_primary != self._saved_stream
+                    or next_secondary != self._saved_secondary_stream
+                    or next_speaker != self._saved_speaker_stream
+                ):
+                    self._save_stream_config_locked(
+                        dialogue_stream=next_primary,
+                        secondary_stream=next_secondary,
+                        speaker_stream=next_speaker,
+                    )
+                if secondary_collided:
+                    self._selected_secondary_stream = None
+                    self._slots[1].clear()
+                if speaker_collided:
+                    self._selected_speaker_stream = None
+                    self._paired_speaker_text = ""
+                    self._paired_speaker_at = 0.0
+                if next_primary != self._selected_stream or speaker_collided or secondary_collided:
+                    self._selected_stream = next_primary
+                    self._clear_slot0_and_context_locked()
+                    self._queue_event(self._stream_events[next_primary])
+                    inflight = self._capture_inflight(self._inflight_models)
+        self._invoke_cancel(*inflight)
+
+    def select_secondary_stream(self, stream_id: str | None) -> None:
+        inflight = (None, None)
+        with self._condition:
+            if self._closed:
+                raise ValueError("Text Hook session is closed.")
+            if stream_id is not None and not isinstance(stream_id, str):
+                raise ValueError("Invalid secondary stream identifier.")
+            next_secondary = stream_id if isinstance(stream_id, str) and stream_id else None
+            if next_secondary is None:
+                if self._saved_secondary_stream is not None:
+                    self._save_stream_config_locked(secondary_stream=None)
+                if (
+                    self._selected_secondary_stream is not None
+                    or self._slots[1].active_items
+                    or self._slots[1].pending_items
+                ):
+                    inflight = self._deactivate_secondary_slot_locked()
+            else:
+                if next_secondary not in self._streams or next_secondary == self._selected_stream:
+                    raise ValueError("The selected secondary text stream is unavailable.")
+                speaker_collided = (
+                    next_secondary == self._selected_speaker_stream
+                    or next_secondary == self._saved_speaker_stream
+                )
+                next_speaker = None if speaker_collided else self._saved_speaker_stream
+                if (
+                    next_secondary != self._saved_secondary_stream
+                    or next_speaker != self._saved_speaker_stream
+                ):
+                    self._save_stream_config_locked(
+                        secondary_stream=next_secondary,
+                        speaker_stream=next_speaker,
+                    )
+                if speaker_collided:
+                    self._selected_speaker_stream = None
+                    self._paired_speaker_text = ""
+                    self._paired_speaker_at = 0.0
+                if self._dual_streams:
+                    if next_secondary != self._selected_secondary_stream or speaker_collided:
+                        self._selected_secondary_stream = next_secondary
+                        self._slots[1].clear()
+                        queued = False
+                        if speaker_collided:
+                            self._clear_slot0_and_context_locked()
+                            if (
+                                self._selected_stream is not None
+                                and self._selected_stream in self._stream_events
+                            ):
+                                queued = (
+                                    self._queue_event(self._stream_events[self._selected_stream])
+                                    or queued
+                                )
+                        if next_secondary in self._stream_events:
+                            queued = (
+                                self._queue_slot_event_locked(
+                                    1, self._stream_events[next_secondary], gather=False,
+                                )
+                                or queued
+                            )
+                        if queued:
+                            inflight = self._capture_inflight(self._inflight_models)
+                        else:
+                            self._revision += 1
+                            self._result = _build_combined_subtitle(
+                                self._slots[0].active_items, is_partial=False,
+                            )
+                            inflight = self._capture_inflight(self._inflight_models)
+                elif speaker_collided:
+                    self._clear_slot0_and_context_locked()
+                    if self._selected_stream is not None and self._selected_stream in self._stream_events:
+                        self._queue_event(self._stream_events[self._selected_stream])
+                    inflight = self._capture_inflight(self._inflight_models)
+        self._invoke_cancel(*inflight)
+
+    def configure_dual_streams(self, enabled: bool) -> None:
+        next_enabled = bool(enabled)
+        inflight = (None, None)
+        with self._condition:
+            if self._closed or next_enabled == self._dual_streams:
+                return
+            self._dual_streams = next_enabled
+            if next_enabled:
+                saved_sec = self._saved_secondary_stream
+                if (
+                    isinstance(saved_sec, str)
+                    and saved_sec
+                    and saved_sec in self._streams
+                    and saved_sec != self._selected_stream
+                    and saved_sec != self._selected_speaker_stream
+                ):
+                    self._selected_secondary_stream = saved_sec
+                    self._slots[1].clear()
+                    if saved_sec in self._stream_events:
+                        if self._queue_slot_event_locked(
+                            1, self._stream_events[saved_sec], gather=False,
+                        ):
+                            inflight = self._capture_inflight(self._inflight_models)
+            else:
+                self._primary_disabled = False
+                inflight = self._deactivate_secondary_slot_locked()
+        self._invoke_cancel(*inflight)
+
+    def select_speaker_stream(self, stream_id: str | None) -> None:
+        inflight = (None, None)
+        with self._condition:
+            if self._closed:
+                raise ValueError("Text Hook session is closed.")
+            if stream_id is not None and not isinstance(stream_id, str):
+                raise ValueError("Invalid speaker stream identifier.")
+            if isinstance(stream_id, str) and stream_id:
+                if (
+                    stream_id not in self._streams
+                    or stream_id == self._selected_stream
+                    or stream_id == self._selected_secondary_stream
+                    or (self._dual_streams and stream_id == self._saved_secondary_stream)
+                ):
+                    raise ValueError("The selected speaker stream is unavailable.")
+            next_secondary = (
+                None
+                if (
+                    not self._dual_streams
+                    and isinstance(stream_id, str)
+                    and stream_id
+                    and stream_id == self._saved_secondary_stream
+                )
+                else _KEEP
+            )
+            if stream_id != self._saved_speaker_stream or next_secondary is not _KEEP:
+                self._save_stream_config_locked(
+                    secondary_stream=next_secondary,
+                    speaker_stream=stream_id,
+                )
+            if stream_id != self._selected_speaker_stream:
+                self._selected_speaker_stream = stream_id
+                self._clear_slot0_and_context_locked()
+                if isinstance(stream_id, str) and stream_id and stream_id in self._stream_events:
+                    raw_sp = self._stream_events[stream_id].get("text", "")
+                    sp = (
+                        normalize_live_text(raw_sp, False, minimum_alnum=1)[:_MAX_SPEAKER_LENGTH]
+                        if isinstance(raw_sp, str)
+                        else ""
+                    )
+                    self._paired_speaker_text = sp
+                    self._paired_speaker_at = monotonic() if sp else 0.0
+                else:
+                    self._paired_speaker_text = ""
+                    self._paired_speaker_at = 0.0
+                if self._selected_stream is not None and self._selected_stream in self._stream_events:
+                    self._queue_event(self._stream_events[self._selected_stream])
                 inflight = self._capture_inflight(self._inflight_models)
         self._invoke_cancel(*inflight)
 
+    def _save_stream_config_locked(
+        self,
+        *,
+        dialogue_stream: object = _KEEP,
+        secondary_stream: object = _KEEP,
+        speaker_stream: object = _KEEP,
+        auto_hooks: object = _KEEP,
+    ) -> None:
+        next_dialogue = self._saved_stream if dialogue_stream is _KEEP else dialogue_stream
+        next_secondary = (
+            self._saved_secondary_stream if secondary_stream is _KEEP else secondary_stream
+        )
+        if not isinstance(next_secondary, str) or not next_secondary:
+            next_secondary = None
+        if next_dialogue is not None and next_secondary == next_dialogue:
+            next_secondary = None
+        next_speaker = self._saved_speaker_stream if speaker_stream is _KEEP else speaker_stream
+        if isinstance(next_speaker, str) and next_speaker and (
+            next_speaker == next_dialogue or next_speaker == next_secondary
+        ):
+            next_speaker = None
+        next_auto_hooks = self._saved_auto_hooks if auto_hooks is _KEEP else auto_hooks
+        if self._stream_path is not None:
+            save_hook_config(
+                self._stream_path,
+                SavedHookConfig(
+                    dialogue_stream=next_dialogue,
+                    speaker_stream=next_speaker,
+                    auto_hooks=next_auto_hooks,
+                    secondary_dialogue_stream=next_secondary,
+                ),
+            )
+        self._saved_stream = next_dialogue
+        self._saved_secondary_stream = next_secondary
+        self._saved_speaker_stream = next_speaker
+        self._saved_auto_hooks = next_auto_hooks
+
     def _save_stream(self, stream_id):
-        _write_setting(self._stream_path, json.dumps(stream_id))
-        self._saved_stream = stream_id
+        next_secondary = (
+            None if self._saved_secondary_stream == stream_id else self._saved_secondary_stream
+        )
+        next_speaker = None if self._saved_speaker_stream == stream_id else self._saved_speaker_stream
+        self._save_stream_config_locked(
+            dialogue_stream=stream_id,
+            secondary_stream=next_secondary,
+            speaker_stream=next_speaker,
+        )
+
+    def _snapshot_slots_for_requeue_locked(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        slot0, slot1 = self._slots
+        if slot0.pending_items:
+            items0 = list(slot0.pending_items)
+        elif slot0.active_items:
+            items0 = [(it.source, it.speaker) for it in slot0.active_items]
+        elif self._previous is not None:
+            items0 = [(self._previous, self._previous_speaker)]
+        else:
+            items0 = []
+        if self._dual_streams:
+            if slot1.pending_items:
+                items1 = list(slot1.pending_items)
+            elif slot1.active_items:
+                items1 = [(it.source, "") for it in slot1.active_items]
+            else:
+                items1 = []
+        else:
+            items1 = []
+        return items0, items1
+
+    def _restore_requeued_slots_locked(
+        self,
+        items0: list[tuple[str, str]],
+        items1: list[tuple[str, str]],
+    ) -> None:
+        now_pc = perf_counter()
+        slot0, slot1 = self._slots
+        if items0:
+            slot0.pending_items = list(items0)
+            slot0.last_single = items0[0] if len(items0) == 1 else None
+            slot0.shadow_active_hit = None
+            slot0.dirty = True
+            slot0.gathering = False
+            slot0.gather_started_at = now_pc
+            slot0.gather_deadline = now_pc
+            slot0.last_queued_pc = now_pc
+            if len(items0) == 1:
+                self._previous, self._previous_speaker = items0[0]
+                self._pending, self._pending_speaker = items0[0]
+        if self._dual_streams and items1:
+            slot1.pending_items = list(items1)
+            slot1.last_single = items1[0] if len(items1) == 1 else None
+            slot1.shadow_active_hit = None
+            slot1.dirty = True
+            slot1.gathering = False
+            slot1.gather_started_at = now_pc
+            slot1.gather_deadline = now_pc
+            slot1.last_queued_pc = now_pc
+        if items0 or (self._dual_streams and items1):
+            self._revision += 1
+            self._result = None
+            self._condition.notify_all()
 
     def configure_context(self, *, history_turns, rules):
         if not valid_history_turns(history_turns) or not isinstance(rules, str):
@@ -420,12 +1451,11 @@ class LiveTextHookSession:
                 # The line being retranslated must not appear in its own context.
                 self._history.pop()
                 self._published_revision = None
-            latest = self._previous
+            items0, items1 = self._snapshot_slots_for_requeue_locked()
             self._cache.clear()
             self._clear_subtitle()
             self._history = deque(self._history, maxlen=history_turns)
-            if latest is not None:
-                self._queue_text(latest)
+            self._restore_requeued_slots_locked(items0, items1)
             inflight = self._capture_inflight(self._inflight_models)
         self._invoke_cancel(*inflight)
 
@@ -448,10 +1478,9 @@ class LiveTextHookSession:
                 if self._history and self._published_revision == self._revision:
                     self._history.pop()
                     self._published_revision = None
-                latest = self._previous
+                items0, items1 = self._snapshot_slots_for_requeue_locked()
                 self._clear_subtitle()
-                if latest is not None:
-                    self._queue_text(latest)
+                self._restore_requeued_slots_locked(items0, items1)
                 inflight = self._capture_inflight(self._inflight_models)
                 self._condition.notify_all()
         self._invoke_cancel(*inflight)
@@ -485,11 +1514,10 @@ class LiveTextHookSession:
             # Avoid duplicating the current line when re-evaluating with a different script state.
             self._history.pop()
             self._published_revision = None
-        latest = self._previous
+        items0, items1 = self._snapshot_slots_for_requeue_locked()
         self._cache.clear()
         self._clear_subtitle()
-        if latest is not None:
-            self._queue_text(latest)
+        self._restore_requeued_slots_locked(items0, items1)
         inflight = self._capture_inflight(self._inflight_models)
         self._condition.notify_all()
         return inflight
@@ -512,7 +1540,7 @@ class LiveTextHookSession:
         self._invoke_cancel(*inflight)
 
     def _should_locate(self):
-        return self._dialogue is not None and self._detector_factory is not None
+        return self._detector_factory is not None
 
     def _ensure_client(self, attr, factory):
         with self._condition:
@@ -560,14 +1588,33 @@ class LiveTextHookSession:
             return detector
         return self._ensure_client("_detector", factory)
 
-    def _submit_locate(self):
+    def _ensure_anchor_rec(self):
+        with self._condition:
+            if (
+                self._closed
+                or self._anchor_rec_disabled
+                or self._ocr_probe_factory is None
+                or monotonic() < self._anchor_rec_retry_at
+            ):
+                return None
+            anchor_rec = self._anchor_rec
+            factory = self._ocr_probe_factory
+        if anchor_rec is not None:
+            return anchor_rec
+        return self._ensure_client("_anchor_rec", factory)
+
+    def _submit_locate(self, target_texts: tuple[str, ...] | None = None):
         if self._closed or not self._should_locate():
             return None
+        if target_texts is None:
+            targets = self._active_locate_targets
+        else:
+            targets = tuple(target_texts)
         if self._locate_executor is None:
             self._locate_executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="text-hook-locate",
             )
-        return self._locate_executor.submit(self._locate_dialogue)
+        return self._locate_executor.submit(self._locate_subtitles, targets)
 
     def _cached_dialogue_box(self):
         with self._condition:
@@ -581,16 +1628,67 @@ class LiveTextHookSession:
             return None, None
         try:
             region = self._target.bounds()
-        except (OSError, RuntimeError, ValueError, Win32Error):
+        except (OSError, RuntimeError, TypeError, ValueError, Win32Error):
             return None, None
-        if region is not None and region[2:] == last_size:
+        if isinstance(region, (tuple, list)) and len(region) == 4 and tuple(region[2:]) == last_size:
             return last_size, last_box
         return None, None
 
-    def _abort_inflight_turn(self, revision: int, locate_future) -> None:
+    @staticmethod
+    def _unpack_locate_result(raw_locate, target_count: int) -> _LocateOutcome | None:
+        if isinstance(raw_locate, _LocateOutcome):
+            return raw_locate
+        if isinstance(raw_locate, tuple) and len(raw_locate) == 2:
+            l_size, l_box = raw_locate
+            boxes = (l_box,) + (None,) * max(0, target_count - 1) if target_count > 0 else ()
+            return _LocateOutcome(
+                size=l_size,
+                boxes=boxes,
+                ocr_texts=("",) * target_count,
+                rec_used=False,
+                frame_captured=l_size is not None,
+                is_legacy_atri=True,
+            )
+        return None
+
+    def _has_dirty_slot_locked(self) -> bool:
+        return bool(
+            (self._slots[0].dirty and self._slots[0].pending_items)
+            or (self._dual_streams and self._slots[1].dirty and self._slots[1].pending_items)
+        )
+
+    def _next_gather_wait_locked(self) -> float:
+        now_pc = perf_counter()
+        remaining = 0.0
+        if self._slots[0].dirty and self._slots[0].gathering:
+            remaining = max(remaining, self._slots[0].gather_deadline - now_pc)
+        if self._dual_streams and self._slots[1].dirty and self._slots[1].gathering:
+            remaining = max(remaining, self._slots[1].gather_deadline - now_pc)
+        return remaining
+
+    def _abort_inflight_turn(
+        self,
+        revision: int,
+        locate_future,
+        *,
+        restore_dirty_0: bool = False,
+        restore_dirty_1: bool = False,
+    ) -> None:
         if locate_future is not None:
             locate_future.cancel()
         with self._condition:
+            if not self._closed:
+                if restore_dirty_0 and not self._slots[0].dirty and self._slots[0].pending_items:
+                    self._slots[0].dirty = True
+                    self._slots[0].gathering = False
+                if (
+                    restore_dirty_1
+                    and self._dual_streams
+                    and not self._slots[1].dirty
+                    and self._slots[1].pending_items
+                ):
+                    self._slots[1].dirty = True
+                    self._slots[1].gathering = False
             if (
                 not self._closed
                 and revision == self._revision
@@ -599,19 +1697,164 @@ class LiveTextHookSession:
             ):
                 self._result = None
 
+    def _make_translate_task_locked(
+        self,
+        slot_index: int,
+        text: str,
+        speaker: str,
+        raw_history: tuple[tuple[str, str, str], ...],
+    ) -> _PendingTranslateTask:
+        if self._contextual and raw_history and raw_history[-1][:2] == (speaker, text):
+            history = raw_history[:-1]
+        else:
+            history = raw_history
+        script_hit = (
+            self._game_script.lookup(text)
+            if self._has_script_entries()
+            else None
+        )
+        cache_key = (
+            (speaker, text, history)
+            if (self._contextual and speaker)
+            else ((text, history) if self._contextual else text)
+        )
+        translated = (
+            script_hit
+            if script_hit is not None
+            else read_cached_translation(self._cache, cache_key)
+        )
+        from_script = script_hit is not None
+        cache_hit = not from_script and translated is not None
+        return _PendingTranslateTask(
+            slot_index=slot_index,
+            text=text,
+            speaker=speaker,
+            history=history,
+            cache_key=cache_key,
+            from_script=from_script,
+            cache_hit=cache_hit,
+            translated=translated,
+        )
+
+    def _schedule_relocate_timer(self, revision: int) -> None:
+        def _delayed_relocate() -> None:
+            if self._stop.wait(_TYPEWRITER_RELOCATE_DELAY_SECONDS):
+                return
+            with self._condition:
+                if self._closed or revision != self._revision or not self._should_locate():
+                    return
+                s0 = tuple(self._slots[0].active_items)
+                s1 = tuple(self._slots[1].active_items) if self._dual_streams else ()
+                if not s0 and not s1:
+                    return
+                if self._locate_executor is None:
+                    self._locate_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="text-hook-locate",
+                    )
+                executor = self._locate_executor
+                targets = tuple(it.source for it in (*s0, *s1))
+            try:
+                future = executor.submit(self._locate_subtitles, targets)
+                refined = future.result()
+            except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
+                return
+            if not isinstance(refined, _LocateOutcome) or not refined.frame_captured or refined.size is None:
+                return
+            with self._condition:
+                if self._closed or revision != self._revision:
+                    return
+                cur_s0 = self._slots[0].active_items
+                cur_s1 = self._slots[1].active_items if self._dual_streams else []
+                if len(cur_s0) + len(cur_s1) != len(targets):
+                    return
+                any_changed = False
+                idx = 0
+                raw_s0: list[tuple[_ActiveSlotItem, Box | None]] = []
+                for it in cur_s0:
+                    cand_box = refined.boxes[idx] if idx < len(refined.boxes) else None
+                    cand_ocr = refined.ocr_texts[idx] if idx < len(refined.ocr_texts) else ""
+                    idx += 1
+                    if cand_box is not None and (cand_box != it.box or refined.size != it.size):
+                        raw_s0.append((
+                            replace(it, size=refined.size, box=cand_box, matched_ocr=cand_ocr),
+                            cand_box,
+                        ))
+                        any_changed = True
+                    else:
+                        raw_s0.append((it, cand_box))
+                raw_s1: list[tuple[_ActiveSlotItem, Box | None]] = []
+                for it in cur_s1:
+                    cand_box = refined.boxes[idx] if idx < len(refined.boxes) else None
+                    cand_ocr = refined.ocr_texts[idx] if idx < len(refined.ocr_texts) else ""
+                    idx += 1
+                    if cand_box is not None and (cand_box != it.box or refined.size != it.size):
+                        raw_s1.append((
+                            replace(it, size=refined.size, box=cand_box, matched_ocr=cand_ocr),
+                            cand_box,
+                        ))
+                        any_changed = True
+                    else:
+                        raw_s1.append((it, cand_box))
+
+                new_s0 = [it for it, _ in raw_s0]
+                new_s1 = [it for it, _ in raw_s1]
+                if self._dual_streams and refined.rec_used:
+                    if self._slots[0].updated_at_pc > self._slots[1].updated_at_pc + _STALE_SLOT_AGE_SECONDS:
+                        kept_s1 = [it for it, cand_box in raw_s1 if cand_box is not None]
+                        if len(kept_s1) != len(new_s1) and (new_s0 or kept_s1):
+                            new_s1 = kept_s1
+                            any_changed = True
+                            if not new_s1:
+                                self._slots[1].last_single = None
+                                self._slots[1].shadow_active_hit = None
+                    elif self._slots[1].updated_at_pc > self._slots[0].updated_at_pc + _STALE_SLOT_AGE_SECONDS:
+                        kept_s0 = [it for it, cand_box in raw_s0 if cand_box is not None]
+                        if len(kept_s0) != len(new_s0) and (kept_s0 or new_s1):
+                            new_s0 = kept_s0
+                            any_changed = True
+                            if not new_s0:
+                                self._slots[0].last_single = None
+                                self._slots[0].shadow_active_hit = None
+
+                if not any_changed:
+                    return
+                self._slots[0].active_items = new_s0
+                if self._dual_streams:
+                    self._slots[1].active_items = new_s1
+                combined_items = [*new_s0, *new_s1]
+                if combined_items and combined_items[0].size is not None and combined_items[0].box is not None:
+                    self._last_box = (combined_items[0].size, combined_items[0].box)
+                self._result = _build_combined_subtitle(combined_items, is_partial=False)
+
+        Thread(
+            target=_delayed_relocate,
+            name="text-hook-relocate-timer",
+            daemon=True,
+        ).start()
+
     def _translate(self):
         try:
             while True:
                 with self._condition:
-                    self._condition.wait_for(
-                        lambda: self._closed or self._pending is not None or (
-                            self._preload_models and self._models is None and not self._has_script_entries()
+                    while True:
+                        self._condition.wait_for(
+                            lambda: self._closed or self._has_dirty_slot_locked() or (
+                                self._preload_models and self._models is None and not self._has_script_entries()
+                            )
                         )
-                    )
-                    if self._closed:
-                        return
+                        if self._closed:
+                            return
+                        if not self._has_dirty_slot_locked():
+                            break
+                        wait_remaining = self._next_gather_wait_locked()
+                        if wait_remaining <= 0.0:
+                            break
+                        self._condition.wait(timeout=wait_remaining)
+                        if self._closed:
+                            return
+
                     if (
-                        self._pending is None
+                        not self._has_dirty_slot_locked()
                         and self._preload_models
                         and self._models is None
                         and not self._has_script_entries()
@@ -620,27 +1863,60 @@ class LiveTextHookSession:
                         preload = True
                     else:
                         preload = False
-                        text, self._pending = self._pending, None
+                        slot0, slot1 = self._slots
+                        dirty_0 = bool(slot0.dirty and slot0.pending_items)
+                        dirty_1 = bool(self._dual_streams and slot1.dirty and slot1.pending_items)
+                        slot0.dirty = False
+                        slot0.gathering = False
+                        slot1.dirty = False
+                        slot1.gathering = False
+                        self._pending = None
+                        self._pending_speaker = ""
                         revision = self._revision
-                        history = tuple(self._history)
+                        raw_history = tuple(self._history)
                         rules = self._rules
-                        script_hit = (
-                            self._game_script.lookup(text)
-                            if self._has_script_entries()
-                            else None
+
+                        tasks_0 = (
+                            [self._make_translate_task_locked(0, t, sp, raw_history) for t, sp in slot0.pending_items]
+                            if dirty_0
+                            else []
                         )
-                        cache_key = (text, history) if self._contextual else text
-                        translated = (
-                            script_hit
-                            if script_hit is not None
-                            else read_cached_translation(self._cache, cache_key)
+                        retained_0 = () if dirty_0 else tuple(slot0.active_items)
+
+                        tasks_1 = (
+                            [self._make_translate_task_locked(1, t, sp, raw_history) for t, sp in slot1.pending_items]
+                            if dirty_1
+                            else []
                         )
+                        retained_1 = () if (dirty_1 or not self._dual_streams) else tuple(slot1.active_items)
+
+                        slot0_targets = (
+                            tuple(task.text for task in tasks_0)
+                            if dirty_0
+                            else tuple(it.source for it in retained_0)
+                        )
+                        slot1_targets = (
+                            tuple(task.text for task in tasks_1)
+                            if dirty_1
+                            else tuple(it.source for it in retained_1)
+                        )
+                        all_targets = (*slot0_targets, *slot1_targets)
+                        new_tasks = [*tasks_0, *tasks_1]
+                        secondary_active = self._has_secondary_active_locked()
+                        is_single_atri_cache_hit = (
+                            self._dialogue is not None
+                            and not secondary_active
+                            and len(all_targets) == 1
+                            and len(new_tasks) == 1
+                            and not new_tasks[0].from_script
+                            and new_tasks[0].cache_hit
+                        )
+                        self._active_locate_targets = all_targets
                         models = self._models
                         locate_future = (
-                            self._submit_locate()
-                            if (script_hit is not None or translated is None)
-                            else None
+                            None if is_single_atri_cache_hit else self._submit_locate()
                         )
+
                 if preload:
                     models = self._ensure_models()
                     if models is None:
@@ -653,11 +1929,14 @@ class LiveTextHookSession:
                         prepare()
                     continue
 
-                size, box = None, None
+                cached_atri_size, cached_atri_box = None, None
                 token_count = 0
-                from_script = script_hit is not None
-                cache_hit = not from_script and translated is not None
-                if not from_script and not cache_hit:
+                emitted_partial = False
+                uncached_tasks = [
+                    task for task in new_tasks if not task.from_script and not task.cache_hit
+                ]
+
+                if uncached_tasks:
                     if models is None:
                         models = self._ensure_models()
                         if models is None:
@@ -665,50 +1944,239 @@ class LiveTextHookSession:
                                 locate_future.cancel()
                             return
 
-                    def emit_partial(partial_text: str) -> None:
-                        if not isinstance(partial_text, str) or not partial_text.strip():
-                            return
-                        partial_size, partial_box = None, None
-                        if locate_future is not None and locate_future.done():
-                            try:
-                                partial_size, partial_box = locate_future.result()
-                            except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
-                                partial_size, partial_box = None, None
-                        if partial_size is None:
-                            partial_size, partial_box = self._cached_dialogue_box()
-                        with self._condition:
-                            if self._closed or revision != self._revision:
-                                return
-                            if partial_size is not None and partial_box is not None:
-                                self._last_box = (partial_size, partial_box)
-                            self._result = HookSubtitle(
-                                text, partial_text, partial_size, partial_box, is_partial=True,
-                            )
+                    perf_on = live_perf.is_enabled()
+                    t_translate_start = perf_counter() if perf_on else 0.0
+                    t_first_partial = 0.0
 
                     try:
-                        with self._track_inflight(models, revision):
-                            if self._contextual:
-                                call_kwargs = {}
-                                if getattr(models, "supports_streaming", False) is True:
-                                    call_kwargs = _supported_kwargs(
-                                        models.translate_contextual, on_partial=emit_partial,
+                        if len(new_tasks) == 1:
+                            single_task = uncached_tasks[0]
+                            text = single_task.text
+                            speaker = single_task.speaker
+                            history = single_task.history
+                            stripped_ellipsis_source = _strip_leading_ellipsis(text)
+                            has_substantive_after_ellipsis = (
+                                stripped_ellipsis_source != text
+                                and sum(ch.isalnum() for ch in stripped_ellipsis_source) >= 2
+                            )
+
+                            def publish_partial(partial_text: str) -> None:
+                                nonlocal t_first_partial, emitted_partial
+                                if not isinstance(partial_text, str) or not partial_text.strip():
+                                    return
+                                if perf_on and t_first_partial == 0.0:
+                                    t_first_partial = perf_counter()
+                                partial_size, partial_box = None, None
+                                target_idx = len(retained_0) if single_task.slot_index == 1 else 0
+                                if locate_future is not None and locate_future.done():
+                                    try:
+                                        part_outcome = self._unpack_locate_result(
+                                            locate_future.result(), len(all_targets),
+                                        )
+                                        if part_outcome is not None:
+                                            partial_size = part_outcome.size
+                                            if target_idx < len(part_outcome.boxes):
+                                                partial_box = part_outcome.boxes[target_idx]
+                                    except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
+                                        partial_size, partial_box = None, None
+                                if (
+                                    partial_size is None
+                                    and self._dialogue is not None
+                                    and not secondary_active
+                                ):
+                                    partial_size, partial_box = self._cached_dialogue_box()
+                                with self._condition:
+                                    if self._closed or revision != self._revision:
+                                        return
+                                    streaming_item = _ActiveSlotItem(
+                                        source=text,
+                                        speaker=speaker,
+                                        translation=partial_text,
+                                        canon_key="",
+                                        size=partial_size,
+                                        box=partial_box,
                                     )
-                                translated = models.translate_contextual(
-                                    text, role="dialogue", rules=rules, speaker="", history=history,
-                                    **call_kwargs,
-                                )
-                            else:
-                                translated = models.translate([text])[0]
+                                    if single_task.slot_index == 0:
+                                        partial_items = [streaming_item, *retained_1]
+                                    else:
+                                        partial_items = [*retained_0, streaming_item]
+                                    first_partial = partial_items[0]
+                                    if first_partial.size is not None and first_partial.box is not None:
+                                        self._last_box = (first_partial.size, first_partial.box)
+                                    self._result = _build_combined_subtitle(
+                                        partial_items, is_partial=True,
+                                    )
+                                    emitted_partial = True
+
+                            def emit_partial(partial_text: str) -> None:
+                                if has_substantive_after_ellipsis and not _has_alnum_content(partial_text):
+                                    return
+                                publish_partial(partial_text)
+
+                            def emit_retry_partial(partial_text: str) -> None:
+                                if not _has_alnum_content(partial_text):
+                                    return
+                                publish_partial(_prepend_ellipsis_to_translation(partial_text))
+
+                            with self._track_inflight(models, revision):
+                                if self._contextual:
+                                    call_kwargs = {}
+                                    if getattr(models, "supports_streaming", False) is True:
+                                        call_kwargs = _supported_kwargs(
+                                            models.translate_contextual, on_partial=emit_partial,
+                                        )
+                                    out_text = models.translate_contextual(
+                                        text, role="dialogue", rules=rules, speaker=speaker, history=history,
+                                        **call_kwargs,
+                                    )
+                                    if (
+                                        has_substantive_after_ellipsis
+                                        and isinstance(out_text, str)
+                                        and not _has_alnum_content(out_text)
+                                    ):
+                                        retry_kwargs = {}
+                                        if getattr(models, "supports_streaming", False) is True:
+                                            retry_kwargs = _supported_kwargs(
+                                                models.translate_contextual, on_partial=emit_retry_partial,
+                                            )
+                                        retried = models.translate_contextual(
+                                            stripped_ellipsis_source,
+                                            role="dialogue",
+                                            rules=rules,
+                                            speaker=speaker,
+                                            history=history,
+                                            **retry_kwargs,
+                                        )
+                                        if _has_alnum_content(retried):
+                                            out_text = _prepend_ellipsis_to_translation(retried)
+                                else:
+                                    out_text = models.translate([text])[0]
+                                    if (
+                                        has_substantive_after_ellipsis
+                                        and isinstance(out_text, str)
+                                        and not _has_alnum_content(out_text)
+                                    ):
+                                        retried = models.translate([stripped_ellipsis_source])[0]
+                                        if _has_alnum_content(retried):
+                                            out_text = _prepend_ellipsis_to_translation(retried)
+                                single_task.translated = out_text
+                            token_count = getattr(models, "last_token_count", 0)
+                            if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
+                                self.tokens_per_second = tps
+                            if (lat := getattr(models, "last_latency_ms", None)) is not None:
+                                self.latency_ms = lat
+                        else:
+                            with self._track_inflight(models, revision):
+                                if self._contextual:
+                                    for task in uncached_tasks:
+                                        stripped_src = _strip_leading_ellipsis(task.text)
+                                        has_after_ellipsis = (
+                                            stripped_src != task.text
+                                            and sum(ch.isalnum() for ch in stripped_src) >= 2
+                                        )
+                                        out_text = models.translate_contextual(
+                                            task.text,
+                                            role="dialogue",
+                                            rules=rules,
+                                            speaker=task.speaker,
+                                            history=task.history,
+                                        )
+                                        if (
+                                            has_after_ellipsis
+                                            and isinstance(out_text, str)
+                                            and not _has_alnum_content(out_text)
+                                        ):
+                                            retried = models.translate_contextual(
+                                                stripped_src,
+                                                role="dialogue",
+                                                rules=rules,
+                                                speaker=task.speaker,
+                                                history=task.history,
+                                            )
+                                            if _has_alnum_content(retried):
+                                                out_text = _prepend_ellipsis_to_translation(retried)
+                                        task.translated = out_text
+                                        token_count += getattr(models, "last_token_count", 0)
+                                        if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
+                                            self.tokens_per_second = tps
+                                        if (lat := getattr(models, "last_latency_ms", None)) is not None:
+                                            self.latency_ms = lat
+                                else:
+                                    batch_outputs = models.translate([task.text for task in uncached_tasks])
+                                    token_count = getattr(models, "last_token_count", 0)
+                                    if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
+                                        self.tokens_per_second = tps
+                                    if (lat := getattr(models, "last_latency_ms", None)) is not None:
+                                        self.latency_ms = lat
+                                    for task, out_text in zip(uncached_tasks, batch_outputs):
+                                        stripped_src = _strip_leading_ellipsis(task.text)
+                                        has_after_ellipsis = (
+                                            stripped_src != task.text
+                                            and sum(ch.isalnum() for ch in stripped_src) >= 2
+                                        )
+                                        if (
+                                            has_after_ellipsis
+                                            and isinstance(out_text, str)
+                                            and not _has_alnum_content(out_text)
+                                        ):
+                                            retried = models.translate([stripped_src])[0]
+                                            if _has_alnum_content(retried):
+                                                out_text = _prepend_ellipsis_to_translation(retried)
+                                        task.translated = out_text
                     except LiveRequestCancelled:
-                        self._abort_inflight_turn(revision, locate_future)
+                        self._abort_inflight_turn(
+                            revision,
+                            locate_future,
+                            restore_dirty_0=dirty_0,
+                            restore_dirty_1=dirty_1,
+                        )
                         continue
                     except RecoverableLiveModelError as error:
                         _LOG.warning("Skipping text hook line after recoverable translation error: %s", error)
-                        self._abort_inflight_turn(revision, locate_future)
+                        if locate_future is not None:
+                            locate_future.cancel()
+                        with self._condition:
+                            if dirty_0 and not self._slots[0].dirty:
+                                self._slots[0].pending_items.clear()
+                            if dirty_1 and not self._slots[1].dirty:
+                                self._slots[1].pending_items.clear()
+                            if not self._closed and revision == self._revision:
+                                was_partial = emitted_partial or (
+                                    self._result is not None and self._result.is_partial
+                                )
+                                if dirty_0 and not self._slots[0].dirty:
+                                    self._slots[0].active_items.clear()
+                                    self._slots[0].last_single = None
+                                    self._slots[0].shadow_active_hit = None
+                                if dirty_1 and not self._slots[1].dirty:
+                                    self._slots[1].active_items.clear()
+                                    self._slots[1].last_single = None
+                                    self._slots[1].shadow_active_hit = None
+                                surviving = [
+                                    *self._slots[0].active_items,
+                                    *(self._slots[1].active_items if self._dual_streams else ()),
+                                ]
+                                if surviving:
+                                    self._result = _build_combined_subtitle(surviving, is_partial=False)
+                                else:
+                                    self._result = None
+                                    if was_partial:
+                                        self._revision += 1
                         continue
-                    token_count = getattr(models, "last_token_count", 0)
-                elif cache_hit:
-                    size, box = self._cached_dialogue_box()
+
+                    if perf_on:
+                        t_end = perf_counter()
+                        live_perf.record(
+                            "text_hook_translate",
+                            contextual=self._contextual,
+                            chars_in=sum(len(t.text) for t in uncached_tasks),
+                            chars_out=sum(len(t.translated or "") for t in uncached_tasks),
+                            ttft_ms=round((t_first_partial - t_translate_start) * 1000, 2) if t_first_partial else None,
+                            total_ms=round((t_end - t_translate_start) * 1000, 2),
+                            tokens=token_count,
+                        )
+                elif is_single_atri_cache_hit:
+                    cached_atri_size, cached_atri_box = self._cached_dialogue_box()
 
                 with self._condition:
                     if self._closed:
@@ -718,30 +2186,208 @@ class LiveTextHookSession:
                     if revision != self._revision:
                         if locate_future is not None:
                             locate_future.cancel()
+                        if dirty_0 and not self._slots[0].dirty and self._slots[0].pending_items:
+                            self._slots[0].dirty = True
+                            self._slots[0].gathering = False
+                        if (
+                            dirty_1
+                            and self._dual_streams
+                            and not self._slots[1].dirty
+                            and self._slots[1].pending_items
+                        ):
+                            self._slots[1].dirty = True
+                            self._slots[1].gathering = False
                         continue
-                    if cache_hit and size is None:
+                    if is_single_atri_cache_hit and cached_atri_size is None:
+                        self._active_locate_targets = all_targets
                         locate_future = self._submit_locate()
 
+                outcome: _LocateOutcome | None = None
                 if locate_future is not None:
                     try:
-                        size, box = locate_future.result()
-                    except CancelledError:
-                        size, box = None, None
+                        outcome = self._unpack_locate_result(locate_future.result(), len(all_targets))
+                    except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
+                        outcome = None
+                elif is_single_atri_cache_hit and cached_atri_size is not None:
+                    outcome = _LocateOutcome(
+                        size=cached_atri_size,
+                        boxes=(cached_atri_box,),
+                        ocr_texts=("",),
+                        rec_used=False,
+                        frame_captured=True,
+                        is_legacy_atri=True,
+                    )
 
+                needs_relocate = False
                 with self._condition:
                     if not self._closed and revision == self._revision:
-                        if size is not None and box is not None:
-                            self._last_box = (size, box)
-                        if not from_script:
-                            remember_translation(self._cache, cache_key, translated)
-                        if translated.strip():
-                            self._result = HookSubtitle(text, translated, size, box, is_partial=False)
-                            if self._contextual:
-                                self._history.append(("", text, translated))
+                        now_pc = perf_counter()
+                        for task in new_tasks:
+                            tr = task.translated or ""
+                            if not task.from_script and (
+                                _has_alnum_content(tr)
+                                or sum(ch.isalnum() for ch in _strip_leading_ellipsis(task.text)) < 2
+                            ):
+                                remember_translation(self._cache, task.cache_key, tr)
+
+                        loc_size = outcome.size if outcome is not None else None
+                        loc_boxes = outcome.boxes if outcome is not None else ()
+                        loc_ocrs = outcome.ocr_texts if outcome is not None else ()
+                        slot0_len = len(tasks_0) if dirty_0 else len(retained_0)
+
+                        if dirty_0:
+                            next_slot0: list[_ActiveSlotItem] = []
+                            for idx, task in enumerate(tasks_0):
+                                tr = task.translated or ""
+                                if not tr.strip():
+                                    continue
+                                b = loc_boxes[idx] if idx < len(loc_boxes) else None
+                                ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
+                                next_slot0.append(
+                                    _ActiveSlotItem(
+                                        source=task.text,
+                                        speaker=task.speaker,
+                                        translation=tr,
+                                        canon_key=canonical_live_key(task.text),
+                                        size=loc_size,
+                                        box=b,
+                                        matched_ocr=ocr_t,
+                                    )
+                                )
+                            self._slots[0].pending_items.clear()
+                            self._slots[0].active_items = next_slot0
+                            self._slots[0].updated_at_pc = now_pc
+                        else:
+                            updated_ret0: list[_ActiveSlotItem] = []
+                            for idx, it in enumerate(retained_0):
+                                if outcome is not None and outcome.frame_captured:
+                                    b = loc_boxes[idx] if idx < len(loc_boxes) else None
+                                    ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
+                                    updated_ret0.append(
+                                        replace(it, size=loc_size, box=b, matched_ocr=ocr_t),
+                                    )
+                                else:
+                                    updated_ret0.append(it)
+                            if (
+                                dirty_1
+                                and outcome is not None
+                                and outcome.rec_used
+                                and self._slots[0].updated_at_pc < now_pc - _STALE_SLOT_AGE_SECONDS
+                            ):
+                                updated_ret0 = [it for it in updated_ret0 if it.box is not None]
+                                if not updated_ret0:
+                                    self._slots[0].last_single = None
+                                    self._slots[0].shadow_active_hit = None
+                            self._slots[0].active_items = updated_ret0
+
+                        if self._dual_streams:
+                            if dirty_1:
+                                next_slot1: list[_ActiveSlotItem] = []
+                                for rel_idx, task in enumerate(tasks_1):
+                                    tr = task.translated or ""
+                                    if not tr.strip():
+                                        continue
+                                    idx = slot0_len + rel_idx
+                                    b = loc_boxes[idx] if idx < len(loc_boxes) else None
+                                    ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
+                                    next_slot1.append(
+                                        _ActiveSlotItem(
+                                            source=task.text,
+                                            speaker="",
+                                            translation=tr,
+                                            canon_key=canonical_live_key(task.text),
+                                            size=loc_size,
+                                            box=b,
+                                            matched_ocr=ocr_t,
+                                        )
+                                    )
+                                self._slots[1].pending_items.clear()
+                                self._slots[1].active_items = next_slot1
+                                self._slots[1].updated_at_pc = now_pc
+                            else:
+                                updated_ret1: list[_ActiveSlotItem] = []
+                                for rel_idx, it in enumerate(retained_1):
+                                    idx = slot0_len + rel_idx
+                                    if outcome is not None and outcome.frame_captured:
+                                        b = loc_boxes[idx] if idx < len(loc_boxes) else None
+                                        ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
+                                        updated_ret1.append(
+                                            replace(it, size=loc_size, box=b, matched_ocr=ocr_t),
+                                        )
+                                    else:
+                                        updated_ret1.append(it)
+                                if (
+                                    dirty_0
+                                    and outcome is not None
+                                    and outcome.rec_used
+                                    and self._slots[1].updated_at_pc < now_pc - _STALE_SLOT_AGE_SECONDS
+                                ):
+                                    updated_ret1 = [it for it in updated_ret1 if it.box is not None]
+                                    if not updated_ret1:
+                                        self._slots[1].last_single = None
+                                        self._slots[1].shadow_active_hit = None
+                                self._slots[1].active_items = updated_ret1
+
+                        if dirty_0 and len(tasks_0) == 1 and self._contextual:
+                            t0 = tasks_0[0]
+                            tr0 = t0.translated or ""
+                            if tr0.strip() and (t0.from_script or _has_alnum_content(tr0)):
+                                if self._history and self._history[-1][:2] == (t0.speaker, t0.text):
+                                    self._history[-1] = (t0.speaker, t0.text, tr0)
+                                else:
+                                    self._history.append((t0.speaker, t0.text, tr0))
                                 self._published_revision = revision
-                        elif self._result is not None and self._result.is_partial:
+
+                        combined_active = [
+                            *self._slots[0].active_items,
+                            *(self._slots[1].active_items if self._dual_streams else ()),
+                        ]
+                        if combined_active:
+                            first_active = combined_active[0]
+                            if first_active.size is not None and first_active.box is not None:
+                                self._last_box = (first_active.size, first_active.box)
+                            self._result = _build_combined_subtitle(combined_active, is_partial=False)
+                            if (
+                                outcome is not None
+                                and not outcome.is_legacy_atri
+                                and outcome.frame_captured
+                            ):
+                                for it in combined_active:
+                                    norm_src = _normalize_anchor_text(it.source)
+                                    norm_ocr = _normalize_anchor_text(it.matched_ocr)
+                                    if it.box is None or (
+                                        norm_src
+                                        and 0 < len(norm_ocr) < _TYPEWRITER_PARTIAL_OCR_RATIO * len(norm_src)
+                                    ):
+                                        needs_relocate = True
+                                        break
+                                if (
+                                    not needs_relocate
+                                    and self._dual_streams
+                                    and outcome.rec_used
+                                    and (
+                                        (
+                                            dirty_0
+                                            and not dirty_1
+                                            and self._slots[1].active_items
+                                            and self._slots[1].updated_at_pc < now_pc - _STALE_SLOT_AGE_SECONDS
+                                        )
+                                        or (
+                                            dirty_1
+                                            and not dirty_0
+                                            and self._slots[0].active_items
+                                            and self._slots[0].updated_at_pc < now_pc - _STALE_SLOT_AGE_SECONDS
+                                        )
+                                    )
+                                ):
+                                    needs_relocate = True
+                        elif emitted_partial or (self._result is not None and self._result.is_partial):
                             self._result = None
+                            self._revision += 1
                         self.token_count = token_count
+
+                if needs_relocate:
+                    self._schedule_relocate_timer(revision)
         except (OSError, RuntimeError, ValueError) as error:
             self._fail(error)
 
@@ -788,7 +2434,14 @@ class LiveTextHookSession:
             was_existing = False
             try:
                 region = self._target.bounds()
-                if region is None or self._stop.is_set():
+                if (
+                    not isinstance(region, (tuple, list))
+                    or len(region) != 4
+                    or not all(isinstance(v, int) and not isinstance(v, bool) for v in region)
+                    or region[2] <= 0
+                    or region[3] <= 0
+                    or self._stop.is_set()
+                ):
                     return None, None
                 capture, was_existing = self._ensure_capture()
                 if capture is None or self._stop.is_set():
@@ -820,7 +2473,7 @@ class LiveTextHookSession:
                 with self._condition:
                     self._last_capture_frame = frame.copy() if hasattr(frame, "copy") else frame
                 return frame, region
-            except (OSError, RuntimeError, ValueError, Win32Error) as error:
+            except (OSError, RuntimeError, TypeError, ValueError, Win32Error) as error:
                 if not self._stop.is_set():
                     _LOG.warning("Text hook window capture failed: %s", error)
                 self._reset_capture()
@@ -828,34 +2481,20 @@ class LiveTextHookSession:
                     return None, None
         return None, None
 
-    def _locate_dialogue(self):
-        with self._condition:
-            if (self._closed or not self._should_locate()
-                    or monotonic() < self._detector_retry_at):
-                return None, None
-        frame, region = self._grab_dialogue_frame()
-        if frame is None or region is None or self._stop.is_set() or frame.size == 0:
-            return None, None
-        h = frame.shape[0]
-        y0 = int(h * 0.55)
-        y1 = min(h, int(h * 0.95))
-        if y1 > y0:
-            cropped = np.ascontiguousarray(frame[y0:y1, :])
-        else:
-            y0 = 0
-            cropped = frame
+    def _run_detector(self, image):
         try:
             detector = self._ensure_detector()
             if detector is None:
-                return None, None
-            boxes = detector.detect_text(cropped, size=self._detector_size)
+                return None
+            boxes = detector.detect_text(image, size=self._detector_size)
             with self._condition:
                 self._detector_errors = 0
                 self._detector_retry_at = 0.0
+            return boxes if isinstance(boxes, (list, tuple)) else []
         except (OSError, RuntimeError, ValueError, Win32Error) as error:
             with self._condition:
                 if self._closed:
-                    return None, None
+                    return None
                 failed_detector, self._detector = self._detector, None
                 self._detector_errors += 1
                 if self._detector_errors >= _MAX_DETECTOR_ERRORS:
@@ -865,13 +2504,265 @@ class LiveTextHookSession:
             _LOG.warning("Text hook dialogue detection failed: %s", error)
             if failed_detector is not None:
                 Thread(target=failed_detector.close, daemon=False).start()
-            return None, None
-        restored = [
-            ((left, top + y0, right, bottom + y0), score)
-            for (left, top, right, bottom), score in boxes
+            return None
+
+    def _run_anchor_recognizer(self, frame, flat_boxes: list[Box]) -> list[str] | None:
+        if not flat_boxes:
+            return []
+        try:
+            anchor_rec = self._ensure_anchor_rec()
+            if anchor_rec is None:
+                return None
+            recognize_fn = getattr(anchor_rec, "recognize_boxes", None)
+            if not callable(recognize_fn):
+                return None
+            rec_lines = recognize_fn(frame, flat_boxes)
+            with self._condition:
+                self._anchor_rec_errors = 0
+                self._anchor_rec_retry_at = 0.0
+            if isinstance(rec_lines, (list, tuple)) and len(rec_lines) == len(flat_boxes):
+                return [s if isinstance(s, str) else "" for s in rec_lines]
+            return None
+        except (OSError, RuntimeError, ValueError, Win32Error) as error:
+            with self._condition:
+                if self._closed:
+                    return None
+                failed_rec, self._anchor_rec = self._anchor_rec, None
+                self._anchor_rec_errors += 1
+                if self._anchor_rec_errors >= _MAX_DETECTOR_ERRORS:
+                    self._anchor_rec_disabled = True
+                else:
+                    self._anchor_rec_retry_at = monotonic() + _DETECTOR_COOLDOWN_SECONDS
+            _LOG.warning("Text hook anchor recognition failed: %s", error)
+            if failed_rec is not None:
+                Thread(target=failed_rec.close, daemon=False).start()
+            return None
+
+    def _locate_dialogue(self):
+        outcome = self._locate_subtitles(self._active_locate_targets or ("",))
+        first_box = outcome.boxes[0] if outcome.boxes else None
+        return outcome.size, first_box
+
+    def _locate_subtitles(self, target_texts: tuple[str, ...]) -> _LocateOutcome:
+        target_count = len(target_texts)
+        empty = _LocateOutcome(None, (None,) * target_count, ("",) * target_count, False, False)
+        with self._condition:
+            if (
+                self._closed
+                or not self._should_locate()
+                or monotonic() < self._detector_retry_at
+            ):
+                return empty
+            use_legacy_atri = (
+                self._dialogue is not None
+                and not self._has_secondary_active_locked()
+                and target_count <= 1
+            )
+
+        frame, region = self._grab_dialogue_frame()
+        if frame is None or region is None or self._stop.is_set() or getattr(frame, "size", 0) == 0:
+            return empty
+
+        if use_legacy_atri:
+            h = frame.shape[0]
+            y0 = int(h * 0.55)
+            y1 = min(h, int(h * 0.95))
+            if y1 > y0:
+                cropped = np.ascontiguousarray(frame[y0:y1, :])
+            else:
+                y0 = 0
+                cropped = frame
+            boxes = self._run_detector(cropped)
+            if boxes is None:
+                return _LocateOutcome(
+                    None, (None,) * target_count, ("",) * target_count, False, False, is_legacy_atri=True,
+                )
+            restored = [
+                ((left, top + y0, right, bottom + y0), score)
+                for (left, top, right, bottom), score in boxes
+            ]
+            size = region[2:]
+            box = dialogue_box(restored, *size)
+            if box is not None or self._ocr_probe_factory is None:
+                return _LocateOutcome(
+                    size,
+                    (box,) if target_count else (),
+                    ("",) * target_count,
+                    False,
+                    True,
+                    is_legacy_atri=True,
+                )
+
+        raw_detections = self._run_detector(frame)
+        if raw_detections is None:
+            return empty
+
+        width, height = size = region[2:]
+        if target_count == 0:
+            return _LocateOutcome(size, (), (), False, True)
+
+        frame_shape = getattr(frame, "shape", None)
+        bound_w = (
+            min(width, int(frame_shape[1]))
+            if isinstance(frame_shape, tuple) and len(frame_shape) >= 2
+            else width
+        )
+        bound_h = (
+            min(height, int(frame_shape[0]))
+            if isinstance(frame_shape, tuple) and len(frame_shape) >= 2
+            else height
+        )
+        filtered: list[tuple[Box, float]] = []
+        for entry in raw_detections:
+            if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                continue
+            raw_box, score = entry[0], entry[1]
+            if (
+                not isinstance(raw_box, (tuple, list))
+                or len(raw_box) != 4
+                or not isinstance(score, (int, float))
+                or isinstance(score, bool)
+            ):
+                continue
+            left = max(0, min(bound_w, int(raw_box[0])))
+            top = max(0, min(bound_h, int(raw_box[1])))
+            right = max(0, min(bound_w, int(raw_box[2])))
+            bottom = max(0, min(bound_h, int(raw_box[3])))
+            if score >= _ANCHOR_MIN_DET_SCORE and (right - left) >= 12 and (bottom - top) >= 10:
+                filtered.append(((left, top, right, bottom), float(score)))
+
+        if not filtered:
+            return _LocateOutcome(size, (None,) * target_count, ("",) * target_count, False, True)
+
+        indexed_filtered = [(box, str(det_idx)) for det_idx, (box, _) in enumerate(filtered)]
+        joined_rows = _join_line_fragments_with_members(indexed_filtered)
+        det_to_row: dict[int, int] = {}
+        row_info: list[tuple[Box, tuple[Box, ...]]] = []
+        for r_idx, (r_box, _r_text, r_members) in enumerate(joined_rows):
+            r_member_boxes = tuple(m_box for m_box, _ in r_members)
+            row_info.append((r_box, r_member_boxes))
+            for _m_box, det_idx_str in r_members:
+                det_to_row[int(det_idx_str)] = r_idx
+
+        grouped = _group_dialogue_lines_with_members(indexed_filtered)
+        allow_tiny = any(sum(ch.isalnum() for ch in t) <= 3 for t in target_texts)
+        candidates: list[_CandidateBlock] = []
+        for merged_box, _placeholder, raw_members in grouped:
+            bw = merged_box[2] - merged_box[0]
+            bh = merged_box[3] - merged_box[1]
+            if not allow_tiny and bw < width * 0.055 and bh < height * 0.055:
+                continue
+            seen_row_ids: list[int] = []
+            for _m_box, det_idx_str in raw_members:
+                r_idx = det_to_row[int(det_idx_str)]
+                if r_idx not in seen_row_ids:
+                    seen_row_ids.append(r_idx)
+            cand_rows = tuple(row_info[r_idx] for r_idx in seen_row_ids)
+            member_boxes = tuple(m_box for _r_box, r_members in cand_rows for m_box in r_members)
+            candidates.append(_CandidateBlock(merged_box, member_boxes, cand_rows))
+
+        candidates.sort(
+            key=lambda b: (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]),
+            reverse=True,
+        )
+        candidates = candidates[:_MAX_ANCHOR_CANDIDATES]
+        if not candidates:
+            return _LocateOutcome(size, (None,) * target_count, ("",) * target_count, False, True)
+
+        flat_boxes = [m_box for cand in candidates for m_box in cand.member_boxes]
+        rec_lines = self._run_anchor_recognizer(frame, flat_boxes)
+        matched_boxes: list[Box | None] = [None] * target_count
+        matched_ocrs: list[str] = [""] * target_count
+
+        if rec_lines is not None:
+            expanded_candidates: list[_CandidateBlock] = []
+            block_texts: list[str] = []
+            cursor = 0
+            for cand in candidates:
+                row_texts: list[str] = []
+                for _r_box, r_members in cand.rows:
+                    count = len(r_members)
+                    slice_lines = rec_lines[cursor:cursor + count]
+                    cursor += count
+                    row_texts.append(" ".join(s.strip() for s in slice_lines if s and s.strip()))
+                blk_text = " ".join(rt for rt in row_texts if rt)
+
+                should_split = False
+                if target_count >= 2 and len(cand.rows) >= 2:
+                    qualifying_by_row: list[set[int]] = [set() for _ in row_texts]
+                    for t_idx, src_text in enumerate(target_texts):
+                        merged_sim = _anchor_text_similarity(src_text, blk_text)
+                        for r_idx, r_text in enumerate(row_texts):
+                            row_sim = _anchor_text_similarity(src_text, r_text)
+                            if row_sim >= _ANCHOR_MIN_SIMILARITY and row_sim > merged_sim + 0.04:
+                                qualifying_by_row[r_idx].add(t_idx)
+                    non_empty_rows = [s for s in qualifying_by_row if s]
+                    if len(non_empty_rows) >= 2 and len(set().union(*non_empty_rows)) >= 2:
+                        should_split = True
+
+                if should_split:
+                    for (r_box, r_members), r_text in zip(cand.rows, row_texts):
+                        expanded_candidates.append(
+                            _CandidateBlock(r_box, r_members, ((r_box, r_members),))
+                        )
+                        block_texts.append(r_text)
+                else:
+                    expanded_candidates.append(cand)
+                    block_texts.append(blk_text)
+
+            scored_pairs: list[tuple[float, int, int]] = []
+            for item_idx, src_text in enumerate(target_texts):
+                for block_idx, blk_text in enumerate(block_texts):
+                    sim = _anchor_text_similarity(src_text, blk_text)
+                    if sim >= _ANCHOR_MIN_SIMILARITY:
+                        scored_pairs.append((sim, item_idx, block_idx))
+
+            scored_pairs.sort(key=lambda entry: (entry[0], -entry[1], -entry[2]), reverse=True)
+            used_items: set[int] = set()
+            used_blocks: set[int] = set()
+            for _sim, item_idx, block_idx in scored_pairs:
+                if item_idx in used_items or block_idx in used_blocks:
+                    continue
+                used_items.add(item_idx)
+                used_blocks.add(block_idx)
+                matched_boxes[item_idx] = expanded_candidates[block_idx].box
+                matched_ocrs[item_idx] = block_texts[block_idx]
+
+            return _LocateOutcome(size, tuple(matched_boxes), tuple(matched_ocrs), True, True)
+
+        # Geometry fallback when anchor recognizer is unavailable.
+        geom_blocks = [
+            cand for cand in candidates
+            if (cand.box[2] - cand.box[0]) >= width * 0.075
+            and not (cand.box[1] < height * 0.16 and (cand.box[2] - cand.box[0]) < width * 0.25)
         ]
-        size = region[2:]
-        return size, dialogue_box(restored, *size)
+        if target_count == 1:
+            zone_blocks = [
+                cand for cand in geom_blocks
+                if 0.32 * height <= ((cand.box[1] + cand.box[3]) / 2.0) <= 0.96 * height
+            ]
+            best = max(
+                zone_blocks,
+                key=lambda c: (c.box[2] - c.box[0], (c.box[2] - c.box[0]) * (c.box[3] - c.box[1])),
+                default=None,
+            )
+            if best is not None:
+                matched_boxes[0] = best.box
+        else:
+            zone_blocks = [
+                cand for cand in geom_blocks
+                if 0.18 * height <= ((cand.box[1] + cand.box[3]) / 2.0) <= 0.96 * height
+            ]
+            top_n = sorted(
+                zone_blocks,
+                key=lambda c: (c.box[2] - c.box[0]) * (c.box[3] - c.box[1]),
+                reverse=True,
+            )[:target_count]
+            top_n.sort(key=lambda c: (c.box[1], c.box[0]))
+            for idx, cand in enumerate(top_n):
+                matched_boxes[idx] = cand.box
+
+        return _LocateOutcome(size, tuple(matched_boxes), tuple(matched_ocrs), False, True)
 
     def _fail(self, error):
         with self._condition:
@@ -885,6 +2776,96 @@ class LiveTextHookSession:
                 raise RuntimeError(self._error)
             result, self._result = self._result, None
             return result
+
+    def poll_hook_notice(self) -> tuple[str, str] | None:
+        with self._condition:
+            if not self._hook_notices:
+                return None
+            return self._hook_notices.popleft()
+
+    def _append_hook_notice(self, status_code: str, message: str) -> None:
+        with self._condition:
+            if not self._closed:
+                self._hook_notices.append((status_code, message))
+
+    def discover_hooks_via_ocr(self) -> bool:
+        with self._condition:
+            if self._closed:
+                return False
+            if self._ocr_probe_factory is None:
+                self._hook_notices.append((
+                    "discover_missing_ocr",
+                    "Cần cài thêm PP-OCRv6 Small Rec trong Quản lý mô hình để dùng Tự dò bằng OCR.",
+                ))
+                return False
+            if self._discovering_ocr:
+                return False
+            self._discovering_ocr = True
+        Thread(
+            target=self._run_ocr_discovery,
+            name="text-hook-ocr-discover",
+            daemon=True,
+        ).start()
+        return True
+
+    def _run_ocr_discovery(self) -> None:
+        probe = None
+        try:
+            frame, _region = self._grab_dialogue_frame()
+            if frame is None or self._stop.is_set() or getattr(frame, "size", 0) == 0:
+                self._append_hook_notice(
+                    "discover_empty",
+                    "Không chụp được khung hình cửa sổ game để đọc OCR.",
+                )
+                return
+            with self._condition:
+                if self._closed or self._ocr_probe_factory is None:
+                    return
+                factory = self._ocr_probe_factory
+            probe = factory()
+            if probe is None or self._stop.is_set():
+                return
+            h = frame.shape[0]
+            y0 = int(h * 0.50)
+            y1 = min(h, int(h * 0.96))
+            if y1 > y0:
+                cropped = np.ascontiguousarray(frame[y0:y1, :])
+                samples = _extract_ocr_discovery_samples(probe.ocr(cropped))
+            else:
+                samples = []
+            if not samples and not self._stop.is_set():
+                samples = _extract_ocr_discovery_samples(probe.ocr(frame))
+            if self._stop.is_set():
+                return
+            if not samples:
+                self._append_hook_notice(
+                    "discover_empty",
+                    "Không nhận diện được câu thoại nào trên màn hình — hãy mở hộp thoại rõ chữ rồi thử lại.",
+                )
+                return
+            payload = json.dumps({"cmd": "discover", "samples": samples}, ensure_ascii=False) + "\n"
+            with self._condition:
+                helper = None if self._closed else self._helper
+            if helper is None or getattr(helper, "stdin", None) is None:
+                return
+            with self._helper_stdin_lock:
+                if self._stop.is_set():
+                    return
+                helper.stdin.write(payload)
+                helper.stdin.flush()
+        except (OSError, RuntimeError, ValueError, Win32Error) as error:
+            if not self._stop.is_set():
+                _LOG.warning("Text hook OCR auto-discovery failed: %s", error)
+                self._append_hook_notice(
+                    "discover_empty",
+                    "Không thể chạy Tự dò bằng OCR lúc này — hãy thử lại khi hộp thoại đang mở.",
+                )
+        finally:
+            if probe is not None:
+                with suppress(Exception):
+                    probe.close()
+            with self._condition:
+                self._discovering_ocr = False
 
     @property
     def source_revision(self):
@@ -902,8 +2883,29 @@ class LiveTextHookSession:
         self._revision += 1
         if self._dialogue is not None:
             self._dialogue.clear()
+        self._slots[0].clear()
+        self._slots[1].clear()
         self._previous = None
+        self._previous_speaker = ""
+        self._pending_speaker = ""
         self._result = self._pending = None
+
+    def _clear_slot0_and_context_locked(self):
+        self._revision += 1
+        if self._dialogue is not None:
+            self._dialogue.clear()
+        self._slots[0].clear()
+        self._previous = None
+        self._previous_speaker = ""
+        self._pending_speaker = ""
+        self._pending = None
+        if self._dual_streams and self._slots[1].active_items:
+            self._result = _build_combined_subtitle(self._slots[1].active_items, is_partial=False)
+        else:
+            self._result = None
+        self._cache.clear()
+        self._history.clear()
+        self._published_revision = None
 
     def clear_context(self):
         inflight = (None, None)
@@ -926,8 +2928,13 @@ class LiveTextHookSession:
             self._stop.set()
             inflight = self._capture_inflight(self._inflight_models)
             self._inflight_models = None
-            helper, models, detector = self._helper, self._models, self._detector
-            self._models = self._detector = None
+            helper, models, detector, anchor_rec = (
+                self._helper,
+                self._models,
+                self._detector,
+                self._anchor_rec,
+            )
+            self._models = self._detector = self._anchor_rec = None
             capture_stack, self._capture_stack = self._capture_stack, None
             self._capture = None
             executor, self._locate_executor = self._locate_executor, None
@@ -940,11 +2947,17 @@ class LiveTextHookSession:
         self._invoke_cancel(*inflight)
         # Finish reaping children before Python exits. Setup can replace its runtime after that.
         if helper is not None:
-            Thread(target=self._stop_helper, args=(pid, helper, detached), daemon=False).start()
+            Thread(
+                target=self._stop_helper,
+                args=(pid, helper, detached, self._helper_stdin_lock),
+                daemon=False,
+            ).start()
         if models is not None:
             Thread(target=models.close, daemon=False).start()
         if detector is not None:
             Thread(target=detector.close, daemon=False).start()
+        if anchor_rec is not None:
+            Thread(target=anchor_rec.close, daemon=False).start()
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
         if capture_stack is not None:
@@ -961,10 +2974,15 @@ class LiveTextHookSession:
         return False
 
     @staticmethod
-    def _stop_helper(pid, helper, detached):
+    def _stop_helper(pid, helper, detached, stdin_lock=None):
         try:
-            with suppress(OSError, ValueError):
-                helper.stdin.close()
+            if stdin_lock is not None:
+                with stdin_lock:
+                    with suppress(OSError, ValueError):
+                        helper.stdin.close()
+            else:
+                with suppress(OSError, ValueError):
+                    helper.stdin.close()
             try:
                 helper.wait(timeout=22)
             except subprocess.TimeoutExpired:

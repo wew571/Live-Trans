@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from core.settings.ocr_settings import OCRSettings, PRESETS
 from core.settings.qwen_rules import QwenRule
 
@@ -9,8 +11,9 @@ def _draft(settings):
     return {key: getattr(settings, key) for key in
             ("det", "rec", "ja_model", "flow", "qwen_model", "qwen_context", "qwen_temperature", "animation_enabled",
              "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms",
-             "qwen_quant", "qwen_thinking", "qwen_vision", "game_dictionary_enabled", "game_script_enabled",
-             "overlay_font_scale", "overlay_bg_opacity", "overlay_text_outline")}
+             "qwen_quant", "qwen_thinking", "qwen_vision", "qwen_vision_fast", "qwen_backend", "qwen_speculative",
+             "game_dictionary_enabled", "game_script_enabled",
+             "overlay_font_scale", "overlay_bg_opacity", "overlay_text_outline", "text_hook_dual_streams")}
 
 
 def _request(session, method, draft=None):
@@ -298,6 +301,26 @@ def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch
     assert not _request(session, "validate", draft | {"flow": "pivot"})["ok"]
     assert not _request(session, "validate", draft | {"qwen_quant": "invalid"})["ok"]
     assert not _request(session, "validate", draft | {"qwen_thinking": "false"})["ok"]
+
+    # Backend, 4-way speculative decoding modes, and fast Vision option round-trip and enforce invariants.
+    fast_draft = _draft(saved) | {
+        "qwen_backend": "cuda",
+        "qwen_speculative": True,
+        "qwen_vision_fast": True,
+    }
+    assert _request(session, "save", fast_draft)["ok"]
+    reloaded = OCRSettings.load(tmp_path)
+    assert reloaded.qwen_backend == "cuda"
+    assert reloaded.qwen_speculative == "eagle3_v2"
+    assert reloaded.qwen_vision_fast is True
+    for mode in ("none", "dflash", "eagle3_v1", "eagle3_v2"):
+        assert _request(session, "save", fast_draft | {"qwen_speculative": mode})["ok"]
+        assert OCRSettings.load(tmp_path).qwen_speculative == mode
+    assert not _request(session, "validate", fast_draft | {"qwen_backend": "metal"})["ok"]
+    assert not _request(session, "validate", fast_draft | {"qwen_speculative": "yes"})["ok"]
+    # Enabling game_script automatically disables qwen_vision_fast.
+    assert _request(session, "save", fast_draft | {"game_script_enabled": True})["ok"]
+    assert OCRSettings.load(tmp_path).qwen_vision_fast is False
 
 
 def test_update_controls_delegate_without_saving_ocr_settings(tmp_path):
@@ -595,6 +618,7 @@ def test_web_settings_html_syncs_tier_colors_in_static_and_animated_modes():
         'id="qwen-temperature-label"',
         'id="game-dictionary-label"',
         'id="game-script-label"',
+        'id="text-hook-dual-streams-label"',
     ):
         line = html.split(label_id)[0].splitlines()[-1]
         assert "tier-text" in line, f"Missing tier-text on {label_id}"
@@ -985,5 +1009,199 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener()
     script_file.write_text(harness, encoding="utf-8")
     completed = subprocess.run([node_bin, str(script_file)], capture_output=True, text=True, check=False)
     assert completed.returncode == 0, f"Node Temperature JS check failed:\n{completed.stderr}"
+
+
+def test_text_hook_dual_streams_round_trips_in_ocr_settings_and_web_settings(tmp_path, monkeypatch):
+    import json
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    assert OCRSettings().text_hook_dual_streams is False
+    for bad in ("true", "yes", 1, 0, None):
+        with pytest.raises(ValueError, match="Dual Text Hook streams"):
+            OCRSettings(text_hook_dual_streams=bad)
+
+    enabled = OCRSettings(text_hook_dual_streams=True)
+    assert enabled.text_hook_dual_streams is True
+    assert enabled.same_pipeline_as(OCRSettings(text_hook_dual_streams=False))
+    assert OCRSettings(text_hook_dual_streams=False).same_pipeline_as(enabled)
+    assert enabled.preset == "Flash"
+
+    path = OCRSettings._path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"det": "medium"}', encoding="utf-8")
+    missing_loaded = OCRSettings.load(tmp_path)
+    assert missing_loaded.det == "medium"
+    assert missing_loaded.text_hook_dual_streams is False
+
+    for bad_raw in ("true", 1, None):
+        path.write_text(json.dumps({"det": "medium", "text_hook_dual_streams": bad_raw}), encoding="utf-8")
+        bad_loaded = OCRSettings.load(tmp_path)
+        assert bad_loaded.det == "medium"
+        assert bad_loaded.text_hook_dual_streams is False
+
+    path.write_text('{"det": "medium", "text_hook_dual_streams": true}', encoding="utf-8")
+    true_loaded = OCRSettings.load(tmp_path)
+    assert true_loaded.det == "medium"
+    assert true_loaded.text_hook_dual_streams is True
+
+    original = OCRSettings()
+    original.save(tmp_path)
+    inventory = Mock(return_value=[])
+    monkeypatch.setattr(ocr_settings_window, "model_items", inventory)
+    applied = Mock()
+
+    vi_session = WebSettingsSession(Mock(), tmp_path, original, "VI", applied)
+    vi_boot = _request(vi_session, "bootstrap")
+    assert vi_boot["settings"]["text_hook_dual_streams"] is False
+    assert vi_boot["text_hook_dual_streams_label"] == "Đa luồng Text Hook (2 luồng chữ song song)"
+
+    en_session = WebSettingsSession(Mock(), tmp_path, original, "EN", applied)
+    en_boot = _request(en_session, "bootstrap")
+    assert en_boot["settings"]["text_hook_dual_streams"] is False
+    assert en_boot["text_hook_dual_streams_label"] == "Dual Text Hook streams (2 parallel streams)"
+
+    draft = _draft(original)
+    for bad in ("true", "yes", 1, 0, None):
+        assert not _request(vi_session, "validate", draft | {"text_hook_dual_streams": bad})["ok"]
+        assert not _request(vi_session, "save", draft | {"text_hook_dual_streams": bad})["ok"]
+
+    assert _request(vi_session, "validate", draft | {"text_hook_dual_streams": True}) == {
+        "ok": True, "message": "", "preset": "Flash",
+    }
+    assert _request(vi_session, "save", draft | {"text_hook_dual_streams": True})["ok"]
+    inventory.assert_not_called()
+    saved = OCRSettings.load(tmp_path)
+    assert saved.text_hook_dual_streams is True
+    assert saved.same_pipeline_as(original)
+    applied.assert_called_once_with(saved)
+
+    reopened = WebSettingsSession(Mock(), tmp_path, saved, "EN", applied)
+    assert _request(reopened, "bootstrap")["settings"]["text_hook_dual_streams"] is True
+    assert _request(reopened, "save", _draft(saved) | {"text_hook_dual_streams": False})["ok"]
+    inventory.assert_not_called()
+    assert OCRSettings.load(tmp_path).text_hook_dual_streams is False
+
+
+def test_web_settings_html_wires_text_hook_dual_streams_in_advanced_section(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    session = WebSettingsSession(Mock(), tmp_path, OCRSettings(), "EN", Mock())
+    boot = _request(session, "bootstrap")
+
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    advanced_html = html.split('<details class="advanced">', 1)[1].split("</details>", 1)[0]
+    assert 'id="text-hook-dual-row"' in advanced_html
+    assert 'id="text-hook-dual-streams-label"' in advanced_html
+    assert 'id="text-hook-dual-streams"' in advanced_html
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+    harness = f"""
+const assert = require('assert');
+const elements = new Map();
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), style: {{ setProperty() {{}} }}, dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '', innerHTML: '',
+    options: [{{}}, {{}}, {{}}], selectedOptions: [{{ textContent: 'PP-OCRv6 Small' }}],
+    classList: {{ toggle() {{}} }},
+    setAttribute() {{}},
+    animate() {{ return {{ onfinish: null }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, width: 374 }}; }},
+    clientWidth: 374,
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll() {{ return []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, key: '', preventDefault() {{}} }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{ scale(){{}}, clearRect(){{}}, fillRect(){{}}, createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}}, beginPath(){{}}, arc(){{}},
+        moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, fill(){{}}, stroke(){{}}, drawImage(){{}} }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) elements.set(key, makeEl(key));
+  return elements.get(key);
+}}
+const calls = {{ validate: [], save: [] }};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate(d) {{ calls.validate.push(d); return {{ ok: true, message: '' }}; }},
+  async save(d) {{ calls.save.push(d); return {{ ok: true }}; }},
+  async close() {{}},
+}};
+global.performance = {{ now: () => 0 }};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {{}};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: true,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const dualToggle = getEl('#text-hook-dual-streams');
+  const dualLabel = getEl('#text-hook-dual-streams-label');
+  const saveBtn = getEl('#save');
+
+  assert.strictEqual(dualLabel.textContent, 'Dual Text Hook streams (2 parallel streams)');
+  assert.strictEqual(dualToggle.checked, false);
+
+  calls.validate.length = 0;
+  dualToggle.checked = true;
+  dualToggle.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(calls.validate.length, 1);
+  assert.strictEqual(calls.validate[0].text_hook_dual_streams, true);
+
+  let disabledDuringSave = null;
+  const origSave = api.save;
+  api.save = async d => {{
+    disabledDuringSave = dualToggle.disabled;
+    return origSave(d);
+  }};
+  saveBtn.dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(disabledDuringSave, true);
+  assert.strictEqual(dualToggle.disabled, false);
+  assert.strictEqual(calls.save.length, 1);
+  assert.strictEqual(calls.save[0].text_hook_dual_streams, true);
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    script_file = tmp_path / "web_settings_dual_hook_check.js"
+    script_file.write_text(harness, encoding="utf-8")
+    completed = subprocess.run([node_bin, str(script_file)], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, f"Node Dual Text Hook JS check failed:\n{completed.stderr}"
+
+
 
 

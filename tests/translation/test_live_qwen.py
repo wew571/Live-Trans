@@ -1840,3 +1840,440 @@ def test_qwen_temperature_applies_to_dialogue_and_keeps_speaker_zero(monkeypatch
         with pytest.raises(ValueError, match="temperature"):
             translator.set_temperature(bad)
 
+
+def test_qwen_p0_consistent_template_sampler_dynamic_watermark_and_gpu_offload(tmp_path, monkeypatch):
+    from core.translation import live_qwen
+    from core.translation.live_qwen import QwenTranslator
+
+    model, server = tmp_path / "m.gguf", tmp_path / "llama-server.exe"
+    model.touch()
+    server.touch()
+
+    popen_cmds = []
+
+    class FakeProc:
+        pid = 1234
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        popen_cmds.append(cmd)
+        log = kwargs.get("stdout")
+        if log is not None:
+            log.write(b"load_tensors: offloaded 29/33 layers to GPU\n")
+            log.flush()
+        return FakeProc()
+
+    monkeypatch.setattr(live_qwen.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(live_qwen, "_kill_with_worker", lambda _: None)
+
+    translator = QwenTranslator(model, server, 4000, thinking=False, temperature=0.7)
+    captured_payloads = []
+
+    def fake_request(endpoint, payload=None, *, timeout=90):
+        if endpoint == "/health":
+            return {"status": "ok"}
+        captured_payloads.append(payload)
+        return {
+            "choices": [{"message": {"content": "Xin chào."}}],
+            "usage": {"total_tokens": 500},
+            "timings": {"cache_n": 300, "prompt_n": 20, "prompt_ms": 40.0, "predicted_n": 5, "predicted_ms": 60.0},
+        }
+
+    monkeypatch.setattr(translator, "_request", fake_request)
+    try:
+        res = translator.translate_contextual(
+            "おはよう", role="dialogue", rules="", speaker="", history=(),
+        )
+        assert res == "Xin chào."
+        # 1. Consistent non-thinking chat template file + -t threads passed to llama-server.
+        cmd = popen_cmds[0]
+        assert "-t" in cmd
+        assert "--chat-template-file" in cmd
+        tmpl_path = Path(cmd[cmd.index("--chat-template-file") + 1])
+        assert tmpl_path.is_file()
+        assert "<think>\\n\\n</think>\\n\\n" in tmpl_path.read_text(encoding="utf-8")
+        # 2. GPU offload inspection detects partial CPU spill (29/33).
+        assert translator.gpu_layers_offloaded == (29, 33)
+        assert translator.gpu_offload_partial is True
+        # 3. Timings recorded and tighter sampler applied when temperature > 0.
+        assert translator.last_timings["cache_n"] == 300
+        assert captured_payloads[0]["top_k"] == 20
+        assert captured_payloads[0]["top_p"] == 0.82
+        assert captured_payloads[0]["min_p"] == 0.08
+        assert captured_payloads[0]["repeat_penalty"] == 1.05
+        # 4. Dynamic watermark slack expands beyond 4 when context has plenty of headroom (500 / 4000).
+        assert translator._watermark_slack() > 4
+        # 5. Speaker role uses temp=0 and omits noisy sampler params.
+        translator.translate_contextual("アリス", role="speaker", rules="", speaker="", history=())
+        assert captured_payloads[1]["temperature"] == 0
+        assert "top_k" not in captured_payloads[1]
+    finally:
+        translator.close()
+    # Temp chat template file cleaned up on close.
+    assert not tmpl_path.exists()
+    assert translator.gpu_layers_offloaded is None
+
+
+def test_qwen_launch_plan_selects_cuda_dflash_and_falls_back_on_startup_failure(tmp_path, monkeypatch):
+    from core.translation import live_qwen
+    from core.translation.live_qwen import QwenTranslator, resolve_qwen_launch_plan
+
+    model = tmp_path / "Qwen3.5-4B-Q4_K_M.gguf"
+    dflash = tmp_path / "Qwen3.5-4B-DFlash.gguf"
+    vulkan = tmp_path / "vulkan" / "llama-server.exe"
+    cuda = tmp_path / "cuda" / "llama-server.exe"
+    vulkan.parent.mkdir()
+    cuda.parent.mkdir()
+    model.write_bytes(b"GGUF")
+    dflash.write_bytes(b"GGUF")
+    vulkan.touch()
+    cuda.touch()
+
+    # Fake file sizes in MiB: 2800 MiB model, 433 MiB DFlash.
+    sizes_mib = {model: 2800.0, dflash: 433.0}
+    monkeypatch.setattr(live_qwen, "_file_mib", lambda p: sizes_mib.get(p, 0.0))
+
+    # 1. Auto prefers Vulkan whenever Vulkan is installed (even on an 8+ GB NVIDIA GPU with CUDA present).
+    plan_auto_vk = resolve_qwen_launch_plan(
+        backend="auto", vulkan_server=vulkan, cuda_server=cuda, model_path=model,
+        dflash_path=dflash, speculative=False, vram_mib=(6200, 8192),
+    )
+    assert plan_auto_vk.backend == "vulkan"
+    assert plan_auto_vk.server_path == vulkan
+    assert plan_auto_vk.dflash_path is None
+    assert plan_auto_vk.kv_q8 is False
+
+    # 1b. Auto falls back to CUDA only when Vulkan is missing and CUDA is installed.
+    missing_vulkan = tmp_path / "vulkan" / "missing-server.exe"
+    plan_auto_cuda = resolve_qwen_launch_plan(
+        backend="auto", vulkan_server=missing_vulkan, cuda_server=cuda, model_path=model,
+        dflash_path=dflash, speculative=True, vram_mib=(6200, 8192),
+    )
+    assert plan_auto_cuda.backend == "cuda"
+    assert plan_auto_cuda.server_path == cuda
+    assert plan_auto_cuda.dflash_path == dflash
+    assert plan_auto_cuda.kv_q8 is False
+
+    # 2. Explicit CUDA on 8+ GB GPU (6200 MiB >= 2800 + 433 + 2200 = 5433): picks CUDA + DFlash.
+    plan_ok = resolve_qwen_launch_plan(
+        backend="cuda", vulkan_server=vulkan, cuda_server=cuda, model_path=model,
+        dflash_path=dflash, speculative=True, vram_mib=(6200, 8192),
+    )
+    assert plan_ok.backend == "cuda"
+    assert plan_ok.server_path == cuda
+    assert plan_ok.dflash_path == dflash
+    assert plan_ok.kv_q8 is False
+
+    # 2b. 6 GB GPU (even idle at 5200 MiB free < 5433): picks CUDA WITHOUT DFlash so it never spills to Shared RAM!
+    plan_6gb = resolve_qwen_launch_plan(
+        backend="cuda", vulkan_server=vulkan, cuda_server=cuda, model_path=model,
+        dflash_path=dflash, speculative=True, vram_mib=(5200, 6144),
+    )
+    assert plan_6gb.backend == "cuda"
+    assert plan_6gb.dflash_path is None
+    assert plan_6gb.kv_q8 is False
+
+    # 2c. Tight 6 GB VRAM on explicit CUDA (3700 MiB free < 2800+1100): enables kv_q8=True without DFlash.
+    plan_tight = resolve_qwen_launch_plan(
+        backend="cuda", vulkan_server=vulkan, cuda_server=cuda, model_path=model,
+        dflash_path=dflash, speculative=True, vram_mib=(3700, 6144),
+    )
+    assert plan_tight.backend == "cuda"
+    assert plan_tight.dflash_path is None
+    assert plan_tight.kv_q8 is True
+
+    # 3. Auto with tight VRAM still chooses Vulkan, disables DFlash & kv_q8!
+    plan_low = resolve_qwen_launch_plan(
+        backend="auto", vulkan_server=vulkan, cuda_server=cuda, model_path=model,
+        dflash_path=dflash, speculative=True, vram_mib=(3100, 6144),
+    )
+    assert plan_low.backend == "vulkan"
+    assert plan_low.server_path == vulkan
+    assert plan_low.dflash_path is None
+    assert plan_low.kv_q8 is False
+
+    # 4. Explicit vulkan NEVER enables kv_q8 even on tight VRAM.
+    plan_vk = resolve_qwen_launch_plan(
+        backend="vulkan", vulkan_server=vulkan, cuda_server=cuda, model_path=model,
+        dflash_path=dflash, speculative=True, vram_mib=(3700, 6144),
+    )
+    assert plan_vk.backend == "vulkan"
+    assert plan_vk.kv_q8 is False
+
+    # 5. Startup failure with DFlash automatically retries once without DFlash, and auto+Vulkan gets -ctxcp 3/-cram 0/-bs!
+    monkeypatch.setattr(live_qwen, "_nvidia_vram_mib", lambda: (6200, 8192))
+    monkeypatch.setattr(live_qwen, "_kill_with_worker", lambda _: None)
+    launched_cmds = []
+    launched_envs = []
+
+    class FakeProc:
+        pid = 99
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    def record_popen(cmd, **kw):
+        launched_cmds.append(cmd)
+        launched_envs.append(kw.get("env") or {})
+        return FakeProc()
+
+    monkeypatch.setattr(live_qwen.subprocess, "Popen", record_popen)
+    attempts = [0]
+
+    def fake_wait():
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise RuntimeError("Vulkan OOM with DFlash")
+
+    translator = QwenTranslator(
+        model, vulkan, 3000, backend="auto", cuda_server_path=cuda, dflash_path=dflash, speculative=True,
+    )
+    monkeypatch.setattr(translator, "_wait_until_ready", fake_wait)
+    try:
+        translator._start()
+        assert len(launched_cmds) == 2
+        assert "--spec-type" in launched_cmds[0] and "draft-dflash" in launched_cmds[0]
+        assert launched_cmds[0][launched_cmds[0].index("--fit-target") + 1] == "2400"
+        assert "-fa" not in launched_cmds[0]
+        assert "GGML_CUDA_DISABLE_GRAPHS" not in launched_envs[0]
+        assert "--spec-type" not in launched_cmds[1]
+        assert "-bs" in launched_cmds[1]
+        assert "-ctxcp" in launched_cmds[1] and launched_cmds[1][launched_cmds[1].index("-ctxcp") + 1] == "3"
+        assert "-cram" in launched_cmds[1] and launched_cmds[1][launched_cmds[1].index("-cram") + 1] == "0"
+        assert "--no-cache-idle-slots" in launched_cmds[1]
+        assert launched_cmds[1][launched_cmds[1].index("--fit-target") + 1] == "384"
+        assert translator.active_backend == "vulkan"
+        assert translator.active_speculative is False
+    finally:
+        translator.close()
+
+    # 6. Explicit CUDA passes -fa on and GGML_CUDA_DISABLE_GRAPHS=1.
+    launched_cmds.clear()
+    launched_envs.clear()
+    cuda_translator = QwenTranslator(
+        model, vulkan, 3000, backend="cuda", cuda_server_path=cuda, dflash_path=dflash, speculative=False,
+    )
+    monkeypatch.setattr(cuda_translator, "_wait_until_ready", lambda: None)
+    try:
+        cuda_translator._start()
+        assert len(launched_cmds) == 1
+        assert "-fa" in launched_cmds[0]
+        assert "-bs" in launched_cmds[0]
+        assert "-ctxcp" in launched_cmds[0]
+        assert launched_envs[0].get("GGML_CUDA_DISABLE_GRAPHS") == "1"
+        assert cuda_translator.active_backend == "cuda"
+    finally:
+        cuda_translator.close()
+
+
+def test_qwen_launch_plan_prefers_eagle3_on_6gb_vulkan_and_falls_back_on_failure(tmp_path, monkeypatch):
+    from core.translation import live_qwen
+    from core.translation.live_qwen import QwenTranslator, resolve_qwen_launch_plan
+
+    model = tmp_path / "Qwen3.5-4B-Q4_K_M.gguf"
+    eagle3 = tmp_path / "Qwen3.5-4B-Eagle3-MangaLens-v2-Q4_K_M.gguf"
+    dflash = tmp_path / "Qwen3.5-4B-DFlash.gguf"
+    vulkan = tmp_path / "vulkan" / "llama-server.exe"
+    vulkan.parent.mkdir()
+    model.write_bytes(b"GGUF")
+    eagle3.write_bytes(b"GGUF")
+    dflash.write_bytes(b"GGUF")
+    vulkan.touch()
+
+    sizes_mib = {model: 2890.0, eagle3: 178.5, dflash: 433.0}
+    monkeypatch.setattr(live_qwen, "_file_mib", lambda p: sizes_mib.get(p, 0.0))
+
+    # 1. On 6 GB GPU (5200 MiB free >= 2890 + 178.5 + 600 = 3668.5), prefers EAGLE-3 over DFlash on Vulkan.
+    plan_6gb = resolve_qwen_launch_plan(
+        backend="auto", vulkan_server=vulkan, cuda_server=None, model_path=model,
+        dflash_path=dflash, eagle3_path=eagle3, speculative=True, vram_mib=(5200, 6144),
+    )
+    assert plan_6gb.backend == "vulkan"
+    assert plan_6gb.eagle3_path == eagle3
+    assert plan_6gb.dflash_path is None
+
+    # 2. Tight VRAM (< 3668.5 MiB free) skips EAGLE-3 cleanly.
+    plan_low = resolve_qwen_launch_plan(
+        backend="vulkan", vulkan_server=vulkan, cuda_server=None, model_path=model,
+        eagle3_path=eagle3, speculative=True, vram_mib=(3400, 4096),
+    )
+    assert plan_low.eagle3_path is None
+
+    # 3. Disabled when thinking=True or Vision projector is set.
+    plan_think = resolve_qwen_launch_plan(
+        backend="vulkan", vulkan_server=vulkan, cuda_server=None, model_path=model,
+        eagle3_path=eagle3, speculative=True, thinking=True, vram_mib=(5200, 6144),
+    )
+    assert plan_think.eagle3_path is None
+
+    # 4. Launch passes draft-eagle3, n_max=2, -b 512 -ub 128, --fit-target 1100, -ctxcp 3, and retries cleanly on failure.
+    monkeypatch.setattr(live_qwen, "_nvidia_vram_mib", lambda: (5200, 6144))
+    monkeypatch.setattr(live_qwen, "_kill_with_worker", lambda _: None)
+    launched_cmds = []
+
+    class FakeProc:
+        pid = 101
+        def poll(self): return None
+        def kill(self): pass
+        def wait(self, timeout=None): return 0
+
+    def record_popen(cmd, **kw):
+        launched_cmds.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(live_qwen.subprocess, "Popen", record_popen)
+    attempts = [0]
+
+    def fake_wait():
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise RuntimeError("Simulated EAGLE-3 startup error")
+
+    translator = QwenTranslator(
+        model, vulkan, 2500, backend="vulkan", eagle3_path=eagle3, dflash_path=dflash, speculative=True,
+    )
+    monkeypatch.setattr(translator, "_wait_until_ready", fake_wait)
+    try:
+        translator._start()
+        assert len(launched_cmds) == 2
+        cmd0 = launched_cmds[0]
+        assert cmd0[cmd0.index("--spec-type") + 1] == "draft-eagle3"
+        assert cmd0[cmd0.index("--spec-draft-model") + 1] == str(eagle3.resolve())
+        assert cmd0[cmd0.index("--spec-draft-n-max") + 1] == "2"
+        assert cmd0[cmd0.index("-b") + 1] == "512"
+        assert cmd0[cmd0.index("-ub") + 1] == "128"
+        assert cmd0[cmd0.index("--fit-target") + 1] == "1100"
+        assert "-ctxcp" in cmd0 and cmd0[cmd0.index("-ctxcp") + 1] == "3"
+        assert "-bs" not in cmd0
+        # Fallback retry disables speculative decoding and restores -bs + --fit-target 384.
+        cmd1 = launched_cmds[1]
+        assert "--spec-type" not in cmd1
+        assert "-bs" in cmd1
+        assert cmd1[cmd1.index("--fit-target") + 1] == "384"
+        assert translator.active_speculative is False
+    finally:
+        translator.close()
+
+
+def test_qwen_launch_plan_selects_explicit_speculative_modes_v1_v2_dflash_and_none(tmp_path, monkeypatch):
+    from core.translation import live_qwen
+    from core.translation.live_qwen import resolve_qwen_launch_plan
+
+    model = tmp_path / "Qwen3.5-4B-UD-Q5_K_XL.gguf"
+    v1 = tmp_path / "Qwen3.5-4B-Eagle3-Live-Trans-v1-Q4_K_M.gguf"
+    v2 = tmp_path / "Qwen3.5-4B-Eagle3-Live-Trans-v2-Q4_K_M.gguf"
+    dflash = tmp_path / "Qwen3.5-4B-DFlash.gguf"
+    vulkan = tmp_path / "vulkan" / "llama-server.exe"
+    vulkan.parent.mkdir()
+    for path in (model, v1, v2, dflash):
+        path.write_bytes(b"GGUF")
+    vulkan.touch()
+
+    sizes = {model: 3100.0, v1: 138.2, v2: 178.5, dflash: 433.0}
+    monkeypatch.setattr(live_qwen, "_file_mib", lambda p: sizes.get(p, 0.0))
+
+    common = dict(
+        backend="vulkan", vulkan_server=vulkan, cuda_server=None, model_path=model,
+        dflash_path=dflash, eagle3_v1_path=v1, eagle3_v2_path=v2, vram_mib=(6000, 8192),
+    )
+    p_none = resolve_qwen_launch_plan(**common, speculative="none")
+    assert p_none.eagle3_path is None and p_none.dflash_path is None
+
+    p_v1 = resolve_qwen_launch_plan(**common, speculative="eagle3_v1")
+    assert p_v1.eagle3_path == v1 and p_v1.eagle3_n_max == 1 and p_v1.dflash_path is None
+
+    p_v2 = resolve_qwen_launch_plan(**common, speculative="eagle3_v2")
+    assert p_v2.eagle3_path == v2 and p_v2.eagle3_n_max == 2 and p_v2.dflash_path is None
+
+    p_df = resolve_qwen_launch_plan(**common, speculative="dflash")
+    assert p_df.dflash_path == dflash and p_df.eagle3_path is None
+
+
+def test_qwen_vision_fast_mode_skips_source_schema_and_streams_translation(monkeypatch):
+    import json
+    import numpy as np
+    from core.translation import live_qwen
+    from core.translation.live_qwen import QwenTranslator
+
+    body_bytes = _sse_response_bytes([
+        {"choices": [{"delta": {"content": '{"status":"readable","translation":"Chào'}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": ' buổi sáng."}'}, "finish_reason": "stop"}], "usage": {"total_tokens": 55}},
+        "[DONE]",
+    ], chunked=False)
+
+    sent_payloads = []
+
+    class FakeResp:
+        status = 200
+        reason = "OK"
+        headers = {}
+        will_close = True
+        chunked = False
+        length = None
+
+        def __init__(self):
+            self._lines = body_bytes.splitlines(keepends=True)
+            self._pos = 0
+
+        def readline(self):
+            if self._pos >= len(self._lines):
+                return b""
+            line = self._lines[self._pos]
+            self._pos += 1
+            return line
+
+        def read(self):
+            return b""
+
+    class FakeConn:
+        def __init__(self, *a, **kw):
+            self.sock = Mock()
+
+        def request(self, method, endpoint, body=None, headers=None):
+            if body:
+                sent_payloads.append(json.loads(body.decode("utf-8")))
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_qwen.http.client, "HTTPConnection", FakeConn)
+    translator = QwenTranslator(
+        Path("test.gguf"), Path("llama-server.exe"), 3000,
+        mmproj_path=Path("mmproj.gguf"), vision_fast=True,
+    )
+    translator._base_url = "http://127.0.0.1:4321"
+    monkeypatch.setattr(translator, "_start", Mock())
+    deltas = []
+    sources = []
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    try:
+        src, tr = translator.translate_image(
+            frame, role="dialogue", rules="", speaker="Alice", history=(),
+            on_source=sources.append, on_delta=deltas.append,
+        )
+    finally:
+        translator.close()
+
+    assert (src, tr) == ("[Ảnh]", "Chào buổi sáng.")
+    assert sources == []
+    assert deltas == ["Chào", "Chào buổi sáng."]
+    assert sent_payloads[0]["response_format"]["schema"]["required"] == ["status", "translation"]
+    assert "source" not in sent_payloads[0]["response_format"]["schema"]["properties"]
+

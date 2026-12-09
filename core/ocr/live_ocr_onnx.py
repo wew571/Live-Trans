@@ -1,6 +1,7 @@
 """PP-OCRv6 inference with ONNX Runtime and OpenCV."""
 
 import ctypes
+import logging
 from math import ceil
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import onnxruntime as ort
 import pyclipper
 import yaml
 
+_LOG = logging.getLogger(__name__)
+
 
 _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -20,6 +23,8 @@ _REC_LUT = np.arange(256, dtype=np.float32) / np.float32(127.5) - np.float32(1.0
 # PP-OCRv6_{small,medium}_rec use RecResizeImg [3, 48, 320]; widths below 320 drop/corrupt
 # single Kanji and full-width Japanese punctuation on the real small and medium checkpoints.
 _REC_MIN_WIDTH = 320
+_DML_WIDTH_BUCKETS = (320, 480, 640, 960, 1280, 1920, 3200)
+_PREFERRED_HARDWARE_EPS = ("OpenVINOExecutionProvider", "DmlExecutionProvider")
 _RELATION_PROCESSOR_CORE = 0
 _ERROR_INSUFFICIENT_BUFFER = 122
 
@@ -72,11 +77,77 @@ def _cpu_threads() -> int:
     return max(2, min(4, (os.cpu_count() or 4) // 2))
 
 
-def _session(directory):
+def _select_ocr_providers() -> list[str]:
+    """Choose the fastest available ONNX Runtime Execution Provider with CPU fallback."""
+    forced = os.getenv("MANGALENS_OCR_EP", "").strip().casefold()
+    if forced == "cpu":
+        return ["CPUExecutionProvider"]
+    get_available = getattr(ort, "get_available_providers", None)
+    available = tuple(get_available()) if callable(get_available) else ()
+    if forced in ("dml", "directml") and "DmlExecutionProvider" in available:
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
+    if forced == "openvino" and "OpenVINOExecutionProvider" in available:
+        return ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+    for ep in _PREFERRED_HARDWARE_EPS:
+        if ep in available:
+            return [ep, "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
+def _is_dml_session(session) -> bool:
+    get_providers = getattr(session, "get_providers", None)
+    if not callable(get_providers):
+        return False
+    try:
+        providers = get_providers()
+    except Exception:
+        return False
+    return bool(providers) and providers[0] == "DmlExecutionProvider"
+
+
+def _snap_dml_width(width: int) -> int:
+    for bucket in _DML_WIDTH_BUCKETS:
+        if width <= bucket:
+            return bucket
+    return _DML_WIDTH_BUCKETS[-1]
+
+
+def _make_session_options(*, directml: bool = False):
     options = ort.SessionOptions()
     options.intra_op_num_threads = _cpu_threads()
-    return ort.InferenceSession(str(directory / "inference.onnx"), sess_options=options,
-                                providers=["CPUExecutionProvider"])
+    options.inter_op_num_threads = 1
+    add_entry = getattr(options, "add_session_config_entry", None)
+    if callable(add_entry):
+        add_entry("session.intra_op.allow_spinning", "0")
+    if directml:
+        options.enable_mem_pattern = False
+        exec_mode = getattr(ort, "ExecutionMode", None)
+        if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
+            options.execution_mode = exec_mode.ORT_SEQUENTIAL
+    return options
+
+
+def _session(directory, providers=None):
+    chosen = list(providers) if providers is not None else _select_ocr_providers()
+    is_dml = bool(chosen) and chosen[0] == "DmlExecutionProvider"
+    model_file = str(directory / "inference.onnx")
+    if chosen and chosen[0] != "CPUExecutionProvider":
+        try:
+            return ort.InferenceSession(
+                model_file,
+                sess_options=_make_session_options(directml=is_dml),
+                providers=chosen,
+            )
+        except Exception as error:
+            _LOG.warning(
+                "ONNX Runtime provider %s failed for %s (%s); falling back to CPUExecutionProvider.",
+                chosen[0], directory.name, error,
+            )
+    return ort.InferenceSession(
+        model_file,
+        sess_options=_make_session_options(directml=False),
+        providers=["CPUExecutionProvider"],
+    )
 
 
 def _model_config(directory):
@@ -241,13 +312,15 @@ def _bucket_crop_indices(widths: list[int], max_batch: int = 8, max_ratio: float
 
 
 def _run_recognizer_batch_with_scores(
-    recognizer, input_name: str, symbols, images, widths=None,
+    recognizer, input_name: str, symbols, images, widths=None, *, fixed_buckets: bool = False,
 ) -> list[tuple[str, float]]:
     if not images:
         return []
     if widths is None:
         widths = [min(3200, ceil(48 * image.shape[1] / image.shape[0])) for image in images]
     pad_width = max(_REC_MIN_WIDTH, ceil(max(widths) / 16) * 16)
+    if fixed_buckets:
+        pad_width = _snap_dml_width(pad_width)
     batch = np.zeros((len(images), 3, 48, pad_width), dtype=np.float32)
     for index, (image, width) in enumerate(zip(images, widths, strict=True)):
         resized = cv2.resize(image, (width, 48))
@@ -266,9 +339,10 @@ def _recognize_crops_with_scores(
     if not crops:
         return [], []
     widths = [min(3200, ceil(48 * crop.shape[1] / crop.shape[0])) for crop in crops]
+    effective_widths = [max(_REC_MIN_WIDTH, ceil(w / 16) * 16) for w in widths]
     texts = [""] * len(crops)
     scores = [0.0] * len(crops)
-    for bucket in _bucket_crop_indices(widths):
+    for bucket in _bucket_crop_indices(effective_widths):
         bucket_crops = [crops[index] for index in bucket]
         bucket_widths = [widths[index] for index in bucket]
         for index, (text, score) in zip(bucket, recognize_batch_with_scores(bucket_crops, bucket_widths), strict=True):
@@ -293,9 +367,13 @@ class OnnxTextRecognizer:
         self.symbols = ("", *config["PostProcess"]["character_dict"], " ")
         self.recognizer = _session(recognition)
         self.input = self.recognizer.get_inputs()[0].name
+        self._fixed_buckets = _is_dml_session(self.recognizer)
 
     def _recognize_batch_with_scores(self, images, widths=None) -> list[tuple[str, float]]:
-        return _run_recognizer_batch_with_scores(self.recognizer, self.input, self.symbols, images, widths)
+        return _run_recognizer_batch_with_scores(
+            self.recognizer, self.input, self.symbols, images, widths,
+            fixed_buckets=getattr(self, "_fixed_buckets", False),
+        )
 
     def _recognize_batch(self, images, widths=None) -> list[str]:
         return [text for text, _ in self._recognize_batch_with_scores(images, widths)]
@@ -324,7 +402,11 @@ class OnnxOCR:
         self.input = self._recognizer_model.input
 
     def _recognize_batch_with_scores(self, images, widths=None) -> list[tuple[str, float]]:
-        return _run_recognizer_batch_with_scores(self.recognizer, self.input, self.symbols, images, widths)
+        recognizer_model = getattr(self, "_recognizer_model", None)
+        fixed = getattr(recognizer_model, "_fixed_buckets", False)
+        return _run_recognizer_batch_with_scores(
+            self.recognizer, self.input, self.symbols, images, widths, fixed_buckets=fixed,
+        )
 
     def _recognize_batch(self, images, widths=None) -> list[str]:
         return [text for text, _ in self._recognize_batch_with_scores(images, widths)]

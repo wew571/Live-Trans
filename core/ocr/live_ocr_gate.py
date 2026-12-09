@@ -135,6 +135,32 @@ class TextStrokeSignature:
         return False
 
 
+def _dilate1(mask: np.ndarray) -> np.ndarray:
+    dilated = mask.copy()
+    if mask.shape[1] > 1:
+        dilated[:, 1:] |= mask[:, :-1]
+        dilated[:, :-1] |= mask[:, 1:]
+    if mask.shape[0] > 1:
+        dilated[1:, :] |= mask[:-1, :]
+        dilated[:-1, :] |= mask[1:, :]
+    return dilated
+
+
+def _stroke_similarity(first: np.ndarray, second: np.ndarray) -> tuple[float, float]:
+    """Return (symmetric 1px-dilated recall, column-occupancy IoU) for two edge masks."""
+    first_count = int(np.count_nonzero(first))
+    second_count = int(np.count_nonzero(second))
+    if first_count == 0 or second_count == 0:
+        return 0.0, 0.0
+    r_12 = int(np.count_nonzero(first & _dilate1(second))) / first_count
+    r_21 = int(np.count_nonzero(second & _dilate1(first))) / second_count
+    cols_1 = first.any(axis=0)
+    cols_2 = second.any(axis=0)
+    col_union = int(np.count_nonzero(cols_1 | cols_2))
+    col_iou = (int(np.count_nonzero(cols_1 & cols_2)) / col_union) if col_union else 0.0
+    return min(r_12, r_21), col_iou
+
+
 class CropOcrGate:
     """Wait briefly for a changed crop to settle before running OCR.
 
@@ -142,14 +168,60 @@ class CropOcrGate:
     after OCR succeeds. The caller owns synchronization and a gate per crop.
     """
 
-    def __init__(self, *, noise_threshold: int = 8, max_wait: float = 0.12):
+    def __init__(
+        self,
+        *,
+        noise_threshold: int = 8,
+        max_wait: float = 0.12,
+        stroke_threshold: int = 64,
+        stroke_min_pixels: int = 24,
+        stroke_stable_iou: float = 0.95,
+    ):
         self._noise_threshold = noise_threshold
         self._max_wait = max_wait
+        self._stroke_threshold = stroke_threshold
+        self._stroke_min_pixels = stroke_min_pixels
+        self._stroke_stable_iou = stroke_stable_iou
         self._recognized = None
+        self._recognized_strokes: np.ndarray | None = None
         self._previous = None
+        self._previous_strokes: np.ndarray | None = None
         self._changed_at = None
         self._ready = False
         self._reference_since = None
+
+    def _stroke_mask(self, tile: np.ndarray) -> np.ndarray | None:
+        if tile.ndim != 3 or tile.shape[2] < 3 or tile.shape[0] < 16 or tile.shape[1] < 32:
+            return None
+        return _stroke_edge_mask(tile, self._stroke_threshold)
+
+    def _strokes_stable_over_motion(self, tile: np.ndarray) -> bool:
+        """Fast-settle when high-contrast glyph strokes are stable despite moving background."""
+        curr = self._stroke_mask(tile)
+        if curr is None:
+            return False
+        prev = self._previous_strokes
+        if prev is None and self._previous is not None and self._previous.shape == tile.shape:
+            prev = self._stroke_mask(self._previous)
+        self._previous_strokes = curr
+        if prev is None or prev.shape != curr.shape:
+            return False
+        if int(np.count_nonzero(curr)) < self._stroke_min_pixels or int(np.count_nonzero(prev)) < self._stroke_min_pixels:
+            return False
+        sym_recall, col_iou = _stroke_similarity(curr, prev)
+        if sym_recall < self._stroke_stable_iou or col_iou < self._stroke_stable_iou:
+            return False
+        # Require that strokes actually changed relative to the recognized reference
+        # (so an animated background behind unchanged text does not fast-trigger OCR).
+        ref = self._recognized_strokes
+        if ref is None and self._recognized is not None and self._recognized.shape == tile.shape:
+            ref = self._stroke_mask(self._recognized)
+            self._recognized_strokes = ref
+        if ref is not None and ref.shape == curr.shape:
+            ref_recall, ref_col_iou = _stroke_similarity(curr, ref)
+            if ref_recall >= self._stroke_stable_iou and ref_col_iou >= self._stroke_stable_iou:
+                return False
+        return True
 
     def _different(self, first: np.ndarray, second: np.ndarray) -> bool:
         if first.shape != second.shape:
@@ -184,20 +256,27 @@ class CropOcrGate:
                     self._reference_since = now
                 if now - self._reference_since < self._max_wait:
                     self._previous = tile.copy()
+                    self._previous_strokes = None
                     return False
             self._reset_candidate()
             return False
         self._reference_since = None
         if self._changed_at is None:
             self._changed_at = now
-        elif (self._ready or not self._different(tile, self._previous)
-              or now - self._changed_at >= self._max_wait):
+            self._previous_strokes = None
+        elif (
+            self._ready
+            or not self._different(tile, self._previous)
+            or now - self._changed_at >= self._max_wait
+            or self._strokes_stable_over_motion(tile)
+        ):
             self._ready = True
         self._previous = tile.copy()
         return self._ready
 
     def mark_recognized(self, tile: np.ndarray) -> None:
         self._recognized = tile.copy()
+        self._recognized_strokes = None
         self._reset_candidate()
 
     def cancel_candidate(self) -> None:
@@ -206,6 +285,7 @@ class CropOcrGate:
 
     def _reset_candidate(self) -> None:
         self._previous = None
+        self._previous_strokes = None
         self._changed_at = None
         self._ready = False
         self._reference_since = None

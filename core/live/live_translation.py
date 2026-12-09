@@ -25,6 +25,7 @@ from core.translation.live_models import (
     cancel_inflight_request,
     capture_inflight_request,
 )
+from core.live import live_perf
 from core.ocr.live_ocr_gate import CropOcrGate, TextStrokeSignature
 from core.live.live_text_processing import (
     canonical_live_key,
@@ -40,6 +41,7 @@ Region = tuple[int, int, int, int]  # x, y, width, height in screen pixels
 Box = tuple[int, int, int, int]  # left, top, right, bottom, relative to region
 Frame = NDArray[np.uint8]
 _DIALOGUE_EXTENSION_SECONDS = 3
+_STROKE_CHECK_INTERVAL = 0.04
 _SPEAKER_CACHE_SIZE = 128
 _CONTEXTUAL_CACHE_SIZE = 256
 _AMBIGUOUS_SPEAKERS = frozenset({
@@ -126,6 +128,8 @@ class LiveUpdate:
     request_id: int | None = None
     render_id: int | None = None
     is_partial: bool = False
+    tokens_per_second: float | None = None
+    latency_ms: float | None = None
 
 
 class _MssCapture:
@@ -398,6 +402,7 @@ class LiveTranslationSession:
         prepare_models: bool = False,
         game_dictionary: GameDictionary | None = None,
         game_script: GameScript | None = None,
+        on_update: Callable[[], None] | None = None,
     ):
         if not isfinite(capture_fps) or capture_fps <= 0:
             raise ValueError('capture_fps must be finite and positive')
@@ -437,10 +442,13 @@ class LiveTranslationSession:
         self._once_needs_frame = False
         self._completed_once: tuple[Region, int, Frame] | None = None
         self._last_captured: Frame | None = None
+        self._last_capture_box: Box | None = None
         self._completed_context_frame: Frame | None = None
         self._pending_frame: Frame | None = None
+        self._pending_capture_box: Box | None = None
         self._waiting_for_ocr_sample = False
         self._update: LiveUpdate | None = None
+        self._on_update = on_update
         self._models: _Models | None = None
         self._inflight_models: _Models | None = None
         self._inflight_signature: TextStrokeSignature | None = None
@@ -545,8 +553,10 @@ class LiveTranslationSession:
             preserve_once = not crop_changed and self._update is not None and self._update.request_id is not None
             if self._once_id is None:
                 self._last_captured = None
+                self._last_capture_box = None
             # An active one-shot reuses its snapshot under the new settings.
             self._pending_frame = self._last_captured
+            self._pending_capture_box = self._last_capture_box
             self._completed_context_frame = None
             self._waiting_for_ocr_sample = False
             if not preserve_once:
@@ -582,6 +592,7 @@ class LiveTranslationSession:
                     self._update = None
                 if self._last_captured is not None:
                     self._pending_frame = self._last_captured
+                    self._pending_capture_box = self._last_capture_box
                     self._temp_refresh = True
                 inflight = self._capture_inflight(self._inflight_models)
                 self._state.notify_all()
@@ -594,13 +605,27 @@ class LiveTranslationSession:
                 self._render_gate = (render_id, perf_counter() + self._post_translation_delay_ms / 1000)
                 self._state.notify_all()
 
-    def _publish_live(self, lines, token_count):
+    def _notify_update(self) -> None:
+        callback = self._on_update
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                _LOG.debug("Error in live update notification callback", exc_info=True)
+
+    def _set_update_locked(self, update: LiveUpdate) -> None:
+        self._update = update
+
+    def _publish_live(self, lines, token_count, *, tokens_per_second=None, latency_ms=None):
         render_id = None
         if lines and self._post_translation_delay_ms > 0:
             self._render_serial += 1
             render_id = self._render_serial
             self._render_gate = (render_id, None)
-        self._update = LiveUpdate(self._region, lines, token_count=token_count, render_id=render_id)
+        self._update = LiveUpdate(
+            self._region, lines, token_count=token_count, render_id=render_id,
+            tokens_per_second=tokens_per_second, latency_ms=latency_ms,
+        )
 
     def clear(self) -> None:
         inflight = (None, None)
@@ -610,10 +635,12 @@ class LiveTranslationSession:
                 self._render_gate = None
                 self._suppress_unchanged = True
                 self._pending_frame = None
+                self._pending_capture_box = None
                 self._waiting_for_ocr_sample = False
                 self._update = LiveUpdate(self._region, ())
                 inflight = self._capture_inflight(self._inflight_models)
                 self._state.notify_all()
+        self._notify_update()
         self._invoke_cancel(*inflight)
 
     def clear_context(self) -> None:
@@ -627,6 +654,7 @@ class LiveTranslationSession:
             if self._once_id is not None:
                 # Keep the snapshot and request ID even if the screen has changed.
                 self._pending_frame = self._last_captured
+                self._pending_capture_box = self._last_capture_box
             else:
                 if self._update is not None and not self._suppress_unchanged:
                     self._update = None
@@ -637,6 +665,7 @@ class LiveTranslationSession:
                 # back to history. Replay only a frame with unfinished work.
                 if self._last_captured is not self._completed_context_frame:
                     self._pending_frame = self._last_captured
+                    self._pending_capture_box = self._last_capture_box
             inflight = self._capture_inflight(self._inflight_models)
             self._state.notify_all()
         self._invoke_cancel(*inflight)
@@ -669,7 +698,9 @@ class LiveTranslationSession:
             self._completed_context_frame = None
             if self._region is None and self._completed_once is not None:
                 self._region, self._once_id, self._last_captured = self._completed_once
+                self._last_capture_box = None
             self._pending_frame = self._last_captured
+            self._pending_capture_box = self._last_capture_box
             inflight = self._capture_inflight(self._inflight_models)
             request_id = self._once_id
             self._state.notify_all()
@@ -696,13 +727,17 @@ class LiveTranslationSession:
             if self._region is not None and self._once_id is None:
                 if self._last_captured is not None:
                     self._pending_frame = self._last_captured
+                    self._pending_capture_box = self._last_capture_box
                     self._script_refresh = True
             elif self._region is None and self._completed_once is not None:
                 self._region, self._once_id, self._last_captured = self._completed_once
+                self._last_capture_box = None
                 self._pending_frame = self._last_captured
+                self._pending_capture_box = None
                 self._script_refresh = True
             elif self._once_id is not None:
                 self._pending_frame = self._last_captured
+                self._pending_capture_box = self._last_capture_box
                 self._script_refresh = True
             inflight = self._capture_inflight(self._inflight_models)
             request_id = self._once_id
@@ -786,8 +821,10 @@ class LiveTranslationSession:
         self._once_needs_frame = False
         self._completed_once = None
         self._last_captured = None
+        self._last_capture_box = None
         self._completed_context_frame = None
         self._pending_frame = None
+        self._pending_capture_box = None
         self._waiting_for_ocr_sample = False
         self._script_refresh = False
         self._temp_refresh = False
@@ -826,6 +863,7 @@ class LiveTranslationSession:
                         if request_id == self._once_id:
                             self._once_needs_frame = False
                             self._last_captured = self._pending_frame = frame
+                            self._last_capture_box = self._pending_capture_box = None
                             self._state.notify_all()
             except Exception as error:
                 with self._state:
@@ -836,7 +874,17 @@ class LiveTranslationSession:
                     self._fail(generation, 'Screen capture failed', error)
 
     def _capture_crop_box(self, size):
-        if self._frame_crop and not self._is_contextual():
+        if self._frame_crops:
+            if any(crop is None for crop, _, _ in self._frame_crops):
+                return None
+            boxes = [crop.box(*size) for crop, _, _ in self._frame_crops]
+            return (
+                min(b[0] for b in boxes),
+                min(b[1] for b in boxes),
+                max(b[2] for b in boxes),
+                max(b[3] for b in boxes),
+            )
+        if self._frame_crop:
             return self._frame_crop.box(*size)
         return None
 
@@ -914,7 +962,14 @@ class LiveTranslationSession:
                 generation = self._generation
                 previous = self._last_captured
                 box = self._capture_crop_box(size)
-                diff_boxes = () if box is not None else self._diff_boxes(size)
+                if box is not None and self._frame_crops and len(self._frame_crops) > 1:
+                    ux1, uy1 = box[0], box[1]
+                    diff_boxes = tuple(
+                        (b[0] - ux1, b[1] - uy1, b[2] - ux1, b[3] - uy1)
+                        for b in self._diff_boxes(size)
+                    )
+                else:
+                    diff_boxes = () if box is not None else self._diff_boxes(size)
 
             deadline = perf_counter() + self._interval
             try:
@@ -937,13 +992,16 @@ class LiveTranslationSession:
                     if frame is not None:
                         if changed:
                             self._last_captured = frame
+                            self._last_capture_box = box
                         if changed or self._waiting_for_ocr_sample:
                             # Another capture can confirm stability even with identical pixels.
                             self._pending_frame = self._last_captured
+                            self._pending_capture_box = self._last_capture_box
                             self._state.notify_all()
                     elif self._waiting_for_ocr_sample and self._last_captured is not None:
                         # Static WGC windows stop delivering frames once pixels settle.
                         self._pending_frame = self._last_captured
+                        self._pending_capture_box = self._last_capture_box
                         self._state.notify_all()
                     sample = frame if frame is not None else self._last_captured
                     if (
@@ -967,7 +1025,11 @@ class LiveTranslationSession:
             # rounds up to a system clock tick and can miss the 60 FPS interval.
             remaining = deadline - perf_counter()
             if remaining > 0:
-                sleep(remaining)
+                wait_fn = getattr(capture, "wait_for_frame", None) if frame is None else None
+                if callable(wait_fn):
+                    wait_fn(remaining)
+                else:
+                    sleep(remaining)
 
     def _analysis_is_current(self, key: tuple[int, int | None]) -> bool:
         """Check the captured generation and, for contextual work, its history revision under lock."""
@@ -1002,6 +1064,7 @@ class LiveTranslationSession:
                 request_id=request_id,
                 is_partial=True,
             )
+        self._notify_update()
 
     def _open_models(self, *, generation: int | None = None) -> _Models | None:
         models = self._model_factory()
@@ -1032,6 +1095,7 @@ class LiveTranslationSession:
             # Roll back the unfinished pass and replay the latest frame with a new worker.
             self._generation += 1
             self._pending_frame = self._last_captured
+            self._pending_capture_box = self._last_capture_box
             self._waiting_for_ocr_sample = False
             self._state.notify_all()
             return self._generation
@@ -1051,6 +1115,7 @@ class LiveTranslationSession:
         crop_revisions = []
         context_revision = 0
         last_frame = None
+        last_capture_box: Box | None = None
         last_analysis = None
         last_token_count = None
         previous_once = None
@@ -1081,8 +1146,10 @@ class LiveTranslationSession:
                     self._preparing_models = True
                     script_refresh = False
                     temp_refresh = False
+                    frame_capture_box = None
                 else:
                     frame, self._pending_frame = self._pending_frame, None
+                    frame_capture_box, self._pending_capture_box = self._pending_capture_box, None
                     script_refresh, self._script_refresh = self._script_refresh, False
                     temp_refresh, self._temp_refresh = self._temp_refresh, False
                 clear_revision = self._cache_clear_revision
@@ -1118,18 +1185,31 @@ class LiveTranslationSession:
                         self._state.notify_all()
                 continue
 
+            def _frame_origin(img, cap_box):
+                if cap_box is not None and img.shape[:2] == (cap_box[3] - cap_box[1], cap_box[2] - cap_box[0]):
+                    return cap_box[0], cap_box[1], region[2], region[3]
+                return 0, 0, img.shape[1], img.shape[0]
+
             if request_id is None and suppress_unchanged:
                 same_frame = last_frame is not None and np.array_equal(last_frame, frame)
-                if (not same_frame and last_frame is not None and frame_crops
-                        and frame.shape == last_frame.shape):
-                    height, width = frame.shape[:2]
-                    same_frame = all(
-                        np.array_equal(
-                            self._crop_frame(last_frame, crop.box(width, height)) if crop else last_frame,
-                            self._crop_frame(frame, crop.box(width, height)) if crop else frame,
+                if not same_frame and last_frame is not None and frame_crops:
+                    ox_cur, oy_cur, w_cur, h_cur = _frame_origin(frame, frame_capture_box)
+                    ox_prev, oy_prev, w_prev, h_prev = _frame_origin(last_frame, last_capture_box)
+                    if (w_cur, h_cur) == (w_prev, h_prev):
+                        same_frame = all(
+                            np.array_equal(
+                                self._crop_frame(
+                                    last_frame,
+                                    (b[0] - ox_prev, b[1] - oy_prev, b[2] - ox_prev, b[3] - oy_prev),
+                                ) if crop else last_frame,
+                                self._crop_frame(
+                                    frame,
+                                    (b[0] - ox_cur, b[1] - oy_cur, b[2] - ox_cur, b[3] - oy_cur),
+                                ) if crop else frame,
+                            )
+                            for crop, _, _ in frame_crops
+                            for b in (crop.box(w_cur, h_cur) if crop else (0, 0, w_cur, h_cur),)
                         )
-                        for crop, _, _ in frame_crops
-                    )
                 if not same_frame and last_frame is not None and frame_crop and not frame_crops:
                     box = frame_crop.box(*region[2:])
                     full_shape = (region[3], region[2])
@@ -1240,11 +1320,12 @@ class LiveTranslationSession:
                             if previous is not None:
                                 gate.mark_recognized(previous)
                     saved_contextual = (
-                        last_frame, last_analysis,
+                        last_frame, last_capture_box, last_analysis,
                         region_lines.copy(), previous_tiles.copy(), speakers.copy(),
                         crop_revisions.copy(), last_token_count,
                     )
-                    last_frame, last_analysis = frame, analysis
+                    last_frame, last_capture_box, last_analysis = frame, frame_capture_box, analysis
+                    cap_ox, cap_oy, cap_w, cap_h = _frame_origin(frame, frame_capture_box)
                     speaker = ""
                     waiting_for_speaker = False
                     changed_batch = False
@@ -1252,9 +1333,8 @@ class LiveTranslationSession:
                         with self._state:
                             if not self._analysis_is_current(analysis):
                                 break
-                        height, width = frame.shape[:2]
-                        left, top, right, bottom = crop.box(width, height) if crop else (0, 0, width, height)
-                        tile = frame[top:bottom, left:right]
+                        left, top, right, bottom = crop.box(cap_w, cap_h) if crop else (0, 0, cap_w, cap_h)
+                        tile = frame[top - cap_oy:bottom - cap_oy, left - cap_ox:right - cap_ox]
                         speaker_box = crop.speaker_box if (
                             self._game_dictionary is not None and crop is not None and role == "dialogue"
                         ) else None
@@ -1289,6 +1369,7 @@ class LiveTranslationSession:
                                 previous_crop_lines, (left, top), cache, analysis,
                                 speaker_box=speaker_box, publish_partial=publish_crop_partial,
                                 capture_frame=frame if request_id is None else None,
+                                capture_origin=(cap_ox, cap_oy),
                                 contextual_cache=contextual_cache,
                             )
                             if request_id is None:
@@ -1301,6 +1382,7 @@ class LiveTranslationSession:
                             crop_revisions[index] = revision
                             if tokens is not None:
                                 last_token_count = tokens
+                            published_crop = False
                             with self._state:
                                 if not self._analysis_is_current(analysis):
                                     break
@@ -1308,7 +1390,12 @@ class LiveTranslationSession:
                                     self._update = LiveUpdate(
                                         self._region, tuple(line for rows in region_lines for line in rows),
                                         token_count=last_token_count,
+                                        tokens_per_second=getattr(models, "last_tokens_per_second", None),
+                                        latency_ms=getattr(models, "last_latency_ms", None),
                                     )
+                                    published_crop = True
+                            if published_crop:
+                                self._notify_update()
                         if role == "speaker" or speaker_box is not None:
                             speaker = " ".join(
                                 line.translation for line in region_lines[index]
@@ -1316,6 +1403,7 @@ class LiveTranslationSession:
                             )
                             waiting_for_speaker = request_id is None and gate.waiting_for_sample
                     if request_id is None:
+                        published_live = False
                         with self._state:
                             if self._analysis_is_current(analysis):
                                 if changed_batch and not (
@@ -1338,7 +1426,15 @@ class LiveTranslationSession:
                                 )
                                 if (changed_batch and (refreshing or self._post_translation_delay_ms > 0)
                                         or reuse_visible_result):
-                                    self._publish_live(tuple(line for rows in region_lines for line in rows), last_token_count)
+                                    self._publish_live(
+                                        tuple(line for rows in region_lines for line in rows),
+                                        last_token_count,
+                                        tokens_per_second=getattr(models, "last_tokens_per_second", None),
+                                        latency_ms=getattr(models, "last_latency_ms", None),
+                                    )
+                                    published_live = True
+                        if published_live:
+                            self._notify_update()
                         continue
                     lines = tuple(line for rows in region_lines for line in rows)
                     token_count = last_token_count
@@ -1363,7 +1459,9 @@ class LiveTranslationSession:
                         active_gate = gate
                     detected = models.ocr(ocr_frame)
                     sig = (
-                        TextStrokeSignature.from_boxes(ocr_frame, [b for b, _ in detected])
+                        TextStrokeSignature.from_boxes(
+                            ocr_frame, [b for b, _ in detected], check_interval=_STROKE_CHECK_INTERVAL,
+                        )
                         if request_id is None else None
                     )
                     if crop_box:
@@ -1392,7 +1490,7 @@ class LiveTranslationSession:
             except LiveRequestCancelled:
                 if contextual and saved_contextual is not None:
                     (
-                        last_frame, last_analysis,
+                        last_frame, last_capture_box, last_analysis,
                         region_lines, previous_tiles, speakers,
                         crop_revisions, last_token_count,
                     ) = saved_contextual
@@ -1433,14 +1531,20 @@ class LiveTranslationSession:
                 self._discard_models(models)
                 continue
 
+            published_final = False
             with self._state:
                 if self._analysis_is_current(analysis):
                     retried_generation = None
                     pending_temp_retranslate = False
                     if token_count is not None or analysis != last_analysis:
                         last_token_count = token_count
-                    last_frame, last_analysis = frame, analysis
-                    update = LiveUpdate(self._region, lines, token_count=last_token_count, request_id=request_id)
+                    last_tps = getattr(models, "last_tokens_per_second", None)
+                    last_lat = getattr(models, "last_latency_ms", None)
+                    last_frame, last_capture_box, last_analysis = frame, frame_capture_box, analysis
+                    update = LiveUpdate(
+                        self._region, lines, token_count=last_token_count, request_id=request_id,
+                        tokens_per_second=last_tps, latency_ms=last_lat,
+                    )
                     if request_id is not None:
                         if contextual:
                             if changed_batch and not (
@@ -1455,20 +1559,38 @@ class LiveTranslationSession:
                             self._completed_once = region, request_id, frame
                     if request_id is None:
                         self._waiting_for_ocr_sample = False
-                        self._publish_live(lines, last_token_count)
+                        self._publish_live(
+                            lines, last_token_count, tokens_per_second=last_tps, latency_ms=last_lat,
+                        )
                     else:
                         self._update = update
+                    published_final = True
+            if published_final:
+                self._notify_update()
 
     def _translate_crop(self, models, tile, crop_index, role, rules, speaker, history, previous, offset, cache, analysis,
                         *, speaker_box=None, publish_partial=None, capture_frame: Frame | None = None,
+                        capture_origin: tuple[int, int] = (0, 0),
                         contextual_cache: OrderedDict | None = None):
         if self._use_vision:
             return self._translate_vision_crop(
                 models, tile, crop_index, role, rules, speaker, history, previous, offset,
                 analysis=analysis, publish_partial=publish_partial, capture_frame=capture_frame,
+                capture_origin=capture_origin,
                 contextual_cache=contextual_cache,
             )
+        perf_on = live_perf.is_enabled()
+        t_ocr0 = perf_counter() if perf_on else 0.0
         detected = [(box, strip_lone_surrogates(text)) for box, text in models.ocr(np.ascontiguousarray(tile))]
+        if perf_on:
+            live_perf.record(
+                "ocr_crop",
+                crop_index=crop_index,
+                role=role,
+                shape=list(tile.shape[:2]),
+                boxes=len(detected),
+                duration_ms=round((perf_counter() - t_ocr0) * 1000, 2),
+            )
         name_lines, name_tokens = (), None
         if speaker_box is not None:
             height, width = tile.shape[:2]
@@ -1481,6 +1603,7 @@ class LiveTranslationSession:
                     models, names, crop_index, "speaker", rules, "", history,
                     previous_names, offset, cache, analysis,
                     publish_partial=publish_partial, tile=tile, capture_frame=capture_frame,
+                    capture_origin=capture_origin,
                     contextual_cache=contextual_cache,
                 )
                 detected = dialogue
@@ -1513,6 +1636,7 @@ class LiveTranslationSession:
         lines, dialogue_tokens = self._translate_ocr_lines(
             models, detected, crop_index, role, rules, speaker, history, previous, offset, cache, analysis,
             publish_partial=dialogue_partial, tile=tile, capture_frame=capture_frame,
+            capture_origin=capture_origin,
             contextual_cache=contextual_cache, member_boxes=member_boxes,
             allow_inline_speaker=not has_dedicated_speaker,
         )
@@ -1521,18 +1645,26 @@ class LiveTranslationSession:
     def _translate_ocr_lines(self, models, detected, crop_index, role, rules, speaker, history,
                              previous, offset, cache, analysis, *, publish_partial=None,
                              tile: Frame | None = None, capture_frame: Frame | None = None,
+                             capture_origin: tuple[int, int] = (0, 0),
                              contextual_cache: OrderedDict | None = None,
                              member_boxes: list[list[Box]] | None = None,
                              allow_inline_speaker: bool = True):
         left, top = offset
+        cap_ox, cap_oy = capture_origin
         detected = [((x1 + left, y1 + top, x2 + left, y2 + top), strip_lone_surrogates(source))
                     for (x1, y1, x2, y2), source in detected]
         if not self._group_dialogue and role == "dialogue":
             if capture_frame is not None:
-                sig = TextStrokeSignature.from_boxes(capture_frame, [box for box, _ in detected])
+                sig = TextStrokeSignature.from_boxes(
+                    capture_frame,
+                    [(b[0] - cap_ox, b[1] - cap_oy, b[2] - cap_ox, b[3] - cap_oy) for b, _ in detected],
+                    check_interval=_STROKE_CHECK_INTERVAL,
+                )
             elif tile is not None:
                 sig = TextStrokeSignature.from_boxes(
-                    tile, [(b[0] - left, b[1] - top, b[2] - left, b[3] - top) for b, _ in detected],
+                    tile,
+                    [(b[0] - left, b[1] - top, b[2] - left, b[3] - top) for b, _ in detected],
+                    check_interval=_STROKE_CHECK_INTERVAL,
                 )
             else:
                 sig = None
@@ -1692,6 +1824,9 @@ class LiveTranslationSession:
                     )
                     options = {"glossary": glossary} if glossary else {}
                     call_kwargs: dict[str, object] = {}
+                    perf_on = live_perf.is_enabled()
+                    t_tr0 = perf_counter() if perf_on else 0.0
+                    t_tr_ttft = 0.0
                     if publish_partial is not None and getattr(models, "supports_streaming", False):
                         line_role = "speaker" if is_name else "dialogue"
 
@@ -1704,8 +1839,11 @@ class LiveTranslationSession:
                             _glossary=glossary,
                             _min_partial_len=min_partial_len,
                         ) -> None:
+                            nonlocal t_tr_ttft
                             if not isinstance(partial_text, str) or not partial_text.strip():
                                 return
+                            if perf_on and t_tr_ttft == 0.0:
+                                t_tr_ttft = perf_counter()
                             if _min_partial_len > 0 and len(partial_text.strip()) <= _min_partial_len:
                                 return
                             partial_line = TranslatedLine(
@@ -1721,18 +1859,25 @@ class LiveTranslationSession:
                     )
                     if capture_frame is not None:
                         sig_boxes = (
-                            [(mx1 + left, my1 + top, mx2 + left, my2 + top) for mx1, my1, mx2, my2 in entry_members]
+                            [
+                                (mx1 + left - cap_ox, my1 + top - cap_oy, mx2 + left - cap_ox, my2 + top - cap_oy)
+                                for mx1, my1, mx2, my2 in entry_members
+                            ]
                             if entry_members is not None
-                            else [box]
+                            else [(box[0] - cap_ox, box[1] - cap_oy, box[2] - cap_ox, box[3] - cap_oy)]
                         )
-                        sig = TextStrokeSignature.from_boxes(capture_frame, sig_boxes)
+                        sig = TextStrokeSignature.from_boxes(
+                            capture_frame, sig_boxes, check_interval=_STROKE_CHECK_INTERVAL,
+                        )
                     elif tile is not None:
                         sig_boxes = (
                             entry_members
                             if entry_members is not None
                             else [(box[0] - left, box[1] - top, box[2] - left, box[3] - top)]
                         )
-                        sig = TextStrokeSignature.from_boxes(tile, sig_boxes)
+                        sig = TextStrokeSignature.from_boxes(
+                            tile, sig_boxes, check_interval=_STROKE_CHECK_INTERVAL,
+                        )
                     else:
                         sig = None
                     with self._track_inflight(models, analysis, stroke_signature=sig):
@@ -1741,6 +1886,17 @@ class LiveTranslationSession:
                             role=role, rules=rules, speaker=speaker,
                             history=tuple(turn.context for index, turn in enumerate(history) if index != draft_index),
                             **options, **call_kwargs,
+                        )
+                    if perf_on:
+                        live_perf.record(
+                            "translate_contextual",
+                            crop_index=crop_index,
+                            role=role,
+                            chars_in=len(source),
+                            chars_out=len(translation or ""),
+                            ttft_ms=round((t_tr_ttft - t_tr0) * 1000, 2) if t_tr_ttft else None,
+                            total_ms=round((perf_counter() - t_tr0) * 1000, 2),
+                            tokens=getattr(models, "last_token_count", None),
                         )
                     if ctx_key is not None and translation.strip():
                         remember_translation(
@@ -1774,8 +1930,10 @@ class LiveTranslationSession:
 
     def _translate_vision_crop(self, models, tile, crop_index, role, rules, speaker, history, previous, offset,
                                *, analysis=None, publish_partial=None, capture_frame: Frame | None = None,
+                               capture_origin: tuple[int, int] = (0, 0),
                                contextual_cache: OrderedDict | None = None):
         left, top = offset
+        cap_ox, cap_oy = capture_origin
         height, width = tile.shape[:2]
         detections = models.detect_text(np.ascontiguousarray(tile))
         region_entries = _vision_text_regions_with_members(detections, role)
@@ -1905,10 +2063,12 @@ class LiveTranslationSession:
 
             if not fallback and capture_frame is not None:
                 member_out_boxes = [
-                    (left + mx1, top + my1, left + mx2, top + my2)
+                    (left + mx1 - cap_ox, top + my1 - cap_oy, left + mx2 - cap_ox, top + my2 - cap_oy)
                     for mx1, my1, mx2, my2 in (members or [region])
                 ]
-                sig = TextStrokeSignature.from_boxes(capture_frame, member_out_boxes)
+                sig = TextStrokeSignature.from_boxes(
+                    capture_frame, member_out_boxes, check_interval=_STROKE_CHECK_INTERVAL,
+                )
             else:
                 sig = None
             try:
@@ -1935,7 +2095,13 @@ class LiveTranslationSession:
                 if hit is not None:
                     translation = hit
                     matched_script = True
-            if not matched_script and contextual_cache is not None and role == "dialogue" and source.strip():
+            if (
+                not matched_script
+                and contextual_cache is not None
+                and role == "dialogue"
+                and source.strip()
+                and source.strip() != "[Ảnh]"
+            ):
                 canon = canonical_live_key(source) or self._normalize(source, True) or source.strip()
                 if canon and (len(canon) >= 6 or history.maxlen == 0):
                     ctx_key = (role, speaker, rules, canon, ())

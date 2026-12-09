@@ -40,6 +40,20 @@ QWEN_TEMPERATURE_MIN = 0.0
 QWEN_TEMPERATURE_MAX = 1.5
 QWEN_TEMPERATURE_STEP = 0.1
 QWEN_TEMPERATURE_DEFAULT = 0.0
+QWEN_BACKEND_AUTO = "auto"
+QWEN_BACKEND_CUDA = "cuda"
+QWEN_BACKEND_VULKAN = "vulkan"
+QWEN_BACKENDS = (QWEN_BACKEND_AUTO, QWEN_BACKEND_CUDA, QWEN_BACKEND_VULKAN)
+QWEN_SPEC_NONE = "none"
+QWEN_SPEC_DFLASH = "dflash"
+QWEN_SPEC_EAGLE3_V1 = "eagle3_v1"
+QWEN_SPEC_EAGLE3_V2 = "eagle3_v2"
+QWEN_SPECULATIVE_MODES = (
+    QWEN_SPEC_NONE,
+    QWEN_SPEC_DFLASH,
+    QWEN_SPEC_EAGLE3_V1,
+    QWEN_SPEC_EAGLE3_V2,
+)
 CROP_COUNTS = (1, 2, 3)
 HISTORY_TURNS_MAX = 50
 POST_TRANSLATION_DELAY_MAX = 5000
@@ -85,12 +99,16 @@ class OCRSettings:
     qwen_quant: str = DEFAULT_QWEN_QUANT
     qwen_thinking: bool = False
     qwen_vision: bool = False
+    qwen_vision_fast: bool = False
     qwen_temperature: float = QWEN_TEMPERATURE_DEFAULT
+    qwen_backend: str = QWEN_BACKEND_AUTO
+    qwen_speculative: str = QWEN_SPEC_NONE
     game_dictionary_enabled: bool = False
     game_script_enabled: bool = False
     overlay_font_scale: int = DEFAULT_OVERLAY_FONT_SCALE
     overlay_bg_opacity: int = DEFAULT_OVERLAY_BG_OPACITY
     overlay_text_outline: bool = DEFAULT_OVERLAY_TEXT_OUTLINE
+    text_hook_dual_streams: bool = False
 
     def __post_init__(self):
         if self.det not in OCR_SIZES or self.rec not in OCR_SIZES:
@@ -125,8 +143,15 @@ class OCRSettings:
             raise ValueError("This quantization is unavailable for the selected Qwen model.")
         if type(self.qwen_thinking) is not bool or type(self.qwen_vision) is not bool:
             raise ValueError("Qwen Thinking and Vision must be enabled or disabled.")
+        if type(self.qwen_vision_fast) is not bool:
+            raise ValueError("Qwen Vision fast mode must be enabled or disabled.")
         if self.qwen_vision and (self.flow != FLOW_DIRECT or not supports_qwen_vision(self.qwen_model)):
             raise ValueError("Vision requires direct translation with a Qwen projector.")
+        if self.qwen_vision_fast and not self.qwen_vision:
+            raise ValueError("Qwen Vision fast mode requires Qwen Vision.")
+        if not isinstance(self.qwen_backend, str) or self.qwen_backend not in QWEN_BACKENDS:
+            raise ValueError("Unknown Qwen runtime backend.")
+        object.__setattr__(self, "qwen_speculative", normalize_qwen_speculative(self.qwen_speculative))
         object.__setattr__(self, "qwen_temperature", normalize_qwen_temperature(self.qwen_temperature))
         if not valid_post_translation_delay(self.post_translation_delay_ms):
             raise ValueError("Post-translation delay must be an integer from 0 to 5000 ms.")
@@ -142,6 +167,8 @@ class OCRSettings:
             )
         if type(self.overlay_text_outline) is not bool:
             raise ValueError("Overlay text outline must be enabled or disabled.")
+        if type(self.text_hook_dual_streams) is not bool:
+            raise ValueError("Dual Text Hook streams must be enabled or disabled.")
 
     def without_qwen_rule(self, slot_id: str) -> "OCRSettings":
         rule = self.qwen_rule
@@ -165,6 +192,7 @@ class OCRSettings:
             game_script_enabled=other.game_script_enabled,
             overlay_font_scale=other.overlay_font_scale, overlay_bg_opacity=other.overlay_bg_opacity,
             overlay_text_outline=other.overlay_text_outline,
+            text_hook_dual_streams=other.text_hook_dual_streams,
         ) == other
 
     @property
@@ -243,6 +271,17 @@ class OCRSettings:
                 qwen_vision = (
                     values.get("qwen_vision") is True and flow == FLOW_DIRECT and supports_qwen_vision(qwen_model)
                 )
+                qwen_vision_fast = values.get("qwen_vision_fast") is True and qwen_vision
+                raw_backend = values.get("qwen_backend")
+                qwen_backend = (
+                    raw_backend if isinstance(raw_backend, str) and raw_backend in QWEN_BACKENDS
+                    else QWEN_BACKEND_AUTO
+                )
+                raw_speculative = values.get("qwen_speculative")
+                try:
+                    qwen_speculative = normalize_qwen_speculative(raw_speculative)
+                except ValueError:
+                    qwen_speculative = QWEN_SPEC_NONE
                 game_script_enabled = values.get("game_script_enabled") is True
                 game_dictionary_enabled = (
                     values.get("game_dictionary_enabled") is True
@@ -265,7 +304,10 @@ class OCRSettings:
                     qwen_quant=quant,
                     qwen_thinking=values.get("qwen_thinking") is True,
                     qwen_vision=qwen_vision,
+                    qwen_vision_fast=qwen_vision_fast,
                     qwen_temperature=qwen_temperature,
+                    qwen_backend=qwen_backend,
+                    qwen_speculative=qwen_speculative,
                     game_dictionary_enabled=game_dictionary_enabled,
                     game_script_enabled=game_script_enabled,
                     overlay_font_scale=(
@@ -277,6 +319,7 @@ class OCRSettings:
                     overlay_text_outline=(
                         text_outline if type(text_outline) is bool else DEFAULT_OVERLAY_TEXT_OUTLINE
                     ),
+                    text_hook_dual_streams=values.get("text_hook_dual_streams") is True,
                 )
         except (OSError, ValueError, TypeError):
             pass
@@ -358,6 +401,20 @@ def normalize_qwen_temperature(value) -> float:
     return 0.0 if rounded == 0 else rounded
 
 
+def normalize_qwen_speculative(value) -> str:
+    if value is False or value is None:
+        return QWEN_SPEC_NONE
+    if value is True:
+        return QWEN_SPEC_EAGLE3_V2
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in ("", "off", QWEN_SPEC_NONE):
+            return QWEN_SPEC_NONE
+        if cleaned in QWEN_SPECULATIVE_MODES:
+            return cleaned
+    raise ValueError("Unknown Qwen speculative decoding mode.")
+
+
 def valid_post_translation_delay(value) -> bool:
     return type(value) is int and 0 <= value <= POST_TRANSLATION_DELAY_MAX
 
@@ -391,7 +448,7 @@ PRESETS = {
     "Flash": OCRSettings(),
     "Medium": OCRSettings(det="medium", rec="small", flow=FLOW_NLLB_VINAI),
     "High": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_model=QWEN_2B),
-    "Ultra": OCRSettings("medium", "medium", flow=FLOW_DIRECT),
+    "Ultra": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_quant="UD-Q5_K_XL"),
     "Extreme": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_model=QWEN_9B),
     "Ultimate": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_model=QWEN_27B),
 }

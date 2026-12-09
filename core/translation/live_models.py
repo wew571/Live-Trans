@@ -113,6 +113,9 @@ class LiveModelClient:
         self._lock = Lock()
         self._write_lock = Lock()
         self._process = None
+        self._io_process = None
+        self._events: Queue | None = None
+        self._write_queue: Queue | None = None
         self._closed = False
         self._next_request_id = 0
         self._active_request_id: int | None = None
@@ -120,6 +123,8 @@ class LiveModelClient:
         self.qwen_startup_pending = ocr_settings.flow == FLOW_DIRECT
         self.inference_phase: str | None = None
         self.last_token_count: int | None = None
+        self.last_tokens_per_second: float | None = None
+        self.last_latency_ms: float | None = None
 
     def set_qwen_temperature(self, temperature: float) -> None:
         normalized = normalize_qwen_temperature(temperature)
@@ -272,6 +277,8 @@ class LiveModelClient:
         on_partial=None, on_vision_source=None,
     ) -> tuple[str, str]:
         self.last_token_count = None
+        self.last_tokens_per_second = None
+        self.last_latency_ms = None
         if self._ocr_settings.flow != FLOW_DIRECT or not self._ocr_settings.qwen_vision:
             raise LiveModelError("Live image translation requires Qwen Vision.")
         height, width, binary = self._frame_packet(frame, "Qwen Vision")
@@ -298,7 +305,10 @@ class LiveModelClient:
             "flow": FLOW_DIRECT, "qwen_context": settings.qwen_context, "qwen_model": settings.qwen_model,
             "qwen_quant": settings.qwen_quant,
             "qwen_thinking": settings.qwen_thinking, "qwen_vision": settings.qwen_vision,
+            "qwen_vision_fast": settings.qwen_vision_fast and not settings.game_script_enabled,
             "qwen_temperature": settings.qwen_temperature,
+            "qwen_backend": settings.qwen_backend,
+            "qwen_speculative": settings.qwen_speculative,
         }
         if settings.qwen_rule is not None:
             metadata["qwen_rules"] = settings.qwen_rule.text
@@ -307,12 +317,14 @@ class LiveModelClient:
     def _translate(self, texts: list[str], context=None, *, on_partial=None) -> list[str]:
         if not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
             raise TypeError("Live translation expects a list of strings")
-        self.last_token_count = None
         if not texts:
             with self._lock:
                 if self._closed:
                     raise LiveModelError("Live model client is closed")
                 return []
+        self.last_token_count = None
+        self.last_tokens_per_second = None
+        self.last_latency_ms = None
         metadata = {"op": "translate", "texts": texts, "ja_model": self._ocr_settings.ja_model}
         partial_handler = None
         if self._ocr_settings.flow == FLOW_NLLB_VINAI:
@@ -351,41 +363,19 @@ class LiveModelClient:
                     cwd=_ROOT,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+            if self._io_process is not self._process:
+                self._start_io_threads(self._process)
             return self._process
 
-    def _request(self, metadata, binary=b"", *, on_partial=None, on_vision_source=None):
-        self.inference_phase = "starting" if self._process is None else None
-        try:
-            return self._exchange_request(
-                {**metadata, "report_progress": True}, binary,
-                on_partial=on_partial, on_vision_source=on_vision_source,
-            )
-        finally:
-            self.inference_phase = None
+    def _start_io_threads(self, process) -> None:
+        events: Queue = Queue()
+        write_queue: Queue = Queue()
+        self._events = events
+        self._write_queue = write_queue
+        self._io_process = process
 
-    def _exchange_request(self, metadata, binary, *, on_partial=None, on_vision_source=None):
-        operation = metadata["op"]
-        try:
-            process = self._get_process()
-        except OSError as error:
-            self.close()
-            raise LiveModelError(f"Could not start the live inference worker: {error}") from error
-
-        with self._lock:
-            if self._closed or self._process is not process:
-                raise LiveModelError("Live model client is closed")
-            self._next_request_id += 1
-            request_id = self._next_request_id
-            self._active_request_id = request_id
-
-        request_metadata = {**metadata, "request_id": request_id}
-        # Timed pipe I/O also covers a worker that stops reading stdin mid-frame.
-        events = Queue()
-
-        def exchange():
+        def read_loop() -> None:
             try:
-                with self._write_lock:
-                    write_packet(process.stdin, request_metadata, binary)
                 while True:
                     packet = read_packet(process.stdout)
                     if packet is None:
@@ -411,23 +401,62 @@ class LiveModelClient:
                                 or not isinstance(partial_text, str)
                                 or ("index" in message and (type(partial_index) is not int or partial_index < 0))):
                             raise ValueError("Invalid live inference partial packet")
-                        if on_partial is not None:
-                            events.put(("partial", (partial_index, partial_text)))
+                        events.put(("partial", (partial_index, partial_text)))
                         continue
                     if "vision_source" in message:
                         source_text = message["vision_source"]
                         if message.keys() != {"vision_source"} or data or not isinstance(source_text, str):
                             raise ValueError("Invalid live inference vision source packet")
-                        if on_vision_source is not None:
-                            events.put(("vision_source", source_text))
+                        events.put(("vision_source", source_text))
                         continue
                     events.put(("reply", packet))
-                    return
             except (OSError, ValueError) as error:
                 events.put(("error", error))
 
-        thread = Thread(target=exchange, name="MangaLens live model pipe", daemon=True)
-        thread.start()
+        def write_loop() -> None:
+            try:
+                while True:
+                    item = write_queue.get()
+                    if item is None:
+                        return
+                    req_meta, req_binary = item
+                    with self._write_lock:
+                        write_packet(process.stdin, req_meta, req_binary)
+            except (OSError, ValueError) as error:
+                events.put(("error", error))
+
+        Thread(target=read_loop, name="MangaLens live model stdout", daemon=True).start()
+        Thread(target=write_loop, name="MangaLens live model stdin", daemon=True).start()
+
+    def _request(self, metadata, binary=b"", *, on_partial=None, on_vision_source=None):
+        self.inference_phase = "starting" if self._process is None else None
+        try:
+            return self._exchange_request(
+                {**metadata, "report_progress": True}, binary,
+                on_partial=on_partial, on_vision_source=on_vision_source,
+            )
+        finally:
+            self.inference_phase = None
+
+    def _exchange_request(self, metadata, binary, *, on_partial=None, on_vision_source=None):
+        operation = metadata["op"]
+        try:
+            process = self._get_process()
+        except OSError as error:
+            self.close()
+            raise LiveModelError(f"Could not start the live inference worker: {error}") from error
+
+        with self._lock:
+            if self._closed or self._process is not process:
+                raise LiveModelError("Live model client is closed")
+            self._next_request_id += 1
+            request_id = self._next_request_id
+            self._active_request_id = request_id
+            events = self._events
+            write_queue = self._write_queue
+
+        request_metadata = {**metadata, "request_id": request_id}
+        write_queue.put((request_metadata, binary))
         deadline = monotonic() + self._request_timeout
         try:
             while True:
@@ -441,14 +470,16 @@ class LiveModelClient:
                     self.close()
                     raise LiveModelError(f"Live {operation} timed out") from None
                 if kind == "partial":
-                    partial_index, partial_text = payload
-                    if partial_index is None:
-                        on_partial(partial_text)
-                    else:
-                        on_partial(partial_index, partial_text)
+                    if on_partial is not None:
+                        partial_index, partial_text = payload
+                        if partial_index is None:
+                            on_partial(partial_text)
+                        else:
+                            on_partial(partial_index, partial_text)
                     continue
                 if kind == "vision_source":
-                    on_vision_source(payload)
+                    if on_vision_source is not None:
+                        on_vision_source(payload)
                     continue
                 if kind == "error":
                     self.close()
@@ -481,10 +512,17 @@ class LiveModelClient:
             raise LiveModelError(f"Live {operation} failed: {message['error']}")
         if message.get("ok") is not True or "result" not in message or data:
             self._invalid_response("invalid response packet")
-        if operation in ("translate", "translate_image") and self._ocr_settings.flow == FLOW_DIRECT:
-            count = message.get("token_count")
-            if type(count) is int and count >= 0:
-                self.last_token_count = count
+        if operation in ("translate", "translate_image"):
+            if self._ocr_settings.flow == FLOW_DIRECT:
+                count = message.get("token_count")
+                if type(count) is int and count >= 0:
+                    self.last_token_count = count
+                tps = message.get("tokens_per_second")
+                if isinstance(tps, (int, float)) and tps > 0:
+                    self.last_tokens_per_second = float(tps)
+            lat = message.get("latency_ms")
+            if isinstance(lat, (int, float)) and lat >= 0:
+                self.last_latency_ms = float(lat)
         return message["result"]
 
     def _invalid_response(self, reason):
@@ -497,6 +535,11 @@ class LiveModelClient:
             self._closed = True
             self._active_request_id = None
             process, self._process = self._process, None
+            write_queue, self._write_queue = self._write_queue, None
+            self._events = None
+            self._io_process = None
+        if write_queue is not None:
+            write_queue.put(None)
         if process is None:
             return
         # Reap the child before closing the streams, since a background I/O

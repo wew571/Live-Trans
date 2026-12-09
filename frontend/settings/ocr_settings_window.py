@@ -33,16 +33,25 @@ from core.settings.ocr_settings import (
     INTERFACE_MINIMAL,
     OCR_SIZES,
     PRESETS,
+    QWEN_BACKEND_AUTO,
+    QWEN_BACKEND_CUDA,
+    QWEN_BACKEND_VULKAN,
     QWEN_CONTEXT_MAX,
     QWEN_CONTEXT_MIN,
     QWEN_MODEL_LABELS,
+    QWEN_SPEC_DFLASH,
+    QWEN_SPEC_EAGLE3_V1,
+    QWEN_SPEC_EAGLE3_V2,
+    QWEN_SPEC_NONE,
     QWEN_TEMPERATURE_MAX,
     QWEN_TEMPERATURE_MIN,
     normalize_qwen_temperature,
     supports_qwen_vision,
     valid_history_turns,
 )
-from core.setup.setup_models import model_items, qwen_quant_options
+from core.setup.setup_models import (
+    model_items, qwen_dflash_path, qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_quant_options,
+)
 from frontend.settings.preset_slider import PresetSlider
 from frontend.settings.qwen_rules_window import QwenRulesWindow
 
@@ -128,6 +137,18 @@ _LABELS = {
         "qwen_thinking": "Thinking",
         "qwen_vision": "Vision",
         "qwen_vision_hint": "Vision cần mô hình Qwen có bộ chiếu ảnh.",
+        "qwen_backend": "Bộ chạy GPU",
+        "qwen_backend_auto": "Tự động (Ưu tiên Vulkan)",
+        "qwen_backend_cuda": "CUDA 12 (NVIDIA)",
+        "qwen_backend_vulkan": "Vulkan",
+        "qwen_speculative": "Tăng tốc giải mã",
+        "qwen_spec_none": "Không",
+        "qwen_spec_dflash": "DFlash",
+        "qwen_spec_eagle3_v1": "Live EAGLE 3 v1",
+        "qwen_spec_eagle3_v2": "Live EAGLE 3 v2",
+        "qwen_spec_missing": "Chưa tải gói này — tải tùy chọn tại Quản lý mô hình → Bộ chạy → Tăng tốc Qwen.",
+        "qwen_spec_4b_only": "Chỉ áp dụng cho Qwen 4B (khi tắt Thinking và Vision).",
+        "qwen_vision_fast": "Vision dịch nhanh (bỏ chép chữ gốc)",
         "pivot": "Nhật → Anh → Việt", "direct": "Nhật → Việt · Anh → Việt",
         "nllb-vinai": "Nhật → Việt · Anh → Việt (NLLB + VinAI)",
         "english_direct": "Anh → Việt",
@@ -137,6 +158,7 @@ _LABELS = {
         "error": "Chưa lưu được cài đặt.",
         "active_rule": "Quy tắc chung · {name}", "no_rule": "Không có", "manage_rules": "Quản lý quy tắc",
         "shared_rule_hint": "Áp dụng cho tất cả vùng khi dùng Qwen. Bấm Lưu để áp dụng.",
+        "text_hook_dual_streams": "Đa luồng Text Hook (2 luồng chữ song song)",
     },
     "EN": {
         "title": "Live Trans settings", "custom": "Custom", "advanced": "Advanced",
@@ -158,6 +180,18 @@ _LABELS = {
         "qwen_thinking": "Thinking",
         "qwen_vision": "Vision",
         "qwen_vision_hint": "Vision requires a Qwen model with an image projector.",
+        "qwen_backend": "GPU backend",
+        "qwen_backend_auto": "Auto (Prefer Vulkan)",
+        "qwen_backend_cuda": "CUDA 12 (NVIDIA)",
+        "qwen_backend_vulkan": "Vulkan",
+        "qwen_speculative": "Speculative decoding",
+        "qwen_spec_none": "Off",
+        "qwen_spec_dflash": "DFlash",
+        "qwen_spec_eagle3_v1": "Live EAGLE 3 v1",
+        "qwen_spec_eagle3_v2": "Live EAGLE 3 v2",
+        "qwen_spec_missing": "Not installed — optional download in Model Manager → Runtimes → Tăng tốc Qwen.",
+        "qwen_spec_4b_only": "Applies to Qwen 4B only (with Thinking and Vision off).",
+        "qwen_vision_fast": "Fast Vision (skip source echo)",
         "pivot": "Japanese → English → Vietnamese", "direct": "Japanese → Vietnamese · English → Vietnamese",
         "nllb-vinai": "Japanese → Vietnamese · English → Vietnamese (NLLB + VinAI)",
         "english_direct": "English → Vietnamese",
@@ -167,6 +201,7 @@ _LABELS = {
         "error": "Settings could not be saved.",
         "active_rule": "Shared rule · {name}", "no_rule": "None", "manage_rules": "Manage rules",
         "shared_rule_hint": "Applies to all regions when using Qwen. Select Save to apply.",
+        "text_hook_dual_streams": "Dual Text Hook streams (2 parallel streams)",
     },
 }
 
@@ -440,6 +475,43 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         )
         self.quant_menu.set(settings.qwen_quant)
         self.quant_menu.pack(side="right")
+        backend_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        backend_row.pack(fill="x", pady=(8, 0))
+        backend_label = ctk.CTkLabel(backend_row, text=self._texts["qwen_backend"])
+        backend_label.pack(side="left")
+        self._field_labels["qwen_backend"] = backend_label
+        self._backend_options = {
+            self._texts["qwen_backend_auto"]: QWEN_BACKEND_AUTO,
+            self._texts["qwen_backend_vulkan"]: QWEN_BACKEND_VULKAN,
+            self._texts["qwen_backend_cuda"]: QWEN_BACKEND_CUDA,
+        }
+        self.backend_menu = ctk.CTkOptionMenu(
+            backend_row, values=list(self._backend_options), width=176, command=self._update_selection,
+        )
+        self.backend_menu.set(_label_for(self._backend_options, settings.qwen_backend))
+        self.backend_menu.pack(side="right")
+        speculative_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        speculative_row.pack(fill="x", pady=(8, 0))
+        speculative_label = ctk.CTkLabel(speculative_row, text=self._texts["qwen_speculative"])
+        speculative_label.pack(side="left")
+        self._field_labels["qwen_speculative"] = speculative_label
+        self._speculative_options = {
+            self._texts["qwen_spec_none"]: QWEN_SPEC_NONE,
+            self._texts["qwen_spec_dflash"]: QWEN_SPEC_DFLASH,
+            self._texts["qwen_spec_eagle3_v1"]: QWEN_SPEC_EAGLE3_V1,
+            self._texts["qwen_spec_eagle3_v2"]: QWEN_SPEC_EAGLE3_V2,
+        }
+        self.speculative_menu = ctk.CTkOptionMenu(
+            speculative_row, values=list(self._speculative_options), width=176, command=self._update_selection,
+        )
+        self.speculative_menu.set(_label_for(self._speculative_options, settings.qwen_speculative))
+        self.speculative_menu.pack(side="right")
+        self.speculative_hint = ctk.CTkLabel(
+            self.context_frame, text="", text_color="#bac2de",
+            anchor="w", justify="left", wraplength=380,
+        )
+        self._muted_labels.append(self.speculative_hint)
+        self._speculative_row = speculative_row
         temperature_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
         temperature_row.pack(fill="x", pady=(8, 0))
         temperature_label = ctk.CTkLabel(temperature_row, text=self._texts["qwen_temperature"])
@@ -481,6 +553,11 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             anchor="w", justify="left", wraplength=380,
         )
         self._muted_labels.append(self.vision_hint)
+        self.vision_fast_checkbox = ctk.CTkCheckBox(
+            self.context_frame, text=self._texts["qwen_vision_fast"], command=self._update_selection,
+        )
+        if settings.qwen_vision_fast:
+            self.vision_fast_checkbox.select()
         self.active_rule_label = ctk.CTkLabel(self.context_frame, text="", anchor="w", wraplength=380)
         self.active_rule_label.pack(fill="x", pady=(8, 2))
         shared_rule_hint = ctk.CTkLabel(
@@ -533,6 +610,12 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 command=lambda: _call_with_appearance(on_script, self, appearance=self._child_appearance()),
             )
             self._sync_game_script_visibility()
+        self.text_hook_dual_streams_switch = ctk.CTkSwitch(
+            self.advanced_scroll, text=self._texts["text_hook_dual_streams"], command=self._update_selection,
+        )
+        if settings.text_hook_dual_streams:
+            self.text_hook_dual_streams_switch.select()
+        self.text_hook_dual_streams_switch.pack(anchor="w", pady=(8, 0))
         if on_update is not None and (update_state := on_update("status")) is not None:
             from frontend.app_update import UpdateSettings
 
@@ -732,7 +815,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
     def _paint_appearance_text(self, theme, phase=0.0, *, animated=False):
         headings = (self.title_label, self.preset_name)
         switches = tuple(
-            w for w in (self.animation_switch, self.game_dictionary_switch, self.game_script_switch) if w is not None
+            w for w in (
+                self.animation_switch, self.game_dictionary_switch,
+                self.game_script_switch, self.text_hook_dual_streams_switch,
+            ) if w is not None
         )
         fields = (self.advanced_button, *self._primary_labels, *self._field_labels.values(), self.context_label,
                   self.thinking_checkbox, self.vision_checkbox, *switches)
@@ -823,7 +909,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self._show_ultimate_sky(animated and theme is _PRESET_APPEARANCES["Ultimate"])
             for menu in (
                 self.interface_menu, self.font_scale_menu, self.crop_count_menu,
-                self.det_menu, self.rec_menu, self.flow_menu, self.ja_menu, self.quant_menu,
+                self.det_menu, self.rec_menu, self.flow_menu, self.ja_menu,
+                self.quant_menu, self.backend_menu, self.speculative_menu,
             ):
                 menu.configure(
                     fg_color=theme.control, button_color=theme.hover,
@@ -847,6 +934,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             for switch in (
                 self.text_outline_switch, self.animation_switch,
                 self.game_dictionary_switch, self.game_script_switch,
+                self.text_hook_dual_streams_switch,
             ):
                 if switch is not None:
                     switch.configure(progress_color=accent)
@@ -856,7 +944,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                     button_color=theme.control if is_standard else theme.border,
                     button_hover_color=theme.highlight,
                 )
-            for checkbox in (self.thinking_checkbox, self.vision_checkbox):
+            for checkbox in (
+                self.thinking_checkbox, self.vision_checkbox, self.vision_fast_checkbox,
+            ):
                 checkbox.configure(fg_color=accent, hover_color=theme.hover, border_color=theme.border)
             self.version_label.configure(fg_color=theme.surface)
             self._paint_appearance_text(theme, animated=animated)
@@ -881,6 +971,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._locked_flow = name in _LOCKED_FLOW_PRESETS
         if preset.flow == FLOW_DIRECT:
             self._qwen_model = preset.qwen_model
+            quants = list(qwen_quant_options(self._qwen_model))
+            if self.quant_menu.cget("values") != quants:
+                self.quant_menu.configure(values=quants)
+            self.quant_menu.set(preset.qwen_quant)
         self.det_menu.set(_label_for(_OCR_OPTIONS, preset.det))
         self.rec_menu.set(_label_for(_OCR_OPTIONS, preset.rec))
         self.flow_menu.set(_label_for(self._flow_options, preset.flow))
@@ -961,6 +1055,20 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.vision_hint.pack_forget()
         if not vision_supported and self.vision_checkbox.get():
             self.vision_checkbox.deselect()
+        using_vision = vision_supported and bool(self.vision_checkbox.get())
+        script_on = self.game_script_switch is not None and bool(self.game_script_switch.get())
+        if using_vision:
+            if not self.vision_fast_checkbox.winfo_manager():
+                self.vision_fast_checkbox.pack(anchor="w", pady=(6, 0), before=self.active_rule_label)
+            fast_state = "disabled" if script_on else "normal"
+            if self.vision_fast_checkbox.cget("state") != fast_state:
+                self.vision_fast_checkbox.configure(state=fast_state)
+            if script_on and self.vision_fast_checkbox.get():
+                self.vision_fast_checkbox.deselect()
+        else:
+            if self.vision_fast_checkbox.get():
+                self.vision_fast_checkbox.deselect()
+            self.vision_fast_checkbox.pack_forget()
 
     def _selection(self):
         flow = self._flow_options[self.flow_menu.get()]
@@ -1007,7 +1115,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             qwen_quant=self.quant_menu.get(),
             qwen_thinking=bool(self.thinking_checkbox.get()),
             qwen_vision=using_vision,
+            qwen_vision_fast=using_vision and bool(self.vision_fast_checkbox.get()) and not game_script_enabled,
             qwen_temperature=normalize_qwen_temperature(self.temperature_slider.get()),
+            qwen_backend=self._backend_options[self.backend_menu.get()],
+            qwen_speculative=self._speculative_options[self.speculative_menu.get()],
             game_dictionary_enabled=game_dictionary_enabled,
             game_script_enabled=game_script_enabled,
             animation_enabled=bool(self.animation_switch.get()),
@@ -1019,6 +1130,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             overlay_font_scale=int(self.font_scale_menu.get().rstrip("%")),
             overlay_bg_opacity=round(self.bg_opacity_slider.get()),
             overlay_text_outline=bool(self.text_outline_switch.get()),
+            text_hook_dual_streams=bool(self.text_hook_dual_streams_switch.get()),
         )
 
     def _interface(self):
@@ -1103,8 +1215,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 self._field_labels["rec"].pack(anchor="w", pady=(8, 2), before=flow_label)
                 self.rec_menu.pack(fill="x", before=flow_label)
             if self.game_dictionary_switch is not None and not self.game_dictionary_switch.winfo_manager():
-                if self.game_script_switch is not None:
-                    self.game_dictionary_switch.pack(anchor="w", pady=(8, 0), before=self.game_script_switch)
+                before_switch = self.game_script_switch or self.text_hook_dual_streams_switch
+                if before_switch is not None:
+                    self.game_dictionary_switch.pack(anchor="w", pady=(8, 0), before=before_switch)
                 else:
                     self.game_dictionary_switch.pack(anchor="w", pady=(8, 0))
                 self._sync_game_dictionary_visibility()
@@ -1135,7 +1248,30 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             translator = f"{self.ja_menu.get()} → VinAI v2"
             route = f"{self._texts[flow]} · {self._texts['english_direct']}"
         self.summary.configure(text=f"{ocr}\n{translator}\n{route}")
+        self._sync_speculative_hint(direct, using_vision)
         self._check_selection(settings)
+
+    def _sync_speculative_hint(self, direct, using_vision):
+        mode = self._speculative_options[self.speculative_menu.get()]
+        hint = ""
+        if direct and mode != QWEN_SPEC_NONE:
+            if self._qwen_model != "4b" or using_vision or bool(self.thinking_checkbox.get()):
+                hint = self._texts["qwen_spec_4b_only"]
+            else:
+                path_lookup = {
+                    QWEN_SPEC_DFLASH: qwen_dflash_path(self._root_path, self._qwen_model),
+                    QWEN_SPEC_EAGLE3_V1: qwen_eagle3_v1_path(self._root_path, self._qwen_model),
+                    QWEN_SPEC_EAGLE3_V2: qwen_eagle3_v2_path(self._root_path, self._qwen_model),
+                }
+                target_path = path_lookup.get(mode)
+                if target_path is None or not target_path.is_file():
+                    hint = self._texts["qwen_spec_missing"]
+        if hint:
+            self.speculative_hint.configure(text=hint)
+            if not self.speculative_hint.winfo_manager():
+                self.speculative_hint.pack(fill="x", pady=(2, 0), after=self._speculative_row)
+        elif self.speculative_hint.winfo_manager():
+            self.speculative_hint.pack_forget()
 
     def _check_selection(self, settings):
         if settings is None:

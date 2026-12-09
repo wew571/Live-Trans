@@ -32,6 +32,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\core"; Check: IsExistingLiveTransInstall
 Type: filesandordirs; Name: "{app}\frontend"; Check: IsExistingLiveTransInstall
+Type: filesandordirs; Name: "{app}\third_party"; Check: IsExistingLiveTransInstall
 
 [Files]
 Source: "app-version.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -40,7 +41,6 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\requirements*.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\core\*"; DestDir: "{app}\core"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\frontend\*"; DestDir: "{app}\frontend"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\third_party\*"; DestDir: "{app}\third_party"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RuntimeDir}\*"; DestDir: "{app}\runtime\python"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

@@ -6,10 +6,12 @@ Live Trans là ứng dụng Windows nhận dạng chữ tiếng Nhật hoặc ti
 
 ## Tính năng
 
-- **Dịch màn hình** — quét màn hình chính hoặc giới hạn trong vùng bạn chọn.
-- **Dịch cửa sổ** — chọn một cửa sổ cụ thể và có thể khoanh riêng phần hội thoại hoặc phụ đề bên trong.
+- **Dịch màn hình** — quét màn hình chính hoặc giới hạn trong một đến ba vùng bạn chọn.
+- **Dịch cửa sổ** — chọn một cửa sổ cụ thể (hỗ trợ chụp màn hình và quay video bằng NVIDIA App / OBS) và có thể khoanh riêng phần hội thoại hoặc phụ đề bên trong.
+- **Text Hook (Frida)** — đọc trực tiếp lời thoại từ game Windows x86/x64 hỗ trợ nhiều engine phổ biến mà không cần OCR.
 - **Phụ đề phủ trên màn hình** — xem bản dịch tại vị trí chữ gốc và đối chiếu với văn bản đã nhận dạng trong cửa sổ ứng dụng.
-- **Xử lý trên máy** — ảnh chụp và văn bản được xử lý bằng mô hình cục bộ. Sau khi cài đủ thư viện và mô hình, bạn có thể dịch ngoại tuyến.
+- **Theo dõi hệ thống & HUD Overlay** — xem trực tiếp **CPU, GPU, VRAM, RAM, tốc độ (`t/s`)** và **độ trễ (`ms` / `s`)** trên thanh bên hoặc thanh HUD nổi gọn trên game (tự ghép 2 tầng cùng thanh shortcut khi thu nhỏ app).
+- **Xử lý trên máy** — ảnh chụp và văn bản được xử lý bằng mô hình cục bộ, hỗ trợ tăng tốc giải mã Qwen 4B (**DFlash**, **Live EAGLE 3 v1 / v2**) và bộ chạy **CUDA 12** tùy chọn cho GPU NVIDIA. Sau khi cài đủ thư viện và mô hình, bạn có thể dịch ngoại tuyến.
 
 ## Cài đặt và chạy trên Windows
 
@@ -102,11 +104,9 @@ Phím backtick (`` ` ``) dùng để bắt đầu hoặc dừng dịch. Bấm **
 2. Bấm **Bắt đầu**, trở lại game và chuyển qua một vài câu thoại. Trong **Chọn luồng chữ**, tìm luồng có phần xem trước khớp với lời thoại rồi bấm **Dịch luồng này**. Live Trans ghi nhớ lựa chọn cho lần mở game sau.
 3. Bản dịch hiện trên cửa sổ game. Khi phát hiện được vị trí hộp thoại, phụ đề có thể hiện tại vị trí đó. Nếu thiếu tọa độ, phụ đề hiện gần đáy cửa sổ.
 
-Live Trans dùng LunaHook đi kèm để lấy chữ từ game Windows x86 và x64 mà phiên bản Hook này hỗ trợ. Text Hook dùng chung bước chuẩn hóa chữ và bộ dịch với OCR. **PP-OCRv6 Tiny Det** định vị phụ đề và được cài cùng **Cài nhanh Flash**. Khi cập nhật từ bản cũ, nếu thiếu Tiny Det, app sẽ mở **Quản lý mô hình** để bạn cài bổ sung trước khi tiếp tục. Với cấu hình dịch có ngữ cảnh, phiên Hook sử dụng số lượt thoại đã chọn trong **Cài đặt**. ATRI có bộ lọc riêng để loại các bản sao của cùng lời thoại. Khi Hook chưa tìm được luồng chữ phù hợp, tắt **Text Hook** để trở lại OCR.
+Live Trans dùng bộ Text Hook Frida tích hợp (`core/hook/`) để lấy chữ từ các game Windows x86 và x64 trên nhiều engine phổ biến (**Ren'Py**, **Kirikiri**, **Artemis**, **RPG Maker RGSS**, **Unity**, **Unreal Engine**, **Godot**, **NW.js / Electron**, **.NET** và game dùng **Win32 GDI** kèm cơ chế tự dò luồng chữ), đồng thời tự động khóa kết nối trước khi chạm vào tiến trình nếu phát hiện Anti-Cheat. Text Hook hỗ trợ **hai luồng chữ song song** (ví dụ lời thoại và khung lựa chọn) cùng luồng tên người nói riêng, và dùng chung bước chuẩn hóa chữ lẫn bộ dịch với OCR. **PP-OCRv6 Tiny Det** định vị phụ đề và được cài cùng **Cài nhanh Flash**. Khi cập nhật từ bản cũ, nếu thiếu Tiny Det hoặc thư viện Frida, app sẽ hướng dẫn mở **Quản lý mô hình** để cài bổ sung trước khi tiếp tục. Với cấu hình dịch có ngữ cảnh, phiên Hook sử dụng số lượt thoại đã chọn trong **Cài đặt**. ATRI có bộ lọc riêng để loại các bản sao của cùng lời thoại. Khi Hook chưa tìm được luồng chữ phù hợp, tắt **Text Hook** để trở lại OCR.
 
 Text Hook cần **Microsoft Visual C++ v14 Redistributable (x64)** trên Windows cho cả game x86 và x64. Nếu thiếu, mở **Quản lý mô hình → Thư viện → Windows**, chọn mục Visual C++ và bấm **Mở trang tải**. Sau khi cài, bấm **Kiểm tra** để cập nhật trạng thái. [Bộ cài chính thức của Microsoft](https://aka.ms/vc14/vc_redist.x64.exe)
-
-[Mã nguồn, giấy phép và cách dựng lại LunaHook](third_party/lunahook/README.md).
 
 ### Dịch nhiều vùng và giữ ngữ cảnh
 
@@ -171,7 +171,11 @@ Trong **Cài đặt**, chọn mức bằng thanh trượt.
 
 Mục **Nâng cao** cho phép chọn riêng det, rec và model Nhật → Anh khi dùng luồng trung gian. **Flash** dịch Nhật → Anh → Việt, còn **Medium** dịch Nhật → Việt trực tiếp. Cả hai gửi đầu vào tiếng Anh thẳng tới VinAI. **High**, **Ultra**, **Extreme** và **Ultimate** dùng chung tùy chọn context từ **1.000 đến 25.000 token**, mặc định **3.000**, và cùng thư viện quy tắc. Context lớn hơn có thể cần thêm VRAM.
 
-Qwen dùng **llama.cpp Vulkan** cho cả dịch văn bản và Vision. Cấu hình đã lưu với bộ chạy CUDA cũ tự chuyển sang Vulkan và dùng lại model GGUF hiện có. Nếu thiếu bộ chạy Vulkan, cài mục **llama.cpp Vulkan (Qwen)** trong **Quản lý mô hình**.
+Qwen hỗ trợ bộ chạy **llama.cpp Vulkan** (mặc định) và tùy chọn **llama.cpp CUDA 12 (Qwen · NVIDIA)** cho cả dịch văn bản và Vision. Trong **Cài đặt → Nâng cao**, mục **Bộ chạy Qwen** cho phép chọn **Tự động**, **Vulkan** hoặc **CUDA 12**. Nếu thiếu bộ chạy, cài mục tương ứng trong **Quản lý mô hình → Bộ chạy**.
+
+Với mức **Ultra (Qwen3.5-4B)**, mục **Tăng tốc giải mã** trong **Cài đặt → Nâng cao** hỗ trợ 4 lựa chọn: **Không**, **DFlash**, **Live EAGLE 3 v1** và **Live EAGLE 3 v2**. Các gói tăng tốc này hoàn toàn không bắt buộc và có thể tải riêng tại **Quản lý mô hình → Bộ chạy → Tăng tốc Qwen** (tự bỏ qua khi bật **Vision** hoặc **Thinking**).
+
+Trên thanh bên của cửa sổ chính, thẻ **Hệ thống** hiển thị thanh tải **CPU, GPU, VRAM, RAM** cùng tốc độ/độ trễ của lượt dịch gần nhất (rê chuột để xem chi tiết). Nút **Overlay** bật/tắt thanh HUD nổi trên màn hình game hiển thị **CPU · GPU · VRAM · RAM · t/s · độ trễ (`ms`/`s`)** cho cả chế độ OCR lẫn Text Hook; khi thu nhỏ ứng dụng mà Overlay đang bật, thanh công cụ thu gọn tự ghép thành cụm 2 tầng bám sát ngay bên dưới thanh HUD và kéo di chuyển cùng nhau.
 
 Trong **Nâng cao**, **Lượng tử** chọn bản GGUF của model Qwen đang dùng và mặc định là `Q4_K_M`. Thanh trượt **Độ sáng tạo (Temperature)** (từ `0.0` đến `1.5`, bước `0.1`, mặc định `0.0`) điều chỉnh độ linh hoạt khi Qwen diễn đạt lời thoại, trong khi vùng tên người nói luôn giữ cố định ở `0.0`; xem thêm gợi ý chọn mốc cho người mới trong mục **Độ sáng tạo (Temperature)** của cửa sổ **Hướng dẫn**. **Thinking** mặc định tắt. Khi bật, Live Trans chỉ đưa phần trả lời cuối vào bản dịch. **Vision** hỗ trợ các mức High, Ultra, Extreme và Ultimate với bộ chạy llama.cpp Vulkan. Trong **Quản lý mô hình**, cài tệp Vision (`mmproj`) đúng mức đã chọn và **PP-OCRv6 Tiny Det** (cùng **PP-OCRv6 Small Rec** khi bật **Bật kịch bản**). Tiny Det tìm các khung chữ; nếu bật **Bật kịch bản**, app dùng Small Rec khớp nhanh kịch bản trước rồi mới gọi Qwen Vision đọc và dịch ảnh các vùng còn lại. Nếu không có cụm nào được xác nhận, Qwen thử đọc ảnh toàn vùng và app đặt bản dịch ở cuối vùng.
 
@@ -210,7 +214,7 @@ Phụ đề tiếng Việt hiển thị trên lời thoại tiếng Nhật trong
 1. **PP-OCRv6** phát hiện vùng chữ và đọc nội dung trong ảnh. Mặc định dùng Small cho cả hai bước. [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)
 2. **Mitsua ElanMT** hoặc **NLLB-200 Distilled 600M** dịch tiếng Nhật sang tiếng Anh. NLLB là lựa chọn bổ sung, tải khoảng 1,26 GB bản CTranslate2 float16 và không cần PyTorch. Meta phát hành NLLB theo giấy phép **CC BY-NC 4.0** cho mục đích nghiên cứu. [Mitsua ElanMT](https://huggingface.co/Mitsua/elan-mt-bt-ja-en) · [NLLB-200 Distilled 600M](https://huggingface.co/facebook/nllb-200-distilled-600M)
 3. **VinAI Translate v2** dịch sang tiếng Việt từ văn bản tiếng Anh gốc hoặc từ kết quả Nhật → Anh của model đã chọn. Trọng số model được phát hành theo giấy phép **AGPL-3.0**. [VinAI Translate v2 trên Hugging Face](https://huggingface.co/vinai/vinai-translate-en2vi-v2)
-4. **Qwen** chạy cục bộ qua llama.cpp. Các tệp GGUF nằm trong `model/`. Bản mặc định `Q4_K_M` khoảng 1,31 GB cho 2B, 3,03 GB cho 4B, 5,68 GB cho 9B và 19,4 GB cho 27B. [2B của SoAIHQ](https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF) · [4B của ggml-org](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [9B của Unsloth](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [27B của ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF)
+4. **Qwen** chạy cục bộ qua llama.cpp (Vulkan hoặc CUDA 12 tùy chọn). Các tệp GGUF nằm trong `model/`. Bản mặc định `Q4_K_M` khoảng 1,31 GB cho 2B, 3,03 GB cho 4B, 5,68 GB cho 9B và 19,4 GB cho 27B. Với bản 4B, có thể tải thêm mô hình tăng tốc tùy chọn **DFlash** hoặc **Live EAGLE 3 v1 / v2**. [2B của SoAIHQ](https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF) · [4B của ggml-org](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [9B của Unsloth](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [27B của ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) · [Live EAGLE 3 (4B)](https://huggingface.co/wew571/Qwen3.5-4B-Eagle3-Live-Trans)
 5. **NLLB Custom ONNX** dùng bản INT8 chạy trên CPU qua ONNX Runtime, tải khoảng 1,9 GB. Model card ghi chỉ dùng cho nghiên cứu. [NLLB Custom ONNX trên Hugging Face](https://huggingface.co/belumind/nllb-trilingual-en-vi-ja-onnx)
 
 Chữ nhỏ, phông cách điệu hoặc nền phức tạp có thể làm OCR đọc sai và ảnh hưởng đến bản dịch. Văn bản chỉ có chữ Hán có thể được nhận nhầm là tiếng Nhật. Tốc độ phụ thuộc vào phần cứng và vùng quét. OCR mặc định dùng CPU, còn Qwen dùng Vulkan.
@@ -238,12 +242,12 @@ py -3.12 main.py
 
 - [`main.py`](main.py) kiểm tra thiết lập và mở ứng dụng.
 - [`frontend/`](frontend/) chứa giao diện (`ui.py`, `settings/`, `live/`, `setup/`, `guide/`), công cụ chọn vùng và lớp phụ đề.
-- [`core/`](core/) xử lý chụp cửa sổ, OCR (`ocr/`), dịch (`translation/`), phiên trực tiếp (`live/`), cài đặt (`settings/`), từ điển/kịch bản (`game/`) và tải mô hình (`setup/`).
+- [`core/`](core/) xử lý chụp cửa sổ, Text Hook Frida (`hook/`), OCR (`ocr/`), dịch (`translation/`), phiên trực tiếp (`live/`), cài đặt (`settings/`), từ điển/kịch bản (`game/`) và tải mô hình (`setup/`).
 - [`tests/`](tests/) chứa các bài kiểm thử phân theo từng nhóm chức năng.
 - `config/` *(tự tạo khi chạy)* lưu cài đặt ứng dụng, quy tắc Qwen, cấu hình Text Hook và trạng thái cập nhật (tách riêng khỏi `models/`).
 
-## Ghi nhận nguồn & Giấy phép thành phần độc lập
+## Ghi nhận nguồn & Giấy phép
 
-Live Trans được phát hành theo giấy phép [Apache-2.0](LICENSE). Gói thành phần Text Hook độc lập trong [`third_party/lunahook/`](third_party/lunahook/) (chạy tiến trình tách biệt) được phát hành theo giấy phép **GPL-3.0-only** cùng mã nguồn đính kèm.
+Live Trans được phát hành theo giấy phép [Apache-2.0](LICENSE). Bộ Text Hook của ứng dụng sử dụng thư viện [Frida](https://frida.re/) (giấy phép **wxWindows Library Licence 3.1**, tương thích phân phối thương mại và Apache-2.0).
 
 VinAI Translate được giới thiệu trong bài báo *A Vietnamese-English Neural Machine Translation System* của Nguyen và cộng sự, INTERSPEECH 2022. [Thông tin trích dẫn](https://huggingface.co/vinai/vinai-translate-en2vi-v2)

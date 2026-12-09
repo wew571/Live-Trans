@@ -51,7 +51,7 @@ def test_quick_inventory_includes_optional_project_libraries_before_only_flash_m
     ]
     assert {item.key for item in catalog.required} == {
         "live:ctranslate2", "live-ocr-medium-det", "live-ocr-medium-rec",
-        "live-translate-qwen", "live-qwen-runtime", "live-ocr-tiny-det",
+        "live-translate-qwen-ud-q5_k_xl", "live-qwen-runtime", "live-ocr-tiny-det",
     }
 
 
@@ -96,12 +96,21 @@ def test_catalog_lists_all_models_and_separates_optional_system_inventory(projec
     (project / "requirements-live.txt").write_text("onnxruntime==1.26.0\nctranslate2==4.8.5\n", encoding="utf-8")
     resources = _resources(_catalog(project))
     assert set(resource.section for resource in resources.values()) == {"models", "runtimes", "libraries"}
-    assert sum(key.startswith("live-translate-qwen") for key in resources) == 22
+    assert sum(key.startswith("live-translate-qwen") for key in resources) == 23
     assert sum(key.startswith("live-qwen-mmproj") for key in resources) == 4
     qwen_runtimes = {key for key, resource in resources.items()
                      if resource.section == "runtimes" and key.startswith("live-qwen-")}
-    assert qwen_runtimes == {"live-qwen-runtime"}
+    assert qwen_runtimes == {
+        "live-qwen-runtime", "live-qwen-cuda-runtime",
+        "live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b",
+    }
     assert resources["live-qwen-runtime"].download_size > 0
+    assert resources["live-qwen-cuda-runtime"].download_size > 0
+    for accel_key in ("live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b"):
+        assert resources[accel_key].section == "runtimes"
+        assert resources[accel_key].group == "Tăng tốc Qwen"
+        assert resources[accel_key].item.optional is True
+        assert resources[accel_key].download_size > 0
     assert resources["system:webview2"].installable is False
     assert resources["system:webview2"].section == "libraries"
     assert resources["system:webview2"].group == "Windows"
@@ -217,7 +226,7 @@ def test_qwen_metadata_surfaces_exact_partial_and_allows_local_optional_removal(
 
 def test_remove_rechecks_current_vision_settings_after_catalog_creation(project):
     resources = _resources(_catalog(project))
-    model = resources["live-translate-qwen"]
+    model = resources["live-translate-qwen-ud-q5_k_xl"]
     projector = resources["live-qwen-mmproj-4b"]
     for resource in (model, projector):
         _write(resource.path, b"GGUF")
@@ -499,9 +508,10 @@ def test_installer_gates_install_delete_on_existing_live_trans_install():
             sections[current].append(line)
 
     install_delete = sections.get("InstallDelete", [])
-    assert len(install_delete) == 2
+    assert len(install_delete) == 3
     assert any(r'"{app}\core"' in entry for entry in install_delete)
     assert any(r'"{app}\frontend"' in entry for entry in install_delete)
+    assert any(r'"{app}\third_party"' in entry for entry in install_delete)
     for entry in install_delete:
         assert "Check: IsExistingLiveTransInstall" in entry
 

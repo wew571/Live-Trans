@@ -45,6 +45,8 @@ def test_invalid_or_empty_input_does_not_launch_worker(monkeypatch, client_type)
 
 
 def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_path):
+    from dataclasses import replace
+
     from core.settings.ocr_settings import OCRSettings, PRESETS
 
     assert list(PRESETS) == ["Flash", "Medium", "High", "Ultra", "Extreme", "Ultimate"]
@@ -66,7 +68,10 @@ def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_pat
     assert legacy_pivot == OCRSettings("medium", "medium", "nllb")
     assert legacy_pivot.preset is None
     file.write_text('{"det":"medium","rec":"medium","flow":"direct"}', encoding="utf-8")
-    assert OCRSettings.load(tmp_path) == PRESETS["Ultra"]
+    loaded_legacy_direct = OCRSettings.load(tmp_path)
+    assert loaded_legacy_direct == replace(PRESETS["Ultra"], qwen_quant="Q4_K_M")
+    assert loaded_legacy_direct.preset == "Ultra"
+    assert PRESETS["Ultra"].qwen_quant == "UD-Q5_K_XL"
     direct = OCRSettings("medium", "medium", "nllb", "direct", 25000)
     direct.save(tmp_path)
     assert OCRSettings.load(tmp_path) == direct
@@ -117,7 +122,7 @@ def test_multi_crop_settings_round_trip_and_preserve_pipeline_defaults(tmp_path)
     assert restored.crop_rule_slots == configured.crop_rule_slots
 
 
-@pytest.mark.parametrize("previous_backend", ["cuda-python", "vulkan", "unknown"])
+@pytest.mark.parametrize("previous_backend", ["cuda-python", "unknown"])
 def test_saved_backend_is_ignored_and_preserves_qwen_settings(tmp_path, previous_backend):
     from core.settings.ocr_settings import OCRSettings
 
@@ -129,8 +134,12 @@ def test_saved_backend_is_ignored_and_preserves_qwen_settings(tmp_path, previous
     settings_path.write_text(json.dumps(stored), encoding="utf-8")
     migrated = OCRSettings.load(tmp_path)
     assert migrated == configured
-    migrated.save(tmp_path)
-    assert "qwen_backend" not in json.loads(settings_path.read_text(encoding="utf-8"))
+    assert migrated.qwen_backend == "auto"
+
+    for valid_backend in ("auto", "cuda", "vulkan"):
+        chosen = OCRSettings(flow="direct", qwen_model="4b", qwen_backend=valid_backend, qwen_speculative=False)
+        chosen.save(tmp_path)
+        assert OCRSettings.load(tmp_path) == chosen
 
 
 @pytest.mark.parametrize(("vision", "det", "rec"), [

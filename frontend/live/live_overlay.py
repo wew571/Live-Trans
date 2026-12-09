@@ -276,6 +276,30 @@ class _LayeredSurface:
                 left, top, right, bottom = dirty
                 self.dib_view[top:bottom, left:right] = _premultiply_crop_bgra(rgba_image, dirty)
                 self.dirty_bbox = dirty
+        self._commit(hwnd, x, y)
+
+    def update_tile(
+        self,
+        hwnd: int,
+        x: int,
+        y: int,
+        tile: Image.Image | None,
+        dirty: tuple[int, int, int, int] | None,
+    ) -> None:
+        if _USER32 is None or self.mem_dc is None or self.dib_view is None:
+            return
+        self.clear_dirty()
+        if tile is not None and dirty is not None:
+            left, top, right, bottom = dirty
+            if right > left and bottom > top:
+                rgba_tile = tile if tile.mode == "RGBA" else tile.convert("RGBA")
+                self.dib_view[top:bottom, left:right] = np.frombuffer(
+                    rgba_tile.convert("RGBa").tobytes("raw", "BGRa"), dtype=np.uint8,
+                ).reshape((bottom - top, right - left, 4))
+                self.dirty_bbox = dirty
+        self._commit(hwnd, x, y)
+
+    def _commit(self, hwnd: int, x: int, y: int) -> None:
         width, height = self.size
         pt_dst = wintypes.POINT(int(x), int(y))
         pt_src = wintypes.POINT(0, 0)
@@ -597,7 +621,23 @@ class _MultilineLayout(NamedTuple):
     line_y_offsets: tuple[int, ...]
 
 
+_SCRATCH_IMAGE = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+_SCRATCH_DRAW = ImageDraw.Draw(_SCRATCH_IMAGE)
+
+
+@functools.lru_cache(maxsize=4096)
+def _layout_line_runs_cached(line: str, size: int, stroke_width: int) -> _LineLayout:
+    return _layout_line_runs_uncached(_SCRATCH_DRAW, line, size, stroke_width)
+
+
 def _layout_line_runs(draw: ImageDraw.ImageDraw, line: str, size: int, stroke_width: int) -> _LineLayout:
+    cleaned = line.translate(_INVISIBLE_RENDER_CHARS)
+    if _get_font is _DEFAULT_GET_FONT and _split_font_runs is _DEFAULT_SPLIT_FONT_RUNS:
+        return _layout_line_runs_cached(cleaned, size, stroke_width)
+    return _layout_line_runs_uncached(draw, cleaned, size, stroke_width)
+
+
+def _layout_line_runs_uncached(draw: ImageDraw.ImageDraw, line: str, size: int, stroke_width: int) -> _LineLayout:
     line = line.translate(_INVISIBLE_RENDER_CHARS)
     primary_font = _get_font(size)
     runs = _split_font_runs(line, size)
@@ -843,6 +883,10 @@ def _resolve_box_policy(line) -> str:
     )
 
 
+_DEFAULT_GET_FONT = _get_font
+_DEFAULT_SPLIT_FONT_RUNS = _split_font_runs
+
+
 class LiveOverlay:
     """Single per-pixel alpha layered overlay rendered via Pillow and UpdateLayeredWindow."""
 
@@ -852,7 +896,8 @@ class LiveOverlay:
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
         self.region = None
-        self.last_frame = None
+        self._last_frame_cache: Image.Image | None = None
+        self._last_tile: tuple[tuple[int, int], Image.Image, tuple[int, int, int, int]] | None = None
         self.rendered_boxes = ()
         self._translation_color = DEFAULT_TRANSLATION_COLOR
         self._font_scale = DEFAULT_OVERLAY_FONT_SCALE
@@ -867,6 +912,23 @@ class LiveOverlay:
         self._edit_buttons = []
         self._edit_label = ""
         self._exclude_edit_buttons = False
+
+    @property
+    def last_frame(self) -> Image.Image | None:
+        if self._last_frame_cache is not None:
+            return self._last_frame_cache
+        if self._last_tile is None:
+            return None
+        size, tile, (left, top, _right, _bottom) = self._last_tile
+        full = Image.new("RGBA", size, (0, 0, 0, 0))
+        full.paste(tile, (left, top))
+        self._last_frame_cache = full
+        return full
+
+    @last_frame.setter
+    def last_frame(self, value: Image.Image | None) -> None:
+        self._last_frame_cache = value
+        self._last_tile = None
 
     def _close_surface(self) -> None:
         if self._surface is not None:
@@ -886,6 +948,19 @@ class LiveOverlay:
         surface = self._ensure_surface(width, height)
         if surface is not None:
             surface.update(hwnd, x, y, image)
+
+    def _blit_layered_tile(
+        self,
+        hwnd: int,
+        x: int,
+        y: int,
+        size: tuple[int, int],
+        tile: Image.Image,
+        dirty: tuple[int, int, int, int],
+    ) -> None:
+        surface = self._ensure_surface(size[0], size[1])
+        if surface is not None:
+            surface.update_tile(hwnd, x, y, tile, dirty)
 
     def _blit_empty(self, hwnd: int, x: int, y: int, width: int, height: int) -> None:
         surface = self._ensure_surface(width, height)
@@ -988,7 +1063,9 @@ class LiveOverlay:
         size_changed = previous is None or previous[2:] != region[2:]
         if size_changed:
             self._render_key = None
-            if self.last_frame is not None and self.last_frame.size != (width, height):
+            if self._last_tile is not None and self._last_tile[0] != (width, height):
+                self.last_frame = None
+            elif self._last_frame_cache is not None and self._last_frame_cache.size != (width, height):
                 self.last_frame = None
         if self.window.state() != "withdrawn":
             hwnd = self._ensure_layered_style()
@@ -1013,8 +1090,12 @@ class LiveOverlay:
                 x, y, width, height = self.region
                 if self._render_key is None and self._rendered_lines:
                     self.render(self.region, self._rendered_lines)
-                elif self.last_frame is not None and self.last_frame.size == (max(1, int(width)), max(1, int(height))):
-                    self._blit_layered(hwnd, x, y, self.last_frame)
+                elif self._last_tile is not None and self._last_tile[0] == (max(1, int(width)), max(1, int(height))):
+                    t_size, t_img, t_dirty = self._last_tile
+                    self._blit_layered_tile(hwnd, x, y, t_size, t_img, t_dirty)
+                    self._rendered_pos = (x, y)
+                elif self._last_frame_cache is not None and self._last_frame_cache.size == (max(1, int(width)), max(1, int(height))):
+                    self._blit_layered(hwnd, x, y, self._last_frame_cache)
                     self._rendered_pos = (x, y)
                 else:
                     self._blit_empty(hwnd, x, y, max(1, width), max(1, height))
@@ -1080,8 +1161,6 @@ class LiveOverlay:
         canvas_width = max(1, int(region[2]))
         canvas_height = max(1, int(region[3]))
         size = (canvas_width, canvas_height)
-        image = Image.new("RGBA", size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(image)
         text_rgba = (*_parse_hex_rgb(self._translation_color), 255)
         stroke_width = _STROKE_WIDTH if self._text_outline else 0
         stroke_fill = _OUTLINE_RGBA if self._text_outline else None
@@ -1095,41 +1174,86 @@ class LiveOverlay:
         )
 
         placed_boxes: list[tuple[int, int, int, int]] = []
+        plans = []
         edit_count = 0
         for box, _order, line in projected:
             compact = bool(getattr(line, "compact_background", False))
             box_policy = _resolve_box_policy(line)
-            tile_box = self._draw_label(
-                draw, line.translation, box, size,
+            plan = self._plan_label(
+                _SCRATCH_DRAW, line.translation, box, size,
                 placed_boxes=placed_boxes,
-                text_rgba=text_rgba,
                 stroke_width=stroke_width,
-                stroke_fill=stroke_fill,
                 compact_background=compact,
                 cover_source=getattr(line, "cover_source", False),
                 box_policy=box_policy,
             )
+            tile_box = plan[0]
+            plans.append(plan)
             placed_boxes.append(tile_box)
             if self._edit_speaker is not None and getattr(line, "role", "") == "speaker":
                 if self._draw_edit_button(edit_count, line, tile_box, size):
                     edit_count += 1
 
+        pad = max(stroke_width + 6, 8)
+        dirty_left = canvas_width
+        dirty_top = canvas_height
+        dirty_right = 0
+        dirty_bottom = 0
+        for tile_box, ink_x, ink_y, _wrapped, measured, _bg_alpha, _spacing in plans:
+            dirty_left = min(dirty_left, tile_box[0], ink_x - pad)
+            dirty_top = min(dirty_top, tile_box[1], ink_y - pad)
+            dirty_right = max(dirty_right, tile_box[2], ink_x + measured.text_w + pad)
+            dirty_bottom = max(dirty_bottom, tile_box[3], ink_y + measured.text_h + pad)
+        dirty_left = max(0, int(dirty_left))
+        dirty_top = max(0, int(dirty_top))
+        dirty_right = min(canvas_width, max(dirty_left + 1, int(dirty_right)))
+        dirty_bottom = min(canvas_height, max(dirty_top + 1, int(dirty_bottom)))
+        dirty_bbox = (dirty_left, dirty_top, dirty_right, dirty_bottom)
+
+        tile_image = Image.new("RGBA", (dirty_right - dirty_left, dirty_bottom - dirty_top), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(tile_image)
+        for tile_box, ink_x, ink_y, wrapped, measured, bg_alpha, spacing in plans:
+            t_left, t_top, t_right, t_bottom = tile_box
+            if bg_alpha > 0:
+                draw.rounded_rectangle(
+                    (
+                        t_left - dirty_left,
+                        t_top - dirty_top,
+                        max(t_left + 1, t_right) - dirty_left,
+                        max(t_top + 1, t_bottom) - dirty_top,
+                    ),
+                    radius=_BOX_RADIUS,
+                    fill=(*_BG_RGB, bg_alpha),
+                )
+            _draw_multiline(
+                draw,
+                wrapped,
+                measured,
+                ink_x - dirty_left,
+                ink_y - dirty_top,
+                text_rgba=text_rgba,
+                spacing=spacing,
+                stroke_width=stroke_width,
+                stroke_fill=stroke_fill,
+            )
+
         self._hide_edit_buttons(edit_count)
         self._rendered_lines = tuple(lines)
-        self.last_frame = image
+        self._last_frame_cache = None
+        self._last_tile = (size, tile_image, dirty_bbox)
         self.rendered_boxes = tuple(placed_boxes)
         self._render_key = render_key
         self._rendered_pos = region[:2]
         if self.window.state() != "withdrawn":
             hwnd = self._ensure_layered_style()
-            self._blit_layered(hwnd, region[0], region[1], image)
+            self._blit_layered_tile(hwnd, region[0], region[1], size, tile_image, dirty_bbox)
 
-    def _draw_label(
+    def _plan_label(
         self, draw: ImageDraw.ImageDraw, translation: str, box, size, *,
-        min_box_top: int = 0, placed_boxes=None, text_rgba, stroke_width: int, stroke_fill,
+        min_box_top: int = 0, placed_boxes=None, stroke_width: int,
         compact_background: bool = False, cover_source: bool = False,
         box_policy: str = "cover_box",
-    ) -> tuple[int, int, int, int]:
+    ):
         translation = translation.translate(_INVISIBLE_RENDER_CHARS)
         left, top, right, bottom = box
         canvas_width, canvas_height = size
@@ -1240,13 +1364,28 @@ class LiveOverlay:
         ink_y = max(_PAD_Y, tile_top + _PAD_Y)
 
         bg_alpha = 255 if cover_source else round(255 * self._bg_opacity / 100)
-        if bg_alpha > 0:
-            draw.rounded_rectangle(
-                (tile_left, tile_top, max(tile_left + 1, tile_right), max(tile_top + 1, tile_bottom)),
-                radius=_BOX_RADIUS,
-                fill=(*_BG_RGB, bg_alpha),
-            )
+        tile_box = (
+            int(tile_left),
+            int(tile_top),
+            int(max(tile_left + 1, tile_right)),
+            int(max(tile_top + 1, tile_bottom)),
+        )
+        return (tile_box, ink_x, ink_y, wrapped, measured, bg_alpha, spacing)
 
+    def _draw_label(
+        self, draw: ImageDraw.ImageDraw, translation: str, box, size, *,
+        min_box_top: int = 0, placed_boxes=None, text_rgba, stroke_width: int, stroke_fill,
+        compact_background: bool = False, cover_source: bool = False,
+        box_policy: str = "cover_box",
+    ) -> tuple[int, int, int, int]:
+        tile_box, ink_x, ink_y, wrapped, measured, bg_alpha, spacing = self._plan_label(
+            draw, translation, box, size,
+            min_box_top=min_box_top, placed_boxes=placed_boxes,
+            stroke_width=stroke_width, compact_background=compact_background,
+            cover_source=cover_source, box_policy=box_policy,
+        )
+        if bg_alpha > 0:
+            draw.rounded_rectangle(tile_box, radius=_BOX_RADIUS, fill=(*_BG_RGB, bg_alpha))
         _draw_multiline(
             draw,
             wrapped,
@@ -1258,7 +1397,7 @@ class LiveOverlay:
             stroke_width=stroke_width,
             stroke_fill=stroke_fill,
         )
-        return (int(tile_left), int(tile_top), int(max(tile_left + 1, tile_right)), int(max(tile_top + 1, tile_bottom)))
+        return tile_box
 
     def _draw_edit_button(self, index, line, box, size):
         if index == len(self._edit_buttons):
