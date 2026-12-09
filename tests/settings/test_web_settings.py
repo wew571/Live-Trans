@@ -322,6 +322,26 @@ def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch
     assert _request(session, "save", fast_draft | {"game_script_enabled": True})["ok"]
     assert OCRSettings.load(tmp_path).qwen_vision_fast is False
 
+    # Missing Qwen 4B speculative draft joins the yellow validation warning and blocks saving.
+    from core.setup.setup_models import qwen_eagle3_v2_path
+
+    ultra_draft = _draft(saved) | {
+        "qwen_model": "4b",
+        "qwen_quant": "Q4_K_M",
+        "qwen_thinking": False,
+        "qwen_vision": False,
+        "qwen_vision_fast": False,
+        "qwen_speculative": "eagle3_v2",
+    }
+    missing_spec = _request(session, "validate", ultra_draft)
+    assert not missing_spec["ok"]
+    assert missing_spec["color"] == "#f9e2af"
+    assert "Live EAGLE 3 v2 (Qwen 4B)" in missing_spec["message"]
+    draft_file = qwen_eagle3_v2_path(tmp_path, "4b")
+    draft_file.parent.mkdir(parents=True, exist_ok=True)
+    draft_file.write_bytes(b"gguf")
+    assert _request(session, "validate", ultra_draft)["ok"]
+
 
 def test_update_controls_delegate_without_saving_ocr_settings(tmp_path):
     from frontend.settings.web_settings import WebSettingsSession

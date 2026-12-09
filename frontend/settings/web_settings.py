@@ -251,16 +251,20 @@ class WebSettingsSession:
         except (KeyError, TypeError, ValueError):
             return {"ok": False, "message": self._texts["error"], "preset": None}
 
-        message, _ = selection_status(self._root, settings, self._texts, original=self._original)
+        message, color = selection_status(self._root, settings, self._texts, original=self._original)
         if not message and save and settings != self._original:
             try:
                 settings.save(self._root)
             except OSError as error:
                 message = f"{self._texts['error']}\n{error}"
+                color = "#f38ba8"
             else:
                 self._original = settings
                 self._on_save(settings)
-        return {"ok": not message, "message": message, "preset": settings.preset}
+        result = {"ok": not message, "message": message, "preset": settings.preset}
+        if message:
+            result["color"] = color
+        return result
 
     def _manage_rules(self, draft, reply):
         if self._rules_window is not None:

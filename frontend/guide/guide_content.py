@@ -44,7 +44,13 @@ GUIDE_TEXT = {
                 ("Dịch vùng màn hình", "Khoanh quanh phần chữ bằng Chọn vùng. Dùng Toàn màn hình để quét màn hình chính."),
                 ("Dịch cửa sổ để quay", "Bấm Chọn cửa sổ để chọn ứng dụng. Khoanh riêng hộp thoại hoặc dùng Toàn cửa sổ. Bắt đầu dịch rồi chuyển về cửa sổ đó để xem phụ đề."),
                 ("Dịch một lần", "Dùng cho một cảnh tĩnh, như menu hoặc ảnh. Chọn vùng rồi bấm Bắt đầu để chụp và dịch một lần. Bấm lại để chụp cảnh mới."),
-                ("Text Hook", "Mở game ở chế độ cửa sổ hoặc không viền. Bật Text Hook, chọn cửa sổ game hoặc tệp .exe rồi bấm Bắt đầu. Chuyển qua vài câu thoại, xem trước trong Chọn luồng chữ và bấm Dịch luồng này khi nội dung khớp với game."),
+                ("Text Hook", "Đọc lời thoại trực tiếp từ tiến trình game mà không cần OCR. Xem chi tiết từng bước và danh sách engine hỗ trợ trong mục Text Hook bên dưới."),
+            )),
+            ("Text Hook", (
+                ("1. Bật và chọn luồng chữ", "Mở game ở chế độ cửa sổ hoặc cửa sổ không viền. Gạt Text Hook trên màn hình chính, bấm Chọn cửa sổ game hoặc Chọn game (.exe) rồi bấm Bắt đầu. Chuyển qua 1–2 câu thoại, xem trước trong Chọn luồng chữ và bấm Dịch luồng này khi nội dung khớp với game. App tự ghi nhớ lựa chọn cho lần chơi sau."),
+                ("2. Engine hỗ trợ & Bảo vệ Anti-Cheat", "Tích hợp bộ Text Hook Frida cho game Windows x86/x64, hỗ trợ Ren'Py, Kirikiri, Artemis, RPG Maker RGSS, Unity, Unreal Engine, Godot, NW.js / Electron, .NET và game dùng Win32 GDI kèm chế độ tự dò luồng chữ. Trước khi kết nối, app tự kiểm tra và chặn gắn vào tiến trình nếu phát hiện phần mềm Anti-Cheat."),
+                ("3. Đa luồng & Luồng tên người nói", "Khi game tách riêng lời thoại chính và khung lựa chọn, bật Đa luồng Text Hook trong Cài đặt → Nâng cao để dịch song song 2 luồng. Nếu tên nhân vật nằm ở luồng riêng, chọn mục Luồng tên người nói để Qwen giữ đúng ngữ cảnh hội thoại."),
+                ("4. Định vị phụ đề & Yêu cầu", "App dùng PP-OCRv6 Tiny Det để đặt phụ đề đúng hộp thoại (có thể bấm Dò vị trí bằng OCR nếu cần; khi thiếu tọa độ, phụ đề hiện gọn gần đáy cửa sổ). Cần có thư viện frida (cài trong Quản lý mô hình → Thư viện) và Microsoft Visual C++ v14 Redistributable (x64). Nếu game không có luồng phù hợp, tắt Text Hook để dùng OCR."),
             )),
             ("Mức dịch và quản lý mô hình", (
                 ("Flash", "Dùng để bắt đầu và ưu tiên tốc độ."),
@@ -66,6 +72,14 @@ GUIDE_TEXT = {
                 ("Hội thoại tự nhiên hơn · 0.2 – 0.5", "Giúp lời thoại đời thường trong game hoặc manga mềm mại, bớt khô cứng hơn mà vẫn giữ đúng ý gốc. Khoảng này phát huy tốt nhất từ mức Ultra (4B), Extreme (9B) đến Ultimate (27B)."),
                 ("Khi bật Thinking · 0.6", "Khi tích chọn Thinking để mô hình suy luận trước khi dịch, mức 0.5 – 0.6 giúp bước suy nghĩ mượt mà hơn, tránh lặp ý và cho câu trả lời cuối tự nhiên."),
                 ("Thử nghiệm sáng tạo · 0.8 – 1.5", "Cách dùng từ phóng khoáng và giàu biến hóa, nhưng dễ dịch thoáng quá mức, lệch giọng nhân vật hoặc thêm ý không có trong bản gốc (nhất là ở mức 2B và 4B). Nếu thấy bản dịch kém ổn định, hãy kéo thanh trượt về lại 0.0 – 0.3."),
+            )),
+            ("Tăng tốc giải mã", (
+                ("Tăng tốc giải mã là gì?", "Tùy chọn Tăng tốc giải mã nằm trong Cài đặt → Nâng cao, áp dụng cho mức Ultra (Qwen3.5-4B) khi tắt Vision và Thinking. Một mô hình nháp nhỏ đoán trước nhiều token để Qwen 4B xác nhận cùng lúc, giúp tăng tốc độ sinh chữ (t/s) và giảm độ trễ mà không làm giảm chất lượng dịch."),
+                ("Mặc định · Không", "Chạy Qwen 4B trực tiếp, không dùng thêm VRAM cho mô hình nháp. Phù hợp khi GPU còn ít bộ nhớ trống hoặc khi bạn bật Vision / Thinking."),
+                ("Live EAGLE 3 v2 (Khuyên dùng)", "Mô hình nháp thế hệ mới tối ưu chuyên biệt cho dịch Nhật/Anh → Việt trên Qwen3.5-4B (~178 MiB, chạy gọn trên GPU 6 GB VRAM). Nhanh hơn v1 khoảng 10–21% trên Vulkan, đặc biệt hiệu quả với lượng tử UD-Q5_K_XL và Q4_K_M."),
+                ("Live EAGLE 3 v1", "Phiên bản nháp nhỏ gọn hơn (~138 MiB), phù hợp khi muốn tiết kiệm thêm một ít VRAM hoặc so sánh tốc độ trực tiếp với v2."),
+                ("DFlash", "Mô hình nháp dung lượng lớn hơn (~433 MiB tải về, tốn thêm ~2,2 GiB VRAM, cần GPU từ 8 GB VRAM trở lên). Nghiêng về tiếng Anh/Code hơn là dịch tiếng Việt; với game Nhật/Anh → Việt, Live EAGLE 3 v2 thường nhanh và nhẹ VRAM hơn."),
+                ("Cách tải và theo dõi tốc độ", "Cả 3 gói tăng tốc đều không bắt buộc — tải tại Quản lý mô hình → Bộ chạy → Tăng tốc Qwen, rồi chọn trong Cài đặt → Nâng cao và bấm Lưu. Xem tốc độ (t/s) và độ trễ (ms/s) trực tiếp trên thẻ Hệ thống hoặc thanh Overlay."),
             )),
             ("Tùy chỉnh nâng cao", (
                 ("Nhiều vùng và ngữ cảnh", "Chọn từ một đến ba vùng trong Cài đặt rồi khoanh theo thứ tự trên màn hình chính. Dùng khung xem trước để kiểm tra. Khi sang đoạn hội thoại mới, bấm Xóa ngữ cảnh để bỏ các lượt thoại trước."),
@@ -119,7 +133,13 @@ GUIDE_TEXT = {
                 ("Translate screen area", "Use Select Area to draw around the text. Choose Full screen to scan the main display."),
                 ("Translate window for recording", "Click Choose window and select an app. Select a small area or use Whole window. Click Start and switch back to the source window."),
                 ("Translate once", "Use this for a still scene, such as a menu or an image. Select an area, then click Start to capture and translate once. Click again to capture a new scene."),
-                ("Text Hook", "Run the game in windowed or borderless mode. Enable Text Hook, select the game window or .exe file, then click Start. Advance through a few lines, preview the text in Choose text stream, and click Translate stream when it matches the dialogue."),
+                ("Text Hook", "Read game dialogue directly from the game process without OCR. See the dedicated Text Hook chapter below for step-by-step setup and supported engines."),
+            )),
+            ("Text Hook", (
+                ("1. Connect and pick a stream", "Run the game in windowed or borderless mode. Turn on Text Hook on the dashboard, select the game window or .exe file, and click Start. Advance through 1–2 lines, preview the text in Choose text stream, and click Translate stream when it matches the dialogue. Live Trans remembers your choice next time."),
+                ("2. Supported engines & Anti-Cheat safety", "Uses the integrated Frida Text Hook for x86/x64 Windows games, supporting Ren'Py, Kirikiri, Artemis, RPG Maker RGSS, Unity, Unreal Engine, Godot, NW.js / Electron, .NET, and Win32 GDI with automatic stream discovery. Before touching a process, it automatically blocks attachment if Anti-Cheat software is detected."),
+                ("3. Dual streams & speaker stream", "When a game splits dialogue and choices across separate streams, enable Dual Text Hook streams under Settings → Advanced to translate two streams in parallel. If character names arrive on a separate stream, select it in the Speaker stream picker so Qwen keeps accurate context."),
+                ("4. Subtitle placement & requirements", "Uses PP-OCRv6 Tiny Det to align subtitles with the dialogue box (use OCR layout discovery if needed; otherwise subtitles appear cleanly near the bottom). Requires the frida library (Model Manager → Libraries) and Microsoft Visual C++ v14 Redistributable (x64). If no stream matches, turn off Text Hook to fall back to OCR."),
             )),
             ("Presets and Model Manager", (
                 ("Flash", "Start here when speed matters."),
@@ -141,6 +161,14 @@ GUIDE_TEXT = {
                 ("More natural dialogue · 0.2 – 0.5", "Softens stiff phrasing in everyday game or manga conversations while staying faithful to the original meaning. Works best on Ultra (4B), Extreme (9B), and Ultimate (27B)."),
                 ("With Thinking on · 0.6", "When Thinking is enabled so the model reasons before answering, setting Temperature around 0.5 – 0.6 helps avoid repetitive reasoning loops and produces smoother final lines."),
                 ("Creative / experimental · 0.8 – 1.5", "Produces looser, more varied phrasing, with a higher chance of paraphrasing too freely or adding unstated nuance (especially on 2B and 4B models). If translations feel inconsistent, slide back down to 0.0 – 0.3."),
+            )),
+            ("Speculative decoding", (
+                ("What is speculative decoding?", "Found under Settings → Advanced → Speculative decoding, this feature accelerates the Ultra preset (Qwen3.5-4B) when Vision and Thinking are off. A compact draft model proposes multiple tokens ahead for Qwen 4B to verify in parallel, raising token speed (t/s) and lowering latency without changing translation quality."),
+                ("Default · None", "Runs Qwen 4B directly without extra draft VRAM. Best when GPU memory is tight or when Vision / Thinking is enabled."),
+                ("Live EAGLE 3 v2 (Recommended)", "Next-generation draft model trained specifically for Japanese/English → Vietnamese translation on Qwen3.5-4B (~178 MiB, fits cleanly on 6 GB VRAM GPUs). Roughly 10–21% faster than v1 on Vulkan, especially paired with UD-Q5_K_XL or Q4_K_M."),
+                ("Live EAGLE 3 v1", "Slightly smaller earlier draft model (~138 MiB), useful if you want to save a bit of extra VRAM or benchmark directly against v2."),
+                ("DFlash", "Larger general-purpose draft model (~433 MiB download, +2.2 GiB VRAM, requires an 8 GB+ GPU). Geared more toward English/Code than Vietnamese translation; for game dialogue, Live EAGLE 3 v2 is typically faster and much lighter on VRAM."),
+                ("How to install & monitor speed", "All three accelerators are optional — download them under Model Manager → Runtimes → Tăng tốc Qwen, then select one in Settings → Advanced and click Save. Track live speed (t/s) and latency (ms/s) in the System card or floating Overlay."),
             )),
             ("Advanced settings", (
                 ("Multiple regions and dialogue context", "Choose one to three regions in Settings, then draw them in order on the dashboard. Check the region preview. Use Clear context when a new conversation starts."),

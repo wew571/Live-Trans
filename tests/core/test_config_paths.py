@@ -147,10 +147,10 @@ def test_app_update_uses_config_and_falls_back_to_legacy_models(tmp_path, monkey
     assert not (legacy_dir / "ready.txt").exists()
 
 
-def test_app_version_is_bumped_to_0_1_7(tmp_path):
+def test_app_version_is_bumped_to_0_1_8(tmp_path):
     from core.app_update import display_version
     from core.config import APP_VERSION
 
-    assert APP_VERSION == "0.1.7"
-    assert display_version(tmp_path) == "0.1.7"
+    assert APP_VERSION == "0.1.8"
+    assert display_version(tmp_path) == "0.1.8"
 

@@ -196,7 +196,8 @@ main { width: min(468px, 100%); margin: 18px auto; padding: 12px; }
 .field textarea { resize: vertical; min-height: 144px; }
 .field select option, .interface-row select option { background: #212135; color: #f2f3fa; }
 .settings-action { padding: 4px 8px; cursor: pointer; font-size: 13px; }
-.settings-action:hover, .settings-action:focus-visible { filter: brightness(1.16); }
+.settings-action:not(:disabled):hover, .settings-action:not(:disabled):focus-visible { filter: brightness(1.16); }
+.settings-action:disabled { opacity: .45; cursor: not-allowed; filter: none; }
 .settings-subset { display: grid; gap: 9px; }
 .advanced > .settings-subset { margin-top: 9px; }
 .settings-subset[hidden] { display: none; }
@@ -675,16 +676,9 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('#qwen-vision-hint').hidden = visionSupported;
       const specMode = speculative.value || 'none';
       const specHint = $('#qwen-speculative-hint');
-      if (hasQwen() && specMode !== 'none') {
-        if (qwenModel !== '4b' || vision.checked || thinking.checked) {
-          specHint.textContent = boot.qwen_option_labels.spec_4b_only;
-          specHint.hidden = false;
-        } else if (boot.qwen_speculative_ready && !boot.qwen_speculative_ready[specMode]) {
-          specHint.textContent = boot.qwen_option_labels.spec_missing;
-          specHint.hidden = false;
-        } else {
-          specHint.hidden = true;
-        }
+      if (hasQwen() && specMode !== 'none' && (qwenModel !== '4b' || vision.checked || thinking.checked)) {
+        specHint.textContent = boot.qwen_option_labels.spec_4b_only;
+        specHint.hidden = false;
       } else {
         specHint.hidden = true;
       }
@@ -718,10 +712,24 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('#context-label').textContent = `Context ${qwenLabel()}`;
       $('#active-rule').textContent = ruleName || T.none; flow.disabled = locked || busy;
     }
+    let canSave = true;
     async function validate() {
       if (!boot) return; const n = ++serial;
-      try { const result = await window.pywebview.api.validate(draft()); if (n !== serial) return; note.textContent = result.message || T.guide; note.style.color = result.ok ? '' : '#f38ba8'; }
-      catch (error) { if (n === serial) { note.textContent = T.error; note.style.color = '#f38ba8'; } }
+      try {
+        const result = await window.pywebview.api.validate(draft());
+        if (n !== serial) return;
+        canSave = Boolean(result.ok);
+        note.textContent = result.message || T.guide;
+        note.style.color = result.ok ? '' : (result.color || '#f9e2af');
+        save.disabled = busy || !canSave;
+      } catch (error) {
+        if (n === serial) {
+          canSave = false;
+          note.textContent = T.error;
+          note.style.color = '#f38ba8';
+          save.disabled = true;
+        }
+      }
     }
     function changed() {
       const selection = draft();
@@ -732,10 +740,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       renderFields();
       validate();
     }
-    [det, rec, flow, jaModel, vision].forEach(field => field.addEventListener('change', changed)); context.addEventListener('input', changed);
+    [det, rec, flow, jaModel, vision, thinking, speculative].forEach(field => field.addEventListener('change', changed)); context.addEventListener('input', changed);
     historyTurns.addEventListener('input', validate);
     delay.addEventListener('input', validate);
-    [cropCount, thinking, backend, speculative, visionFast, overlayFontScale, overlayTextOutline, textHookDualStreams].forEach(field => field.addEventListener('change', validate));
+    [cropCount, backend, visionFast, overlayFontScale, overlayTextOutline, textHookDualStreams].forEach(field => field.addEventListener('change', validate));
     overlayBgOpacity.addEventListener('input', () => {
       overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;
       validate();
@@ -780,7 +788,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       }
       catch (error) { note.textContent = T.error; }
       finally {
-        win.inert = false; busy = false; $('#manage-rules').disabled = save.disabled = false;
+        win.inert = false; busy = false; $('#manage-rules').disabled = false; save.disabled = !canSave;
         renderFields(); validate();
       }
     });
@@ -825,10 +833,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       try { await window.pywebview.api.close(); } catch (error) { busy = false; note.textContent = T.error; }
     });
     save.addEventListener('click', async () => {
-      if (busy) return; busy = true; save.disabled = $('#manage-rules').disabled = true; renderFields(); ++serial;
-      try { const result = await window.pywebview.api.save(draft()); if (result.ok) { await window.pywebview.api.close(); return; } note.textContent = result.message || T.error; note.style.color = '#f38ba8'; }
-      catch (error) { note.textContent = T.error; note.style.color = '#f38ba8'; }
-      finally { busy = false; save.disabled = $('#manage-rules').disabled = false; renderFields(); }
+      if (busy || !canSave) return; busy = true; save.disabled = $('#manage-rules').disabled = true; renderFields(); ++serial;
+      try { const result = await window.pywebview.api.save(draft()); if (result.ok) { await window.pywebview.api.close(); return; } canSave = false; note.textContent = result.message || T.error; note.style.color = result.color || '#f38ba8'; }
+      catch (error) { canSave = false; note.textContent = T.error; note.style.color = '#f38ba8'; }
+      finally { busy = false; $('#manage-rules').disabled = false; save.disabled = !canSave; renderFields(); }
     });
     async function bootstrap() {
       if (boot) return; const data = await window.pywebview.api.bootstrap(); boot = data; T = labels[data.language] || labels.EN;

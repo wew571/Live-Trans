@@ -227,6 +227,13 @@ def _initial_preset_index(settings):
     return _routing_preset_index(settings.flow, settings.ja_model, settings.qwen_model)
 
 
+_SPECULATIVE_REQUIREMENTS = {
+    QWEN_SPEC_DFLASH: ("DFlash (Qwen 4B)", qwen_dflash_path),
+    QWEN_SPEC_EAGLE3_V1: ("Live EAGLE 3 v1 (Qwen 4B)", qwen_eagle3_v1_path),
+    QWEN_SPEC_EAGLE3_V2: ("Live EAGLE 3 v2 (Qwen 4B)", qwen_eagle3_v2_path),
+}
+
+
 def selection_status(root, settings, texts, *, original):
     """Return the same validation message and severity for either settings window."""
     if settings is None:
@@ -237,6 +244,17 @@ def selection_status(root, settings, texts, *, original):
             missing = [item.label for item in model_items(root, settings) if not item.is_ready()]
         except Exception as error:
             return f"{texts['error']}\n{error}", "#f38ba8"
+        if (
+            settings.flow == FLOW_DIRECT
+            and settings.qwen_model == "4b"
+            and not settings.qwen_vision
+            and not settings.qwen_thinking
+            and settings.qwen_speculative in _SPECULATIVE_REQUIREMENTS
+        ):
+            spec_label, path_fn = _SPECULATIVE_REQUIREMENTS[settings.qwen_speculative]
+            target_path = path_fn(root, settings.qwen_model)
+            if target_path is None or not target_path.is_file():
+                missing.append(spec_label)
         if missing:
             models = "\n".join(f"• {label}" for label in missing)
             return texts["missing"].format(models=models), "#f9e2af"
@@ -272,6 +290,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._primary_labels = []
         self._muted_labels = []
         self._update_settings = None
+        self._save_enabled = True
         self._ready = False
         self._flow_options = {self._texts[flow]: flow for flow in (FLOW_PIVOT, FLOW_NLLB_VINAI, FLOW_DIRECT)}
 
@@ -304,7 +323,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.guide = ctk.CTkLabel(self._footer, text=self._texts["guide"], text_color="#bac2de")
         self.guide.pack(anchor="w", pady=(0, 2))
         self.status = ctk.CTkLabel(self._footer, text="", anchor="w", justify="left", wraplength=385)
-        self.save_button = ctk.CTkButton(self._footer, text=self._texts["save"], command=self._save)
+        self.save_button = ctk.CTkButton(
+            self._footer, text=self._texts["save"], text_color_disabled="#6c7086", command=self._save,
+        )
         self.save_button.pack(fill="x")
 
         self._body_host = ctk.CTkFrame(content, fg_color="transparent")
@@ -429,8 +450,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         delay_label = ctk.CTkLabel(delay_row, text=self._texts["post_translation_delay"], wraplength=250)
         delay_label.pack(side="left")
         self._primary_labels.append(delay_label)
-        self.delay_entry = ctk.CTkEntry(delay_row, width=100, height=26)
-        self.delay_entry.insert(0, str(settings.post_translation_delay_ms))
+        self._delay_text = StringVar(self, str(settings.post_translation_delay_ms))
+        self.delay_entry = ctk.CTkEntry(delay_row, width=100, height=26, textvariable=self._delay_text)
         self.delay_entry.pack(side="right")
         delay_hint = ctk.CTkLabel(body, text=self._texts["delay_hint"], text_color="#bac2de")
         delay_hint.pack(anchor="w", pady=(0, 3))
@@ -439,8 +460,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         history_label = ctk.CTkLabel(self.history_row, text=self._texts["history_turns"])
         history_label.pack(side="left")
         self._primary_labels.append(history_label)
-        self.history_entry = ctk.CTkEntry(self.history_row, width=136, height=26)
-        self.history_entry.insert(0, str(settings.history_turns))
+        self._history_text = StringVar(self, str(settings.history_turns))
+        self.history_entry = ctk.CTkEntry(self.history_row, width=136, height=26, textvariable=self._history_text)
         self.history_entry.pack(side="right")
 
         self.animation_switch = ctk.CTkSwitch(body, text="Animation", command=self._update_selection)
@@ -625,6 +646,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.context_entry.bind("<KeyRelease>", self._update_selection)
         self.history_entry.bind("<KeyRelease>", self._update_selection)
         self.delay_entry.bind("<KeyRelease>", self._update_selection)
+        for text_var in (self.context_text, self._history_text, self._delay_text):
+            text_var.trace_add("write", lambda *_args: self._ready and self._update_selection())
         self.bind("<MouseWheel>", self._on_mousewheel, add="+")
         self.bind("<Map>", self._map_appearance, add="+")
         self.bind("<Unmap>", self._unmap_appearance, add="+")
@@ -1257,21 +1280,20 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         if direct and mode != QWEN_SPEC_NONE:
             if self._qwen_model != "4b" or using_vision or bool(self.thinking_checkbox.get()):
                 hint = self._texts["qwen_spec_4b_only"]
-            else:
-                path_lookup = {
-                    QWEN_SPEC_DFLASH: qwen_dflash_path(self._root_path, self._qwen_model),
-                    QWEN_SPEC_EAGLE3_V1: qwen_eagle3_v1_path(self._root_path, self._qwen_model),
-                    QWEN_SPEC_EAGLE3_V2: qwen_eagle3_v2_path(self._root_path, self._qwen_model),
-                }
-                target_path = path_lookup.get(mode)
-                if target_path is None or not target_path.is_file():
-                    hint = self._texts["qwen_spec_missing"]
         if hint:
             self.speculative_hint.configure(text=hint)
             if not self.speculative_hint.winfo_manager():
                 self.speculative_hint.pack(fill="x", pady=(2, 0), after=self._speculative_row)
         elif self.speculative_hint.winfo_manager():
             self.speculative_hint.pack_forget()
+
+    def _set_save_enabled(self, enabled: bool) -> None:
+        self._save_enabled = bool(enabled)
+        theme = self._appearance or _STANDARD
+        self.save_button.configure(
+            state="normal" if self._save_enabled else "disabled",
+            fg_color=theme.control if self._save_enabled else "#313244",
+        )
 
     def _check_selection(self, settings):
         if settings is None:
@@ -1281,15 +1303,19 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 delay = -1
             if not valid_post_translation_delay(delay):
                 self._show_status(self._texts["invalid_delay"], "#f38ba8")
+                self._set_save_enabled(False)
                 return False
         if settings is None and self._history_value() is None:
             self._show_status(self._texts["invalid_history"], "#f38ba8")
+            self._set_save_enabled(False)
             return False
         message, color = selection_status(
             self._root_path, settings, self._texts, original=self._original,
         )
         self._show_status(message, color)
-        return not message
+        valid = not message
+        self._set_save_enabled(valid)
+        return valid
 
     def _save(self):
         settings = self._selection()

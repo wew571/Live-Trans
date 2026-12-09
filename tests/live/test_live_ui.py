@@ -370,33 +370,40 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         guide = dashboard._guide_window
         dashboard.update()
         assert guide.title() == "Hướng dẫn Live Trans"
-        assert len(guide.chapter_bodies) == 10
+        assert len(guide.chapter_bodies) == 12
         assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [0]
-        guide.chapter_buttons[2].invoke()
-        dashboard.update()
-        assert guide.chapter_bodies[2].winfo_ismapped()
-        assert not any(widget.grid_slaves() for widget in guide.chapter_bodies[2].winfo_children())
-        assert "Cấu hình tham khảo" in guide.chapter_buttons[3].cget("text")
+        assert "Text Hook" in guide.chapter_buttons[2].cget("text")
         guide.chapter_buttons[3].invoke()
         dashboard.update()
-        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [3]
-        assert any(len(widget.grid_slaves()) == 28 for widget in guide.chapter_bodies[3].winfo_children())
-        assert "Lượng tử Qwen" in guide.chapter_buttons[4].cget("text")
+        assert guide.chapter_bodies[3].winfo_ismapped()
+        assert not any(widget.grid_slaves() for widget in guide.chapter_bodies[3].winfo_children())
+        assert "Cấu hình tham khảo" in guide.chapter_buttons[4].cget("text")
         guide.chapter_buttons[4].invoke()
         dashboard.update()
         assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [4]
-        quantization = [widget.cget("text") for widget in guide.chapter_bodies[4].winfo_children()]
+        assert any(len(widget.grid_slaves()) == 28 for widget in guide.chapter_bodies[4].winfo_children())
+        assert "Lượng tử Qwen" in guide.chapter_buttons[5].cget("text")
+        guide.chapter_buttons[5].invoke()
+        dashboard.update()
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [5]
+        quantization = [widget.cget("text") for widget in guide.chapter_bodies[5].winfo_children()]
         assert any("Q4_K_M" in text and "IQ3_XS" in text and "Q8_0" in text for text in quantization)
-        assert "Độ sáng tạo (Temperature)" in guide.chapter_buttons[5].cget("text")
-        advanced = [widget.cget("text") for widget in guide.chapter_bodies[6].winfo_children()]
-        assert not any("Q4_K_M" in text for text in advanced)
-        assert "Từ điển game" in guide.chapter_buttons[7].cget("text")
+        assert "Độ sáng tạo (Temperature)" in guide.chapter_buttons[6].cget("text")
+        assert "Tăng tốc giải mã" in guide.chapter_buttons[7].cget("text")
         guide.chapter_buttons[7].invoke()
         dashboard.update()
-        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [7]
-        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[7].winfo_children()]
+        spec_texts = [widget.cget("text") for widget in guide.chapter_bodies[7].winfo_children()]
+        assert any("Live EAGLE 3 v2" in text for text in spec_texts)
+        assert any("DFlash" in text for text in spec_texts)
+        advanced = [widget.cget("text") for widget in guide.chapter_bodies[8].winfo_children()]
+        assert not any("Q4_K_M" in text for text in advanced)
+        assert "Từ điển game" in guide.chapter_buttons[9].cget("text")
+        guide.chapter_buttons[9].invoke()
+        dashboard.update()
+        assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [9]
+        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[9].winfo_children()]
         assert any("Cài đặt → Nâng cao" in text and "gạt Bật từ điển game" in text for text in dictionary)
-        assert any("Cài đặt → Nâng cao → Ô tên người nói" in text for text in dictionary)
+        assert any("Cài đặt → Nâng cao → Ô tên người nói" in text and "Đánh dấu ô tên" in text for text in dictionary)
         assert any("Lượt thoại trong ngữ cảnh lớn hơn 0" in text for text in dictionary)
         assert guide.grab_current() is guide
         dashboard.btn_guide.invoke()
@@ -413,15 +420,17 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         dashboard.update()
         assert guide.title() == "Live Trans Guide"
         assert "Quick start" in guide.chapter_buttons[0].cget("text")
-        assert "Hardware estimates" in guide.chapter_buttons[3].cget("text")
-        assert "Qwen quantization" in guide.chapter_buttons[4].cget("text")
-        assert "Temperature (Qwen)" in guide.chapter_buttons[5].cget("text")
+        assert "Text Hook" in guide.chapter_buttons[2].cget("text")
+        assert "Hardware estimates" in guide.chapter_buttons[4].cget("text")
+        assert "Qwen quantization" in guide.chapter_buttons[5].cget("text")
+        assert "Temperature (Qwen)" in guide.chapter_buttons[6].cget("text")
+        assert "Speculative decoding" in guide.chapter_buttons[7].cget("text")
         assert guide.chapter_bodies[0].winfo_ismapped()
-        assert "Game dictionary" in guide.chapter_buttons[7].cget("text")
-        guide.chapter_buttons[7].invoke()
+        assert "Game dictionary" in guide.chapter_buttons[9].cget("text")
+        guide.chapter_buttons[9].invoke()
         dashboard.update()
-        assert guide.chapter_bodies[7].winfo_ismapped()
-        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[7].winfo_children()]
+        assert guide.chapter_bodies[9].winfo_ismapped()
+        dictionary = [widget.cget("text") for widget in guide.chapter_bodies[9].winfo_children()]
         assert any("Settings → Advanced" in text and "turn on Enable game dictionary" in text for text in dictionary)
         assert any("Settings → Advanced → Speaker-name boxes" in text for text in dictionary)
         assert any("Dialogue turns in context is above 0" in text for text in dictionary)
@@ -1522,11 +1531,54 @@ def test_high_missing_model_blocks_save_with_warning(panel, tmp_path, monkeypatc
     dashboard.btn_settings.invoke()
     dialog = dashboard._settings_window
     dialog._choose_preset(2)
+    assert dialog.save_button.cget("state") == "disabled"
     dialog.save_button.invoke()
     assert dialog.winfo_exists()
     assert "Qwen 2B" in dialog.status.cget("text")
     assert OCRSettings.load(tmp_path) == OCRSettings()
     dialog.destroy()
+
+
+def test_missing_qwen_speculative_joins_yellow_warning_and_disables_save(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import PRESETS
+    from core.setup.setup_models import qwen_eagle3_v2_path
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "_ocr_settings", PRESETS["Ultra"])
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        dialog.advanced_button.invoke()
+        assert dialog.save_button.cget("state") == "normal"
+
+        dialog.speculative_menu.set("Live EAGLE 3 v2")
+        dialog._update_selection()
+        assert not dialog.speculative_hint.winfo_manager()
+        assert "Live EAGLE 3 v2 (Qwen 4B)" in dialog.status.cget("text")
+        assert dialog.status.cget("text_color") == "#f9e2af"
+        assert dialog.save_button.cget("state") == "disabled"
+
+        # Switching back to "Không" clears the yellow warning and unlocks Save.
+        dialog.speculative_menu.set("Không")
+        dialog._update_selection()
+        assert dialog.status.cget("text") == ""
+        assert dialog.save_button.cget("state") == "normal"
+
+        # Installing the draft GGUF allows selecting and saving Live EAGLE 3 v2.
+        draft_file = qwen_eagle3_v2_path(tmp_path, "4b")
+        draft_file.parent.mkdir(parents=True, exist_ok=True)
+        draft_file.write_bytes(b"gguf")
+        dialog.speculative_menu.set("Live EAGLE 3 v2")
+        dialog._update_selection()
+        assert dialog.status.cget("text") == ""
+        assert dialog.save_button.cget("state") == "normal"
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
 
 
 def test_sidebar_setup_offers_missing_nllb_after_medium_save_is_blocked(panel, tmp_path, monkeypatch):
