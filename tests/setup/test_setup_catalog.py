@@ -103,6 +103,7 @@ def test_catalog_lists_all_models_and_separates_optional_system_inventory(projec
     assert qwen_runtimes == {
         "live-qwen-runtime", "live-qwen-cuda-runtime",
         "live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b",
+        "live-qwen-eagle3-v3-4b",
     }
     assert resources["live-qwen-runtime"].download_size > 0
     assert resources["live-qwen-cuda-runtime"].download_size > 0
@@ -552,3 +553,44 @@ def test_main_library_description_uses_live_trans_app_name(project):
     resource = _resources(_catalog(project))["main:pywebview"]
     assert "Live Trans" in resource.description
     assert "MangaLens" not in resource.description
+
+
+def test_english_catalog_localizes_all_groups_labels_and_descriptions(project):
+    import re
+    from core.setup.setup_catalog import build_setup_catalog
+
+    (project / "requirements.txt").write_text("pywebview==6.2.1\n", encoding="utf-8")
+    (project / "requirements-live.txt").write_text(
+        "numpy==2.2.6\nonnxruntime==1.26.0\nctranslate2==4.8.5\n", encoding="utf-8"
+    )
+
+    vi_catalog = build_setup_catalog(project)
+    en_catalog = build_setup_catalog(project, lang="EN")
+    assert [r.item.key for r in en_catalog.resources] == [r.item.key for r in vi_catalog.resources]
+
+    en_resources = _resources(en_catalog)
+    assert en_resources["live-qwen-runtime"].group == "Qwen Runtimes"
+    assert en_resources["live-qwen-cuda-runtime"].group == "Qwen Runtimes"
+    assert en_resources["live-qwen-dflash-4b"].group == "Qwen Acceleration"
+    assert en_resources["live-qwen-eagle3-v1-4b"].group == "Qwen Acceleration"
+    assert en_resources["live-qwen-eagle3-v2-4b"].group == "Qwen Acceleration"
+    assert en_resources["live-qwen-eagle3-v3-4b"].group == "Qwen Acceleration"
+    assert "Optional · Next-generation Live EAGLE 3 v2" in en_resources["live-qwen-eagle3-v2-4b"].description
+    assert "Optional · Compact Live EAGLE 3 v3" in en_resources["live-qwen-eagle3-v3-4b"].description
+    assert en_resources["system:live-python"].group == "Live Trans Environment"
+    assert en_resources["system:live-python"].label == "Live Trans Python"
+    assert en_resources["live-ocr-tiny-det"].group == "Flash · Base Models"
+    assert en_resources["live-ocr-tiny-det"].label == "PP-OCRv6 Tiny · Detection (ONNX)"
+    assert en_resources["live-ocr-tiny-rec"].group == "OCR · Additional Models"
+    assert en_resources["live-ocr-tiny-rec"].label == "PP-OCRv6 Tiny · Recognition (ONNX)"
+    assert en_resources["translate-ja-en"].label == "Japanese → English (Mitsua ElanMT)"
+    assert en_resources["live-translate-en-vi"].label == "English → Vietnamese (VinAI Translate v2)"
+    assert en_resources["translate-ja-en-nllb"].group == "Translation · NLLB"
+    assert en_resources["main:pywebview"].group == "App Python"
+    assert en_resources["live:numpy"].group == "Live Trans · OCR & Image Processing"
+    assert en_resources["live:onnxruntime"].group == "Live Trans · Translation & Inference"
+
+    vietnamese_diacritics = re.compile(r"[\u00c0-\u024f\u1e00-\u1eff]")
+    for resource in en_catalog.resources:
+        for text in (resource.group, resource.label, resource.description):
+            assert not vietnamese_diacritics.search(text), f"{resource.item.key} still contains non-English text: {text!r}"

@@ -22,11 +22,25 @@
   const DEFAULT_MONITOR_MS = 5000;
   const WIN_STDCALL_ABI = IS_IA32 ? "stdcall" : "default";
   const NON_GAME_ENGINE_DLL_RE =
-    /^(coreclr|clr|mscorwks|clrjit|mscorjit|hostfxr|hostpolicy|system\.private\.corelib|mscorlib|mscorlib\.ni|gameoverlayrenderer|gameoverlayrenderer64|steamclient|steamclient64)\.dll$/i;
+    /^(coreclr|clr|mscorwks|clrjit|mscorjit|hostfxr|hostpolicy|system\.private\.corelib|mscorlib|mscorlib\.ni|gameoverlayrenderer|gameoverlayrenderer64|steamclient|steamclient64|steam_api|steam_api64|vcruntime\d*|vcruntime\d*_\d*|msvcp\d*|ucrtbase|msvcrt|concrt\d*|vccorlib\d*|python\d*|_ctypes|libffi.*)\.(dll|pyd|exe)$/i;
 
   const COALESCE_MS = 110;
   const REDRAW_DEDUP_MS = 1500;
   const AUTO_HOOK_PRIORITY = 94;
+
+  // Memory-assisted Discovery v2 parameters
+  const HIT_RADIUS_BEFORE = 32;
+  const HIT_RADIUS_AFTER = 256;
+  const MONITOR_DISABLE_GRACE_MS = 20;
+  const MONITOR_MIN_VEH_GRACE_MS = 20;
+  const MONITOR_REARM_DELAY_MS = 24;
+  const MAX_MONITOR_REARMS = 12;
+  const MAX_CANDIDATE_FUNCTIONS = 16;
+  const MAX_CALLER_DEPTH = 4;
+  const MAX_STACK_SCAN_SLOTS = 48;
+  const EVAL_SETTLE_MS = 45;
+  const SPAM_WINDOW_MS = 250;
+  const SPAM_MAX_CALLS = 20;
 
   const VALID_ENCODINGS = new Set(["utf-16-le", "utf-8", "utf-32-le", "cp932"]);
   const ORDERED_ENCODINGS = ["utf-16-le", "utf-32-le", "utf-8", "cp932"];
@@ -36,18 +50,38 @@
     "rdx",
     "r8",
     "r9",
+    "rcx+sso8",
+    "rdx+sso8",
+    "r8+sso8",
+    "r9+sso8",
+    "rcx+sso16",
+    "rdx+sso16",
+    "r8+sso16",
+    "r9+sso16",
+    "rcx+off0x18",
+    "rdx+off0x18",
+    "r8+off0x18",
+    "r9+off0x18",
+    "rcx+off0x10",
+    "rdx+off0x10",
+    "r8+off0x10",
+    "r9+off0x10",
     "rcx+0x0",
     "rcx+0x8",
     "rcx+0x10",
+    "rcx+0x18",
     "rdx+0x0",
     "rdx+0x8",
     "rdx+0x10",
+    "rdx+0x18",
     "r8+0x0",
     "r8+0x8",
     "r8+0x10",
+    "r8+0x18",
     "r9+0x0",
     "r9+0x8",
     "r9+0x10",
+    "r9+0x18",
   ];
 
   const IA32_PROBE_SLOTS = [
@@ -55,19 +89,47 @@
     "edx",
     "stack0",
     "stack1",
+    "ecx+sso8",
+    "edx+sso8",
+    "stack0+sso8",
+    "stack1+sso8",
+    "ecx+sso16",
+    "edx+sso16",
+    "stack0+sso16",
+    "stack1+sso16",
+    "ecx+off0x10",
+    "edx+off0x10",
+    "stack0+off0x10",
+    "stack1+off0x10",
+    "ecx+off0x18",
+    "edx+off0x18",
+    "stack0+off0x18",
+    "stack1+off0x18",
     "ecx+0x0",
+    "ecx+0x8",
     "edx+0x0",
+    "edx+0x8",
     "stack0+0x0",
+    "stack0+0x8",
     "stack1+0x0",
+    "stack1+0x8",
   ];
 
   const PROBE_SLOTS = IS_X64 ? X64_PROBE_SLOTS : IA32_PROBE_SLOTS;
 
   let monitorActive = false;
   let monitorStopping = false;
+  let monitorRearmPending = false;
+  let monitorRearmCount = 0;
+  let lastOnAccessTs = 0;
+  let monitorCollectTimer = null;
+  let evalSettleTimer = null;
+  let activeMonitorRanges = null;
+  let activeMonitorCallbacks = null;
   let discoveryActive = false;
   let discoveryTimer = null;
   const pendingProbeTimers = new Set();
+  const queuedCandidateProbes = [];
   const candidateListeners = [];
   const candidateTargets = new Set();
 
@@ -190,38 +252,102 @@
 
   function disableMemoryMonitor() {
     monitorStopping = false;
-    if (!monitorActive) {
-      return;
+    monitorRearmPending = false;
+    activeMonitorRanges = null;
+    activeMonitorCallbacks = null;
+    if (monitorCollectTimer !== null) {
+      clearTimeout(monitorCollectTimer);
+      monitorCollectTimer = null;
     }
-    monitorActive = false;
-    try {
-      if (typeof MemoryAccessMonitor !== "undefined" && MemoryAccessMonitor) {
-        MemoryAccessMonitor.disable();
+    if (monitorActive) {
+      monitorActive = false;
+      try {
+        if (typeof MemoryAccessMonitor !== "undefined" && MemoryAccessMonitor) {
+          MemoryAccessMonitor.disable();
+        }
+      } catch (_e) {
+        // Never throw on teardown.
       }
-    } catch (_e) {
-      // Never throw on teardown.
+    }
+    if (discoveryActive && !HookRuntime._disposed && queuedCandidateProbes.length > 0) {
+      flushQueuedCandidateProbes();
     }
   }
 
-  function scheduleDisableMemoryMonitor() {
+  function scheduleDisableMemoryMonitor(delayOverrideMs) {
     if (!monitorActive || monitorStopping) {
       return;
     }
     monitorStopping = true;
+    monitorRearmPending = false;
+    if (monitorCollectTimer !== null) {
+      clearTimeout(monitorCollectTimer);
+      monitorCollectTimer = null;
+    }
     // CRITICAL:
     // 1) Never call MemoryAccessMonitor.disable() synchronously inside onAccess() (frida-gum
     //    holds its non-recursive GMutex inside the Windows VEH handler when pagesTotal > 1).
-    // 2) Give a 20 ms grace tick so any concurrent PAGE_GUARD fault already waiting on the
-    //    QuickJS isolate lock finishes invoking `self->on_access` before disable() clears it
-    //    to JS_UNDEFINED (preventing QuickJS `JS_Call(JS_UNDEFINED)` TypeError).
+    // 2) Give at least a 20 ms grace tick so any concurrent PAGE_GUARD fault already waiting on
+    //    the QuickJS isolate lock finishes invoking `self->on_access` before disable() clears it.
+    const delayMs =
+      typeof delayOverrideMs === "number" && delayOverrideMs >= 20 ? delayOverrideMs : 20;
     const timerId = setTimeout(function () {
       pendingProbeTimers.delete(timerId);
       disableMemoryMonitor();
-    }, 20);
+    }, delayMs);
     pendingProbeTimers.add(timerId);
   }
 
+  function scheduleRearmMemoryMonitor() {
+    if (
+      !discoveryActive ||
+      !monitorActive ||
+      monitorStopping ||
+      monitorRearmPending ||
+      monitorRearmCount >= MAX_MONITOR_REARMS ||
+      !activeMonitorRanges ||
+      !activeMonitorCallbacks
+    ) {
+      return;
+    }
+    monitorRearmPending = true;
+    monitorRearmCount += 1;
+
+    function attemptRearm(delayMs) {
+      const timerId = setTimeout(function () {
+        pendingProbeTimers.delete(timerId);
+        if (
+          !discoveryActive ||
+          !monitorActive ||
+          monitorStopping ||
+          HookRuntime._disposed ||
+          !activeMonitorRanges ||
+          !activeMonitorCallbacks
+        ) {
+          monitorRearmPending = false;
+          return;
+        }
+        const elapsed = Date.now() - lastOnAccessTs;
+        if (elapsed < MONITOR_MIN_VEH_GRACE_MS) {
+          attemptRearm(Math.max(20, MONITOR_REARM_DELAY_MS - elapsed));
+          return;
+        }
+        monitorRearmPending = false;
+        try {
+          MemoryAccessMonitor.disable();
+          MemoryAccessMonitor.enable(activeMonitorRanges, activeMonitorCallbacks);
+        } catch (_e) {
+          // Ignore re-arm errors if target memory protection changed.
+        }
+      }, delayMs);
+      pendingProbeTimers.add(timerId);
+    }
+
+    attemptRearm(MONITOR_REARM_DELAY_MS);
+  }
+
   function detachCandidateListeners() {
+    queuedCandidateProbes.length = 0;
     while (candidateListeners.length > 0) {
       const entry = candidateListeners.pop();
       if (entry && !entry.promoted && entry.listener) {
@@ -238,9 +364,18 @@
   function stopActiveDiscovery(immediateMonitorDisable) {
     const immediate = immediateMonitorDisable !== false;
     discoveryActive = false;
+    queuedCandidateProbes.length = 0;
     if (discoveryTimer !== null) {
       clearTimeout(discoveryTimer);
       discoveryTimer = null;
+    }
+    if (monitorCollectTimer !== null) {
+      clearTimeout(monitorCollectTimer);
+      monitorCollectTimer = null;
+    }
+    if (evalSettleTimer !== null) {
+      clearTimeout(evalSettleTimer);
+      evalSettleTimer = null;
     }
     if (immediate) {
       for (const timerId of pendingProbeTimers) {
@@ -249,7 +384,7 @@
       pendingProbeTimers.clear();
       disableMemoryMonitor();
     } else {
-      scheduleDisableMemoryMonitor();
+      scheduleDisableMemoryMonitor(20);
     }
     detachCandidateListeners();
   }
@@ -915,30 +1050,130 @@
     }
     const clean = slotSpec.trim().toLowerCase();
     const match =
-      /^(arg[0-7]|rcx|rdx|r8|r9|ecx|edx|stack[0-7])(?:\+(deref|0x[0-9a-f]{1,4}))?$/.exec(clean);
+      /^(arg[0-7]|rcx|rdx|r8|r9|ecx|edx|stack[0-7])(?:\+(deref|0x[0-9a-f]{1,4}|off0x[0-9a-f]{1,4}|sso8|sso16))?$/.exec(
+        clean
+      );
     if (!match) {
       return null;
     }
     const baseName = match[1];
-    const derefPart = match[2] || "";
-    let hasDeref = false;
-    let derefOffset = 0;
-    if (derefPart === "deref") {
-      hasDeref = true;
-      derefOffset = 0;
-    } else if (derefPart.startsWith("0x")) {
-      hasDeref = true;
-      derefOffset = parseInt(derefPart.slice(2), 16);
+    const modPart = match[2] || "";
+    let kind = "raw";
+    let offset = 0;
+    if (modPart === "deref") {
+      kind = "deref";
+      offset = 0;
+    } else if (modPart.startsWith("0x")) {
+      kind = "deref";
+      offset = parseInt(modPart.slice(2), 16);
+    } else if (modPart.startsWith("off0x")) {
+      kind = "off";
+      offset = parseInt(modPart.slice(5), 16);
+      if (offset <= 0 || offset > 0x200) {
+        return null;
+      }
+    } else if (modPart === "sso8") {
+      kind = "sso8";
+    } else if (modPart === "sso16") {
+      kind = "sso16";
     }
     return {
       canonical: clean,
       baseName: baseName,
-      hasDeref: hasDeref,
-      derefOffset: derefOffset,
+      kind: kind,
+      offset: offset,
+      hasDeref: kind === "deref",
+      derefOffset: kind === "deref" ? offset : 0,
     };
   }
 
-  function resolveSlotPointer(context, args, parsedSlot) {
+  function readSlotSizeField(ptrAddr) {
+    if (IS_X64) {
+      const u64 = ptrAddr.readU64();
+      if (u64.compare(uint64(0x100000)) > 0) {
+        return -1;
+      }
+      return u64.toNumber();
+    }
+    const u32 = ptrAddr.readU32();
+    return u32 <= 0x100000 ? u32 : -1;
+  }
+
+  // Declarative SLOT_READERS registry: extend here to support additional engine string containers.
+  const SLOT_READERS = {
+    raw(basePtr, _parsedSlot) {
+      return basePtr;
+    },
+    deref(basePtr, parsedSlot) {
+      const target = basePtr.add(parsedSlot.offset).readPointer();
+      return isPlausiblePtr(target) ? target : null;
+    },
+    off(basePtr, parsedSlot) {
+      const target = basePtr.add(parsedSlot.offset);
+      return isPlausiblePtr(target) ? target : null;
+    },
+    sso8(basePtr, _parsedSlot) {
+      const sizeOff = 0x10;
+      const capOff = IS_X64 ? 0x18 : 0x14;
+      const size = readSlotSizeField(basePtr.add(sizeOff));
+      const cap = readSlotSizeField(basePtr.add(capOff));
+      if (size < 2 || size > 4096 || cap < 15 || cap > 65536) {
+        return null;
+      }
+      if (cap === 15) {
+        if (size >= 16 || basePtr.add(size).readU8() !== 0) {
+          return null;
+        }
+        return basePtr;
+      }
+      if (size > cap) {
+        return null;
+      }
+      const heapPtr = basePtr.readPointer();
+      if (!isPlausiblePtr(heapPtr) || heapPtr.add(size).readU8() !== 0) {
+        return null;
+      }
+      return heapPtr;
+    },
+    sso16(basePtr, _parsedSlot) {
+      const sizeOff = 0x10;
+      const capOff = IS_X64 ? 0x18 : 0x14;
+      const size = readSlotSizeField(basePtr.add(sizeOff));
+      const cap = readSlotSizeField(basePtr.add(capOff));
+      if (size < 2 || size > 2048 || cap < 7 || cap > 32768) {
+        return null;
+      }
+      if (cap === 7) {
+        if (size >= 8 || basePtr.add(size * 2).readU16() !== 0) {
+          return null;
+        }
+        return basePtr;
+      }
+      if (size > cap) {
+        return null;
+      }
+      const heapPtr = basePtr.readPointer();
+      if (!isPlausiblePtr(heapPtr) || heapPtr.add(size * 2).readU16() !== 0) {
+        return null;
+      }
+      return heapPtr;
+    },
+  };
+
+  function isSlotCompatibleWithEncoding(parsedSlot, encoding) {
+    if (!parsedSlot) {
+      return false;
+    }
+    if (parsedSlot.kind === "sso8") {
+      return encoding === "utf-8" || encoding === "cp932";
+    }
+    if (parsedSlot.kind === "sso16") {
+      return encoding === "utf-16-le";
+    }
+    return true;
+  }
+
+  function resolveBaseRegisterPointer(context, args, parsedSlot) {
     if (!parsedSlot || !context) {
       return null;
     }
@@ -988,17 +1223,20 @@
       }
     }
 
-    if (!isPlausiblePtr(basePtr)) {
+    return isPlausiblePtr(basePtr) ? basePtr : null;
+  }
+
+  function resolveSlotPointer(context, args, parsedSlot) {
+    const basePtr = resolveBaseRegisterPointer(context, args, parsedSlot);
+    if (!basePtr) {
       return null;
     }
-
-    if (!parsedSlot.hasDeref) {
-      return basePtr;
+    const reader = SLOT_READERS[parsedSlot.kind];
+    if (typeof reader !== "function") {
+      return null;
     }
-
     try {
-      const target = basePtr.add(parsedSlot.derefOffset).readPointer();
-      return isPlausiblePtr(target) ? target : null;
+      return reader(basePtr, parsedSlot);
     } catch (_e) {
       return null;
     }
@@ -1158,7 +1396,7 @@
         if (!text || text.trim().length < 2) {
           return null;
         }
-        return { text: text, rawHex: null, encoding: "utf-16-le" };
+        return { text: text, rawHex: null, encoding: "utf-16-le", readableCount: readable };
       } catch (_e) {
         return null;
       }
@@ -1202,6 +1440,7 @@
         text: null,
         rawHex: HookRuntime.bytesToHex(bytes),
         encoding: "utf-32-le",
+        readableCount: readable,
       };
     }
 
@@ -1285,6 +1524,7 @@
         text: null,
         rawHex: HookRuntime.bytesToHex(bytes),
         encoding: "utf-8",
+        readableCount: readable,
       };
     }
 
@@ -1330,6 +1570,7 @@
         text: null,
         rawHex: HookRuntime.bytesToHex(bytes),
         encoding: "cp932",
+        readableCount: nonSpace,
       };
     }
 
@@ -1363,6 +1604,9 @@
       const pageEncs = Array.from(pageRec.encodings);
       for (let e = 0; e < pageEncs.length; e++) {
         const enc = pageEncs[e];
+        if (!isSlotCompatibleWithEncoding(item.slot, enc)) {
+          continue;
+        }
         const payload = readEncodedStringPayload(item.ptr, enc, true);
         if (payload) {
           return {
@@ -1370,6 +1614,8 @@
             parsedSlot: item.slot,
             encoding: enc,
             payload: payload,
+            tier: 3,
+            readableCount: payload.readableCount || 2,
           };
         }
       }
@@ -1386,6 +1632,9 @@
       const pageEncs = Array.from(pageRec.encodings);
       for (let e = 0; e < pageEncs.length; e++) {
         const enc = pageEncs[e];
+        if (!isSlotCompatibleWithEncoding(item.slot, enc)) {
+          continue;
+        }
         const payload = readEncodedStringPayload(item.ptr, enc, true);
         if (payload) {
           return {
@@ -1393,6 +1642,8 @@
             parsedSlot: item.slot,
             encoding: enc,
             payload: payload,
+            tier: 2,
+            readableCount: payload.readableCount || 2,
           };
         }
       }
@@ -1403,6 +1654,9 @@
       const item = resolvedSlots[i];
       for (let e = 0; e < candidateEncodings.length; e++) {
         const enc = candidateEncodings[e];
+        if (!isSlotCompatibleWithEncoding(item.slot, enc)) {
+          continue;
+        }
         const payload = readEncodedStringPayload(item.ptr, enc, true);
         if (payload) {
           return {
@@ -1410,6 +1664,8 @@
             parsedSlot: item.slot,
             encoding: enc,
             payload: payload,
+            tier: 1,
+            readableCount: payload.readableCount || 2,
           };
         }
       }
@@ -1435,96 +1691,359 @@
     );
   }
 
+  function computeCandidateScore(fnInfo, hit) {
+    const depth = typeof fnInfo.callerDepth === "number" ? fnInfo.callerDepth : 0;
+    const tierScore = (hit.tier || 1) * 1000;
+    const depthBonus = depth >= 1 && depth <= 3 ? 250 : depth > 3 ? -100 : 0;
+    const lenBonus = Math.min(240, (hit.readableCount || 2) * 6);
+    const slotBonus =
+      hit.parsedSlot && (hit.parsedSlot.kind === "sso8" || hit.parsedSlot.kind === "sso16")
+        ? 40
+        : 0;
+    return tierScore + depthBonus + lenBonus + slotBonus;
+  }
+
+  function finalizeBestCandidate() {
+    evalSettleTimer = null;
+    if (HookRuntime._disposed || !discoveryActive) {
+      return;
+    }
+
+    if (monitorActive) {
+      const elapsed = Date.now() - lastOnAccessTs;
+      if (elapsed < MONITOR_MIN_VEH_GRACE_MS) {
+        evalSettleTimer = setTimeout(
+          finalizeBestCandidate,
+          Math.max(10, MONITOR_REARM_DELAY_MS - elapsed)
+        );
+        return;
+      }
+    }
+
+    let winner = null;
+    for (let i = 0; i < candidateListeners.length; i++) {
+      const holder = candidateListeners[i];
+      if (!holder || holder.isSpammer || !holder.bestMatch || !holder.listener) {
+        continue;
+      }
+      if (!winner || holder.bestMatch.score > winner.bestMatch.score) {
+        winner = holder;
+      }
+    }
+
+    if (!winner) {
+      return;
+    }
+
+    const best = winner.bestMatch;
+    const fnInfo = winner.fnInfo;
+    const hit = best.hit;
+    const spec = buildAutoHookSpec(fnInfo.moduleName, fnInfo.rvaHex, hit.slotSpec, hit.encoding);
+    const specKey = normalizeSpecKey(
+      fnInfo.moduleName,
+      fnInfo.rvaHex,
+      hit.slotSpec,
+      hit.encoding
+    );
+    const label = "Auto OCR (" + fnInfo.moduleName + "+0x" + fnInfo.rvaHex + ")";
+
+    if (!installedAutoHooks.has(specKey)) {
+      winner.promoted = true;
+      winner.activatePromotion({
+        spec: spec,
+        label: label,
+        parsedSlot: hit.parsedSlot,
+        encoding: hit.encoding,
+      });
+      installedAutoHooks.set(specKey, winner.listener);
+    }
+
+    const emitPayload = winner.latestPayload || hit.payload;
+    // Safe synchronous disable outside VEH (verified >= MONITOR_MIN_VEH_GRACE_MS since last fault)
+    // so all PAGE_GUARD flags are guaranteed cleared before auto_hook_found is emitted.
+    stopActiveDiscovery(true);
+    submitAutoHookPayload(spec, label, emitPayload);
+    send({
+      type: "auto_hook_found",
+      spec: spec,
+    });
+  }
+
+  function scheduleEvalSettle() {
+    if (evalSettleTimer !== null || !discoveryActive || HookRuntime._disposed) {
+      return;
+    }
+    evalSettleTimer = setTimeout(function () {
+      finalizeBestCandidate();
+    }, EVAL_SETTLE_MS);
+  }
+
+  function looksLikeCallReturnAddress(retAddr, ownerBase) {
+    try {
+      const minDelta = retAddr.sub(ownerBase).toInt32();
+      if (minDelta >= 5 && retAddr.sub(5).readU8() === 0xe8) {
+        return true;
+      }
+      const maxBack = Math.min(7, minDelta);
+      for (let off = 2; off <= maxBack; off++) {
+        if (retAddr.sub(off).readU8() === 0xff) {
+          const modrm = retAddr.sub(off - 1).readU8();
+          if (((modrm >>> 3) & 0x07) === 2) {
+            return true;
+          }
+        }
+      }
+    } catch (_e) {
+      return false;
+    }
+    return false;
+  }
+
+  function collectCallerChainFunctions(fromAddr, cpuContext, testCfg) {
+    const found = [];
+    const seenKeys = new Set();
+    let primaryModuleLower = "";
+
+    function tryAddResolved(owner, probeAddr, depth) {
+      const ownerLower = owner.name.toLowerCase();
+      if (primaryModuleLower && ownerLower !== primaryModuleLower) {
+        return false;
+      }
+      const fnInfo = resolveEnclosingFunction(owner, probeAddr, testCfg);
+      if (!fnInfo) {
+        return false;
+      }
+      const modLower = fnInfo.moduleName.toLowerCase();
+      if (!primaryModuleLower) {
+        primaryModuleLower = modLower;
+      } else if (modLower !== primaryModuleLower) {
+        return false;
+      }
+      const key = modLower + "+0x" + fnInfo.rvaHex;
+      if (seenKeys.has(key)) {
+        return true;
+      }
+      seenKeys.add(key);
+      fnInfo.callerDepth = depth;
+      found.push(fnInfo);
+      return true;
+    }
+
+    if (isPlausiblePtr(fromAddr)) {
+      const leafOwner = resolveCodeOwner(fromAddr, testCfg);
+      if (leafOwner) {
+        tryAddResolved(leafOwner, fromAddr, 0);
+      }
+    }
+
+    // Pure-JS stack return-address scan (safe inside Windows VEH PAGE_GUARD without RtlVirtualUnwind).
+    // Once locked onto a game module, stay within that same module so unwinding never crosses into
+    // FFI / OS / host runtime frames.
+    const sp = cpuContext ? (IS_X64 ? cpuContext.rsp : cpuContext.esp) : null;
+    if (isPlausiblePtr(sp)) {
+      for (
+        let slotIdx = 0;
+        slotIdx < MAX_STACK_SCAN_SLOTS && found.length <= MAX_CALLER_DEPTH;
+        slotIdx++
+      ) {
+        let retCand = null;
+        try {
+          retCand = sp.add(slotIdx * PTR_SIZE).readPointer();
+        } catch (_e) {
+          break;
+        }
+        if (!isPlausiblePtr(retCand)) {
+          continue;
+        }
+        const probeAddr = retCand.sub(1);
+        const owner = resolveCodeOwner(probeAddr, testCfg);
+        if (!owner) {
+          continue;
+        }
+        if (primaryModuleLower && owner.name.toLowerCase() !== primaryModuleLower) {
+          break;
+        }
+        if (!looksLikeCallReturnAddress(retCand, owner.base)) {
+          continue;
+        }
+        const nextDepth = found.length;
+        if (nextDepth > MAX_CALLER_DEPTH) {
+          break;
+        }
+        tryAddResolved(owner, probeAddr, nextDepth);
+      }
+    }
+
+    return found;
+  }
+
+  function attachCandidateListenerNow(fnInfo, matchedPages, candidateEncodings) {
+    if (HookRuntime._disposed || !discoveryActive || monitorActive) {
+      return;
+    }
+
+    let promotedConfig = null;
+    const holder = {
+      listener: null,
+      promoted: false,
+      isSpammer: false,
+      firstCallTs: 0,
+      windowCalls: 0,
+      totalCalls: 0,
+      checkedDirectCaller: false,
+      bestMatch: null,
+      latestPayload: null,
+      fnInfo: fnInfo,
+      activatePromotion(cfg) {
+        promotedConfig = cfg;
+      },
+    };
+
+    try {
+      holder.listener = Interceptor.attach(fnInfo.entryAddr, {
+        onEnter(args) {
+          if (HookRuntime._disposed) {
+            return;
+          }
+
+          if (promotedConfig !== null) {
+            const strPtr = resolveSlotPointer(this.context, args, promotedConfig.parsedSlot);
+            if (!strPtr) {
+              return;
+            }
+            const payload = readEncodedStringPayload(strPtr, promotedConfig.encoding, false);
+            if (payload) {
+              submitAutoHookPayload(promotedConfig.spec, promotedConfig.label, payload);
+            }
+            return;
+          }
+
+          if (!discoveryActive || monitorActive || holder.isSpammer) {
+            return;
+          }
+
+          // Dynamic 1-hop caller fallback at function entry ([rsp]/[esp] holds exact return address)
+          const curDepth = typeof fnInfo.callerDepth === "number" ? fnInfo.callerDepth : 0;
+          if (
+            !holder.checkedDirectCaller &&
+            curDepth < MAX_CALLER_DEPTH &&
+            candidateTargets.size < MAX_CANDIDATE_FUNCTIONS
+          ) {
+            holder.checkedDirectCaller = true;
+            try {
+              const sp = IS_X64 ? this.context.rsp : this.context.esp;
+              const retAddr = sp ? sp.readPointer() : null;
+              if (isPlausiblePtr(retAddr)) {
+                const curCfg = getTestConfig();
+                const parentOwner = resolveCodeOwner(retAddr.sub(1), curCfg);
+                if (
+                  parentOwner &&
+                  parentOwner.name.toLowerCase() === fnInfo.moduleName.toLowerCase() &&
+                  looksLikeCallReturnAddress(retAddr, parentOwner.base)
+                ) {
+                  const parentFn = resolveEnclosingFunction(parentOwner, retAddr.sub(1), curCfg);
+                  if (
+                    parentFn &&
+                    parentFn.moduleName.toLowerCase() === fnInfo.moduleName.toLowerCase()
+                  ) {
+                    parentFn.callerDepth = curDepth + 1;
+                    scheduleCandidateProbe(parentFn, matchedPages, candidateEncodings);
+                  }
+                }
+              }
+            } catch (_e) {
+              // Ignore stack return-address probe errors.
+            }
+          }
+
+          const now = Date.now();
+          if (holder.firstCallTs === 0 || now - holder.firstCallTs > SPAM_WINDOW_MS) {
+            holder.firstCallTs = now;
+            holder.windowCalls = 1;
+          } else {
+            holder.windowCalls += 1;
+          }
+          holder.totalCalls += 1;
+
+          if (holder.windowCalls > SPAM_MAX_CALLS) {
+            holder.isSpammer = true;
+            holder.bestMatch = null;
+            holder.latestPayload = null;
+            try {
+              if (holder.listener) {
+                holder.listener.detach();
+              }
+            } catch (_e) {
+              // Ignore detach errors on spammer eviction.
+            }
+            return;
+          }
+
+          const hit = probeEntryArguments(
+            this.context,
+            args,
+            matchedPages,
+            candidateEncodings
+          );
+          if (!hit) {
+            return;
+          }
+
+          const score = computeCandidateScore(fnInfo, hit);
+          holder.latestPayload = hit.payload;
+          if (!holder.bestMatch || score >= holder.bestMatch.score) {
+            holder.bestMatch = {
+              hit: hit,
+              score: score,
+            };
+          }
+          scheduleEvalSettle();
+        },
+      });
+      candidateListeners.push(holder);
+    } catch (_e) {
+      // Ignore unhookable short leaf stubs.
+    }
+  }
+
+  function flushQueuedCandidateProbes() {
+    if (HookRuntime._disposed || !discoveryActive || monitorActive) {
+      return;
+    }
+    while (queuedCandidateProbes.length > 0) {
+      const item = queuedCandidateProbes.shift();
+      if (item) {
+        attachCandidateListenerNow(item.fnInfo, item.matchedPages, item.candidateEncodings);
+      }
+    }
+  }
+
   function scheduleCandidateProbe(fnInfo, matchedPages, candidateEncodings) {
+    if (candidateTargets.size >= MAX_CANDIDATE_FUNCTIONS) {
+      return;
+    }
     const targetKey = fnInfo.moduleName.toLowerCase() + "+0x" + fnInfo.rvaHex;
     if (candidateTargets.has(targetKey)) {
       return;
     }
     candidateTargets.add(targetKey);
 
+    // CRITICAL INVARIANT: Never attach Interceptor probes while MemoryAccessMonitor still holds
+    // PAGE_GUARD on any page — otherwise SLOT_READERS memory reads inside onEnter could fault a
+    // guarded page while holding Frida's QuickJS isolate lock!
+    if (monitorActive) {
+      queuedCandidateProbes.push({
+        fnInfo: fnInfo,
+        matchedPages: matchedPages,
+        candidateEncodings: candidateEncodings,
+      });
+      return;
+    }
+
     const timerId = setTimeout(function () {
       pendingProbeTimers.delete(timerId);
-      if (HookRuntime._disposed || !discoveryActive) {
-        return;
-      }
-
-      const holder = { listener: null, promoted: false };
-      let promotedConfig = null;
-
-      try {
-        holder.listener = Interceptor.attach(fnInfo.entryAddr, {
-          onEnter(args) {
-            if (HookRuntime._disposed) {
-              return;
-            }
-
-            if (promotedConfig !== null) {
-              const strPtr = resolveSlotPointer(this.context, args, promotedConfig.parsedSlot);
-              if (!strPtr) {
-                return;
-              }
-              const payload = readEncodedStringPayload(strPtr, promotedConfig.encoding, false);
-              if (payload) {
-                submitAutoHookPayload(promotedConfig.spec, promotedConfig.label, payload);
-              }
-              return;
-            }
-
-            if (!discoveryActive) {
-              return;
-            }
-
-            const hit = probeEntryArguments(
-              this.context,
-              args,
-              matchedPages,
-              candidateEncodings
-            );
-            if (!hit) {
-              return;
-            }
-
-            const spec = buildAutoHookSpec(
-              fnInfo.moduleName,
-              fnInfo.rvaHex,
-              hit.slotSpec,
-              hit.encoding
-            );
-            const specKey = normalizeSpecKey(
-              fnInfo.moduleName,
-              fnInfo.rvaHex,
-              hit.slotSpec,
-              hit.encoding
-            );
-            const label = "Auto OCR (" + fnInfo.moduleName + "+0x" + fnInfo.rvaHex + ")";
-
-            if (!installedAutoHooks.has(specKey)) {
-              // Promote this active listener in-place so zero re-patching or thread suspension is needed!
-              holder.promoted = true;
-              promotedConfig = {
-                spec: spec,
-                label: label,
-                parsedSlot: hit.parsedSlot,
-                encoding: hit.encoding,
-              };
-              installedAutoHooks.set(specKey, holder.listener);
-            }
-
-            stopActiveDiscovery(false);
-
-            submitAutoHookPayload(spec, label, hit.payload);
-            send({
-              type: "auto_hook_found",
-              spec: spec,
-            });
-          },
-        });
-        candidateListeners.push(holder);
-      } catch (_e) {
-        // Ignore unhookable short leaf stubs.
-      }
+      attachCandidateListenerNow(fnInfo, matchedPages, candidateEncodings);
     }, 0);
-
     pendingProbeTimers.add(timerId);
   }
 
@@ -1599,10 +2118,15 @@
               size: PAGE_SIZE,
               encodings: new Set(),
               hitAddrs: new Set(),
+              hitIntervals: [],
             };
             matchedPages.set(pageKey, pageRec);
           }
           pageRec.hitAddrs.add(normalizePtrKey(hitAddr));
+          const intervalStart =
+            hitAddr.compare(ptr(HIT_RADIUS_BEFORE)) > 0 ? hitAddr.sub(HIT_RADIUS_BEFORE) : ptr(0);
+          const intervalEnd = hitAddr.add(pat.byteLen + HIT_RADIUS_AFTER);
+          pageRec.hitIntervals.push({ start: intervalStart, end: intervalEnd });
           for (let eIdx = 0; eIdx < pat.encodings.length; eIdx++) {
             const enc = pat.encodings[eIdx];
             pageRec.encodings.add(enc);
@@ -1626,9 +2150,44 @@
     const effectiveTimeout =
       typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : DEFAULT_MONITOR_MS;
 
+    function isPtrInHitIntervals(pageRec, candidatePtr) {
+      for (let i = 0; i < pageRec.hitIntervals.length; i++) {
+        const iv = pageRec.hitIntervals[i];
+        if (candidatePtr.compare(iv.start) >= 0 && candidatePtr.compare(iv.end) <= 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function isAddressWithinPageHits(pageRec, accessAddr, curCfg) {
+      if (!pageRec || (curCfg && curCfg.disableRadiusFilter)) {
+        return true;
+      }
+      if (!accessAddr || accessAddr.isNull() || !Array.isArray(pageRec.hitIntervals)) {
+        return true;
+      }
+      if (isPtrInHitIntervals(pageRec, accessAddr)) {
+        return true;
+      }
+      // Same-page struct/SSO/wrapper pointer indirection (e.g. reading wrapper->str_ptr before str_ptr[0])
+      try {
+        const derefPtr = accessAddr.readPointer();
+        if (isPlausiblePtr(derefPtr) && isPtrInHitIntervals(pageRec, derefPtr)) {
+          return true;
+        }
+      } catch (_e) {
+        // Ignore unaligned or boundary read errors.
+      }
+      return false;
+    }
+
     discoveryActive = true;
     monitorActive = true;
     monitorStopping = false;
+    monitorRearmPending = false;
+    monitorRearmCount = 0;
+    lastOnAccessTs = 0;
     discoveryTimer = setTimeout(function () {
       if (!discoveryActive) {
         return;
@@ -1641,31 +2200,52 @@
 
     const monitorCallbacks = {
       onAccess(details) {
+        lastOnAccessTs = Date.now();
         if (
           HookRuntime._disposed ||
           !discoveryActive ||
-          monitorStopping ||
+          !monitorActive ||
           !details ||
           !details.from
         ) {
           return;
         }
         const curTestCfg = getTestConfig();
-        const owner = resolveCodeOwner(details.from, curTestCfg);
-        if (!owner) {
-          return;
+        const accessAddr = details.address || null;
+        if (accessAddr && !accessAddr.isNull()) {
+          const accessPageKey = normalizePtrKey(accessAddr.and(PAGE_MASK));
+          const pageRec = matchedPages.get(accessPageKey);
+          if (pageRec && !isAddressWithinPageHits(pageRec, accessAddr, curTestCfg)) {
+            // Unrelated 4KB page-mate access (e.g. Lua GC or adjacent variable): re-arm PAGE_GUARD without hooking!
+            if (candidateTargets.size === 0) {
+              scheduleRearmMemoryMonitor();
+            }
+            return;
+          }
         }
-        const fnInfo = resolveEnclosingFunction(owner, details.from, curTestCfg);
-        if (!fnInfo) {
+
+        const chainFns = collectCallerChainFunctions(
+          details.from,
+          details.context || null,
+          curTestCfg
+        );
+        if (chainFns.length === 0) {
+          if (candidateTargets.size === 0) {
+            scheduleRearmMemoryMonitor();
+          }
           return;
         }
 
-        // Immediately gate further callbacks and disable ALL page guards on the next 0-ms tick!
-        scheduleDisableMemoryMonitor();
+        for (let i = 0; i < chainFns.length; i++) {
+          scheduleCandidateProbe(chainFns[i], matchedPages, candidateEncodings);
+        }
 
-        scheduleCandidateProbe(fnInfo, matchedPages, candidateEncodings);
+        scheduleDisableMemoryMonitor(MONITOR_DISABLE_GRACE_MS);
       },
     };
+
+    activeMonitorRanges = monitorRanges;
+    activeMonitorCallbacks = monitorCallbacks;
 
     let activePages = monitorRanges.length;
     try {
@@ -1762,6 +2342,40 @@
     return null;
   }
 
+  function isSafeReplayTarget(moduleName, modBase, rvaHex, targetAddr, testCfg) {
+    if (!IS_X64) {
+      return true;
+    }
+    const realMod = HookRuntime.findModule(moduleName);
+    if (!realMod || !realMod.base || !realMod.base.equals(modBase)) {
+      // Synthetic allowCodeRanges test buffer without PE image
+      return true;
+    }
+    try {
+      if (modBase.readU16() !== 0x5a4d) {
+        return true;
+      }
+      const targetRva = parseInt(rvaHex, 16);
+      if (!(targetRva > 0)) {
+        return false;
+      }
+      const meta =
+        typeof HookRuntime.parsePeMetadata === "function"
+          ? HookRuntime.parsePeMetadata(modBase, realMod.size)
+          : null;
+      if (!meta || !meta.isX64 || meta.pdataSize < 12) {
+        return true;
+      }
+      const pdataBegin = resolveX64PdataFunctionStartRva(modBase, meta.imageSize, targetRva);
+      if (pdataBegin === targetRva) {
+        return true;
+      }
+      return matchesStandardPrologue(targetAddr);
+    } catch (_e) {
+      return true;
+    }
+  }
+
   function applyAutoHooks(specs) {
     if (HookRuntime._disposed || !Array.isArray(specs)) {
       return 0;
@@ -1786,6 +2400,9 @@
       }
 
       const targetAddr = modBase.add(ptr("0x" + parsed.rvaHex));
+      if (!isSafeReplayTarget(parsed.moduleName, modBase, parsed.rvaHex, targetAddr, testCfg)) {
+        continue;
+      }
       try {
         const listener = Interceptor.attach(targetAddr, {
           onEnter(args) {

@@ -46,6 +46,22 @@ _ADDON_GROUPS = (
         for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
     }),
 )
+_ADDON_GROUPS_EN = (
+    ("Text recognition (OCR)", {
+        ocr_model_key(role, size): f"PP-OCRv6 {size.title()} · {label}"
+        for size in OCR_SIZES
+        for role, label in (("det", "Detection"), ("rec", "Recognition"))
+    }),
+    ("NLLB translation models", {
+        NLLB_CUSTOM_MODEL_KEY: "Japanese → Vietnamese (NLLB Custom ONNX)",
+        "translate-ja-en-nllb": "Japanese → English (NLLB-200 Distilled 600M)",
+    }),
+    ("Qwen Runtimes", {QWEN_RUNTIME_KEY: "llama.cpp Vulkan"}),
+    ("Qwen Vision (Vulkan)", {
+        qwen_mmproj_key(preset.qwen_model): f"{name} · {preset.qwen_model.upper()} (mmproj)"
+        for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
+    }),
+)
 
 
 @dataclass
@@ -58,13 +74,14 @@ class _PauseDownload(Exception):
     pass
 
 
-def _scan(items: Sequence[InstallationItem], report=None) -> _ScanResult:
+def _scan(items: Sequence[InstallationItem], report=None, *, english: bool = False) -> _ScanResult:
     missing = []
     errors = {}
     with model_readiness_snapshot(), distributions_snapshot():
         for index, item in enumerate(items):
             if report is not None:
-                report(f"Đang kiểm tra {item.label}…", index * 100 // len(items))
+                text = f"Checking {item.label}…" if english else f"Đang kiểm tra {item.label}…"
+                report(text, index * 100 // len(items))
             try:
                 if not item.is_ready():
                     missing.append(item)
@@ -72,7 +89,7 @@ def _scan(items: Sequence[InstallationItem], report=None) -> _ScanResult:
                 missing.append(item)
                 errors[item.key] = exc
     if report is not None:
-        report("Đã kiểm tra xong.", 100)
+        report("Check complete." if english else "Đã kiểm tra xong.", 100)
     return _ScanResult(tuple(missing), errors)
 
 
@@ -119,15 +136,18 @@ def _configure_styles(root: tk.Tk) -> None:
 
 
 class _Checklist:
-    def __init__(self, parent, column, title, action, install, *, fit_rows=False):
+    def __init__(self, parent, column, title, action, install, *, fit_rows=False, english=False):
         self.fit_rows = fit_rows
+        self.english = english
         self.frame = ttk.Frame(parent, style="Panel.TFrame", padding=12)
         padding = (0, 6) if column == 0 else (6, 0)
         self.frame.grid(row=0, column=column, sticky="nsew", padx=padding)
         self.frame.columnconfigure(0, weight=1)
         self.frame.rowconfigure(1, weight=1)
         ttk.Label(self.frame, text=title, style="Group.TLabel").grid(row=0, column=0, sticky="w")
-        self.select_all = ttk.Button(self.frame, text="Chọn tất cả", command=self._toggle_all)
+        self.select_all = ttk.Button(
+            self.frame, text="Select all" if english else "Chọn tất cả", command=self._toggle_all,
+        )
         self.select_all.grid(row=0, column=1, sticky="e", columnspan=2)
 
         self.canvas = tk.Canvas(self.frame, background=_PANEL, highlightthickness=0, width=275, height=170)
@@ -168,7 +188,9 @@ class _Checklist:
                 box.bind("<FocusIn>", lambda event: self._show_focused(event.widget))
             self.entries[item.key] = (item, variable, box)
         if not self.entries:
-            ttk.Label(self.rows, text="Đã đầy đủ", style="Panel.TLabel").grid(sticky="w", pady=5)
+            ttk.Label(
+                self.rows, text="All installed" if self.english else "Đã đầy đủ", style="Panel.TLabel",
+            ).grid(sticky="w", pady=5)
         self._sync_buttons()
 
     def _measure_rows(self, event):
@@ -188,7 +210,11 @@ class _Checklist:
     def _sync_buttons(self):
         selected = self.selected()
         all_selected = bool(self.entries) and len(selected) == len(self.entries)
-        self.select_all.configure(text="Bỏ chọn tất cả" if all_selected else "Chọn tất cả")
+        if self.english:
+            caption = "Deselect all" if all_selected else "Select all"
+        else:
+            caption = "Bỏ chọn tất cả" if all_selected else "Chọn tất cả"
+        self.select_all.configure(text=caption)
         self.select_all.state(["!disabled" if self.enabled and self.entries else "disabled"])
         self.install.state(["!disabled" if self.enabled and selected else "disabled"])
 
@@ -215,8 +241,9 @@ class _Checklist:
 
 
 class _AddonChoice:
-    def __init__(self, parent, row, label, items, on_change):
+    def __init__(self, parent, row, label, items, on_change, *, english=False):
         self.items = items
+        self.english = english
         self.checked = tk.BooleanVar(parent)
         self.box = ttk.Checkbutton(parent, text=label, variable=self.checked, command=on_change,
                                    style="Addon.TCheckbutton")
@@ -246,13 +273,13 @@ class _AddonChoice:
     def update(self, missing, errors, enabled):
         item = self.item
         if item.key in errors:
-            status = "Lỗi kiểm tra"
+            status = "Check error" if self.english else "Lỗi kiểm tra"
         elif item.key not in missing:
-            status = "Đã cài"
+            status = "Installed" if self.english else "Đã cài"
         elif not item.optional:
-            status = "Bắt buộc"
+            status = "Required" if self.english else "Bắt buộc"
         else:
-            status = "Chưa cài"
+            status = "Missing" if self.english else "Chưa cài"
         if isinstance(item, QwenModelItem):
             status += f" · {item.download_size / 1_000_000_000:.2f} GB"
         style = "AddonReady.TLabel" if item.key not in missing else "AddonStatus.TLabel"
@@ -269,11 +296,14 @@ class _AddonChoice:
 
 
 class _AddonPanel:
-    def __init__(self, parent, items, install):
+    def __init__(self, parent, items, install, *, english=False):
+        self.english = english
         self.frame = ttk.Frame(parent, style="Panel.TFrame", padding=12)
         self.frame.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
         self.frame.columnconfigure((0, 1), weight=1)
-        ttk.Label(self.frame, text="Mô hình bổ sung", style="Group.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            self.frame, text="Additional models" if english else "Mô hình bổ sung", style="Group.TLabel",
+        ).grid(row=0, column=0, sticky="w")
         self.choices = []
         self.missing = set()
         self.errors = {}
@@ -295,7 +325,7 @@ class _AddonPanel:
             }
             if choices:
                 model_name = next(iter(choices.values())).label.split()[0]
-                self.choices.append(_AddonChoice(qwen, model_row, name, choices, self._sync))
+                self.choices.append(_AddonChoice(qwen, model_row, name, choices, self._sync, english=english))
                 ttk.Label(qwen, text=model_name, style="AddonStatus.TLabel").grid(
                     row=model_row + 1, column=0, sticky="w", padx=(22, 0), pady=(0, 10),
                 )
@@ -305,7 +335,8 @@ class _AddonPanel:
         groups.grid(row=1, column=1 if self.choices else 0, sticky="nsew", pady=(8, 4))
         groups.columnconfigure(0, weight=1)
         group_row = 0
-        for title, labels in _ADDON_GROUPS:
+        addon_groups = _ADDON_GROUPS_EN if english else _ADDON_GROUPS
+        for title, labels in addon_groups:
             available = {key: label for key, label in labels.items() if key in model_items}
             if available:
                 ttk.Label(groups, text=title, style="AddonGroup.TLabel").grid(
@@ -313,20 +344,26 @@ class _AddonPanel:
                 )
                 group_row += 1
                 for key, label in available.items():
-                    self.choices.append(_AddonChoice(groups, group_row, label, {"": model_items.pop(key)}, self._sync))
+                    self.choices.append(
+                        _AddonChoice(groups, group_row, label, {"": model_items.pop(key)}, self._sync, english=english)
+                    )
                     group_row += 1
         other = [item for item in model_items.values() if item.optional and not isinstance(item, QwenModelItem)]
         if other and group_row:
-            ttk.Label(groups, text="Mô hình dịch khác", style="AddonGroup.TLabel").grid(
+            ttk.Label(
+                groups, text="Other translation models" if english else "Mô hình dịch khác", style="AddonGroup.TLabel",
+            ).grid(
                 row=group_row, column=0, sticky="w", pady=(4, 0),
             )
             group_row += 1
         for item in other:
-            self.choices.append(_AddonChoice(groups, group_row, item.label, {"": item}, self._sync))
+            self.choices.append(_AddonChoice(groups, group_row, item.label, {"": item}, self._sync, english=english))
             group_row += 1
 
-        self.install = ttk.Button(self.frame, text="Cài lựa chọn", style="Install.TButton",
-                                  command=lambda: install(self.selected()))
+        self.install = ttk.Button(
+            self.frame, text="Install selected" if english else "Cài lựa chọn", style="Install.TButton",
+            command=lambda: install(self.selected()),
+        )
         self.install.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self._sync()
 
@@ -350,11 +387,13 @@ class _AddonPanel:
 
 class _SetupWindow:
     def __init__(self, root, items: Sequence[InstallationItem], executor: ThreadPoolExecutor,
-                 finish, *, install_now=False, offer_optional=False, batch_progress=False, allow_pause=False):
+                 finish, *, install_now=False, offer_optional=False, batch_progress=False, allow_pause=False,
+                 lang="VI"):
         self.root = root
         self.items = tuple(items)
         self.executor = executor
         self.finish = finish
+        self.english = lang.upper().startswith("EN")
         self.install_now = install_now
         self.can_continue = False
         self.offer_optional = offer_optional
@@ -372,7 +411,8 @@ class _SetupWindow:
         self.animating = False
         self.pause_requested = Event()
 
-        title = f"Thiết lập {APP_NAME}"
+        tr = self._text
+        title = tr(f"Thiết lập {APP_NAME}", f"{APP_NAME} Setup")
         root.title(title)
         root.minsize(670, 430)
         _configure_styles(root)
@@ -393,7 +433,7 @@ class _SetupWindow:
         self.progress.pack(side="left", fill="x", expand=True)
         self.progress_text = ttk.Label(progress_row, text="0%", width=6, anchor="e", style="Status.TLabel")
         self.progress_text.pack(side="right")
-        self.status = ttk.Label(frame, text="Đang kiểm tra…", style="Status.TLabel", wraplength=610)
+        self.status = ttk.Label(frame, text=tr("Đang kiểm tra…", "Checking…"), style="Status.TLabel", wraplength=610)
         self.status.pack(anchor="w", pady=(5, 0))
         self.batch_status = None
         if batch_progress:
@@ -423,18 +463,27 @@ class _SetupWindow:
         self.root.bind("<FocusIn>", self._show_group_focus, add="+")
         self.groups.columnconfigure((0, 1), weight=1, uniform="setup-groups")
         self.groups.rowconfigure(0, weight=1)
-        self.libraries = _Checklist(self.groups, 0, "Thư viện Python", "Cài thư viện đã chọn", self._install,
-                                    fit_rows=True)
-        self.models = _Checklist(self.groups, 1, "Mô hình bắt buộc", "Cài mô hình đã chọn", self._install)
+        self.libraries = _Checklist(
+            self.groups, 0, tr("Thư viện Python", "Python packages"),
+            tr("Cài thư viện đã chọn", "Install selected packages"), self._install,
+            fit_rows=True, english=self.english,
+        )
+        self.models = _Checklist(
+            self.groups, 1, tr("Mô hình bắt buộc", "Required models"),
+            tr("Cài mô hình đã chọn", "Install selected models"), self._install,
+            english=self.english,
+        )
         if install_now:
             self.libraries.frame.grid_remove()
             self.models.frame.grid_configure(column=0, columnspan=2, padx=0)
-        self.optional = _AddonPanel(self.groups, self.items, self._install)
+        self.optional = _AddonPanel(self.groups, self.items, self._install, english=self.english)
         self.optional.frame.grid_remove()
 
         self.log_panel = ttk.Frame(frame, style="Panel.TFrame", padding=10)
         self.log_panel.columnconfigure(0, weight=1)
-        ttk.Label(self.log_panel, text="Nhật ký cài thư viện", style="Group.TLabel").grid(
+        ttk.Label(
+            self.log_panel, text=tr("Nhật ký cài thư viện", "Package installation log"), style="Group.TLabel",
+        ).grid(
             row=0, column=0, sticky="w", pady=(0, 6),
         )
         self.terminal = tk.Text(
@@ -449,12 +498,15 @@ class _SetupWindow:
 
         self.details = ttk.Label(frame, style="Error.TLabel", wraplength=610)
         self.details.pack(anchor="w", pady=(10, 0))
-        self.retry = ttk.Button(frame, text="Thử lại")
-        self.pause_button = ttk.Button(frame, text="Tạm dừng", command=self._close) if allow_pause else None
-        self.continue_button = ttk.Button(frame, text="Tiếp tục", command=self._complete, style="Install.TButton")
+        self.retry = ttk.Button(frame, text=tr("Thử lại", "Retry"))
+        self.pause_button = ttk.Button(frame, text=tr("Tạm dừng", "Pause"), command=self._close) if allow_pause else None
+        self.continue_button = ttk.Button(frame, text=tr("Tiếp tục", "Continue"), command=self._complete, style="Install.TButton")
 
         self.scan_timer = root.after_idle(self._start_scan)
         self.poll_timer = root.after(25, self._poll)
+
+    def _text(self, vi, en):
+        return en if self.english else vi
 
     def stop_timers(self):
         self.root.after_cancel(self.scan_timer)
@@ -466,9 +518,9 @@ class _SetupWindow:
             return
         self.retry.pack_forget()
         self.details.configure(text="")
-        self._set_status("Đang kiểm tra…", 0)
+        self._set_status(self._text("Đang kiểm tra…", "Checking…"), 0)
         self._set_enabled(False)
-        self._submit(lambda: _scan(self.items, self._report), self._finish_scan)
+        self._submit(lambda: _scan(self.items, self._report, english=self.english), self._finish_scan)
 
     def _finish_scan(self, result):
         required = [item for item in result.missing if not item.optional]
@@ -484,8 +536,13 @@ class _SetupWindow:
             self.install_now = False
             self._install(required)
         else:
-            status = ("Chọn các mục còn thiếu để cài đặt." if required
-                      else "Đã đủ mục bắt buộc. Bạn có thể cài thêm mô hình hoặc tiếp tục.")
+            if required:
+                status = self._text("Chọn các mục còn thiếu để cài đặt.", "Select missing items to install.")
+            else:
+                status = self._text(
+                    "Đã đủ mục bắt buộc. Bạn có thể cài thêm mô hình hoặc tiếp tục.",
+                    "All required items are ready. You can install additional models or continue.",
+                )
             self._set_status(status, 100)
             self._set_enabled(True)
 
@@ -502,7 +559,10 @@ class _SetupWindow:
         self.details.configure(text="")
         self._set_enabled(False)
         item = self.pending[0]
-        action = "Đang cài thư viện" if item.category == "library" else "Đang tải mô hình"
+        if item.category == "library":
+            action = self._text("Đang cài thư viện", "Installing package")
+        else:
+            action = self._text("Đang tải mô hình", "Downloading model")
         activity = f"{action} {item.label}…"
         initial_percent = self.percent if resuming else None
         self._set_status(activity, initial_percent)
@@ -538,7 +598,7 @@ class _SetupWindow:
                 return None
             except Exception as exc:
                 error = exc
-            return _scan(self.items), error
+            return _scan(self.items, english=self.english), error
 
         self._submit(attempt, self._finish_attempt)
 
@@ -552,13 +612,22 @@ class _SetupWindow:
         self._display_missing(result)
         if item.key in missing_keys and isinstance(error, DownloadInterrupted):
             if item.category == "library":
-                self._append_log(["Kết nối bị gián đoạn. Đang chờ thử lại…"])
+                self._append_log([self._text(
+                    "Kết nối bị gián đoạn. Đang chờ thử lại…",
+                    "Connection interrupted. Waiting to retry…",
+                )])
             self._pause_for_retry(item)
             return
         if error is None and item.key in missing_keys:
-            error = result.errors.get(item.key) or RuntimeError("Mục này vẫn còn thiếu sau khi cài đặt.")
+            error = result.errors.get(item.key) or RuntimeError(self._text(
+                "Mục này vẫn còn thiếu sau khi cài đặt.",
+                "This item is still missing after installation.",
+            ))
         if item.category == "library":
-            action = "Không thể cài đặt" if error is not None else "Đã cài đặt"
+            if error is not None:
+                action = self._text("Không thể cài đặt", "Could not install")
+            else:
+                action = self._text("Đã cài đặt", "Installed")
             self._append_log([f"{action} {item.label}."])
         if error is not None:
             self._show_failure(item, error)
@@ -574,40 +643,63 @@ class _SetupWindow:
         self.retry_time = monotonic() + delay
         self._set_progress(self.percent, animate=False)
         self._update_countdown(item, delay)
-        self._show_retry("Thử ngay", lambda: self._start_attempt(resuming=True))
+        self._show_retry(self._text("Thử ngay", "Try now"), lambda: self._start_attempt(resuming=True))
 
     def _update_countdown(self, item, seconds):
-        self.status.configure(text=f"Kết nối bị gián đoạn khi tải {item.label}. Thử lại sau {seconds} giây…")
+        self.status.configure(text=self._text(
+            f"Kết nối bị gián đoạn khi tải {item.label}. Thử lại sau {seconds} giây…",
+            f"Connection interrupted while downloading {item.label}. Retrying in {seconds}s…",
+        ))
 
     def _show_failure(self, item, error, *, checking=False):
-        action = "kiểm tra" if checking else "cài đặt"
-        self._set_status(f"Không thể {action} {item.label}.", self.percent, animate=False)
-        if isinstance(error, DownloadCertificateError):
-            hint = "Không thể xác minh chứng chỉ HTTPS. Kiểm tra ngày giờ, chứng chỉ hệ thống và mục certifi trong Thư viện Python."
-        elif isinstance(error, PermissionError):
-            hint = "Kiểm tra quyền truy cập thư mục cài đặt."
-        elif isinstance(error, OSError) and error.errno == errno.ENOSPC:
-            hint = "Giải phóng dung lượng ổ đĩa rồi thử lại."
-        elif checking:
-            hint = "Kiểm tra đường dẫn và quyền truy cập rồi kiểm tra lại."
-        elif item.category == "library":
-            hint = "Kiểm tra môi trường Python, kết nối mạng và quyền ghi rồi thử lại."
+        tr = self._text
+        if self.english:
+            status_text = f"Could not {'check' if checking else 'install'} {item.label}."
         else:
-            hint = "Kiểm tra kết nối mạng và dung lượng ổ đĩa rồi thử lại."
+            status_text = f"Không thể {'kiểm tra' if checking else 'cài đặt'} {item.label}."
+        self._set_status(status_text, self.percent, animate=False)
+        if isinstance(error, DownloadCertificateError):
+            hint = tr(
+                "Không thể xác minh chứng chỉ HTTPS. Kiểm tra ngày giờ, chứng chỉ hệ thống và mục certifi trong Thư viện Python.",
+                "Could not verify the HTTPS certificate. Check your system clock, root certificates, and certifi in Python packages.",
+            )
+        elif isinstance(error, PermissionError):
+            hint = tr("Kiểm tra quyền truy cập thư mục cài đặt.", "Check permissions for the installation folder.")
+        elif isinstance(error, OSError) and error.errno == errno.ENOSPC:
+            hint = tr("Giải phóng dung lượng ổ đĩa rồi thử lại.", "Free up disk space and try again.")
+        elif checking:
+            hint = tr(
+                "Kiểm tra đường dẫn và quyền truy cập rồi kiểm tra lại.",
+                "Check the path and permissions, then check again.",
+            )
+        elif item.category == "library":
+            hint = tr(
+                "Kiểm tra môi trường Python, kết nối mạng và quyền ghi rồi thử lại.",
+                "Check your Python environment, network connection, and write permissions, then try again.",
+            )
+        else:
+            hint = tr(
+                "Kiểm tra kết nối mạng và dung lượng ổ đĩa rồi thử lại.",
+                "Check your network connection and disk space, then try again.",
+            )
         detail = str(error).strip() or type(error).__name__
         if len(detail) > 360:
             detail = "…" + detail[-360:]
         self.details.configure(text=f"{hint}\n{detail}")
         self._set_enabled(True)
         if not checking and self.pending:
-            self._show_retry("Thử lại", lambda: self._install(self.pending))
+            self._show_retry(tr("Thử lại", "Retry"), lambda: self._install(self.pending))
         else:
-            self._show_retry("Kiểm tra lại", self._start_scan)
+            self._show_retry(tr("Kiểm tra lại", "Check again"), self._start_scan)
 
     def _display_missing(self, result):
         if self.batch_status is not None:
             total = len(self.items)
-            self.batch_status.configure(text=f"Đã sẵn sàng: {total - len(result.missing)}/{total} mục")
+            ready_count = total - len(result.missing)
+            self.batch_status.configure(text=self._text(
+                f"Đã sẵn sàng: {ready_count}/{total} mục",
+                f"Ready: {ready_count}/{total} items",
+            ))
         self.can_continue = all(item.optional for item in result.missing)
         libraries = [item for item in result.missing if item.category == "library"]
         models = [item for item in result.missing if item.category == "model" and not item.optional]
@@ -748,7 +840,7 @@ class _SetupWindow:
         self.poll_timer = self.root.after(25, self._poll)
 
     def _complete(self):
-        self._set_status("Đã kiểm tra xong.", 100)
+        self._set_status(self._text("Đã kiểm tra xong.", "Check complete."), 100)
         self.root.update_idletasks()
         self.ready = True
         self.finish()
@@ -765,12 +857,18 @@ class _SetupWindow:
         if self.job is None or self.job.done():
             self.finish()
         else:
-            message = "Đang tạm dừng tải…" if pausing else "Đang chờ thao tác hiện tại hoàn tất để đóng…"
+            if pausing:
+                message = self._text("Đang tạm dừng tải…", "Pausing download…")
+            else:
+                message = self._text(
+                    "Đang chờ thao tác hiện tại hoàn tất để đóng…",
+                    "Waiting for the current operation to finish before closing…",
+                )
             self._set_status(message, self.percent, animate=False)
 
 
 def run_setup(items: Sequence[InstallationItem], *, parent=None, install_now=False, batch_progress=False,
-              allow_pause=False) -> bool:
+              allow_pause=False, lang="VI") -> bool:
     """Run startup setup or open a modal to review or install missing models."""
     if parent is None:
         set_process_app_id()
@@ -795,7 +893,7 @@ def run_setup(items: Sequence[InstallationItem], *, parent=None, install_now=Fal
             window = _SetupWindow(
                 root, items, executor, finish, install_now=install_now,
                 offer_optional=parent is not None and not install_now, batch_progress=batch_progress,
-                allow_pause=allow_pause,
+                allow_pause=allow_pause, lang=lang,
             )
             try:
                 if parent is not None:

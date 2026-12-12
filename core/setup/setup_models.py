@@ -29,6 +29,7 @@ from core.translation.qwen_assets import (
     DEFAULT_QWEN_QUANT, QwenAsset, qwen_asset, qwen_dflash_asset, qwen_dflash_variants,
     qwen_eagle3_asset, qwen_eagle3_v1_asset, qwen_eagle3_v1_variants,
     qwen_eagle3_v2_asset, qwen_eagle3_v2_variants,
+    qwen_eagle3_v3_asset, qwen_eagle3_v3_variants,
     qwen_light_projector, qwen_projector, qwen_projector_variants, qwen_quant_options,
 )
 from core.setup.setup_environment import read_setup_environment
@@ -358,6 +359,10 @@ def qwen_eagle3_v2_key(variant: str) -> str:
     return f"live-qwen-eagle3-v2-{variant}"
 
 
+def qwen_eagle3_v3_key(variant: str) -> str:
+    return f"live-qwen-eagle3-v3-{variant}"
+
+
 def qwen_eagle3_v1_path(root: Path, variant: str) -> Path | None:
     asset = qwen_eagle3_v1_asset(variant)
     return (root / "model" / asset.filename) if asset is not None else None
@@ -365,6 +370,11 @@ def qwen_eagle3_v1_path(root: Path, variant: str) -> Path | None:
 
 def qwen_eagle3_v2_path(root: Path, variant: str) -> Path | None:
     asset = qwen_eagle3_v2_asset(variant)
+    return (root / "model" / asset.filename) if asset is not None else None
+
+
+def qwen_eagle3_v3_path(root: Path, variant: str) -> Path | None:
+    asset = qwen_eagle3_v3_asset(variant)
     return (root / "model" / asset.filename) if asset is not None else None
 
 
@@ -586,6 +596,18 @@ def model_items(
         if asset is not None and path is not None:
             items.append(InstallationItem(
                 key, f"Live EAGLE 3 v2 (Qwen {variant.upper()})", "model",
+                partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
+                optional=key not in selected,
+            ))
+    for variant in qwen_eagle3_v3_variants():
+        key = qwen_eagle3_v3_key(variant)
+        if key not in selected and not include_optional:
+            continue
+        asset = qwen_eagle3_v3_asset(variant)
+        path = qwen_eagle3_v3_path(root, variant)
+        if asset is not None and path is not None:
+            items.append(InstallationItem(
+                key, f"Live EAGLE 3 v3 (Qwen {variant.upper()})", "model",
                 partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
                 optional=key not in selected,
             ))

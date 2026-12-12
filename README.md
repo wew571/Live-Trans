@@ -173,7 +173,7 @@ Mục **Nâng cao** cho phép chọn riêng det, rec và model Nhật → Anh kh
 
 Qwen hỗ trợ bộ chạy **llama.cpp Vulkan** (mặc định) và tùy chọn **llama.cpp CUDA 12 (Qwen · NVIDIA)** cho cả dịch văn bản và Vision. Trong **Cài đặt → Nâng cao**, mục **Bộ chạy Qwen** cho phép chọn **Tự động**, **Vulkan** hoặc **CUDA 12**. Nếu thiếu bộ chạy, cài mục tương ứng trong **Quản lý mô hình → Bộ chạy**.
 
-Với mức **Ultra (Qwen3.5-4B)**, mục **Tăng tốc giải mã** trong **Cài đặt → Nâng cao** hỗ trợ 4 lựa chọn: **Không**, **DFlash**, **Live EAGLE 3 v1** và **Live EAGLE 3 v2**. Các gói tăng tốc này hoàn toàn không bắt buộc và có thể tải riêng tại **Quản lý mô hình → Bộ chạy → Tăng tốc Qwen** (tự bỏ qua khi bật **Vision** hoặc **Thinking**).
+Với mức **Ultra (Qwen3.5-4B)**, mục **Tăng tốc giải mã** trong **Cài đặt → Nâng cao** hỗ trợ 5 lựa chọn: **Không**, **DFlash**, **Live EAGLE 3 v1**, **Live EAGLE 3 v2** và **Live EAGLE 3 v3**. Các gói tăng tốc này hoàn toàn không bắt buộc và có thể tải riêng tại **Quản lý mô hình → Bộ chạy → Tăng tốc Qwen** (tự bỏ qua khi bật **Vision** hoặc **Thinking**).
 
 Trên thanh bên của cửa sổ chính, thẻ **Hệ thống** hiển thị thanh tải **CPU, GPU, VRAM, RAM** cùng tốc độ/độ trễ của lượt dịch gần nhất (rê chuột để xem chi tiết). Nút **Overlay** bật/tắt thanh HUD nổi trên màn hình game hiển thị **CPU · GPU · VRAM · RAM · t/s · độ trễ (`ms`/`s`)** cho cả chế độ OCR lẫn Text Hook; khi thu nhỏ ứng dụng mà Overlay đang bật, thanh công cụ thu gọn tự ghép thành cụm 2 tầng bám sát ngay bên dưới thanh HUD và kéo di chuyển cùng nhau.
 

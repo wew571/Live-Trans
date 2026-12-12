@@ -76,10 +76,11 @@ GUIDE_TEXT = {
             ("Tăng tốc giải mã", (
                 ("Tăng tốc giải mã là gì?", "Tùy chọn Tăng tốc giải mã nằm trong Cài đặt → Nâng cao, áp dụng cho mức Ultra (Qwen3.5-4B) khi tắt Vision và Thinking. Một mô hình nháp nhỏ đoán trước nhiều token để Qwen 4B xác nhận cùng lúc, giúp tăng tốc độ sinh chữ (t/s) và giảm độ trễ mà không làm giảm chất lượng dịch."),
                 ("Mặc định · Không", "Chạy Qwen 4B trực tiếp, không dùng thêm VRAM cho mô hình nháp. Phù hợp khi GPU còn ít bộ nhớ trống hoặc khi bạn bật Vision / Thinking."),
-                ("Live EAGLE 3 v2 (Khuyên dùng)", "Mô hình nháp thế hệ mới tối ưu chuyên biệt cho dịch Nhật/Anh → Việt trên Qwen3.5-4B (~178 MiB, chạy gọn trên GPU 6 GB VRAM). Nhanh hơn v1 khoảng 10–21% trên Vulkan, đặc biệt hiệu quả với lượng tử UD-Q5_K_XL và Q4_K_M."),
-                ("Live EAGLE 3 v1", "Phiên bản nháp nhỏ gọn hơn (~138 MiB), phù hợp khi muốn tiết kiệm thêm một ít VRAM hoặc so sánh tốc độ trực tiếp với v2."),
-                ("DFlash", "Mô hình nháp dung lượng lớn hơn (~433 MiB tải về, tốn thêm ~2,2 GiB VRAM, cần GPU từ 8 GB VRAM trở lên). Nghiêng về tiếng Anh/Code hơn là dịch tiếng Việt; với game Nhật/Anh → Việt, Live EAGLE 3 v2 thường nhanh và nhẹ VRAM hơn."),
-                ("Cách tải và theo dõi tốc độ", "Cả 3 gói tăng tốc đều không bắt buộc — tải tại Quản lý mô hình → Bộ chạy → Tăng tốc Qwen, rồi chọn trong Cài đặt → Nâng cao và bấm Lưu. Xem tốc độ (t/s) và độ trễ (ms/s) trực tiếp trên thẻ Hệ thống hoặc thanh Overlay."),
+                ("Live EAGLE 3 v3 (Khuyên dùng)", "Mô hình nháp compact thế hệ mới cho dịch Nhật/Anh → Việt trên Qwen3.5-4B (~129 MiB, vocab nháp 24.576 token, chạy gọn trên GPU 6 GB VRAM). Bản Q4_K_M đo nhanh hơn v2 khoảng 4–6% trên cấu hình tham khảo RTX 3050 6 GB Vulkan."),
+                ("Live EAGLE 3 v2", "Mô hình nháp thế hệ trước (~178 MiB), vẫn là lựa chọn dự phòng tốt — đặc biệt nếu muốn so sánh trực tiếp với lượng tử UD-Q5_K_XL."),
+                ("Live EAGLE 3 v1", "Phiên bản nháp ban đầu (~138 MiB), phù hợp khi muốn so sánh tốc độ hoặc giữ cấu hình cũ."),
+                ("DFlash", "Mô hình nháp dung lượng lớn hơn (~433 MiB tải về, tốn thêm ~2,2 GiB VRAM, cần GPU từ 8 GB VRAM trở lên). Nghiêng về tiếng Anh/Code hơn là dịch tiếng Việt; với game Nhật/Anh → Việt, Live EAGLE 3 v3 thường nhẹ VRAM hơn."),
+                ("Cách tải và theo dõi tốc độ", "Cả 4 gói tăng tốc đều không bắt buộc — tải tại Quản lý mô hình → Bộ chạy → Tăng tốc Qwen, rồi chọn trong Cài đặt → Nâng cao và bấm Lưu. Xem tốc độ (t/s) và độ trễ (ms/s) trực tiếp trên thẻ Hệ thống hoặc thanh Overlay."),
             )),
             ("Tùy chỉnh nâng cao", (
                 ("Nhiều vùng và ngữ cảnh", "Chọn từ một đến ba vùng trong Cài đặt rồi khoanh theo thứ tự trên màn hình chính. Dùng khung xem trước để kiểm tra. Khi sang đoạn hội thoại mới, bấm Xóa ngữ cảnh để bỏ các lượt thoại trước."),
@@ -165,10 +166,11 @@ GUIDE_TEXT = {
             ("Speculative decoding", (
                 ("What is speculative decoding?", "Found under Settings → Advanced → Speculative decoding, this feature accelerates the Ultra preset (Qwen3.5-4B) when Vision and Thinking are off. A compact draft model proposes multiple tokens ahead for Qwen 4B to verify in parallel, raising token speed (t/s) and lowering latency without changing translation quality."),
                 ("Default · None", "Runs Qwen 4B directly without extra draft VRAM. Best when GPU memory is tight or when Vision / Thinking is enabled."),
-                ("Live EAGLE 3 v2 (Recommended)", "Next-generation draft model trained specifically for Japanese/English → Vietnamese translation on Qwen3.5-4B (~178 MiB, fits cleanly on 6 GB VRAM GPUs). Roughly 10–21% faster than v1 on Vulkan, especially paired with UD-Q5_K_XL or Q4_K_M."),
-                ("Live EAGLE 3 v1", "Slightly smaller earlier draft model (~138 MiB), useful if you want to save a bit of extra VRAM or benchmark directly against v2."),
-                ("DFlash", "Larger general-purpose draft model (~433 MiB download, +2.2 GiB VRAM, requires an 8 GB+ GPU). Geared more toward English/Code than Vietnamese translation; for game dialogue, Live EAGLE 3 v2 is typically faster and much lighter on VRAM."),
-                ("How to install & monitor speed", "All three accelerators are optional — download them under Model Manager → Runtimes → Tăng tốc Qwen, then select one in Settings → Advanced and click Save. Track live speed (t/s) and latency (ms/s) in the System card or floating Overlay."),
+                ("Live EAGLE 3 v3 (Recommended)", "Compact next-generation draft model trained for Japanese/English → Vietnamese translation on Qwen3.5-4B (~129 MiB, 24,576-token draft vocab, fits cleanly on 6 GB VRAM GPUs). In the RTX 3050 6 GB Vulkan reference benchmark, the Q4_K_M build was about 4–6% faster than v2."),
+                ("Live EAGLE 3 v2", "Previous-generation draft model (~178 MiB), still a good fallback — especially if you want to compare it directly with UD-Q5_K_XL."),
+                ("Live EAGLE 3 v1", "Original draft model (~138 MiB), useful for speed comparisons or keeping an older setup."),
+                ("DFlash", "Larger general-purpose draft model (~433 MiB download, +2.2 GiB VRAM, requires an 8 GB+ GPU). Geared more toward English/Code than Vietnamese translation; for game dialogue, Live EAGLE 3 v3 is typically much lighter on VRAM."),
+                ("How to install & monitor speed", "All four accelerators are optional — download them under Model Manager → Runtimes → Tăng tốc Qwen, then select one in Settings → Advanced and click Save. Track live speed (t/s) and latency (ms/s) in the System card or floating Overlay."),
             )),
             ("Advanced settings", (
                 ("Multiple regions and dialogue context", "Choose one to three regions in Settings, then draw them in order on the dashboard. Check the region preview. Use Clear context when a new conversation starts."),

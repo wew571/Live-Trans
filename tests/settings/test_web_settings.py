@@ -311,9 +311,9 @@ def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch
     assert _request(session, "save", fast_draft)["ok"]
     reloaded = OCRSettings.load(tmp_path)
     assert reloaded.qwen_backend == "cuda"
-    assert reloaded.qwen_speculative == "eagle3_v2"
+    assert reloaded.qwen_speculative == "eagle3_v3"
     assert reloaded.qwen_vision_fast is True
-    for mode in ("none", "dflash", "eagle3_v1", "eagle3_v2"):
+    for mode in ("none", "dflash", "eagle3_v1", "eagle3_v2", "eagle3_v3"):
         assert _request(session, "save", fast_draft | {"qwen_speculative": mode})["ok"]
         assert OCRSettings.load(tmp_path).qwen_speculative == mode
     assert not _request(session, "validate", fast_draft | {"qwen_backend": "metal"})["ok"]
@@ -323,7 +323,7 @@ def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch
     assert OCRSettings.load(tmp_path).qwen_vision_fast is False
 
     # Missing Qwen 4B speculative draft joins the yellow validation warning and blocks saving.
-    from core.setup.setup_models import qwen_eagle3_v2_path
+    from core.setup.setup_models import qwen_eagle3_v3_path
 
     ultra_draft = _draft(saved) | {
         "qwen_model": "4b",
@@ -331,13 +331,13 @@ def test_web_qwen_options_preview_required_assets_and_save(tmp_path, monkeypatch
         "qwen_thinking": False,
         "qwen_vision": False,
         "qwen_vision_fast": False,
-        "qwen_speculative": "eagle3_v2",
+        "qwen_speculative": "eagle3_v3",
     }
     missing_spec = _request(session, "validate", ultra_draft)
     assert not missing_spec["ok"]
     assert missing_spec["color"] == "#f9e2af"
-    assert "Live EAGLE 3 v2 (Qwen 4B)" in missing_spec["message"]
-    draft_file = qwen_eagle3_v2_path(tmp_path, "4b")
+    assert "Live EAGLE 3 v3 (Qwen 4B)" in missing_spec["message"]
+    draft_file = qwen_eagle3_v3_path(tmp_path, "4b")
     draft_file.parent.mkdir(parents=True, exist_ok=True)
     draft_file.write_bytes(b"gguf")
     assert _request(session, "validate", ultra_draft)["ok"]

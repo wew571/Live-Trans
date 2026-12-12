@@ -397,3 +397,64 @@ def test_model_readiness_snapshot_is_reentrant_and_preserves_outer_cache(tmp_pat
         # Exiting the inner snapshot must not clear the outer cache.
         setup_models.resolve_model(tmp_path, "translate-ja-en")
         assert len(probes) == 1
+
+
+@pytest.mark.parametrize("catalog_lang", ["VI", "EN"])
+def test_english_model_manager_renders_english_groups_labels_and_descriptions(root, tmp_path, monkeypatch, catalog_lang):
+    import re
+    from core.setup.setup_catalog import build_setup_catalog
+    from frontend.setup import model_manager
+
+    for name in ("requirements.txt", "requirements-nodeps.txt", "requirements-live.txt"):
+        (tmp_path / name).touch()
+    (tmp_path / "requirements.txt").write_text("pywebview==6.2.1\n", encoding="utf-8")
+    (tmp_path / "requirements-live.txt").write_text("numpy==2.2.6\nctranslate2==4.8.5\n", encoding="utf-8")
+
+    catalog = build_setup_catalog(tmp_path) if catalog_lang == "VI" else build_setup_catalog(tmp_path, lang="EN")
+    window = tk.Toplevel(root)
+    manager = model_manager._ModelManager(window, catalog, startup=False, lang="EN",
+                                          allow_remove=True, prepare_change=None, finish=lambda: None)
+    vietnamese_diacritics = re.compile(r"[\u00c0-\u024f\u1e00-\u1eff]")
+    try:
+        deadline = 40
+        while manager.job is not None and deadline > 0:
+            window.after(30, window.quit)
+            window.mainloop()
+            deadline -= 1
+        assert manager.job is None
+
+        manager.section = "runtimes"
+        manager.selection["runtimes"] = "live-qwen-eagle3-v2-4b"
+        manager._render_tree()
+
+        group_texts = [manager.tree.item(group_id, "text") for group_id in manager.tree.get_children()]
+        assert group_texts == ["Qwen Runtimes", "Qwen Acceleration", "Live Trans Environment"]
+        assert manager.tree.item("system:live-python", "text") == "Live Trans Python"
+
+        detail_texts = [
+            child.cget("text") for child in _descendants(manager.detail_content)
+            if "text" in child.keys() and child.cget("text")
+        ]
+        assert any("Optional · Next-generation Live EAGLE 3 v2" in text for text in detail_texts)
+        manager.selection["runtimes"] = "live-qwen-eagle3-v3-4b"
+        manager._render_tree()
+        detail_texts = [
+            child.cget("text") for child in _descendants(manager.detail_content)
+            if "text" in child.keys() and child.cget("text")
+        ]
+        assert any("Optional · Compact Live EAGLE 3 v3" in text for text in detail_texts)
+        for text in (*group_texts, *detail_texts):
+            assert not vietnamese_diacritics.search(text), f"Untranslated text in English Model Manager: {text!r}"
+
+        for section in ("models", "libraries"):
+            manager.section = section
+            manager._render_tree()
+            for group_id in manager.tree.get_children():
+                group_label = manager.tree.item(group_id, "text")
+                assert not vietnamese_diacritics.search(group_label), f"Untranslated group in {section}: {group_label!r}"
+                for item_id in manager.tree.get_children(group_id):
+                    item_label = manager.tree.item(item_id, "text")
+                    assert not vietnamese_diacritics.search(item_label), f"Untranslated item in {section}: {item_label!r}"
+    finally:
+        manager.stop()
+        window.destroy()

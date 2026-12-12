@@ -26,6 +26,7 @@ from core.translation.qwen_assets import (
     QwenAsset, qwen_asset, qwen_dflash_asset, qwen_dflash_variants,
     qwen_eagle3_v1_asset, qwen_eagle3_v1_variants,
     qwen_eagle3_v2_asset, qwen_eagle3_v2_variants,
+    qwen_eagle3_v3_asset, qwen_eagle3_v3_variants,
     qwen_projector, qwen_projector_variants,
 )
 from core.setup.setup_environment import read_setup_environment
@@ -39,21 +40,37 @@ _TRANSLATION_LABELS = {
     "live-translate-en-vi": "Anh → Việt (VinAI Translate v2)",
     models.NLLB_CUSTOM_MODEL_KEY: "Nhật → Việt (NLLB Custom ONNX)",
 }
+_TRANSLATION_LABELS_EN = {
+    "translate-ja-en": "Japanese → English (Mitsua ElanMT)",
+    "translate-ja-en-nllb": "Japanese → English (NLLB-200 Distilled 600M)",
+    "live-translate-en-vi": "English → Vietnamese (VinAI Translate v2)",
+    models.NLLB_CUSTOM_MODEL_KEY: "Japanese → Vietnamese (NLLB Custom ONNX)",
+}
 _OCR_LABELS = {
     ocr_model_key(role, size): f"PP-OCRv6 {size.title()} · {label}"
     for size in OCR_SIZES
     for role, label in (("det", "Phát hiện"), ("rec", "Nhận dạng"))
 }
+_OCR_LABELS_EN = {
+    ocr_model_key(role, size): f"PP-OCRv6 {size.title()} · {label}"
+    for size in OCR_SIZES
+    for role, label in (("det", "Detection"), ("rec", "Recognition"))
+}
 _FLASH_KEYS = {"translate-ja-en", "live-translate-en-vi", "live-ocr-det", "live-ocr-rec"}
 _TEXT_HOOK_DET_KEY = ocr_model_key("det", TEXT_HOOK_DET_SIZE)
 _FLASH_GROUP = "Flash · Model cơ bản"
+_FLASH_GROUP_EN = "Flash · Base Models"
 _OCR_GROUP = "OCR · Model bổ sung"
+_OCR_GROUP_EN = "OCR · Additional Models"
 _NLLB_GROUP = "Dịch thuật · NLLB"
+_NLLB_GROUP_EN = "Translation · NLLB"
 _QWEN_GROUPS = {
     preset.qwen_model: f"Qwen · {name}" for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
 }
 _QWEN_RUNTIME_GROUP = "Bộ chạy Qwen"
+_QWEN_RUNTIME_GROUP_EN = "Qwen Runtimes"
 _QWEN_ACCEL_GROUP = "Tăng tốc Qwen"
+_QWEN_ACCEL_GROUP_EN = "Qwen Acceleration"
 _MODEL_GROUP_ORDER = {
     group: rank for rank, group in enumerate((
         _FLASH_GROUP, _OCR_GROUP, _NLLB_GROUP, *_QWEN_GROUPS.values(),
@@ -77,6 +94,13 @@ class SetupResource:
     download_size: int | None = None
     source: str | None = None
     installable: bool = True
+    group_vi: str = ""
+    group_en: str = ""
+    label_vi: str = ""
+    label_en: str = ""
+    description_vi: str = ""
+    description_en: str = ""
+    _english: bool = field(default=False, repr=False)
     _location: Path | Callable[[], Path | None] | None = field(default=None, repr=False)
     _version: Callable[[], str | None] | None = field(default=None, repr=False)
     _partial: Callable[[], int | None] | None = field(default=None, repr=False)
@@ -106,12 +130,46 @@ class SetupResource:
         except (OSError, ValueError):
             return None
 
-    def remove(self) -> None:
+    def remove(self, *, english: bool | None = None) -> None:
+        use_en = self._english if english is None else english
         files = self._local_files() if self._local_files is not None else ()
         if not files:
-            raise PermissionError("Tài nguyên này không thể gỡ trong Setup Manager.")
+            raise PermissionError(
+                "This resource cannot be removed in Model Manager."
+                if use_en else "Tài nguyên này không thể gỡ trong Setup Manager."
+            )
         for path in files:
             path.unlink(missing_ok=True)
+
+
+def _localized_resource(
+    item: InstallationItem,
+    section: Literal["models", "runtimes", "libraries"],
+    group_pair: tuple[str, str],
+    label_pair: tuple[str, str],
+    description_pair: tuple[str, str],
+    *,
+    english: bool,
+    **kwargs,
+) -> SetupResource:
+    group_vi, group_en = group_pair
+    label_vi, label_en = label_pair
+    description_vi, description_en = description_pair
+    return SetupResource(
+        item,
+        section,
+        group_en if english else group_vi,
+        label_en if english else label_vi,
+        description_en if english else description_vi,
+        group_vi=group_vi,
+        group_en=group_en,
+        label_vi=label_vi,
+        label_en=label_en,
+        description_vi=description_vi,
+        description_en=description_en,
+        _english=english,
+        **kwargs,
+    )
 
 
 @dataclass(frozen=True)
@@ -203,13 +261,15 @@ def _removable_files(root: Path, key: str, paths, *, protect_selection=True, blo
 
 
 def _gguf_resource(
-    root: Path, item: InstallationItem, path: Path, asset: QwenAsset, group: str, description: str,
-    *, section: Literal["models", "runtimes"] = "models",
+    root: Path, item: InstallationItem, path: Path, asset: QwenAsset,
+    group_pair: tuple[str, str], description_pair: tuple[str, str],
+    *, section: Literal["models", "runtimes"] = "models", english: bool = False,
 ) -> SetupResource:
     version = asset.url.split("/resolve/", 1)[1].split("/", 1)[0]
     part = models._download_partial_path(path, asset)
-    return SetupResource(
-        item, section, group, item.label, description,
+    return _localized_resource(
+        item, section, group_pair, (item.label, item.label), description_pair,
+        english=english,
         expected_version=version, download_size=asset.size, source=asset.url, _location=path,
         _version=partial(_recorded_version, item, version), _partial=partial(_partial_bytes, (part,)),
         _local_files=partial(_removable_files, root, item.key, (path, part)),
@@ -241,7 +301,7 @@ def _hf_downloaded_bytes(directory: Path, files: models._Files) -> int:
     return total
 
 
-def _hf_resource(root: Path, item: InstallationItem, spec: models._Model) -> SetupResource:
+def _hf_resource(root: Path, item: InstallationItem, spec: models._Model, *, english: bool = False) -> SetupResource:
     def context():
         env = read_setup_environment(root)
         cache = models._hub_caches(root, env)[0]
@@ -304,31 +364,37 @@ def _hf_resource(root: Path, item: InstallationItem, spec: models._Model) -> Set
         return tuple(files)
 
     if item.key in _OCR_LABELS:
-        label = _OCR_LABELS[item.key]
-        if spec.revision is not None:
-            label += " (ONNX)"
-        purpose = "Tìm vùng chữ trong ảnh chụp." if item.key.endswith("-det") else "Đọc chữ trong vùng đã tìm thấy."
+        suffix = " (ONNX)" if spec.revision is not None else ""
+        label_pair = (_OCR_LABELS[item.key] + suffix, _OCR_LABELS_EN[item.key] + suffix)
+        if item.key.endswith("-det"):
+            purpose_pair = ("Tìm vùng chữ trong ảnh chụp.", "Finds text regions in captured frames.")
+        else:
+            purpose_pair = ("Đọc chữ trong vùng đã tìm thấy.", "Recognizes text inside detected regions.")
     else:
-        label = _TRANSLATION_LABELS[item.key]
-        purpose = "Dịch văn bản cho quy trình Live Trans."
+        label_pair = (_TRANSLATION_LABELS[item.key], _TRANSLATION_LABELS_EN[item.key])
+        purpose_pair = ("Dịch văn bản cho quy trình Live Trans.", "Translates text for the Live Trans pipeline.")
     if item.key == _TEXT_HOOK_DET_KEY:
-        group = _FLASH_GROUP
-        purpose = "Tìm vị trí chữ cho Text Hook và Qwen Vision."
+        group_pair = (_FLASH_GROUP, _FLASH_GROUP_EN)
+        purpose_pair = (
+            "Tìm vị trí chữ cho Text Hook và Qwen Vision.",
+            "Locates text regions for Text Hook and Qwen Vision.",
+        )
     elif item.key in _FLASH_KEYS:
-        group = _FLASH_GROUP
+        group_pair = (_FLASH_GROUP, _FLASH_GROUP_EN)
     elif item.key in _OCR_LABELS:
-        group = _OCR_GROUP
+        group_pair = (_OCR_GROUP, _OCR_GROUP_EN)
     else:
-        group = _NLLB_GROUP
-    return SetupResource(
-        item, "models", group, label, purpose,
+        group_pair = (_NLLB_GROUP, _NLLB_GROUP_EN)
+    return _localized_resource(
+        item, "models", group_pair, label_pair, purpose_pair,
+        english=english,
         expected_version=spec.revision, source=f"https://huggingface.co/{spec.source}", _location=destination,
         _version=installed_revision, _partial=downloaded_bytes,
         _local_files=local_files if item.key not in _FLASH_KEYS else None,
     )
 
 
-def _runtime_resource(root: Path, item: InstallationItem) -> SetupResource:
+def _runtime_resource(root: Path, item: InstallationItem, *, english: bool = False) -> SetupResource:
     version = models._QWEN_RUNTIME_RELEASE
     path = models.qwen_server_path(root).parent
     archive = models._qwen_runtime_archive(root)
@@ -352,15 +418,20 @@ def _runtime_resource(root: Path, item: InstallationItem) -> SetupResource:
             return ()
         return _removable_files(root, item.key, (manifest, *installed, archive, partial_archive))
 
-    return SetupResource(
-        item, "runtimes", "Bộ chạy Qwen", item.label, "Chạy Qwen qua llama.cpp Vulkan, hỗ trợ cả Vision.",
+    return _localized_resource(
+        item, "runtimes", (_QWEN_RUNTIME_GROUP, _QWEN_RUNTIME_GROUP_EN), (item.label, item.label),
+        (
+            "Chạy Qwen qua llama.cpp Vulkan, hỗ trợ cả Vision.",
+            "Runs Qwen via llama.cpp Vulkan, with Vision support.",
+        ),
+        english=english,
         expected_version=version, download_size=asset.size,
         source=models._QWEN_RUNTIME_URL, _location=path, _version=partial(_recorded_version, item, version),
         _partial=downloaded_bytes, _local_files=local_files,
     )
 
 
-def _cuda_runtime_resource(root: Path, item: InstallationItem) -> SetupResource:
+def _cuda_runtime_resource(root: Path, item: InstallationItem, *, english: bool = False) -> SetupResource:
     version = models._QWEN_RUNTIME_RELEASE
     path = models.qwen_cuda_server_path(root).parent
     llama_archive, cudart_archive = models._qwen_cuda_archives(root)
@@ -393,9 +464,13 @@ def _cuda_runtime_resource(root: Path, item: InstallationItem) -> SetupResource:
             (manifest, *installed, llama_archive, cudart_archive, llama_part, cudart_part),
         )
 
-    return SetupResource(
-        item, "runtimes", "Bộ chạy Qwen", item.label,
-        "Chạy Qwen qua llama.cpp CUDA 12 cho GPU NVIDIA (tối ưu tốc độ prefill & giải mã).",
+    return _localized_resource(
+        item, "runtimes", (_QWEN_RUNTIME_GROUP, _QWEN_RUNTIME_GROUP_EN), (item.label, item.label),
+        (
+            "Chạy Qwen qua llama.cpp CUDA 12 cho GPU NVIDIA (tối ưu tốc độ prefill & giải mã).",
+            "Runs Qwen via llama.cpp CUDA 12 for NVIDIA GPUs (optimized prefill & decoding).",
+        ),
+        english=english,
         expected_version=version, download_size=total_size,
         source=models._QWEN_CUDA_URL, _location=path, _version=partial(_recorded_version, item, version),
         _partial=downloaded_bytes, _local_files=local_files,
@@ -411,52 +486,82 @@ def _ct2_browse_url(bundle_source: str | None, asset) -> str:
     return bundle_source
 
 
-def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
+def _model_resources(root: Path, items, *, english: bool = False) -> tuple[SetupResource, ...]:
     specs = models._model_specs(root)
     projectors = {models.qwen_mmproj_key(variant): variant for variant in qwen_projector_variants()}
     dflash_models = {models.qwen_dflash_key(variant): variant for variant in qwen_dflash_variants()}
     eagle3_v1_models = {models.qwen_eagle3_v1_key(variant): variant for variant in qwen_eagle3_v1_variants()}
     eagle3_v2_models = {models.qwen_eagle3_v2_key(variant): variant for variant in qwen_eagle3_v2_variants()}
+    eagle3_v3_models = {models.qwen_eagle3_v3_key(variant): variant for variant in qwen_eagle3_v3_variants()}
     resources = []
     for item in items:
         if isinstance(item, models.QwenModelItem):
+            qwen_group = _QWEN_GROUPS[item.variant]
             resource = _gguf_resource(
                 root, item, models.qwen_model_path(root, item.variant, item.quant),
-                qwen_asset(item.variant, item.quant), _QWEN_GROUPS[item.variant],
-                "Trọng số GGUF để dịch trực tiếp với Qwen.",
+                qwen_asset(item.variant, item.quant), (qwen_group, qwen_group),
+                ("Trọng số GGUF để dịch trực tiếp với Qwen.", "GGUF weights for direct translation with Qwen."),
+                english=english,
             )
         elif item.key in projectors:
             variant = projectors[item.key]
+            qwen_group = _QWEN_GROUPS[variant]
             resource = _gguf_resource(
                 root, item, models.qwen_mmproj_path(root, variant), qwen_projector(variant),
-                _QWEN_GROUPS[variant], "Bộ chiếu ảnh dùng cùng phiên bản Qwen tương ứng trên Vulkan/CUDA.",
+                (qwen_group, qwen_group),
+                (
+                    "Bộ chiếu ảnh dùng cùng phiên bản Qwen tương ứng trên Vulkan/CUDA.",
+                    "Image projector paired with the matching Qwen model on Vulkan/CUDA.",
+                ),
+                english=english,
             )
         elif item.key in dflash_models:
             variant = dflash_models[item.key]
             asset = qwen_dflash_asset(variant)
             path = models.qwen_dflash_path(root, variant)
             resource = _gguf_resource(
-                root, item, path, asset, _QWEN_ACCEL_GROUP,
-                "Tùy chọn · Model nháp DFlash (+2.2 GiB VRAM, cần GPU ≥ 8 GB; tăng tốc tiếng Anh/Code, chưa tối ưu cho dịch tiếng Việt).",
-                section="runtimes",
+                root, item, path, asset, (_QWEN_ACCEL_GROUP, _QWEN_ACCEL_GROUP_EN),
+                (
+                    "Tùy chọn · Model nháp DFlash (+2.2 GiB VRAM, cần GPU ≥ 8 GB; tăng tốc tiếng Anh/Code, chưa tối ưu cho dịch tiếng Việt).",
+                    "Optional · DFlash draft model (+2.2 GiB VRAM, requires ≥ 8 GB GPU; tuned for English/Code, not optimized for Vietnamese translation).",
+                ),
+                section="runtimes", english=english,
             )
         elif item.key in eagle3_v1_models:
             variant = eagle3_v1_models[item.key]
             asset = qwen_eagle3_v1_asset(variant)
             path = models.qwen_eagle3_v1_path(root, variant)
             resource = _gguf_resource(
-                root, item, path, asset, _QWEN_ACCEL_GROUP,
-                "Tùy chọn · Model nháp Live EAGLE 3 v1 chuyên dịch Nhật/Anh → Việt cho Qwen 4B (~138 MiB, chạy gọn trên GPU 6 GB).",
-                section="runtimes",
+                root, item, path, asset, (_QWEN_ACCEL_GROUP, _QWEN_ACCEL_GROUP_EN),
+                (
+                    "Tùy chọn · Model nháp Live EAGLE 3 v1 chuyên dịch Nhật/Anh → Việt cho Qwen 4B (~138 MiB, chạy gọn trên GPU 6 GB).",
+                    "Optional · Live EAGLE 3 v1 draft model tuned for Japanese/English → Vietnamese on Qwen 4B (~138 MiB, fits 6 GB GPUs).",
+                ),
+                section="runtimes", english=english,
             )
         elif item.key in eagle3_v2_models:
             variant = eagle3_v2_models[item.key]
             asset = qwen_eagle3_v2_asset(variant)
             path = models.qwen_eagle3_v2_path(root, variant)
             resource = _gguf_resource(
-                root, item, path, asset, _QWEN_ACCEL_GROUP,
-                "Tùy chọn · Model nháp Live EAGLE 3 v2 thế hệ mới cho Qwen 4B (~178 MiB, nhanh hơn v1 10–21% trên Vulkan 6 GB, khuyến nghị cho UD-Q5_K_XL).",
-                section="runtimes",
+                root, item, path, asset, (_QWEN_ACCEL_GROUP, _QWEN_ACCEL_GROUP_EN),
+                (
+                    "Tùy chọn · Model nháp Live EAGLE 3 v2 thế hệ mới cho Qwen 4B (~178 MiB, nhanh hơn v1 10–21% trên Vulkan 6 GB, khuyến nghị cho UD-Q5_K_XL).",
+                    "Optional · Next-generation Live EAGLE 3 v2 draft model for Qwen 4B (~178 MiB, 10–21% faster than v1 on 6 GB Vulkan, recommended for UD-Q5_K_XL).",
+                ),
+                section="runtimes", english=english,
+            )
+        elif item.key in eagle3_v3_models:
+            variant = eagle3_v3_models[item.key]
+            asset = qwen_eagle3_v3_asset(variant)
+            path = models.qwen_eagle3_v3_path(root, variant)
+            resource = _gguf_resource(
+                root, item, path, asset, (_QWEN_ACCEL_GROUP, _QWEN_ACCEL_GROUP_EN),
+                (
+                    "Tùy chọn · Model nháp Live EAGLE 3 v3 compact cho Qwen 4B (~129 MiB, vocab nháp 24.576 token, full RoPE 10M).",
+                    "Optional · Compact Live EAGLE 3 v3 draft model for Qwen 4B (~129 MiB, 24,576-token draft vocab, full 10M RoPE).",
+                ),
+                section="runtimes", english=english,
             )
         elif item.key in CT2_ASSETS:
             asset = CT2_ASSETS[item.key]
@@ -465,9 +570,13 @@ def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
             except RuntimeError:
                 bundle_source = None  # The installer reports an invalid mirror when requested.
             flash = item.key in _FLASH_KEYS
-            resource = SetupResource(
-                item, "models", _FLASH_GROUP if flash else _NLLB_GROUP, _TRANSLATION_LABELS[item.key],
-                "Bản model CTranslate2 dùng cho Live Trans.", expected_version=asset.revision,
+            group_pair = (_FLASH_GROUP, _FLASH_GROUP_EN) if flash else (_NLLB_GROUP, _NLLB_GROUP_EN)
+            resource = _localized_resource(
+                item, "models", group_pair,
+                (_TRANSLATION_LABELS[item.key], _TRANSLATION_LABELS_EN[item.key]),
+                ("Bản model CTranslate2 dùng cho Live Trans.", "CTranslate2 translation bundle for Live Trans."),
+                english=english,
+                expected_version=asset.revision,
                 download_size=ct2_download_size(item.key),
                 source=_ct2_browse_url(bundle_source, asset),
                 _location=ct2_checkpoint_path(root, item.key),
@@ -476,16 +585,19 @@ def _model_resources(root: Path, items) -> tuple[SetupResource, ...]:
                 _local_files=None if flash else partial(ct2_checkpoint_files, root, item.key),
             )
         elif item.key in specs:
-            resource = _hf_resource(root, item, specs[item.key])
+            resource = _hf_resource(root, item, specs[item.key], english=english)
         elif item.key == models.QWEN_CUDA_RUNTIME_KEY:
-            resource = _cuda_runtime_resource(root, item)
+            resource = _cuda_runtime_resource(root, item, english=english)
         else:
-            resource = _runtime_resource(root, item)
+            resource = _runtime_resource(root, item, english=english)
         resources.append(resource)
-    return tuple(sorted(resources, key=lambda resource: _MODEL_GROUP_ORDER.get(resource.group, len(_MODEL_GROUP_ORDER))))
+    return tuple(sorted(
+        resources,
+        key=lambda resource: _MODEL_GROUP_ORDER.get(resource.group_vi or resource.group, len(_MODEL_GROUP_ORDER)),
+    ))
 
 
-def _library_resources(root: Path, items) -> tuple[SetupResource, ...]:
+def _library_resources(root: Path, items, *, english: bool = False) -> tuple[SetupResource, ...]:
     runtime = root / "models" / "live-runtime"
     main_pins = {
         pin.name: pin for filename in ("requirements.txt", "requirements-nodeps.txt")
@@ -517,14 +629,19 @@ def _library_resources(root: Path, items) -> tuple[SetupResource, ...]:
         pins = live_pins if live else main_pins
         version = pins[name].version if name in pins else None
         if not live:
-            group = "Python của app"
+            group_pair = ("Python của app", "App Python")
         elif name in _LIVE_OCR_PACKAGES:
-            group = "Live Trans · OCR và xử lý ảnh"
+            group_pair = ("Live Trans · OCR và xử lý ảnh", "Live Trans · OCR & Image Processing")
         else:
-            group = "Live Trans · Dịch và suy luận"
-        purpose = "Gói Python cho tiến trình dịch trực tiếp." if live else f"Gói Python cho ứng dụng {APP_NAME}."
-        resources.append(SetupResource(
-            item, "libraries", group, name, purpose, expected_version=version,
+            group_pair = ("Live Trans · Dịch và suy luận", "Live Trans · Translation & Inference")
+        purpose_pair = (
+            ("Gói Python cho tiến trình dịch trực tiếp.", "Python package for the live translation worker.")
+            if live else (f"Gói Python cho ứng dụng {APP_NAME}.", f"Python package for the {APP_NAME} app.")
+        )
+        resources.append(_localized_resource(
+            item, "libraries", group_pair, (name, name), purpose_pair,
+            english=english,
+            expected_version=version,
             source=f"https://pypi.org/project/{name}/", _location=partial(path_for, name, live),
             _version=partial(version_for, name, live),
         ))
@@ -573,7 +690,7 @@ def _vc_redist_x64_ready() -> bool:
     return tuple(map(int, version.split(".")[:3])) >= _VC_REDIST_X64_MINIMUM
 
 
-def _system_resources(root: Path) -> tuple[SetupResource, ...]:
+def _system_resources(root: Path, *, english: bool = False) -> tuple[SetupResource, ...]:
     def worker_path():
         env = read_setup_environment(root)
         executable = libraries._live_executable(root, env)
@@ -587,7 +704,10 @@ def _system_resources(root: Path) -> tuple[SetupResource, ...]:
         return None
 
     def read_only(progress):
-        raise PermissionError("Cài đặt thành phần hệ thống bên ngoài Setup Manager.")
+        raise PermissionError(
+            "Install system components outside Model Manager."
+            if english else "Cài đặt thành phần hệ thống bên ngoài Setup Manager."
+        )
 
     webview = InstallationItem(
         "system:webview2", "Microsoft Edge WebView2", "library",
@@ -597,33 +717,47 @@ def _system_resources(root: Path) -> tuple[SetupResource, ...]:
         VC_REDIST_X64_KEY, "Microsoft Visual C++ v14 Redistributable (x64)", "library",
         _vc_redist_x64_ready, read_only, optional=True,
     )
+    worker_label_pair = ("Python của Live Trans", "Live Trans Python")
     worker = InstallationItem(
-        "system:live-python", "Python của Live Trans", "library",
+        "system:live-python", worker_label_pair[1] if english else worker_label_pair[0], "library",
         lambda: worker_path() is not None, read_only, optional=True,
     )
     return (
-        SetupResource(
-            webview, "libraries", "Windows", webview.label,
-            "Bộ chạy của Windows cho cửa sổ cài đặt WebView.",
+        _localized_resource(
+            webview, "libraries", ("Windows", "Windows"), (webview.label, webview.label),
+            (
+                "Bộ chạy của Windows cho cửa sổ cài đặt WebView.",
+                "Windows runtime for the WebView settings window.",
+            ),
+            english=english,
             installable=False, _version=_webview2_version,
             source="https://developer.microsoft.com/microsoft-edge/webview2/",
         ),
-        SetupResource(
-            vc_redist, "libraries", "Windows", vc_redist.label,
-            "Runtime cho Text Hook. Tải và cài bằng bộ cài chính thức của Microsoft nếu máy chưa có.",
+        _localized_resource(
+            vc_redist, "libraries", ("Windows", "Windows"), (vc_redist.label, vc_redist.label),
+            (
+                "Runtime cho Text Hook. Tải và cài bằng bộ cài chính thức của Microsoft nếu máy chưa có.",
+                "Runtime for Text Hook. Download and install using Microsoft's official installer if missing.",
+            ),
+            english=english,
             expected_version="≥ " + ".".join(map(str, _VC_REDIST_X64_MINIMUM)),
             installable=False, _version=_vc_redist_x64_version, source=_VC_REDIST_X64_URL,
         ),
-        SetupResource(
-            worker, "runtimes", "Môi trường Live Trans", worker.label,
-            "Trình thông dịch Python mà tiến trình Live Trans sử dụng.",
+        _localized_resource(
+            worker, "runtimes", ("Môi trường Live Trans", "Live Trans Environment"), worker_label_pair,
+            (
+                "Trình thông dịch Python mà tiến trình Live Trans sử dụng.",
+                "Python interpreter used by the Live Trans worker process.",
+            ),
+            english=english,
             installable=False, _location=worker_path, _version=worker_version,
         ),
     )
 
 
-def build_setup_catalog(root: Path) -> SetupCatalog:
+def build_setup_catalog(root: Path, *, lang: str = "VI") -> SetupCatalog:
     """Compose the existing installers with metadata without scanning for readiness."""
+    english = lang.upper().startswith("EN")
     root = root.resolve()
     settings = OCRSettings.load(root)
     library_items = tuple(libraries.library_items(root))
@@ -644,7 +778,11 @@ def build_setup_catalog(root: Path) -> SetupCatalog:
     )
     # The original preset lists still identify installs made before Tiny Det was required.
     return SetupCatalog(
-        (*_model_resources(root, all_models), *_library_resources(root, library_items), *_system_resources(root)),
+        (
+            *_model_resources(root, all_models, english=english),
+            *_library_resources(root, library_items, english=english),
+            *_system_resources(root, english=english),
+        ),
         (*required_libraries, *active.values()), (*quick_libraries, *quick_models.values()),
         root / "models" / ".setup-initialized", required_libraries, active_models, flash_models,
     )

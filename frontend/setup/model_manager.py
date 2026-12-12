@@ -1,5 +1,6 @@
 """Native setup and resource manager, available before app dependencies load."""
 
+import inspect
 import logging
 import tkinter as tk
 import webbrowser
@@ -99,6 +100,18 @@ class _ModelManager:
 
     def _text(self, vi, en):
         return en if self.english else vi
+
+    def _group_text(self, resource):
+        text = getattr(resource, "group_en" if self.english else "group_vi", "")
+        return text or resource.group
+
+    def _label_text(self, resource):
+        text = getattr(resource, "label_en" if self.english else "label_vi", "")
+        return text or resource.label
+
+    def _description_text(self, resource):
+        text = getattr(resource, "description_en" if self.english else "description_vi", "")
+        return text or resource.description
 
     def _build(self):
         tr = self._text
@@ -389,7 +402,7 @@ class _ModelManager:
         self.section = resource.section
         self.notebook.select(tuple(_SECTIONS).index(self.section))
         self.selection[self.section] = resource.item.key
-        self.expanded.setdefault(self.section, set()).add(resource.group)
+        self.expanded.setdefault(self.section, set()).add(self._group_text(resource))
 
     def _render_tree(self):
         tr = self._text
@@ -399,12 +412,12 @@ class _ModelManager:
             best = next((resource for resource in rows if resource.item.key in self.missing_required), rows[0])
             current = best.item.key
             self.selection[self.section] = current
-        default_group = {self.resources[current].group} if current is not None else set()
+        default_group = {self._group_text(self.resources[current])} if current is not None else set()
         expanded = self.expanded.get(self.section, default_group)
         self.tree.delete(*self.tree.get_children())
         grouped = {}
         for resource in rows:
-            grouped.setdefault(resource.group, []).append(resource)
+            grouped.setdefault(self._group_text(resource), []).append(resource)
         total_ready = 0
         for index, (group, resources) in enumerate(grouped.items()):
             group_id = f"group-{index}"
@@ -416,7 +429,7 @@ class _ModelManager:
             for resource in resources:
                 key = resource.item.key
                 status = self.statuses.get(key)
-                self.tree.insert(group_id, "end", iid=key, text=resource.label, values=(
+                self.tree.insert(group_id, "end", iid=key, text=self._label_text(resource), values=(
                     self._status_label(resource, status), _format_size(resource.download_size),
                 ), tags=("ready" if status and status.ready else "missing",))
         self.summary.configure(text=tr(
@@ -480,8 +493,8 @@ class _ModelManager:
             status = self.statuses.get(key)
             label(self._status_label(resource, status),
                   "AddonReady.TLabel" if status and status.ready else "AddonStatus.TLabel")
-            label(resource.label, "Group.TLabel", gap=(1, 3))
-            field(tr("Dùng cho", "Used for"), resource.description)
+            label(self._label_text(resource), "Group.TLabel", gap=(1, 3))
+            field(tr("Dùng cho", "Used for"), self._description_text(resource))
             if status:
                 field(tr("Vị trí", "Location"), status.path, copyable=True)
             field(tr("Nguồn", "Source"), getattr(resource, "source", None), copyable=True)
@@ -560,8 +573,9 @@ class _ModelManager:
         self._render_detail(self.selection.get(self.section))
         message = None
         try:
+            extra = {"lang": "EN" if self.english else "VI"} if "lang" in inspect.signature(run_setup).parameters else {}
             completed = run_setup(tuple(replace(item, optional=False) for item in items),
-                                  parent=self.window, install_now=True, batch_progress=quick, allow_pause=True)
+                                  parent=self.window, install_now=True, batch_progress=quick, allow_pause=True, **extra)
             if not completed:
                 message = self._text("Cài đặt chưa hoàn tất.", "Installation did not finish.")
             elif not self.startup and any(item.key.startswith("main:") for item in items):
@@ -573,8 +587,9 @@ class _ModelManager:
 
     def _remove(self, resource):
         tr = self._text
-        prompt = tr(f"Gỡ {resource.label} khỏi máy? Bạn có thể tải lại sau.",
-                    f"Remove {resource.label} from this computer? You can download it again later.")
+        name = self._label_text(resource)
+        prompt = tr(f"Gỡ {name} khỏi máy? Bạn có thể tải lại sau.",
+                    f"Remove {name} from this computer? You can download it again later.")
         if resource.item.key in self.required_keys:
             prompt += tr("\n\nCấu hình hiện tại sẽ cần tải lại model này để dịch.",
                          "\n\nThe current configuration will need this model downloaded again before translating.")
@@ -585,18 +600,21 @@ class _ModelManager:
             return
         self._save_groups()
         self.changing = True
-        self.feedback.configure(text=tr(f"Đang gỡ {resource.label}…", f"Removing {resource.label}…"))
+        self.feedback.configure(text=tr(f"Đang gỡ {name}…", f"Removing {name}…"))
 
         def remove():
             try:
-                resource.remove()
+                if "english" in inspect.signature(resource.remove).parameters:
+                    resource.remove(english=self.english)
+                else:
+                    resource.remove()
             except Exception as exc:
                 return str(exc)
             return None
 
         def complete(error):
             self.changing = False
-            self._refresh(error or tr(f"Đã gỡ {resource.label}.", f"Removed {resource.label}."))
+            self._refresh(error or tr(f"Đã gỡ {name}.", f"Removed {name}."))
 
         self._submit(remove, complete)
         self._render_banner()

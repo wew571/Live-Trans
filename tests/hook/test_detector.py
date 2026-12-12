@@ -411,7 +411,7 @@ def test_detects_local_stardew_valley_steam_install_as_dotnet() -> None:
 
 
 def test_classifies_v1_classic_engines_to_exact_script_bundles(tmp_path: Path) -> None:
-    renpy_expected = EngineProfile("renpy", "Ren'Py", ("renpy.js",), None)
+    renpy_expected = EngineProfile("renpy", "Ren'Py", ("renpy.js", "auto_discover.js"), None)
 
     renpy_root = tmp_path / "renpy_game"
     (renpy_root / "renpy").mkdir(parents=True)
@@ -451,7 +451,9 @@ def test_classifies_v1_classic_engines_to_exact_script_bundles(tmp_path: Path) -
     isolated_exe.write_bytes(_build_pe_bytes(pe32_plus=True, imports=None))
     assert detect_engine(isolated_exe).engine_id == "unknown_native"
 
-    kirikiri_expected = EngineProfile("kirikiri", "Kirikiri", ("kirikiri.js", "win32_gdi.js"), None)
+    kirikiri_expected = EngineProfile(
+        "kirikiri", "Kirikiri", ("kirikiri.js", "win32_gdi.js", "auto_discover.js"), None
+    )
     krkr_dir = tmp_path / "kirikiri_game"
     krkr_dir.mkdir()
     krkr_exe = krkr_dir / "Fate.exe"
@@ -466,7 +468,9 @@ def test_classifies_v1_classic_engines_to_exact_script_bundles(tmp_path: Path) -
     (krkr_plugin_dir / "tp_stub.dll").write_bytes(b"stub")
     assert detect_engine(krkr_plugin_exe) == kirikiri_expected
 
-    artemis_expected = EngineProfile("artemis", "Artemis", ("artemis.js", "win32_gdi.js"), None)
+    artemis_expected = EngineProfile(
+        "artemis", "Artemis", ("artemis.js", "win32_gdi.js", "auto_discover.js"), None
+    )
     artemis_dir = tmp_path / "artemis_game"
     artemis_dir.mkdir()
     artemis_exe = artemis_dir / "Game.exe"
@@ -474,7 +478,9 @@ def test_classifies_v1_classic_engines_to_exact_script_bundles(tmp_path: Path) -
     (artemis_dir / "root.pfs.000").write_bytes(b"pf8")
     assert detect_engine(artemis_exe) == artemis_expected
 
-    rgss_expected = EngineProfile("rgss", "RPG Maker (RGSS)", ("rgss.js",), None)
+    rgss_expected = EngineProfile(
+        "rgss", "RPG Maker (RGSS)", ("rgss.js", "auto_discover.js"), None
+    )
     rgss_archive_dir = tmp_path / "rgss_archive"
     rgss_archive_dir.mkdir()
     rgss_archive_exe = rgss_archive_dir / "Game.exe"
@@ -488,6 +494,39 @@ def test_classifies_v1_classic_engines_to_exact_script_bundles(tmp_path: Path) -
     rgss_sys_exe = rgss_sys_dir / "Game.exe"
     rgss_sys_exe.write_bytes(b"stub")
     assert detect_engine(rgss_sys_exe) == rgss_expected
+
+
+def test_every_supported_engine_profile_includes_auto_discover_last() -> None:
+    supported_profiles = [
+        value
+        for value in vars(detector_mod).values()
+        if isinstance(value, EngineProfile) and value.unsupported_reason is None
+    ]
+    assert len(supported_profiles) >= 12
+    for profile in supported_profiles:
+        assert "auto_discover.js" in profile.scripts, f"{profile.engine_id} missing auto_discover.js"
+        assert profile.scripts[-1] == "auto_discover.js", (
+            f"{profile.engine_id} must run auto_discover.js last: {profile.scripts}"
+        )
+
+
+_STELLA_STEAM_EXE = Path(
+    r"D:\SteamLibrary\steamapps\common\Stella of The End\Stella_of_The_End.exe"
+)
+
+
+@pytest.mark.skipif(
+    not _STELLA_STEAM_EXE.is_file(),
+    reason="Local Stella of The End Steam installation not present",
+)
+def test_detects_local_stella_of_the_end_steam_install_as_artemis_with_auto_discover() -> None:
+    assert detect_engine(_STELLA_STEAM_EXE) == EngineProfile(
+        "artemis",
+        "Artemis",
+        ("artemis.js", "win32_gdi.js", "auto_discover.js"),
+        None,
+        False,
+    )
 
 
 def test_pe_import_probe_routes_real_win32_binary_to_unknown_gdi_and_empty_stub_to_no_gdi(

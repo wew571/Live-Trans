@@ -95,11 +95,17 @@ _GODOT_DOTNET_PROFILE = EngineProfile(
 _WEBVIEW_PROFILE = EngineProfile(
     "webview", "NW.js / Electron", ("webview.js", "auto_discover.js"), None, True
 )
-_RENPY_PROFILE = EngineProfile("renpy", "Ren'Py", ("renpy.js",), None, False)
-_ARTEMIS_PROFILE = EngineProfile("artemis", "Artemis", ("artemis.js", "win32_gdi.js"), None, False)
-_RGSS_PROFILE = EngineProfile("rgss", "RPG Maker (RGSS)", ("rgss.js",), None, False)
+_RENPY_PROFILE = EngineProfile(
+    "renpy", "Ren'Py", ("renpy.js", "auto_discover.js"), None, False
+)
+_ARTEMIS_PROFILE = EngineProfile(
+    "artemis", "Artemis", ("artemis.js", "win32_gdi.js", "auto_discover.js"), None, False
+)
+_RGSS_PROFILE = EngineProfile(
+    "rgss", "RPG Maker (RGSS)", ("rgss.js", "auto_discover.js"), None, False
+)
 _KIRIKIRI_PROFILE = EngineProfile(
-    "kirikiri", "Kirikiri", ("kirikiri.js", "win32_gdi.js"), None, False
+    "kirikiri", "Kirikiri", ("kirikiri.js", "win32_gdi.js", "auto_discover.js"), None, False
 )
 _DOTNET_PROFILE = EngineProfile(
     "dotnet",

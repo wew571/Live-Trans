@@ -54,6 +54,417 @@
     return mod.name + "+0x" + (rvaHex || "0");
   }
 
+  function parsePeMetadata(modBase, modSize) {
+    try {
+      if (!modBase || modBase.isNull() || modBase.readU16() !== 0x5a4d) {
+        return null;
+      }
+      const maxHeaderProbe = modSize && modSize > 0 ? modSize : 0x10000000;
+      const peOff = modBase.add(0x3c).readU32();
+      if (peOff < 0x40 || peOff + 24 + 96 > maxHeaderProbe) {
+        return null;
+      }
+      const nt = modBase.add(peOff);
+      if (nt.readU32() !== 0x00004550) {
+        return null;
+      }
+      const machine = nt.add(4).readU16();
+      const numSections = nt.add(6).readU16();
+      const optSize = nt.add(20).readU16();
+      if (numSections === 0 || numSections > 128 || optSize < 96) {
+        return null;
+      }
+      const opt = nt.add(24);
+      const magic = opt.readU16();
+      let isX64 = false;
+      let numDirs = 0;
+      let dataDirOff = 0;
+      if (magic === 0x020b && machine === 0x8664 && optSize >= 112) {
+        isX64 = true;
+        numDirs = opt.add(108).readU32();
+        dataDirOff = 112;
+      } else if (magic === 0x010b && optSize >= 96) {
+        isX64 = false;
+        numDirs = opt.add(92).readU32();
+        dataDirOff = 96;
+      } else {
+        return null;
+      }
+
+      const hdrImageSize = opt.add(56).readU32();
+      const imageSize = Math.max(modSize || 0, hdrImageSize || 0);
+      if (imageSize <= 0) {
+        return null;
+      }
+
+      let pdataRva = 0;
+      let pdataSize = 0;
+      if (isX64 && numDirs > 3 && optSize >= dataDirOff + 32) {
+        const candRva = opt.add(dataDirOff + 24).readU32();
+        const candSize = opt.add(dataDirOff + 28).readU32();
+        if (candRva > 0 && candSize >= 12 && candRva + candSize <= imageSize) {
+          pdataRva = candRva;
+          pdataSize = candSize;
+        }
+      }
+
+      const secBase = opt.add(optSize);
+      const sections = [];
+      for (let i = 0; i < numSections; i++) {
+        const sh = secBase.add(i * 40);
+        let secName = "";
+        for (let c = 0; c < 8; c++) {
+          const ch = sh.add(c).readU8();
+          if (ch === 0) {
+            break;
+          }
+          secName += String.fromCharCode(ch);
+        }
+        const virtualSize = sh.add(8).readU32();
+        const rva = sh.add(12).readU32();
+        const rawSize = sh.add(16).readU32();
+        const characteristics = sh.add(36).readU32();
+        const span = Math.max(virtualSize, rawSize);
+        if (rva > 0 && span > 0 && rva < imageSize) {
+          sections.push({
+            name: secName,
+            rva: rva,
+            virtualSize: virtualSize,
+            rawSize: rawSize,
+            span: Math.min(span, imageSize - rva),
+            characteristics: characteristics,
+          });
+        }
+      }
+
+      return {
+        isX64: isX64,
+        imageSize: imageSize,
+        pdataRva: pdataRva,
+        pdataSize: pdataSize,
+        sections: sections,
+      };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function resolveX64PdataBeginRvaWithMeta(modBase, meta, targetRva) {
+    if (!meta || !meta.isX64 || meta.pdataRva === 0 || meta.pdataSize < 12 || targetRva <= 0) {
+      return -1;
+    }
+    try {
+      const pdataBase = modBase.add(meta.pdataRva);
+      const count = Math.floor(meta.pdataSize / 12);
+      let lo = 0;
+      let hi = count - 1;
+      let hitBegin = -1;
+      let hitUnwind = 0;
+
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const entry = pdataBase.add(mid * 12);
+        const beginRva = entry.readU32();
+        const endRva = entry.add(4).readU32();
+        if (targetRva < beginRva) {
+          hi = mid - 1;
+        } else if (targetRva >= endRva) {
+          lo = mid + 1;
+        } else {
+          hitBegin = beginRva;
+          hitUnwind = entry.add(8).readU32();
+          break;
+        }
+      }
+
+      if (hitBegin <= 0) {
+        return -1;
+      }
+
+      let curBegin = hitBegin;
+      let curUnwind = hitUnwind;
+      for (let hop = 0; hop < 4 && curUnwind > 0; hop++) {
+        if ((curUnwind & 1) !== 0) {
+          const refRva = curUnwind & ~1;
+          if (refRva === 0 || refRva + 12 > meta.imageSize) {
+            break;
+          }
+          const refRf = modBase.add(refRva);
+          const nextBegin = refRf.readU32();
+          const nextEnd = refRf.add(4).readU32();
+          const nextUnwind = refRf.add(8).readU32();
+          if (nextBegin === 0 || nextBegin > curBegin || nextEnd <= nextBegin) {
+            break;
+          }
+          curBegin = nextBegin;
+          curUnwind = nextUnwind;
+          continue;
+        }
+
+        if (curUnwind + 4 > meta.imageSize) {
+          break;
+        }
+        const uw = modBase.add(curUnwind);
+        const flags = (uw.readU8() >>> 3) & 0x1f;
+        if ((flags & 0x04) === 0) {
+          break;
+        }
+        const countOfCodes = uw.add(2).readU8();
+        const alignedCodes = (countOfCodes + 1) & ~1;
+        const chainedOff = 4 + alignedCodes * 2;
+        if (curUnwind + chainedOff + 12 > meta.imageSize) {
+          break;
+        }
+        const chainedRf = uw.add(chainedOff);
+        const parentBegin = chainedRf.readU32();
+        const parentEnd = chainedRf.add(4).readU32();
+        const parentUnwind = chainedRf.add(8).readU32();
+        if (parentBegin === 0 || parentBegin > curBegin || parentEnd <= parentBegin) {
+          break;
+        }
+        curBegin = parentBegin;
+        curUnwind = parentUnwind;
+      }
+
+      return curBegin > 0 ? curBegin : -1;
+    } catch (_e) {
+      return -1;
+    }
+  }
+
+  function resolveX64PdataBeginRva(modBase, modSize, targetRva) {
+    const meta = parsePeMetadata(modBase, modSize);
+    return resolveX64PdataBeginRvaWithMeta(modBase, meta, targetRva);
+  }
+
+  function isX64PdataFunctionStart(modBase, modSize, candidateBeginRva, preParsedMeta) {
+    const meta = preParsedMeta || parsePeMetadata(modBase, modSize);
+    if (!meta || !meta.isX64 || meta.pdataRva === 0 || candidateBeginRva <= 0) {
+      return false;
+    }
+    return resolveX64PdataBeginRvaWithMeta(modBase, meta, candidateBeginRva) === candidateBeginRva;
+  }
+
+  function findStaticStringXrefs(mod, anchorStrings) {
+    const result = {};
+    if (!mod || !mod.base || !Array.isArray(anchorStrings) || anchorStrings.length === 0) {
+      return result;
+    }
+    const encodedAnchors = [];
+    for (let i = 0; i < anchorStrings.length; i++) {
+      const s = anchorStrings[i];
+      if (typeof s !== "string" || s.length === 0) {
+        continue;
+      }
+      result[s] = [];
+      const bytes = new Uint8Array(s.length + 1);
+      for (let j = 0; j < s.length; j++) {
+        bytes[j] = s.charCodeAt(j) & 0xff;
+      }
+      bytes[s.length] = 0;
+      encodedAnchors.push({ text: s, bytes: bytes });
+    }
+    if (encodedAnchors.length === 0) {
+      return result;
+    }
+
+    const meta = parsePeMetadata(mod.base, mod.size);
+    if (!meta || meta.sections.length === 0) {
+      return result;
+    }
+
+    // IMAGE_SCN_CNT_CODE (0x20) | IMAGE_SCN_MEM_EXECUTE (0x20000000)
+    const codeSecs = [];
+    const dataSecs = [];
+    for (let i = 0; i < meta.sections.length; i++) {
+      const sec = meta.sections[i];
+      const lower = sec.name.toLowerCase();
+      const isExec = (sec.characteristics & 0x20000020) !== 0 || lower === ".text";
+      if (isExec) {
+        codeSecs.push(sec);
+      }
+      if (
+        lower.indexOf("rdata") !== -1 ||
+        lower === ".data" ||
+        (!isExec && lower !== ".pdata" && lower !== ".reloc" && lower !== ".rsrc")
+      ) {
+        dataSecs.push(sec);
+      }
+    }
+    if (codeSecs.length === 0 || dataSecs.length === 0) {
+      return result;
+    }
+
+    const CHUNK_SIZE = 256 * 1024;
+    const maxAnchorLen = encodedAnchors.reduce(function (m, a) {
+      return Math.max(m, a.bytes.length);
+    }, 8);
+    const DATA_OVERLAP = Math.max(64, maxAnchorLen + 4);
+    const rvaToAnchors = new Map();
+
+    for (let sIdx = 0; sIdx < dataSecs.length; sIdx++) {
+      const sec = dataSecs[sIdx];
+      let offset = 0;
+      while (offset < sec.span) {
+        const readLen = Math.min(CHUNK_SIZE, sec.span - offset);
+        let ab = null;
+        try {
+          ab = mod.base.add(sec.rva + offset).readByteArray(readLen);
+        } catch (_e) {
+          ab = null;
+        }
+        if (ab) {
+          const view = new Uint8Array(ab);
+          for (let aIdx = 0; aIdx < encodedAnchors.length; aIdx++) {
+            const anc = encodedAnchors[aIdx];
+            const needle = anc.bytes;
+            const nLen = needle.length;
+            const firstByte = needle[0];
+            const limit = view.length - nLen;
+            for (let pos = 0; pos <= limit; pos++) {
+              if (view[pos] !== firstByte) {
+                continue;
+              }
+              // Require string start boundary (start of section or preceded by NUL padding)
+              if (offset + pos > 0 && pos > 0 && view[pos - 1] !== 0) {
+                continue;
+              }
+              let matched = true;
+              for (let k = 1; k < nLen; k++) {
+                if (view[pos + k] !== needle[k]) {
+                  matched = false;
+                  break;
+                }
+              }
+              if (matched) {
+                const strRva = sec.rva + offset + pos;
+                let list = rvaToAnchors.get(strRva);
+                if (!list) {
+                  list = [];
+                  rvaToAnchors.set(strRva, list);
+                }
+                if (list.indexOf(anc.text) === -1) {
+                  list.push(anc.text);
+                }
+              }
+            }
+          }
+        }
+        if (offset + readLen >= sec.span) {
+          break;
+        }
+        offset += CHUNK_SIZE - DATA_OVERLAP;
+      }
+    }
+
+    if (rvaToAnchors.size === 0) {
+      return result;
+    }
+
+    const CODE_OVERLAP = 16;
+    const seenHits = new Set();
+    const baseU32 = !meta.isX64 ? mod.base.toUInt32() >>> 0 : 0;
+    const vaToStrRva = new Map();
+    if (!meta.isX64) {
+      for (const strRva of rvaToAnchors.keys()) {
+        vaToStrRva.set((baseU32 + strRva) >>> 0, strRva);
+      }
+    }
+
+    for (let cIdx = 0; cIdx < codeSecs.length; cIdx++) {
+      const sec = codeSecs[cIdx];
+      let offset = 0;
+      while (offset < sec.span) {
+        const readLen = Math.min(CHUNK_SIZE, sec.span - offset);
+        let ab = null;
+        try {
+          ab = mod.base.add(sec.rva + offset).readByteArray(readLen);
+        } catch (_e) {
+          ab = null;
+        }
+        if (ab) {
+          const view = new Uint8Array(ab);
+          if (meta.isX64) {
+            const limit = view.length - 7;
+            for (let i = 0; i <= limit; i++) {
+              const b0 = view[i];
+              let dispOff = -1;
+              let instrLen = 0;
+              if ((b0 & 0xf0) === 0x40 && view[i + 1] === 0x8d && (view[i + 2] & 0xc7) === 0x05) {
+                dispOff = i + 3;
+                instrLen = 7;
+              } else if (b0 === 0x8d && (view[i + 1] & 0xc7) === 0x05) {
+                dispOff = i + 2;
+                instrLen = 6;
+              } else {
+                continue;
+              }
+              const disp =
+                view[dispOff] |
+                (view[dispOff + 1] << 8) |
+                (view[dispOff + 2] << 16) |
+                (view[dispOff + 3] << 24);
+              const instrRva = sec.rva + offset + i;
+              const destRva = instrRva + instrLen + disp;
+              const anchors = rvaToAnchors.get(destRva);
+              if (!anchors) {
+                continue;
+              }
+              const hitKey = instrRva + ":" + destRva;
+              if (seenHits.has(hitKey)) {
+                continue;
+              }
+              seenHits.add(hitKey);
+              const funcBeginRva = resolveX64PdataBeginRvaWithMeta(mod.base, meta, instrRva);
+              for (let a = 0; a < anchors.length; a++) {
+                result[anchors[a]].push({
+                  instrRva: instrRva,
+                  stringRva: destRva,
+                  funcBeginRva: funcBeginRva,
+                });
+              }
+            }
+          } else {
+            const limit = view.length - 5;
+            for (let i = 1; i <= limit; i++) {
+              const op = view[i - 1];
+              if (op !== 0x68 && (op < 0xb8 || op > 0xbf) && op !== 0xc7) {
+                continue;
+              }
+              const imm =
+                (view[i] | (view[i + 1] << 8) | (view[i + 2] << 16) | (view[i + 3] * 0x1000000)) >>>
+                0;
+              const destRva = vaToStrRva.get(imm);
+              if (destRva === undefined) {
+                continue;
+              }
+              const instrRva = sec.rva + offset + i - 1;
+              const hitKey = instrRva + ":" + destRva;
+              if (seenHits.has(hitKey)) {
+                continue;
+              }
+              seenHits.add(hitKey);
+              const anchors = rvaToAnchors.get(destRva);
+              for (let a = 0; a < anchors.length; a++) {
+                result[anchors[a]].push({
+                  instrRva: instrRva,
+                  stringRva: destRva,
+                  funcBeginRva: -1,
+                });
+              }
+            }
+          }
+        }
+        if (offset + readLen >= sec.span) {
+          break;
+        }
+        offset += CHUNK_SIZE - CODE_OVERLAP;
+      }
+    }
+
+    return result;
+  }
+
   function flushStream(stream) {
     const state = pendingByStream.get(stream);
     if (!state) {
@@ -446,6 +857,11 @@
         cleanupCallbacks.push(fn);
       }
     },
+
+    parsePeMetadata: parsePeMetadata,
+    resolveX64PdataBeginRva: resolveX64PdataBeginRva,
+    isX64PdataFunctionStart: isX64PdataFunctionStart,
+    findStaticStringXrefs: findStaticStringXrefs,
 
     dispose() {
       HookRuntime._disposed = true;

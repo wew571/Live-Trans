@@ -67,6 +67,7 @@ def test_startup_lists_addons_separately_from_required_models(tmp_path, monkeypa
         "live-ocr-tiny-det", "live-ocr-tiny-rec", "live-qwen-runtime", "live-qwen-cuda-runtime",
         "live-qwen-mmproj-2b", "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
         "live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b",
+        "live-qwen-eagle3-v3-4b",
     }
     assert all(item.optional for item in items if isinstance(item, QwenModelItem))
     assert {item.key for item in items if not item.optional} == {

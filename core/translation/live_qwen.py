@@ -34,6 +34,7 @@ from core.settings.ocr_settings import (
     QWEN_SPEC_DFLASH,
     QWEN_SPEC_EAGLE3_V1,
     QWEN_SPEC_EAGLE3_V2,
+    QWEN_SPEC_EAGLE3_V3,
     QWEN_SPEC_NONE,
     QWEN_SPECULATIVE_MODES,
     QWEN_TEMPERATURE_DEFAULT,
@@ -366,12 +367,14 @@ _DFLASH_DRAFT_N_MAX = 8
 # +603 MiB main RS checkpoints + 60 MiB draft KV + 160 MiB 8-layer feature buffer
 # + 976 MiB draft compute buffer + CUDA context margin (~2,200 MiB above model + draft weights).
 _DFLASH_EXTRA_VRAM_MIB = 2200.0
-# Empirical Vulkan0 overhead measured on llama.cpp b13024 with Qwen3.5-4B-Eagle3-Live-Trans v1/v2 Q4_K_M:
+# Empirical Vulkan0 overhead measured on llama.cpp b13024 with Qwen3.5-4B-Eagle3-Live-Trans v1/v2/v3 Q4_K_M:
 # v1 peaks at n_max=1 (~344 MiB overhead); v2 peaks at n_max=2 (~367 MiB: +178.5 MiB weights + ~189 MiB compute/KV);
+# v3 peaks at n_max=2 (~323 MiB: +129.1 MiB weights + ~194 MiB compute/KV thanks to the 24,576-token draft vocab);
 # reserve 600 MiB headroom above model + draft weights so 6 GB GPUs never spill to Shared RAM.
 _EAGLE3_V1_DRAFT_N_MAX = 1
 _EAGLE3_V2_DRAFT_N_MAX = 2
-_EAGLE3_DRAFT_N_MAX = _EAGLE3_V2_DRAFT_N_MAX
+_EAGLE3_V3_DRAFT_N_MAX = 2
+_EAGLE3_DRAFT_N_MAX = _EAGLE3_V3_DRAFT_N_MAX
 _EAGLE3_EXTRA_VRAM_MIB = 600.0
 
 
@@ -430,6 +433,7 @@ def resolve_qwen_launch_plan(
     eagle3_path: Path | None = None,
     eagle3_v1_path: Path | None = None,
     eagle3_v2_path: Path | None = None,
+    eagle3_v3_path: Path | None = None,
     speculative: str | bool = True,
     mmproj_path: Path | None = None,
     thinking: bool = False,
@@ -442,6 +446,7 @@ def resolve_qwen_launch_plan(
     mmproj_mib = _file_mib(mmproj_path)
     v1_candidate = eagle3_v1_path if eagle3_v1_path is not None else eagle3_path
     v2_candidate = eagle3_v2_path if eagle3_v2_path is not None else eagle3_path
+    v3_candidate = eagle3_v3_path if eagle3_v3_path is not None else eagle3_path
     dflash_ready = dflash_path is not None and dflash_path.is_file()
     dflash_mib = _file_mib(dflash_path) if dflash_ready else 0.0
     cuda_ready = cuda_server is not None and cuda_server.is_file()
@@ -465,7 +470,7 @@ def resolve_qwen_launch_plan(
             chosen_server = cuda_server
 
     active_eagle3: Path | None = None
-    active_eagle3_n_max = _EAGLE3_V2_DRAFT_N_MAX
+    active_eagle3_n_max = _EAGLE3_V3_DRAFT_N_MAX
     active_dflash: Path | None = None
 
     def _try_eagle3(candidate: Path | None, n_max: int) -> bool:
@@ -491,12 +496,15 @@ def resolve_qwen_launch_plan(
 
     if mmproj_path is None and not thinking:
         if speculative is True:
-            if not _try_eagle3(v2_candidate, _EAGLE3_V2_DRAFT_N_MAX):
-                _try_dflash()
+            if not _try_eagle3(v3_candidate, _EAGLE3_V3_DRAFT_N_MAX):
+                if not _try_eagle3(v2_candidate, _EAGLE3_V2_DRAFT_N_MAX):
+                    _try_dflash()
         elif speculative == QWEN_SPEC_EAGLE3_V1:
             _try_eagle3(v1_candidate, _EAGLE3_V1_DRAFT_N_MAX)
         elif speculative == QWEN_SPEC_EAGLE3_V2:
             _try_eagle3(v2_candidate, _EAGLE3_V2_DRAFT_N_MAX)
+        elif speculative == QWEN_SPEC_EAGLE3_V3:
+            _try_eagle3(v3_candidate, _EAGLE3_V3_DRAFT_N_MAX)
         elif speculative == QWEN_SPEC_DFLASH:
             _try_dflash()
 
@@ -537,6 +545,7 @@ class QwenTranslator:
         eagle3_path: Path | None = None,
         eagle3_v1_path: Path | None = None,
         eagle3_v2_path: Path | None = None,
+        eagle3_v3_path: Path | None = None,
         speculative: str | bool = QWEN_SPEC_NONE,
         vision_fast: bool = False,
     ):
@@ -547,6 +556,7 @@ class QwenTranslator:
         self._eagle3_path = eagle3_path.resolve() if eagle3_path is not None else None
         self._eagle3_v1_path = eagle3_v1_path.resolve() if eagle3_v1_path is not None else None
         self._eagle3_v2_path = eagle3_v2_path.resolve() if eagle3_v2_path is not None else None
+        self._eagle3_v3_path = eagle3_v3_path.resolve() if eagle3_v3_path is not None else None
         self._backend = backend if backend in QWEN_BACKENDS else QWEN_BACKEND_AUTO
         if isinstance(speculative, str) and speculative in QWEN_SPECULATIVE_MODES:
             self._speculative: str | bool = speculative
@@ -1395,7 +1405,8 @@ class QwenTranslator:
         spec_draft_ready = (
             spec_enabled
             and (
-                (self._eagle3_v2_path is not None and self._eagle3_v2_path.is_file())
+                (self._eagle3_v3_path is not None and self._eagle3_v3_path.is_file())
+                or (self._eagle3_v2_path is not None and self._eagle3_v2_path.is_file())
                 or (self._eagle3_v1_path is not None and self._eagle3_v1_path.is_file())
                 or (self._eagle3_path is not None and self._eagle3_path.is_file())
                 or (self._dflash_path is not None and self._dflash_path.is_file())
@@ -1415,6 +1426,7 @@ class QwenTranslator:
             eagle3_path=None if self._dflash_disabled else self._eagle3_path,
             eagle3_v1_path=None if self._dflash_disabled else self._eagle3_v1_path,
             eagle3_v2_path=None if self._dflash_disabled else self._eagle3_v2_path,
+            eagle3_v3_path=None if self._dflash_disabled else self._eagle3_v3_path,
             speculative=QWEN_SPEC_NONE if self._dflash_disabled else self._speculative,
             mmproj_path=self._mmproj_path,
             thinking=self._thinking,

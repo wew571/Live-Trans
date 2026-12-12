@@ -42,6 +42,7 @@ from core.settings.ocr_settings import (
     QWEN_SPEC_DFLASH,
     QWEN_SPEC_EAGLE3_V1,
     QWEN_SPEC_EAGLE3_V2,
+    QWEN_SPEC_EAGLE3_V3,
     QWEN_SPEC_NONE,
     QWEN_TEMPERATURE_MAX,
     QWEN_TEMPERATURE_MIN,
@@ -50,7 +51,7 @@ from core.settings.ocr_settings import (
     valid_history_turns,
 )
 from core.setup.setup_models import (
-    model_items, qwen_dflash_path, qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_quant_options,
+    model_items, qwen_dflash_path, qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_eagle3_v3_path, qwen_quant_options,
 )
 from frontend.settings.preset_slider import PresetSlider
 from frontend.settings.qwen_rules_window import QwenRulesWindow
@@ -146,6 +147,7 @@ _LABELS = {
         "qwen_spec_dflash": "DFlash",
         "qwen_spec_eagle3_v1": "Live EAGLE 3 v1",
         "qwen_spec_eagle3_v2": "Live EAGLE 3 v2",
+        "qwen_spec_eagle3_v3": "Live EAGLE 3 v3",
         "qwen_spec_missing": "Chưa tải gói này — tải tùy chọn tại Quản lý mô hình → Bộ chạy → Tăng tốc Qwen.",
         "qwen_spec_4b_only": "Chỉ áp dụng cho Qwen 4B (khi tắt Thinking và Vision).",
         "qwen_vision_fast": "Vision dịch nhanh (bỏ chép chữ gốc)",
@@ -189,6 +191,7 @@ _LABELS = {
         "qwen_spec_dflash": "DFlash",
         "qwen_spec_eagle3_v1": "Live EAGLE 3 v1",
         "qwen_spec_eagle3_v2": "Live EAGLE 3 v2",
+        "qwen_spec_eagle3_v3": "Live EAGLE 3 v3",
         "qwen_spec_missing": "Not installed — optional download in Model Manager → Runtimes → Tăng tốc Qwen.",
         "qwen_spec_4b_only": "Applies to Qwen 4B only (with Thinking and Vision off).",
         "qwen_vision_fast": "Fast Vision (skip source echo)",
@@ -231,6 +234,7 @@ _SPECULATIVE_REQUIREMENTS = {
     QWEN_SPEC_DFLASH: ("DFlash (Qwen 4B)", qwen_dflash_path),
     QWEN_SPEC_EAGLE3_V1: ("Live EAGLE 3 v1 (Qwen 4B)", qwen_eagle3_v1_path),
     QWEN_SPEC_EAGLE3_V2: ("Live EAGLE 3 v2 (Qwen 4B)", qwen_eagle3_v2_path),
+    QWEN_SPEC_EAGLE3_V3: ("Live EAGLE 3 v3 (Qwen 4B)", qwen_eagle3_v3_path),
 }
 
 
@@ -521,6 +525,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self._texts["qwen_spec_dflash"]: QWEN_SPEC_DFLASH,
             self._texts["qwen_spec_eagle3_v1"]: QWEN_SPEC_EAGLE3_V1,
             self._texts["qwen_spec_eagle3_v2"]: QWEN_SPEC_EAGLE3_V2,
+            self._texts["qwen_spec_eagle3_v3"]: QWEN_SPEC_EAGLE3_V3,
         }
         self.speculative_menu = ctk.CTkOptionMenu(
             speculative_row, values=list(self._speculative_options), width=176, command=self._update_selection,

@@ -27,7 +27,7 @@ from core.settings.ocr_settings import (
     valid_history_turns,
 )
 from core.setup.setup_models import (
-    qwen_dflash_path, qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_quant_options,
+    qwen_dflash_path, qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_eagle3_v3_path, qwen_quant_options,
 )
 from frontend.live.game_dictionary_window import SCRIPT_LABELS, SPEAKER_BOX_LABELS
 from frontend.settings.ocr_settings_window import (
@@ -139,7 +139,7 @@ class WebSettingsSession:
                 for key in (
                     "quant", "temperature", "temperature_hint", "thinking", "vision", "vision_hint",
                     "backend", "backend_auto", "backend_cuda", "backend_vulkan",
-                    "speculative", "spec_none", "spec_dflash", "spec_eagle3_v1", "spec_eagle3_v2",
+                    "speculative", "spec_none", "spec_dflash", "spec_eagle3_v1", "spec_eagle3_v2", "spec_eagle3_v3",
                     "spec_missing", "spec_4b_only", "vision_fast",
                 )
             },
@@ -147,6 +147,7 @@ class WebSettingsSession:
                 "dflash": (p := qwen_dflash_path(self._root, "4b")) is not None and p.is_file(),
                 "eagle3_v1": (p := qwen_eagle3_v1_path(self._root, "4b")) is not None and p.is_file(),
                 "eagle3_v2": (p := qwen_eagle3_v2_path(self._root, "4b")) is not None and p.is_file(),
+                "eagle3_v3": (p := qwen_eagle3_v3_path(self._root, "4b")) is not None and p.is_file(),
             },
             "crop_labels": {
                 "count": self._texts["crop_count"], "history": self._texts["history_turns"],

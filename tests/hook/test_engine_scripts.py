@@ -2731,6 +2731,479 @@ sys.stdout.flush()
             child.wait(timeout=3.0)
 
 
+def _build_static_lua_pe64_dll(dll_path: Path) -> Path:
+    """Build a PE32+ (x64) DLL with ZERO Lua exports and real static Lua 5.1 .rdata/.pdata/.text layout."""
+    assert struct.calcsize("P") == 8
+    text_buf = bytearray(b"\xcc" * 0x380)
+
+    # 0x1000 (+0x00): DllMain -> mov eax, 1; nop*16; ret
+    dll_main = b"\xb8\x01\x00\x00\x00" + (b"\x90" * 16) + b"\xc3"
+    text_buf[0x00 : len(dll_main)] = dll_main
+
+    # 0x1040 (+0x40): static_index2adr -> sub rsp, 0x28; mov rax, rdx; nop*12; add rsp, 0x28; ret
+    idx2adr = b"\x48\x83\xec\x28\x48\x8b\xc2" + (b"\x90" * 12) + b"\x48\x83\xc4\x28\xc3"
+    text_buf[0x40 : 0x40 + len(idx2adr)] = idx2adr
+
+    # 0x1080 (+0x80): static_lua_tolstring(L=rcx, ret_str=rdx, len_ptr=r8) -> returns ret_str in rax
+    tol_code = (
+        b"\x48\x89\x5c\x24\x08"
+        + b"\x48\x83\xec\x20"
+        + b"\x48\x8b\xda"
+        + b"\xe8" + struct.pack("<i", 0x1040 - 0x1091)
+        + b"\x83\xf8\x00"
+        + (b"\x90" * 8)
+        + b"\x48\x8b\xc3"
+        + b"\x48\x8b\x5c\x24\x28"
+        + b"\x48\x83\xc4\x20"
+        + b"\xc3"
+    )
+    text_buf[0x80 : 0x80 + len(tol_code)] = tol_code
+
+    # 0x1100 (+0x100): static_lua_pushlstring(L=rcx, str=rdx, len=r8) -> calls static_luaS_newlstr (0x1200)
+    pushl_code = (
+        b"\x48\x89\x5c\x24\x08"
+        + b"\x48\x83\xec\x20"
+        + b"\xe8" + struct.pack("<i", 0x1200 - 0x110E)
+        + b"\xc7\x44\x24\x10\x04\x00\x00\x00"
+        + (b"\x90" * 6)
+        + b"\x48\x8b\x5c\x24\x28"
+        + b"\x48\x83\xc4\x20"
+        + b"\xc3"
+    )
+    text_buf[0x100 : 0x100 + len(pushl_code)] = pushl_code
+
+    lua51_str_rva = 0x2180
+    slice_str_rva = 0x21A0
+
+    # 0x1160 (+0x160): static_base_open -> lea rdx, [rip+"Lua 5.1"]; mov r8d, 7; call 0x1200
+    base_open_code = (
+        b"\x48\x83\xec\x28"
+        + b"\x48\x8d\x15" + struct.pack("<i", lua51_str_rva - 0x116B)
+        + b"\x41\xb8\x07\x00\x00\x00"
+        + b"\xe8" + struct.pack("<i", 0x1200 - 0x1176)
+        + b"\x48\x83\xc4\x28\xc3"
+    )
+    text_buf[0x160 : 0x160 + len(base_open_code)] = base_open_code
+
+    # 0x1200 (+0x200): static_luaS_newlstr(L=rcx, str=rdx, len=r8)
+    newlstr_code = b"\x48\x83\xec\x28\x48\x8b\xc2" + (b"\x90" * 16) + b"\x48\x83\xc4\x28\xc3"
+    text_buf[0x200 : 0x200 + len(newlstr_code)] = newlstr_code
+
+    # 0x1240 (+0x240): static_str_sub -> calls static_lua_tolstring (0x1080), xrefs "string slice too long"
+    str_sub_code = (
+        b"\x48\x83\xec\x28"
+        + b"\xe8" + struct.pack("<i", 0x1080 - 0x1249)
+        + b"\x48\x8d\x15" + struct.pack("<i", slice_str_rva - 0x1250)
+        + b"\x48\x83\xc4\x28\xc3"
+    )
+    text_buf[0x240 : 0x240 + len(str_sub_code)] = str_sub_code
+
+    # 0x12A0 (+0x2A0): DriveStaticLua(rcx=push_ptr, rdx=push_len, r8=tol_ptr, r9=tol_len)
+    drive_prefix = (
+        b"\x48\x89\x4c\x24\x08"
+        + b"\x48\x89\x54\x24\x10"
+        + b"\x4c\x89\x44\x24\x18"
+        + b"\x4c\x89\x4c\x24\x20"
+        + b"\x48\x83\xec\x38"
+        + b"\x48\x8b\x44\x24\x48"
+        + b"\x48\x85\xc0"
+        + b"\x74\x12"
+        + b"\x4c\x8b\xc0"
+        + b"\x48\x8b\x54\x24\x40"
+        + b"\xb9\x01\x00\x00\x00"
+    )
+    call_push_end = 0x12A0 + len(drive_prefix) + 5
+    drive_mid = (
+        b"\xe8" + struct.pack("<i", 0x1100 - call_push_end)
+        + b"\x48\x8b\x44\x24\x58"
+        + b"\x48\x85\xc0"
+        + b"\x74\x14"
+        + b"\x4c\x8d\x44\x24\x58"
+        + b"\x48\x8b\x54\x24\x50"
+        + b"\xb9\x01\x00\x00\x00"
+    )
+    call_tol_end = 0x12A0 + len(drive_prefix) + len(drive_mid) + 5
+    drive_code = (
+        drive_prefix
+        + drive_mid
+        + b"\xe8" + struct.pack("<i", 0x1080 - call_tol_end)
+        + b"\x31\xc0\x48\x83\xc4\x38\xc3"
+    )
+    text_buf[0x2A0 : 0x2A0 + len(drive_code)] = drive_code
+
+    # 0x1300 (+0x300): minimal static_luaH_get shape. The first bytes reproduce the
+    # Lua 5.1 MSVC x64 key-type dispatch used by the production signature. For a
+    # string key (type 4) control falls through to an epilogue returning the key
+    # TValue pointer preserved in r9, so tests do not need a real Lua hash table.
+    hget_code = (
+        bytes.fromhex(
+            "48 89 5c 24 08 57 48 83 ec 20 "
+            "4c 8b ca "
+            "8b 7a 08 48 8b da 4c 8b c1 8b d7 85 ff 74 4c "
+            "83 ea 03 74 59 83 fa 01 75 77"
+        )
+        # Mirror the real Lua 5.1 epilogue before returning; the prologue above
+        # pushes rdi and reserves 0x20 bytes, so a bare ret would corrupt the stack.
+        + b"\x48\x8b\x5c\x24\x30\x48\x83\xc4\x20\x5f"
+        + b"\x4c\x89\xc8\xc3"
+    )
+    text_buf[0x300 : 0x300 + len(hget_code)] = hget_code
+
+    # 0x1340 (+0x340): DriveLuaHGet(rcx=table, rdx=key_tvalue) -> tail-calls the
+    # synthetic luaH_get above and returns its TValue pointer in rax.
+    hget_drive_prefix = b"\x48\x83\xec\x28"
+    hget_call_end = 0x1340 + len(hget_drive_prefix) + 5
+    hget_drive_code = (
+        hget_drive_prefix
+        + b"\xe8" + struct.pack("<i", 0x1300 - hget_call_end)
+        + b"\x48\x83\xc4\x28\xc3"
+    )
+    text_buf[0x340 : 0x340 + len(hget_drive_code)] = hget_drive_code
+
+    text_raw_size = _align_up(len(text_buf), 0x200)
+    text_raw = bytes(text_buf).ljust(text_raw_size, b"\x00")
+    rdata_rva = 0x2000
+
+    rdata_buf = bytearray(0x240)
+    dll_name_bytes = dll_path.name.encode("ascii") + b"\x00"
+    hget_name_bytes = b"DriveLuaHGet\x00"
+    static_name_bytes = b"DriveStaticLua\x00"
+    eat_off = 40
+    ent_off = 48
+    eot_off = 56
+    str_off = 60
+    rdata_buf[str_off : str_off + len(dll_name_bytes)] = dll_name_bytes
+    hget_str_off = str_off + len(dll_name_bytes)
+    rdata_buf[hget_str_off : hget_str_off + len(hget_name_bytes)] = hget_name_bytes
+    static_str_off = hget_str_off + len(hget_name_bytes)
+    rdata_buf[static_str_off : static_str_off + len(static_name_bytes)] = static_name_bytes
+    struct.pack_into(
+        "<IIHHIIIIIII",
+        rdata_buf,
+        0,
+        0, 0, 0, 0,
+        rdata_rva + str_off,
+        1, 2, 2,
+        rdata_rva + eat_off,
+        rdata_rva + ent_off,
+        rdata_rva + eot_off,
+    )
+    struct.pack_into("<II", rdata_buf, eat_off, 0x1340, 0x12A0)
+    struct.pack_into(
+        "<II",
+        rdata_buf,
+        ent_off,
+        rdata_rva + hget_str_off,
+        rdata_rva + static_str_off,
+    )
+    struct.pack_into("<HH", rdata_buf, eot_off, 0, 1)
+
+    unwind_rva = 0x2140
+    struct.pack_into("<BBBB", rdata_buf, 0x140, 0x01, 0x04, 0x00, 0x00)
+    rdata_buf[0x180 : 0x180 + 8] = b"Lua 5.1\x00"
+    slice_lit = b"string slice too long\x00"
+    rdata_buf[0x1A0 : 0x1A0 + len(slice_lit)] = slice_lit
+
+    rdata_raw_size = _align_up(len(rdata_buf), 0x200)
+    rdata_raw = bytes(rdata_buf).ljust(rdata_raw_size, b"\x00")
+
+    pdata_rva = 0x3000
+    pdata_entries = [
+        (0x1040, 0x1060, unwind_rva),
+        (0x1080, 0x10D0, unwind_rva),
+        (0x1100, 0x1148, unwind_rva),
+        (0x1160, 0x1190, unwind_rva),
+        (0x1200, 0x1230, unwind_rva),
+        (0x1240, 0x1280, unwind_rva),
+        (0x12A0, 0x1300, unwind_rva),
+        (0x1300, 0x1338, unwind_rva),
+        (0x1340, 0x1360, unwind_rva),
+    ]
+    pdata_payload = b"".join(struct.pack("<III", b_rva, e_rva, u_rva) for b_rva, e_rva, u_rva in pdata_entries)
+    pdata_raw_size = _align_up(len(pdata_payload), 0x200)
+    pdata_raw = pdata_payload.ljust(pdata_raw_size, b"\x00")
+
+    reloc_rva = 0x4000
+    reloc_payload = struct.pack("<IIHH", 0x1000, 12, 0, 0)
+    reloc_raw_size = _align_up(len(reloc_payload), 0x200)
+    reloc_raw = reloc_payload.ljust(reloc_raw_size, b"\x00")
+
+    size_of_headers = 0x400
+    text_fptr = size_of_headers
+    rdata_fptr = text_fptr + text_raw_size
+    pdata_fptr = rdata_fptr + rdata_raw_size
+    reloc_fptr = pdata_fptr + pdata_raw_size
+    size_of_image = 0x5000
+
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+    fh = struct.pack("<HHIIIHH", 0x8664, 4, 0x65700001, 0, 0, 240, 0x2022)
+    opt_fixed = struct.pack(
+        "<HBBIIIIIQIIHHHHHHIIIIHHQQQQII",
+        0x020B, 14, 0,
+        text_raw_size, rdata_raw_size + pdata_raw_size + reloc_raw_size, 0,
+        0x1000, 0x1000, 0x180000000,
+        0x1000, 0x200,
+        6, 0, 0, 0, 6, 0, 0,
+        size_of_image, size_of_headers, 0,
+        2, 0x0160,
+        0x100000, 0x1000, 0x100000, 0x1000,
+        0, 16,
+    )
+    dirs = [(0, 0)] * 16
+    dirs[0] = (rdata_rva, len(rdata_buf))
+    dirs[3] = (pdata_rva, len(pdata_payload))
+    dirs[5] = (reloc_rva, len(reloc_payload))
+    opt = opt_fixed + b"".join(struct.pack("<II", r, s) for r, s in dirs)
+
+    def _sec(name: bytes, vsize: int, rva: int, rsize: int, fptr: int, chars: int) -> bytes:
+        return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00"), vsize, rva, rsize, fptr, 0, 0, 0, 0, chars)
+
+    secs = (
+        _sec(b".text", len(text_buf), 0x1000, text_raw_size, text_fptr, 0x60000020)
+        + _sec(b".rdata", len(rdata_buf), rdata_rva, rdata_raw_size, rdata_fptr, 0x40000040)
+        + _sec(b".pdata", len(pdata_payload), pdata_rva, pdata_raw_size, pdata_fptr, 0x40000040)
+        + _sec(b".reloc", len(reloc_payload), reloc_rva, reloc_raw_size, reloc_fptr, 0x42000040)
+    )
+    headers = (bytes(dos) + b"PE\x00\x00" + fh + opt + secs).ljust(size_of_headers, b"\x00")
+    dll_path.write_bytes(headers + text_raw + rdata_raw + pdata_raw + reloc_raw)
+    return dll_path
 
 
+def test_artemis_hooks_statically_linked_x64_lua_without_lua_exports(tmp_path: Path) -> None:
+    """Artemis x64 binaries with 0 Lua exports must hook static lua_pushlstring & lua_tolstring via .rdata xrefs."""
+    static_dll = _build_static_lua_pe64_dll(tmp_path / "StellaStaticArtemis.dll")
+    test_cfg_js = (
+        f"globalThis.__MGL_ARTEMIS_TEST_CONFIG = {{ targetModuleNames: [{static_dll.name!r}] }};\n"
+    )
+    bundle_src = (
+        RUNTIME_JS.read_text(encoding="utf-8")
+        + "\n"
+        + test_cfg_js
+        + ARTEMIS_JS.read_text(encoding="utf-8")
+    )
 
+    child_script = f"""
+import ctypes
+import struct
+import sys
+
+dll = ctypes.CDLL({str(static_dll)!r})
+dll.DriveStaticLua.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+dll.DriveStaticLua.restype = ctypes.c_int
+dll.DriveLuaHGet.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+dll.DriveLuaHGet.restype = ctypes.c_void_p
+
+
+def make_lua51_string_tvalue(text):
+    data = text.encode("utf-8")
+    obj = ctypes.create_string_buffer(0x18 + len(data) + 1)
+    ctypes.memset(obj, 0, 0x18 + len(data) + 1)
+    struct.pack_into("<Q", obj, 0x10, len(data))
+    ctypes.memmove(ctypes.addressof(obj) + 0x18, data, len(data))
+    tv = ctypes.create_string_buffer(16)
+    ctypes.memset(tv, 0, 16)
+    struct.pack_into("<Q", tv, 0, ctypes.addressof(obj))
+    struct.pack_into("<I", tv, 8, 4)
+    return obj, tv
+
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+assert sys.stdin.readline().strip() == "GO"
+
+noise_asset = b"bg/wasteland_01.png"
+noise_code = b"function on_tick() local x = 1; return x end"
+dll.DriveStaticLua(noise_asset, len(noise_asset), noise_code, len(noise_code))
+
+jp_line = "「星々の終わりに、君と出会った。」".encode("utf-8")
+en_line = "She looked across the quiet wasteland.".encode("utf-8")
+dll.DriveStaticLua(jp_line, len(jp_line), en_line, len(en_line))
+
+sjis_line = "「旅を続けよう、フィリア。」".encode("cp932")
+dll.DriveStaticLua(None, 0, sjis_line, len(sjis_line))
+
+table_line = "A dialogue line fetched from a Lua table."
+table_obj, table_tv = make_lua51_string_tvalue(table_line)
+hget_ret = dll.DriveLuaHGet(None, ctypes.cast(ctypes.addressof(table_tv), ctypes.c_void_p))
+assert hget_ret == ctypes.addressof(table_tv)
+
+sys.stdout.write("BATCH_DONE\\n")
+sys.stdout.flush()
+assert sys.stdin.readline().strip() == "FINISH"
+sys.stdout.write("CLEAN_EXIT\\n")
+sys.stdout.flush()
+"""
+
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    session = None
+    script = None
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        assert child.stdout.readline().strip() == "READY"
+
+        events: list[dict[str, Any]] = []
+        errors: list[Any] = []
+        lock = threading.Lock()
+
+        def on_message(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send":
+                payload = message.get("payload")
+                if isinstance(payload, dict) and payload.get("type") == "text_event":
+                    with lock:
+                        events.append(payload)
+            elif message.get("type") == "error":
+                with lock:
+                    errors.append(message)
+
+        session = frida.attach(child.pid)
+        script = session.create_script(bundle_src)
+        script.on("message", on_message)
+        script.load()
+
+        child.stdin.write("GO\n")
+        child.stdin.flush()
+
+        assert child.stdout.readline().strip() == "BATCH_DONE"
+        assert _wait_for_count(events, lock, 4, timeout=3.0), (
+            f"Expected 4 static Lua Artemis events, got {events}, errors={errors}"
+        )
+
+        with lock:
+            assert errors == [], f"Frida script errors: {errors}"
+            captured = list(events)
+
+        assert len(captured) == 4, f"Expected 4 clean dialogue events, got {captured}"
+        assert captured[0]["stream"] == "artemis:ast_text"
+        assert captured[0]["text"] == "「星々の終わりに、君と出会った。」"
+        assert captured[1]["text"] == "She looked across the quiet wasteland."
+        cleaned_sjis = clean_hook_event(captured[2], engine_id="artemis")
+        assert cleaned_sjis is not None
+        assert cleaned_sjis.text == "「旅を続けよう、フィリア。」"
+        assert captured[3]["text"] == "A dialogue line fetched from a Lua table."
+
+        script.exports_sync.dispose()
+        script.unload()
+        script = None
+        session.detach()
+        session = None
+
+        child.stdin.write("FINISH\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "CLEAN_EXIT"
+        assert child.wait(timeout=3.0) == 0
+    finally:
+        if script is not None:
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3.0)
+
+
+_STELLA_STEAM_EXE = Path(r"D:\SteamLibrary\steamapps\common\Stella of The End\Stella_of_The_End.exe")
+
+
+import pytest
+
+
+@pytest.mark.skipif(
+    not _STELLA_STEAM_EXE.is_file(),
+    reason="Local Stella of The End Steam installation not present",
+)
+def test_static_lua_xref_resolves_real_stella_of_the_end_binary() -> None:
+    """Passively map Stella_of_The_End.exe (DONT_RESOLVE_DLL_REFERENCES) and verify exact static Lua RVAs."""
+    probe_js = (
+        RUNTIME_JS.read_text(encoding="utf-8")
+        + "\n"
+        + f"globalThis.__MGL_ARTEMIS_TEST_CONFIG = {{ targetModuleNames: [{_STELLA_STEAM_EXE.name!r}], skipAttach: true }};\n"
+        + ARTEMIS_JS.read_text(encoding="utf-8")
+        + "\n"
+        + "rpc.exports.getStaticLuaRvas = function () { return globalThis.__MGL_ARTEMIS_STATIC_RESOLVED || null; };\n"
+    )
+
+    child_script = f"""
+import ctypes
+from ctypes import wintypes
+import sys
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+k32.LoadLibraryExW.restype = wintypes.HMODULE
+k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+k32.FreeLibrary.restype = wintypes.BOOL
+
+hmod = k32.LoadLibraryExW({str(_STELLA_STEAM_EXE)!r}, None, 0x00000001)
+assert hmod, f"LoadLibraryExW failed: {{ctypes.get_last_error()}}"
+try:
+    sys.stdout.write("MAPPED\\n")
+    sys.stdout.flush()
+    assert sys.stdin.readline().strip() == "DONE"
+finally:
+    k32.FreeLibrary(hmod)
+sys.stdout.write("CLEAN_EXIT\\n")
+sys.stdout.flush()
+"""
+
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    session = None
+    script = None
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        assert child.stdout.readline().strip() == "MAPPED"
+
+        session = frida.attach(child.pid)
+        script = session.create_script(probe_js)
+        script.load()
+        resolved = script.exports_sync.get_static_lua_rvas()
+        assert isinstance(resolved, dict), f"Expected resolved static Lua RVA dict, got {resolved}"
+        assert resolved.get("tolstringRva") == 0x19DD10
+        assert resolved.get("pushlstringRva") == 0x19DE30
+        assert resolved.get("tableGetRva") == 0x1BC270
+        assert resolved.get("luaVersion") == 51
+
+        script.exports_sync.dispose()
+        script.unload()
+        script = None
+        session.detach()
+        session = None
+
+        child.stdin.write("DONE\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "CLEAN_EXIT"
+        assert child.wait(timeout=3.0) == 0
+    finally:
+        if script is not None:
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3.0)

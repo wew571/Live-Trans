@@ -29,6 +29,7 @@ _BARTOWSKI_9B = "bartowski/Qwen_Qwen3.5-9B-GGUF/resolve/182be2fd6c7bc44887d88a91
 _MRADERMACHER_27B = "mradermacher/Qwen3.8-27B-i1-GGUF/resolve/9eb2d6dbd01fca8d0b97a37b02f4dd8b7b94f69d"
 _DFLASH_4B = "EntityDeletr/Qwen3.5-4B-DFlash-GGUF/resolve/c2e6879b70f5870f389f850934b144fbdb51c8e4"
 _EAGLE3_4B = "wew571/Qwen3.5-4B-Eagle3-Live-Trans/resolve/ac4e319c8169bf109ba63f9fd9b311983ca202f5"
+_EAGLE3_4B_V3 = "wew571/Qwen3.5-4B-Eagle3-Live-Trans/resolve/b98e5d1f2a43c78fe19ca9dc5a5cdb00a27f16bf"
 
 _MODELS = {
     "2b": {
@@ -112,7 +113,11 @@ _EAGLE3_V2_MODELS = {
     "4b": _asset(_EAGLE3_4B, "Qwen3.5-4B-Eagle3-Live-Trans-v2-Q4_K_M.gguf", 187141696,
                  "593bc83e580dd25d996dbba0e21f1495165998fd49588797b03cec607be6252d"),
 }
-_EAGLE3_MODELS = _EAGLE3_V2_MODELS
+_EAGLE3_V3_MODELS = {
+    "4b": _asset(_EAGLE3_4B_V3, "Qwen3.5-4B-Eagle3-Live-Trans-v3-Q4_K_M.gguf", 135335488,
+                 "6d85e9fcec9258df05bb43f65f8f2d18dc1219e058d689746e62b5ffa7a3bfdb"),
+}
+_EAGLE3_MODELS = _EAGLE3_V3_MODELS
 
 
 def qwen_quant_options(variant: str) -> tuple[str, ...]:
@@ -163,6 +168,14 @@ def qwen_eagle3_v2_variants() -> tuple[str, ...]:
 
 def qwen_eagle3_v2_asset(variant: str) -> QwenAsset | None:
     return _EAGLE3_V2_MODELS.get(variant)
+
+
+def qwen_eagle3_v3_variants() -> tuple[str, ...]:
+    return tuple(_EAGLE3_V3_MODELS)
+
+
+def qwen_eagle3_v3_asset(variant: str) -> QwenAsset | None:
+    return _EAGLE3_V3_MODELS.get(variant)
 
 
 def qwen_eagle3_variants() -> tuple[str, ...]:

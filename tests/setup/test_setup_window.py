@@ -472,3 +472,31 @@ def test_close_waits_for_active_operation_and_skips_later_items(drive_window):
     assert drive_window(items, [press("OCR", ttk.Checkbutton), press("Dịch", ttk.Checkbutton),
                                 press("Cài mô hình đã chọn"), close_after_start]) is False
     assert calls == ["OCR"]
+
+
+def test_english_setup_window_localizes_progress_and_pause_controls(drive_window):
+    release = Event()
+    installed = []
+
+    def download(progress):
+        progress(10, 100)
+        assert release.wait(4)
+        progress(11, 100)
+        installed.append("OCR")
+
+    def verify_english_and_pause(root):
+        assert root.title() == "Live Trans Setup"
+        if find(root, ttk.Label, "Ready: 1/2 items") is None:
+            return False
+        if not press("Pause")(root):
+            return False
+        release.set()
+        return True
+
+    library = item("Python library", "library", lambda: True, lambda _progress: pytest.fail("Already ready"))
+    model = item("OCR", "model", lambda: False, download)
+    assert not drive_window(
+        [library, model], [verify_english_and_pause],
+        install_now=True, batch_progress=True, allow_pause=True, lang="EN",
+    )
+    assert installed == []

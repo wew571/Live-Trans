@@ -1223,7 +1223,8 @@ class ControlPanel(ctk.CTk):
 
         self._setup_open = True
         try:
-            run_model_manager(build_setup_catalog(_ROOT), parent=self, lang=self.current_lang,
+            run_model_manager(build_setup_catalog(_ROOT, **_supported_kwargs(build_setup_catalog, lang=self.current_lang)),
+                              parent=self, lang=self.current_lang,
                               prepare_change=self._prepare_setup_change)
         finally:
             self._setup_open = False

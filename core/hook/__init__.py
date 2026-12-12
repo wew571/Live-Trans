@@ -5,6 +5,7 @@ from __future__ import annotations
 from core.hook.auto_hook_store import (
     MAX_AUTO_HOOKS,
     SavedHookConfig,
+    compute_pe_fingerprint,
     is_valid_auto_hook_spec,
     legacy_stream_config_path,
     load_game_hook_config,
@@ -49,6 +50,7 @@ __all__ = [
     "SafetyReason",
     "SavedHookConfig",
     "clean_hook_event",
+    "compute_pe_fingerprint",
     "decode_payload",
     "deduplicate_repeated_text",
     "detect_engine",

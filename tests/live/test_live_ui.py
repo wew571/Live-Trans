@@ -393,6 +393,7 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         guide.chapter_buttons[7].invoke()
         dashboard.update()
         spec_texts = [widget.cget("text") for widget in guide.chapter_bodies[7].winfo_children()]
+        assert any("Live EAGLE 3 v3" in text for text in spec_texts)
         assert any("Live EAGLE 3 v2" in text for text in spec_texts)
         assert any("DFlash" in text for text in spec_texts)
         advanced = [widget.cget("text") for widget in guide.chapter_bodies[8].winfo_children()]
@@ -1541,7 +1542,7 @@ def test_high_missing_model_blocks_save_with_warning(panel, tmp_path, monkeypatc
 
 def test_missing_qwen_speculative_joins_yellow_warning_and_disables_save(panel, tmp_path, monkeypatch):
     from core.settings.ocr_settings import PRESETS
-    from core.setup.setup_models import qwen_eagle3_v2_path
+    from core.setup.setup_models import qwen_eagle3_v3_path
     from frontend.settings import ocr_settings_window
     from frontend import ui
 
@@ -1555,10 +1556,10 @@ def test_missing_qwen_speculative_joins_yellow_warning_and_disables_save(panel, 
         dialog.advanced_button.invoke()
         assert dialog.save_button.cget("state") == "normal"
 
-        dialog.speculative_menu.set("Live EAGLE 3 v2")
+        dialog.speculative_menu.set("Live EAGLE 3 v3")
         dialog._update_selection()
         assert not dialog.speculative_hint.winfo_manager()
-        assert "Live EAGLE 3 v2 (Qwen 4B)" in dialog.status.cget("text")
+        assert "Live EAGLE 3 v3 (Qwen 4B)" in dialog.status.cget("text")
         assert dialog.status.cget("text_color") == "#f9e2af"
         assert dialog.save_button.cget("state") == "disabled"
 
@@ -1568,11 +1569,11 @@ def test_missing_qwen_speculative_joins_yellow_warning_and_disables_save(panel, 
         assert dialog.status.cget("text") == ""
         assert dialog.save_button.cget("state") == "normal"
 
-        # Installing the draft GGUF allows selecting and saving Live EAGLE 3 v2.
-        draft_file = qwen_eagle3_v2_path(tmp_path, "4b")
+        # Installing the draft GGUF allows selecting and saving Live EAGLE 3 v3.
+        draft_file = qwen_eagle3_v3_path(tmp_path, "4b")
         draft_file.parent.mkdir(parents=True, exist_ok=True)
         draft_file.write_bytes(b"gguf")
-        dialog.speculative_menu.set("Live EAGLE 3 v2")
+        dialog.speculative_menu.set("Live EAGLE 3 v3")
         dialog._update_selection()
         assert dialog.status.cget("text") == ""
         assert dialog.save_button.cget("state") == "normal"

@@ -516,6 +516,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
                   <option value="dflash"></option>
                   <option value="eagle3_v1"></option>
                   <option value="eagle3_v2"></option>
+                  <option value="eagle3_v3"></option>
                 </select>
               </label>
               <p class="settings-note" id="qwen-speculative-hint" hidden></p>
@@ -885,6 +886,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
         new Option(data.qwen_option_labels.spec_dflash, 'dflash'),
         new Option(data.qwen_option_labels.spec_eagle3_v1, 'eagle3_v1'),
         new Option(data.qwen_option_labels.spec_eagle3_v2, 'eagle3_v2'),
+        new Option(data.qwen_option_labels.spec_eagle3_v3, 'eagle3_v3'),
       );
       $('#qwen-vision-fast-label').textContent = data.qwen_option_labels.vision_fast;
       temperature.min = data.qwen_temperature_min;
@@ -894,7 +896,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       temperatureValue.textContent = temperature.value;
       thinking.checked = s.qwen_thinking;
       vision.checked = s.qwen_vision;
-      speculative.value = s.qwen_speculative === true ? 'eagle3_v2' : (s.qwen_speculative || 'none');
+      speculative.value = s.qwen_speculative === true ? 'eagle3_v3' : (s.qwen_speculative || 'none');
       visionFast.checked = s.qwen_vision_fast === true;
       syncQwenOptions(s.qwen_quant);
       $('#interface-label').textContent = T === labels.EN ? 'Interface' : 'Giao diện';

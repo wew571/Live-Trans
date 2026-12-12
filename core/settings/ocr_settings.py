@@ -48,11 +48,13 @@ QWEN_SPEC_NONE = "none"
 QWEN_SPEC_DFLASH = "dflash"
 QWEN_SPEC_EAGLE3_V1 = "eagle3_v1"
 QWEN_SPEC_EAGLE3_V2 = "eagle3_v2"
+QWEN_SPEC_EAGLE3_V3 = "eagle3_v3"
 QWEN_SPECULATIVE_MODES = (
     QWEN_SPEC_NONE,
     QWEN_SPEC_DFLASH,
     QWEN_SPEC_EAGLE3_V1,
     QWEN_SPEC_EAGLE3_V2,
+    QWEN_SPEC_EAGLE3_V3,
 )
 CROP_COUNTS = (1, 2, 3)
 HISTORY_TURNS_MAX = 50
@@ -405,7 +407,7 @@ def normalize_qwen_speculative(value) -> str:
     if value is False or value is None:
         return QWEN_SPEC_NONE
     if value is True:
-        return QWEN_SPEC_EAGLE3_V2
+        return QWEN_SPEC_EAGLE3_V3
     if isinstance(value, str):
         cleaned = value.strip().lower()
         if cleaned in ("", "off", QWEN_SPEC_NONE):

@@ -2169,26 +2169,27 @@ def test_qwen_launch_plan_prefers_eagle3_on_6gb_vulkan_and_falls_back_on_failure
         translator.close()
 
 
-def test_qwen_launch_plan_selects_explicit_speculative_modes_v1_v2_dflash_and_none(tmp_path, monkeypatch):
+def test_qwen_launch_plan_selects_explicit_speculative_modes_v1_v2_v3_dflash_and_none(tmp_path, monkeypatch):
     from core.translation import live_qwen
     from core.translation.live_qwen import resolve_qwen_launch_plan
 
     model = tmp_path / "Qwen3.5-4B-UD-Q5_K_XL.gguf"
     v1 = tmp_path / "Qwen3.5-4B-Eagle3-Live-Trans-v1-Q4_K_M.gguf"
     v2 = tmp_path / "Qwen3.5-4B-Eagle3-Live-Trans-v2-Q4_K_M.gguf"
+    v3 = tmp_path / "Qwen3.5-4B-Eagle3-Live-Trans-v3-Q4_K_M.gguf"
     dflash = tmp_path / "Qwen3.5-4B-DFlash.gguf"
     vulkan = tmp_path / "vulkan" / "llama-server.exe"
     vulkan.parent.mkdir()
-    for path in (model, v1, v2, dflash):
+    for path in (model, v1, v2, v3, dflash):
         path.write_bytes(b"GGUF")
     vulkan.touch()
 
-    sizes = {model: 3100.0, v1: 138.2, v2: 178.5, dflash: 433.0}
+    sizes = {model: 3100.0, v1: 138.2, v2: 178.5, v3: 129.1, dflash: 433.0}
     monkeypatch.setattr(live_qwen, "_file_mib", lambda p: sizes.get(p, 0.0))
 
     common = dict(
         backend="vulkan", vulkan_server=vulkan, cuda_server=None, model_path=model,
-        dflash_path=dflash, eagle3_v1_path=v1, eagle3_v2_path=v2, vram_mib=(6000, 8192),
+        dflash_path=dflash, eagle3_v1_path=v1, eagle3_v2_path=v2, eagle3_v3_path=v3, vram_mib=(6000, 8192),
     )
     p_none = resolve_qwen_launch_plan(**common, speculative="none")
     assert p_none.eagle3_path is None and p_none.dflash_path is None
@@ -2198,6 +2199,12 @@ def test_qwen_launch_plan_selects_explicit_speculative_modes_v1_v2_dflash_and_no
 
     p_v2 = resolve_qwen_launch_plan(**common, speculative="eagle3_v2")
     assert p_v2.eagle3_path == v2 and p_v2.eagle3_n_max == 2 and p_v2.dflash_path is None
+
+    p_v3 = resolve_qwen_launch_plan(**common, speculative="eagle3_v3")
+    assert p_v3.eagle3_path == v3 and p_v3.eagle3_n_max == 2 and p_v3.dflash_path is None
+
+    p_auto = resolve_qwen_launch_plan(**common, speculative=True)
+    assert p_auto.eagle3_path == v3 and p_auto.eagle3_n_max == 2 and p_auto.dflash_path is None
 
     p_df = resolve_qwen_launch_plan(**common, speculative="dflash")
     assert p_df.dflash_path == dflash and p_df.eagle3_path is None

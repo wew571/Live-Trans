@@ -25,6 +25,7 @@ from core.game.live_game_script import GameScript
 from core.hook.auto_hook_store import (
     MAX_AUTO_HOOKS,
     SavedHookConfig,
+    compute_pe_fingerprint,
     is_valid_auto_hook_spec,
     legacy_stream_config_path,
     load_game_hook_config,
@@ -494,6 +495,7 @@ class LiveTextHookSession:
         self._root = root
         self._target = target
         self._game_path = Path(game_path).resolve() if game_path is not None else None
+        self._game_exe: Path | None = self._game_path
         self._models_factory = models_factory
         self._detector_factory = detector_factory
         self._detector_size = detector_size
@@ -577,6 +579,7 @@ class LiveTextHookSession:
             with self._condition:
                 if self._closed:
                     return
+                self._game_exe = game
                 self._stream_path = stream_path
                 self._saved_stream = saved_config.dialogue_stream
                 self._saved_secondary_stream = saved_config.secondary_dialogue_stream
@@ -1354,6 +1357,11 @@ class LiveTextHookSession:
             next_speaker = None
         next_auto_hooks = self._saved_auto_hooks if auto_hooks is _KEEP else auto_hooks
         if self._stream_path is not None:
+            pe_fp = (
+                compute_pe_fingerprint(self._game_exe)
+                if (next_auto_hooks and self._game_exe is not None)
+                else None
+            )
             save_hook_config(
                 self._stream_path,
                 SavedHookConfig(
@@ -1361,6 +1369,7 @@ class LiveTextHookSession:
                     speaker_stream=next_speaker,
                     auto_hooks=next_auto_hooks,
                     secondary_dialogue_stream=next_secondary,
+                    pe_fingerprint=pe_fp,
                 ),
             )
         self._saved_stream = next_dialogue
