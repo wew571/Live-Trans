@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import sys
 import tkinter as tk
+from time import monotonic
 from typing import NamedTuple
 
 import numpy as np
@@ -19,6 +20,7 @@ from win32api import GetSystemMetrics
 from core.settings.ocr_settings import (
     DEFAULT_OVERLAY_BG_OPACITY,
     DEFAULT_OVERLAY_FONT_SCALE,
+    DEFAULT_OVERLAY_IDLE_TIMEOUT_MS,
     DEFAULT_OVERLAY_TEXT_OUTLINE,
     DEFAULT_TRANSLATION_COLOR,
 )
@@ -38,6 +40,8 @@ _BOX_RADIUS = 6
 _BG_RGB = (22, 25, 37)
 _OUTLINE_RGBA = (11, 13, 20, 255)
 _STROKE_WIDTH = 2
+_FADE_DURATION_MS = 700
+_FADE_STEP_MS = 33
 _MIN_FONT_SIZE = 8
 _MIN_SELECTION_WIDTH = 16
 _MIN_SELECTION_HEIGHT = 12
@@ -903,6 +907,10 @@ class LiveOverlay:
         self._font_scale = DEFAULT_OVERLAY_FONT_SCALE
         self._bg_opacity = DEFAULT_OVERLAY_BG_OPACITY
         self._text_outline = DEFAULT_OVERLAY_TEXT_OUTLINE
+        self._idle_timeout_ms = DEFAULT_OVERLAY_IDLE_TIMEOUT_MS
+        self._idle_fade_job = None
+        self._fade_started = None
+        self._fade_alpha = 1.0
         self._rendered_lines = ()
         self._render_key = None
         self._rendered_pos = None
@@ -979,6 +987,99 @@ class LiveOverlay:
             win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, styles | required)
         return hwnd
 
+    def _cancel_idle_fade(self):
+        if self._idle_fade_job is not None:
+            try:
+                self.window.after_cancel(self._idle_fade_job)
+            except tk.TclError:
+                pass
+            self._idle_fade_job = None
+        self._fade_started = None
+
+    def _arm_idle_fade(self):
+        self._cancel_idle_fade()
+        if self._idle_timeout_ms <= 0 or self.region is None or not self._rendered_lines:
+            return
+        self._idle_fade_job = self.window.after(self._idle_timeout_ms, self._start_idle_fade)
+
+    def _note_dialogue_activity(self, *, restore=False):
+        restore_opacity = restore and self._fade_alpha < 1.0
+        self._fade_alpha = 1.0
+        self._arm_idle_fade()
+        if restore_opacity:
+            self._blit_current_tile()
+
+    def _restore_idle_opacity(self):
+        if self._fade_alpha >= 1.0:
+            self._fade_alpha = 1.0
+            return
+        self._fade_alpha = 1.0
+        self._blit_current_tile()
+
+    def _fade_tile_image(self, tile: Image.Image) -> Image.Image:
+        if self._fade_alpha >= 0.999:
+            return tile
+        faded = tile.copy()
+        alpha = faded.getchannel("A").point(lambda value: round(value * self._fade_alpha))
+        faded.putalpha(alpha)
+        return faded
+
+    def _blit_current_tile(self):
+        self._sync_edit_button_opacity()
+        if self.region is None or self._last_tile is None or self.window.state() == "withdrawn":
+            return
+        size, tile, dirty = self._last_tile
+        hwnd = self._ensure_layered_style()
+        self._blit_layered_tile(hwnd, self.region[0], self.region[1], size, self._fade_tile_image(tile), dirty)
+
+    def _sync_edit_button_opacity(self):
+        overlay_visible = self.window.state() != "withdrawn" and self._fade_alpha > 0.001
+        for window, _button, position in self._edit_buttons:
+            if position is None:
+                continue
+            if not overlay_visible:
+                if window.state() != "withdrawn":
+                    window.withdraw()
+                continue
+            try:
+                window.attributes("-alpha", max(0.05, min(1.0, self._fade_alpha)))
+            except tk.TclError:
+                pass
+            if window.state() == "withdrawn":
+                window.deiconify()
+            self._position_edit_button(window, position)
+
+    def _start_idle_fade(self):
+        self._idle_fade_job = None
+        if self._idle_timeout_ms <= 0 or self.region is None or not self._rendered_lines or self._last_tile is None:
+            return
+        self._fade_started = monotonic()
+        self._step_idle_fade()
+
+    def _step_idle_fade(self):
+        self._idle_fade_job = None
+        if (
+            self._fade_started is None or self.region is None
+            or not self._rendered_lines or self._last_tile is None
+        ):
+            return
+        progress = min(1.0, (monotonic() - self._fade_started) * 1000 / _FADE_DURATION_MS)
+        self._fade_alpha = max(0.0, 1.0 - progress)
+        self._blit_current_tile()
+        if progress < 1.0:
+            self._idle_fade_job = self.window.after(_FADE_STEP_MS, self._step_idle_fade)
+        else:
+            self._fade_started = None
+
+    def set_idle_timeout(self, timeout_ms):
+        new_timeout = max(0, int(timeout_ms))
+        if new_timeout == self._idle_timeout_ms:
+            return
+        self._idle_timeout_ms = new_timeout
+        self._cancel_idle_fade()
+        self._restore_idle_opacity()
+        self._arm_idle_fade()
+
     def set_speaker_editor(self, callback, label):
         self._edit_speaker = callback
         self._edit_label = label
@@ -1009,12 +1110,14 @@ class LiveOverlay:
             return
         self._render_key = None
         if self.region is not None and self._rendered_lines:
-            self.render(self.region, self._rendered_lines)
+            self.render(self.region, self._rendered_lines, activity=False)
 
     def set_translation_color(self, color):
         self.set_appearance(color=color)
 
     def prepare(self, region, *, exclude_from_capture=True):
+        self._cancel_idle_fade()
+        self._fade_alpha = 1.0
         if exclude_from_capture != self._exclude_edit_buttons:
             for window, _button, _position in self._edit_buttons:
                 window.destroy()
@@ -1073,7 +1176,7 @@ class LiveOverlay:
                 _move_layered(hwnd, x, y)
                 self._rendered_pos = (x, y)
             elif self._rendered_lines:
-                self.render(region, self._rendered_lines)
+                self.render(region, self._rendered_lines, activity=False)
                 return
             else:
                 self._blit_empty(hwnd, x, y, width, height)
@@ -1089,13 +1192,13 @@ class LiveOverlay:
                 hwnd = self._ensure_layered_style()
                 x, y, width, height = self.region
                 if self._render_key is None and self._rendered_lines:
-                    self.render(self.region, self._rendered_lines)
+                    self.render(self.region, self._rendered_lines, activity=False)
                 elif self._last_tile is not None and self._last_tile[0] == (max(1, int(width)), max(1, int(height))):
                     t_size, t_img, t_dirty = self._last_tile
-                    self._blit_layered_tile(hwnd, x, y, t_size, t_img, t_dirty)
+                    self._blit_layered_tile(hwnd, x, y, t_size, self._fade_tile_image(t_img), t_dirty)
                     self._rendered_pos = (x, y)
                 elif self._last_frame_cache is not None and self._last_frame_cache.size == (max(1, int(width)), max(1, int(height))):
-                    self._blit_layered(hwnd, x, y, self._last_frame_cache)
+                    self._blit_layered(hwnd, x, y, self._fade_tile_image(self._last_frame_cache))
                     self._rendered_pos = (x, y)
                 else:
                     self._blit_empty(hwnd, x, y, max(1, width), max(1, height))
@@ -1113,8 +1216,9 @@ class LiveOverlay:
                 self._position_edit_button(window, position)
             elif window.state() != "withdrawn":
                 window.withdraw()
+        self._sync_edit_button_opacity()
 
-    def render(self, region, lines):
+    def render(self, region, lines, *, activity=True):
         if region != self.region:
             return
         line_key = tuple(
@@ -1139,14 +1243,18 @@ class LiveOverlay:
             self._edit_speaker is not None,
             self._edit_label,
         )
+        active_lines = [line for line in lines if line.translation.translate(_INVISIBLE_RENDER_CHARS).strip()]
         if render_key == self._render_key:
+            if activity and active_lines:
+                self._note_dialogue_activity(restore=True)
             if self.window.state() != "withdrawn" and self._rendered_pos != region[:2]:
                 _move_layered(self._ensure_layered_style(), region[0], region[1])
                 self._rendered_pos = region[:2]
             return
 
-        active_lines = [line for line in lines if line.translation.translate(_INVISIBLE_RENDER_CHARS).strip()]
         if not active_lines:
+            self._cancel_idle_fade()
+            self._fade_alpha = 1.0
             self._rendered_lines = ()
             self.last_frame = None
             self.rendered_boxes = ()
@@ -1244,9 +1352,14 @@ class LiveOverlay:
         self.rendered_boxes = tuple(placed_boxes)
         self._render_key = render_key
         self._rendered_pos = region[:2]
+        if activity:
+            self._note_dialogue_activity()
         if self.window.state() != "withdrawn":
             hwnd = self._ensure_layered_style()
-            self._blit_layered_tile(hwnd, region[0], region[1], size, tile_image, dirty_bbox)
+            self._blit_layered_tile(
+                hwnd, region[0], region[1], size, self._fade_tile_image(tile_image), dirty_bbox,
+            )
+        self._sync_edit_button_opacity()
 
     def _plan_label(
         self, draw: ImageDraw.ImageDraw, translation: str, box, size, *,
@@ -1458,6 +1571,8 @@ class LiveOverlay:
                 self._edit_buttons[index] = window, button, None
 
     def clear(self):
+        self._cancel_idle_fade()
+        self._fade_alpha = 1.0
         self._rendered_lines = ()
         self._render_key = None
         self._rendered_pos = None
@@ -1476,6 +1591,7 @@ class LiveOverlay:
         self._close_surface()
 
     def close(self):
+        self._cancel_idle_fade()
         self._close_surface()
         for window, _button, _position in self._edit_buttons:
             window.destroy()

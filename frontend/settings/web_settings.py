@@ -14,7 +14,9 @@ from core.settings.ocr_settings import (
     OVERLAY_BG_OPACITY_MIN,
     OVERLAY_FONT_SCALE_MAX,
     OVERLAY_FONT_SCALE_MIN,
+    OVERLAY_IDLE_TIMEOUT_MAX,
     POST_TRANSLATION_DELAY_MAX,
+    valid_overlay_idle_timeout,
     valid_post_translation_delay,
     PRESETS,
     QWEN_CONTEXT_MAX,
@@ -126,6 +128,7 @@ class WebSettingsSession:
                 "overlay_font_scale": self._original.overlay_font_scale,
                 "overlay_bg_opacity": self._original.overlay_bg_opacity,
                 "overlay_text_outline": self._original.overlay_text_outline,
+                "overlay_idle_timeout_ms": self._original.overlay_idle_timeout_ms,
                 "text_hook_dual_streams": self._original.text_hook_dual_streams,
                 "rule_name": self._rule_name(),
             },
@@ -163,12 +166,15 @@ class WebSettingsSession:
                 "font_scale": self._texts["overlay_font_scale"],
                 "bg_opacity": self._texts["overlay_bg_opacity"],
                 "text_outline": self._texts["overlay_text_outline"],
+                "idle_timeout": self._texts["overlay_idle_timeout"],
+                "idle_timeout_hint": self._texts["overlay_idle_timeout_hint"],
             },
             "text_hook_dual_streams_label": self._texts["text_hook_dual_streams"],
             "overlay_font_scale_min": OVERLAY_FONT_SCALE_MIN,
             "overlay_font_scale_max": OVERLAY_FONT_SCALE_MAX,
             "overlay_bg_opacity_min": OVERLAY_BG_OPACITY_MIN,
             "overlay_bg_opacity_max": OVERLAY_BG_OPACITY_MAX,
+            "overlay_idle_timeout_max": OVERLAY_IDLE_TIMEOUT_MAX,
             "default_translation_color": DEFAULT_TRANSLATION_COLOR,
             "context_min": QWEN_CONTEXT_MIN,
             "context_max": QWEN_CONTEXT_MAX,
@@ -187,6 +193,13 @@ class WebSettingsSession:
                 delay = -1
             if not valid_post_translation_delay(delay):
                 return {"ok": False, "message": self._texts["invalid_delay"], "preset": None}
+            raw_idle_timeout = draft.get("overlay_idle_timeout_ms", self._original.overlay_idle_timeout_ms)
+            try:
+                idle_timeout = int(raw_idle_timeout) if type(raw_idle_timeout) in (int, str) else -1
+            except ValueError:
+                idle_timeout = -1
+            if not valid_overlay_idle_timeout(idle_timeout):
+                return {"ok": False, "message": self._texts["invalid_overlay_idle_timeout"], "preset": None}
             history = draft.get("history_turns", self._original.history_turns)
             if not valid_history_turns(history):
                 if flow == FLOW_DIRECT:
@@ -247,6 +260,7 @@ class WebSettingsSession:
                 overlay_font_scale=draft.get("overlay_font_scale", self._original.overlay_font_scale),
                 overlay_bg_opacity=draft.get("overlay_bg_opacity", self._original.overlay_bg_opacity),
                 overlay_text_outline=draft.get("overlay_text_outline", self._original.overlay_text_outline),
+                overlay_idle_timeout_ms=idle_timeout,
                 text_hook_dual_streams=draft.get("text_hook_dual_streams", self._original.text_hook_dual_streams),
             )
         except (KeyError, TypeError, ValueError):

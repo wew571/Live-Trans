@@ -67,6 +67,8 @@ DEFAULT_OVERLAY_BG_OPACITY = 75
 OVERLAY_BG_OPACITY_MIN = 0
 OVERLAY_BG_OPACITY_MAX = 100
 DEFAULT_OVERLAY_TEXT_OUTLINE = True
+DEFAULT_OVERLAY_IDLE_TIMEOUT_MS = 5000
+OVERLAY_IDLE_TIMEOUT_MAX = 30000
 _DEFAULT_CROP_RULE_SLOTS = ("",) * len(CROP_COUNTS)
 JA_MODEL_KEYS = {
     DEFAULT_JA_MODEL: "translate-ja-en",
@@ -110,6 +112,7 @@ class OCRSettings:
     overlay_font_scale: int = DEFAULT_OVERLAY_FONT_SCALE
     overlay_bg_opacity: int = DEFAULT_OVERLAY_BG_OPACITY
     overlay_text_outline: bool = DEFAULT_OVERLAY_TEXT_OUTLINE
+    overlay_idle_timeout_ms: int = DEFAULT_OVERLAY_IDLE_TIMEOUT_MS
     text_hook_dual_streams: bool = False
 
     def __post_init__(self):
@@ -169,6 +172,8 @@ class OCRSettings:
             )
         if type(self.overlay_text_outline) is not bool:
             raise ValueError("Overlay text outline must be enabled or disabled.")
+        if not valid_overlay_idle_timeout(self.overlay_idle_timeout_ms):
+            raise ValueError(f"Overlay idle timeout must be an integer from 0 to {OVERLAY_IDLE_TIMEOUT_MAX} ms.")
         if type(self.text_hook_dual_streams) is not bool:
             raise ValueError("Dual Text Hook streams must be enabled or disabled.")
 
@@ -193,7 +198,7 @@ class OCRSettings:
             game_dictionary_enabled=other.game_dictionary_enabled,
             game_script_enabled=other.game_script_enabled,
             overlay_font_scale=other.overlay_font_scale, overlay_bg_opacity=other.overlay_bg_opacity,
-            overlay_text_outline=other.overlay_text_outline,
+            overlay_text_outline=other.overlay_text_outline, overlay_idle_timeout_ms=other.overlay_idle_timeout_ms,
             text_hook_dual_streams=other.text_hook_dual_streams,
         ) == other
 
@@ -264,6 +269,7 @@ class OCRSettings:
                 font_scale = values.get("overlay_font_scale")
                 bg_opacity = values.get("overlay_bg_opacity")
                 text_outline = values.get("overlay_text_outline")
+                idle_timeout = values.get("overlay_idle_timeout_ms")
                 raw_temperature = values.get("qwen_temperature")
                 qwen_temperature = (
                     normalize_qwen_temperature(raw_temperature)
@@ -320,6 +326,9 @@ class OCRSettings:
                     ),
                     overlay_text_outline=(
                         text_outline if type(text_outline) is bool else DEFAULT_OVERLAY_TEXT_OUTLINE
+                    ),
+                    overlay_idle_timeout_ms=(
+                        idle_timeout if valid_overlay_idle_timeout(idle_timeout) else DEFAULT_OVERLAY_IDLE_TIMEOUT_MS
                     ),
                     text_hook_dual_streams=values.get("text_hook_dual_streams") is True,
                 )
@@ -431,6 +440,10 @@ def valid_overlay_font_scale(value) -> bool:
 
 def valid_overlay_bg_opacity(value) -> bool:
     return type(value) is int and OVERLAY_BG_OPACITY_MIN <= value <= OVERLAY_BG_OPACITY_MAX
+
+
+def valid_overlay_idle_timeout(value) -> bool:
+    return type(value) is int and 0 <= value <= OVERLAY_IDLE_TIMEOUT_MAX
 
 
 def _valid_translation_color(value) -> bool:

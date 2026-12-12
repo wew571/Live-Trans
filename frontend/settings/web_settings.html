@@ -464,6 +464,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
         <label class="animation-row overlay-outline-row"><span class="tier-text" id="overlay-text-outline-label">Viền chữ phụ đề</span>
           <input id="overlay-text-outline" type="checkbox" role="switch">
         </label>
+        <label class="interface-row"><span class="tier-text" id="overlay-idle-timeout-label">Tự mờ phụ đề khi hết thoại (ms)</span>
+          <input id="overlay-idle-timeout" type="number" min="0" max="30000" step="1" required aria-describedby="overlay-idle-timeout-hint">
+        </label>
+        <p class="settings-note" id="overlay-idle-timeout-hint"></p>
         <label class="interface-row"><span class="tier-text" id="crop-count-label">Số vùng dịch</span>
           <select id="crop-count"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
         </label>
@@ -605,6 +609,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     const cropCount = $('#crop-count'), historyTurns = $('#history-turns'), delay = $('#post-translation-delay');
     const colorInput = $('#translation-color'), colorReset = $('#reset-translation-color');
     const overlayFontScale = $('#overlay-font-scale'), overlayBgOpacity = $('#overlay-bg-opacity'), overlayBgOpacityValue = $('#overlay-bg-opacity-value'), overlayTextOutline = $('#overlay-text-outline');
+    const overlayIdleTimeout = $('#overlay-idle-timeout');
     let translationColor = null;
     let boot = null, ruleName = null, qwenModel = '4b', locked = false, busy = false, serial = 0;
     let updateTimer, updatePending = false;
@@ -657,6 +662,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       overlay_font_scale:Number(overlayFontScale.value),
       overlay_bg_opacity:Number(overlayBgOpacity.value),
       overlay_text_outline:overlayTextOutline.checked,
+      overlay_idle_timeout_ms:overlayIdleTimeout.value,
       game_dictionary_enabled:dictionaryEnabled.checked,
       game_script_enabled:scriptEnabled.checked,
       text_hook_dual_streams:textHookDualStreams.checked
@@ -689,7 +695,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('#history-row').hidden = !hasQwen();
       $('#animation-row').hidden = settingsInterface.value === 'minimal';
       settingsInterface.disabled = animation.disabled = cropCount.disabled = historyTurns.disabled = delay.disabled = busy;
-      overlayFontScale.disabled = overlayBgOpacity.disabled = overlayTextOutline.disabled = busy;
+      overlayFontScale.disabled = overlayBgOpacity.disabled = overlayTextOutline.disabled = overlayIdleTimeout.disabled = busy;
       det.disabled = rec.disabled = quant.disabled = backend.disabled = temperature.disabled = thinking.disabled = speculative.disabled = busy;
       dictionaryEnabled.disabled = scriptEnabled.disabled = textHookDualStreams.disabled = manageDictionary.disabled = manageSpeakerBoxes.disabled = manageScript.disabled = busy;
       syncQwenOptions();
@@ -744,6 +750,7 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
     [det, rec, flow, jaModel, vision, thinking, speculative].forEach(field => field.addEventListener('change', changed)); context.addEventListener('input', changed);
     historyTurns.addEventListener('input', validate);
     delay.addEventListener('input', validate);
+    overlayIdleTimeout.addEventListener('input', validate);
     [cropCount, backend, visionFast, overlayFontScale, overlayTextOutline, textHookDualStreams].forEach(field => field.addEventListener('change', validate));
     overlayBgOpacity.addEventListener('input', () => {
       overlayBgOpacityValue.textContent = `${overlayBgOpacity.value}%`;
@@ -911,6 +918,10 @@ body { display:block; overflow:auto; } main { width:min(468px, 100%); margin:0 a
       $('#overlay-font-scale-label').textContent = data.overlay_appearance_labels.font_scale;
       $('#overlay-bg-opacity-label').textContent = data.overlay_appearance_labels.bg_opacity;
       $('#overlay-text-outline-label').textContent = data.overlay_appearance_labels.text_outline;
+      $('#overlay-idle-timeout-label').textContent = data.overlay_appearance_labels.idle_timeout;
+      $('#overlay-idle-timeout-hint').textContent = data.overlay_appearance_labels.idle_timeout_hint;
+      overlayIdleTimeout.max = data.overlay_idle_timeout_max;
+      overlayIdleTimeout.value = s.overlay_idle_timeout_ms;
       overlayBgOpacity.min = data.overlay_bg_opacity_min;
       overlayBgOpacity.max = data.overlay_bg_opacity_max;
       if (![...overlayFontScale.options].some(option => Number(option.value) === s.overlay_font_scale)) {

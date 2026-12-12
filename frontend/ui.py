@@ -1176,6 +1176,7 @@ class ControlPanel(ctk.CTk):
             or settings.overlay_font_scale != previous.overlay_font_scale
             or settings.overlay_bg_opacity != previous.overlay_bg_opacity
             or settings.overlay_text_outline != previous.overlay_text_outline
+            or settings.overlay_idle_timeout_ms != previous.overlay_idle_timeout_ms
         ):
             self._apply_overlay_appearance(settings)
         self._update_area_label()
@@ -1194,6 +1195,9 @@ class ControlPanel(ctk.CTk):
             bg_opacity=settings.overlay_bg_opacity,
             text_outline=settings.overlay_text_outline,
         )
+        set_idle_timeout = getattr(self._live_overlay, "set_idle_timeout", None)
+        if callable(set_idle_timeout):
+            set_idle_timeout(settings.overlay_idle_timeout_ms)
 
     def _apply_live_configuration(self, regions_changed):
         if self._live_session is None:

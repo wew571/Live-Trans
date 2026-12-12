@@ -28,6 +28,8 @@ from core.settings.ocr_settings import (
     OVERLAY_BG_OPACITY_MIN,
     OVERLAY_FONT_SCALE_MAX,
     OVERLAY_FONT_SCALE_MIN,
+    OVERLAY_IDLE_TIMEOUT_MAX,
+    valid_overlay_idle_timeout,
     valid_post_translation_delay,
     INTERFACE_ADVANCED,
     INTERFACE_MINIMAL,
@@ -125,6 +127,9 @@ _LABELS = {
         "overlay_font_scale": "Cỡ chữ phụ đề",
         "overlay_bg_opacity": "Độ mờ nền phụ đề",
         "overlay_text_outline": "Viền chữ phụ đề",
+        "overlay_idle_timeout": "Tự mờ phụ đề khi hết thoại (ms)",
+        "overlay_idle_timeout_hint": "0 = luôn hiển thị. Sau thời gian này không có thoại mới, phụ đề mờ dần rồi biến mất.",
+        "invalid_overlay_idle_timeout": f"Nhập thời gian tự mờ nguyên từ 0 đến {OVERLAY_IDLE_TIMEOUT_MAX} ms.",
         "crop_count": "Số vùng dịch", "history_turns": "Lượt thoại trong ngữ cảnh (0 = Tắt)",
         "post_translation_delay": "Thời gian chờ sau khi hiện bản dịch (ms)",
         "delay_hint": "0–5.000 ms; 0 = không chờ.",
@@ -169,6 +174,9 @@ _LABELS = {
         "overlay_font_scale": "Subtitle font size",
         "overlay_bg_opacity": "Background opacity",
         "overlay_text_outline": "Text outline",
+        "overlay_idle_timeout": "Fade subtitles after idle (ms)",
+        "overlay_idle_timeout_hint": "0 = always show. When no new dialogue arrives for this long, subtitles gradually fade out.",
+        "invalid_overlay_idle_timeout": f"Enter a whole number from 0 to {OVERLAY_IDLE_TIMEOUT_MAX} ms for subtitle fading.",
         "crop_count": "Translation regions", "history_turns": "Dialogue turns in context (0 = Off)",
         "post_translation_delay": "Wait after showing translation (ms)",
         "delay_hint": "0–5,000 ms; 0 = no wait.",
@@ -447,6 +455,24 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.text_outline_switch.select()
         self.text_outline_switch.pack(side="right")
 
+        idle_timeout_row = ctk.CTkFrame(body, fg_color="transparent")
+        idle_timeout_row.pack(fill="x", pady=(0, 2))
+        idle_timeout_label = ctk.CTkLabel(
+            idle_timeout_row, text=self._texts["overlay_idle_timeout"], wraplength=250,
+        )
+        idle_timeout_label.pack(side="left")
+        self._primary_labels.append(idle_timeout_label)
+        self._idle_timeout_text = StringVar(self, str(settings.overlay_idle_timeout_ms))
+        self.idle_timeout_entry = ctk.CTkEntry(
+            idle_timeout_row, width=100, height=26, textvariable=self._idle_timeout_text,
+        )
+        self.idle_timeout_entry.pack(side="right")
+        idle_timeout_hint = ctk.CTkLabel(
+            body, text=self._texts["overlay_idle_timeout_hint"], text_color="#bac2de",
+        )
+        idle_timeout_hint.pack(anchor="w", pady=(0, 3))
+        self._muted_labels.append(idle_timeout_hint)
+
         crop_row, self.crop_count_menu = self._numeric_row(body, "crop_count", settings.crop_count, (1, 2, 3))
         crop_row.pack(fill="x", pady=(0, 5))
         delay_row = ctk.CTkFrame(body, fg_color="transparent")
@@ -651,7 +677,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.context_entry.bind("<KeyRelease>", self._update_selection)
         self.history_entry.bind("<KeyRelease>", self._update_selection)
         self.delay_entry.bind("<KeyRelease>", self._update_selection)
-        for text_var in (self.context_text, self._history_text, self._delay_text):
+        self.idle_timeout_entry.bind("<KeyRelease>", self._update_selection)
+        for text_var in (self.context_text, self._history_text, self._delay_text, self._idle_timeout_text):
             text_var.trace_add("write", lambda *_args: self._ready and self._update_selection())
         self.bind("<MouseWheel>", self._on_mousewheel, add="+")
         self.bind("<Map>", self._map_appearance, add="+")
@@ -944,7 +971,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                     fg_color=theme.control, button_color=theme.hover,
                     button_hover_color=theme.selected, dropdown_hover_color=theme.control,
                 )
-            for entry in (self.context_entry, self.delay_entry, self.history_entry):
+            for entry in (self.context_entry, self.delay_entry, self.idle_timeout_entry, self.history_entry):
                 entry.configure(border_color=theme.border)
             for button in (
                 self.translation_color_button, self.translation_color_reset,
@@ -1107,6 +1134,12 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             return None
         if not valid_post_translation_delay(delay):
             return None
+        try:
+            idle_timeout = int(self.idle_timeout_entry.get())
+        except ValueError:
+            return None
+        if not valid_overlay_idle_timeout(idle_timeout):
+            return None
         history = self._history_value()
         if history is None:
             if flow == FLOW_DIRECT:
@@ -1158,6 +1191,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             overlay_font_scale=int(self.font_scale_menu.get().rstrip("%")),
             overlay_bg_opacity=round(self.bg_opacity_slider.get()),
             overlay_text_outline=bool(self.text_outline_switch.get()),
+            overlay_idle_timeout_ms=idle_timeout,
             text_hook_dual_streams=bool(self.text_hook_dual_streams_switch.get()),
         )
 
@@ -1308,6 +1342,14 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 delay = -1
             if not valid_post_translation_delay(delay):
                 self._show_status(self._texts["invalid_delay"], "#f38ba8")
+                self._set_save_enabled(False)
+                return False
+            try:
+                idle_timeout = int(self.idle_timeout_entry.get())
+            except ValueError:
+                idle_timeout = -1
+            if not valid_overlay_idle_timeout(idle_timeout):
+                self._show_status(self._texts["invalid_overlay_idle_timeout"], "#f38ba8")
                 self._set_save_enabled(False)
                 return False
         if settings is None and self._history_value() is None:

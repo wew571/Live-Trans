@@ -924,6 +924,7 @@ def test_native_overlay_appearance_controls_hot_apply_without_restarting_session
         assert round(dialog.bg_opacity_slider.get()) == 75
         assert dialog.bg_opacity_value.cget("text") == "75%"
         assert bool(dialog.text_outline_switch.get()) is True
+        assert dialog.idle_timeout_entry.get() == "5000"
 
         dialog.font_scale_menu.set("130%")
         dialog.bg_opacity_slider.set(40)
@@ -931,6 +932,8 @@ def test_native_overlay_appearance_controls_hot_apply_without_restarting_session
         assert dialog.bg_opacity_value.cget("text") == "40%"
         dialog.text_outline_switch.toggle()
         assert bool(dialog.text_outline_switch.get()) is False
+        dialog.idle_timeout_entry.delete(0, "end")
+        dialog.idle_timeout_entry.insert(0, "8000")
 
         dialog.save_button.invoke()
         assert not dialog.winfo_exists()
@@ -939,6 +942,8 @@ def test_native_overlay_appearance_controls_hot_apply_without_restarting_session
         assert saved.overlay_font_scale == 130
         assert saved.overlay_bg_opacity == 40
         assert saved.overlay_text_outline is False
+        assert saved.overlay_idle_timeout_ms == 8000
+        assert overlay._idle_timeout_ms == 8000
         assert dashboard._ocr_settings == saved
         session.close.assert_not_called()
 
@@ -954,6 +959,7 @@ def test_native_overlay_appearance_controls_hot_apply_without_restarting_session
         assert round(reopened.bg_opacity_slider.get()) == 40
         assert reopened.bg_opacity_value.cget("text") == "40%"
         assert bool(reopened.text_outline_switch.get()) is False
+        assert reopened.idle_timeout_entry.get() == "8000"
     finally:
         if dashboard._settings_window is not None and dashboard._settings_window.winfo_exists():
             dashboard._settings_window.destroy()
@@ -2834,6 +2840,54 @@ def test_native_settings_save_delay_without_restarting_live(panel, tmp_path, mon
         dashboard._apply_ocr_settings(previous)
 
 
+def test_live_start_applies_configured_overlay_idle_timeout(panel, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+
+    dashboard, _, overlay = panel
+    monkeypatch.setattr(dashboard, "_ocr_settings", OCRSettings(overlay_idle_timeout_ms=0))
+    try:
+        dashboard.trigger_scan()
+        overlay.set_idle_timeout.assert_any_call(0)
+    finally:
+        dashboard._stop_live()
+
+
+def test_native_settings_validate_and_hot_apply_overlay_idle_timeout(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, overlay = panel
+    previous = dashboard._ocr_settings
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    monkeypatch.setattr(dashboard, "_live_overlay", overlay)
+    try:
+        dashboard._apply_ocr_settings(OCRSettings())
+        overlay.reset_mock()
+        dashboard.btn_settings.invoke()
+        dialog = dashboard._settings_window
+        assert dialog.idle_timeout_entry.get() == "5000"
+
+        dialog.idle_timeout_entry.delete(0, "end")
+        dialog.idle_timeout_entry.insert(0, "30001")
+        dialog.save_button.invoke()
+        assert dialog.winfo_exists()
+        assert dialog.status.cget("text") == dialog._texts["invalid_overlay_idle_timeout"]
+        overlay.set_idle_timeout.assert_not_called()
+
+        dialog.idle_timeout_entry.delete(0, "end")
+        dialog.idle_timeout_entry.insert(0, "0")
+        dialog.save_button.invoke()
+        assert not dialog.winfo_exists()
+        assert OCRSettings.load(tmp_path).overlay_idle_timeout_ms == 0
+        overlay.set_idle_timeout.assert_called_once_with(0)
+    finally:
+        if dashboard._settings_window is not None and dashboard._settings_window.winfo_exists():
+            dashboard._settings_window.destroy()
+        dashboard._apply_ocr_settings(previous)
+
+
 def test_resetting_window_crop_discards_retained_once_overlay_and_keeps_models(panel, monkeypatch):
     from core.live.live_translation import LiveUpdate, TranslatedLine, WindowCrop
 
@@ -2953,6 +3007,50 @@ def test_overlay_zero_opacity_draws_outlined_text_without_background_and_cover_s
         overlay.close()
 
 
+def test_overlay_idle_timeout_fades_then_repeated_dialogue_restores_opacity(panel):
+    from frontend.live.live_overlay import LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 320, 160)
+    lines = (SimpleNamespace(box=(10, 20, 250, 45), translation="Phụ đề mờ dần", role="speaker"),)
+    try:
+        overlay.prepare(region)
+        overlay.set_idle_timeout(60)
+        overlay.set_speaker_editor(lambda _line: None, "Sửa")
+        overlay.render(region, lines)
+        dashboard.update()
+        assert overlay._surface is not None
+        edit_window, _button, position = overlay._edit_buttons[0]
+        assert position is not None
+        assert edit_window.state() != "withdrawn"
+        assert int(overlay._surface.dib_view[:, :, 3].max()) == 255
+
+        deadline = monotonic() + 3
+        while monotonic() < deadline and overlay._fade_alpha > 0:
+            dashboard.update()
+            sleep(0.01)
+        assert overlay._fade_alpha == 0
+        assert int(overlay._surface.dib_view[:, :, 3].max()) == 0
+        assert edit_window.state() == "withdrawn"
+
+        overlay.render(region, lines)
+        dashboard.update()
+        assert overlay._fade_alpha == 1.0
+        assert int(overlay._surface.dib_view[:, :, 3].max()) == 255
+        assert edit_window.state() != "withdrawn"
+
+        overlay.set_idle_timeout(0)
+        overlay.render(region, (SimpleNamespace(box=(10, 20, 250, 45), translation="Phụ đề luôn hiển thị"),))
+        for _ in range(10):
+            dashboard.update()
+            sleep(0.01)
+        assert overlay._fade_alpha == 1.0
+        assert int(overlay._surface.dib_view[:, :, 3].max()) == 255
+    finally:
+        overlay.close()
+
+
 def test_overlay_font_scale_increases_rendered_text_height(panel):
     import numpy as np
 
@@ -3067,6 +3165,7 @@ def test_ocr_settings_load_recovers_from_invalid_det_or_rec_without_wiping_other
         "overlay_font_scale": 130,
         "overlay_bg_opacity": 40,
         "overlay_text_outline": False,
+        "overlay_idle_timeout_ms": 8000,
     }), encoding="utf-8")
 
     loaded = OCRSettings.load(tmp_path)
@@ -3079,6 +3178,7 @@ def test_ocr_settings_load_recovers_from_invalid_det_or_rec_without_wiping_other
     assert loaded.overlay_font_scale == 130
     assert loaded.overlay_bg_opacity == 40
     assert loaded.overlay_text_outline is False
+    assert loaded.overlay_idle_timeout_ms == 8000
     assert loaded.same_pipeline_as(OCRSettings(
         flow="direct", qwen_model="2b", qwen_context=8000, translation_color="#66ccff",
     ))
@@ -3088,12 +3188,14 @@ def test_ocr_settings_load_recovers_from_invalid_det_or_rec_without_wiping_other
         "overlay_font_scale": True,
         "overlay_bg_opacity": 101,
         "overlay_text_outline": "false",
+        "overlay_idle_timeout_ms": 30001,
     }), encoding="utf-8")
     recovered = OCRSettings.load(tmp_path)
     assert recovered.det == "medium"
     assert recovered.overlay_font_scale == 100
     assert recovered.overlay_bg_opacity == 75
     assert recovered.overlay_text_outline is True
+    assert recovered.overlay_idle_timeout_ms == 5000
 
     for kwargs in (
         {"overlay_font_scale": 79},
@@ -3103,6 +3205,9 @@ def test_ocr_settings_load_recovers_from_invalid_det_or_rec_without_wiping_other
         {"overlay_bg_opacity": 101},
         {"overlay_bg_opacity": False},
         {"overlay_text_outline": "true"},
+        {"overlay_idle_timeout_ms": -1},
+        {"overlay_idle_timeout_ms": 30001},
+        {"overlay_idle_timeout_ms": True},
     ):
         with pytest.raises(ValueError):
             OCRSettings(**kwargs)

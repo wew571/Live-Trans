@@ -13,7 +13,8 @@ def _draft(settings):
              "settings_interface", "crop_count", "history_turns", "translation_color", "post_translation_delay_ms",
              "qwen_quant", "qwen_thinking", "qwen_vision", "qwen_vision_fast", "qwen_backend", "qwen_speculative",
              "game_dictionary_enabled", "game_script_enabled",
-             "overlay_font_scale", "overlay_bg_opacity", "overlay_text_outline", "text_hook_dual_streams")}
+             "overlay_font_scale", "overlay_bg_opacity", "overlay_text_outline", "overlay_idle_timeout_ms",
+             "text_hook_dual_streams")}
 
 
 def _request(session, method, draft=None):
@@ -169,11 +170,15 @@ def test_web_overlay_appearance_settings_round_trip_without_pipeline_change(tmp_
     assert boot["settings"]["overlay_font_scale"] == 100
     assert boot["settings"]["overlay_bg_opacity"] == 75
     assert boot["settings"]["overlay_text_outline"] is True
+    assert boot["settings"]["overlay_idle_timeout_ms"] == 5000
     assert boot["overlay_font_scale_min"] == 80
     assert boot["overlay_font_scale_max"] == 160
     assert boot["overlay_bg_opacity_min"] == 0
     assert boot["overlay_bg_opacity_max"] == 100
-    assert set(boot["overlay_appearance_labels"]) == {"font_scale", "bg_opacity", "text_outline"}
+    assert boot["overlay_idle_timeout_max"] == 30000
+    assert set(boot["overlay_appearance_labels"]) == {
+        "font_scale", "bg_opacity", "text_outline", "idle_timeout", "idle_timeout_hint",
+    }
 
     draft = _draft(original)
     for bad in (
@@ -187,6 +192,11 @@ def test_web_overlay_appearance_settings_round_trip_without_pipeline_change(tmp_
         {"overlay_bg_opacity": "40"},
         {"overlay_text_outline": "false"},
         {"overlay_text_outline": 0},
+        {"overlay_idle_timeout_ms": -1},
+        {"overlay_idle_timeout_ms": 30001},
+        {"overlay_idle_timeout_ms": True},
+        {"overlay_idle_timeout_ms": 2.5},
+        {"overlay_idle_timeout_ms": "abc"},
     ):
         assert not _request(session, "validate", draft | bad)["ok"]
         assert not _request(session, "save", draft | bad)["ok"]
@@ -195,6 +205,7 @@ def test_web_overlay_appearance_settings_round_trip_without_pipeline_change(tmp_
         "overlay_font_scale": 130,
         "overlay_bg_opacity": 40,
         "overlay_text_outline": False,
+        "overlay_idle_timeout_ms": "8000",
     }
     assert _request(session, "save", updated_draft)["ok"]
     inventory.assert_not_called()
@@ -202,6 +213,7 @@ def test_web_overlay_appearance_settings_round_trip_without_pipeline_change(tmp_
     assert saved.overlay_font_scale == 130
     assert saved.overlay_bg_opacity == 40
     assert saved.overlay_text_outline is False
+    assert saved.overlay_idle_timeout_ms == 8000
     assert saved.same_pipeline_as(original)
     applied.assert_called_once_with(saved)
 
@@ -210,12 +222,19 @@ def test_web_overlay_appearance_settings_round_trip_without_pipeline_change(tmp_
     assert reopened_boot["settings"]["overlay_font_scale"] == 130
     assert reopened_boot["settings"]["overlay_bg_opacity"] == 40
     assert reopened_boot["settings"]["overlay_text_outline"] is False
+    assert reopened_boot["settings"]["overlay_idle_timeout_ms"] == 8000
     assert reopened_boot["overlay_appearance_labels"]["font_scale"] != boot["overlay_appearance_labels"]["font_scale"]
     assert _request(reopened, "save", _draft(saved) | {
         "overlay_font_scale": 160, "overlay_bg_opacity": 0, "overlay_text_outline": True,
+        "overlay_idle_timeout_ms": 0,
     })["ok"]
     boundary_saved = OCRSettings.load(tmp_path)
-    assert (boundary_saved.overlay_font_scale, boundary_saved.overlay_bg_opacity, boundary_saved.overlay_text_outline) == (160, 0, True)
+    assert (
+        boundary_saved.overlay_font_scale,
+        boundary_saved.overlay_bg_opacity,
+        boundary_saved.overlay_text_outline,
+        boundary_saved.overlay_idle_timeout_ms,
+    ) == (160, 0, True, 0)
 
 
 def test_post_translation_delay_round_trip_and_validation(tmp_path, monkeypatch):
@@ -612,6 +631,7 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener()
   assert.strictEqual(calls.save.length, 1);
   assert.strictEqual(calls.save[0].game_script_enabled, true);
   assert.strictEqual(calls.save[0].game_dictionary_enabled, false);
+  assert.strictEqual(Number(calls.save[0].overlay_idle_timeout_ms), 5000);
 }})().catch(err => {{ console.error(err); process.exit(1); }});
 """
     script_file = tmp_path / "web_settings_check.js"
