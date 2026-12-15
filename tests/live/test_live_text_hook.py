@@ -5191,3 +5191,73 @@ def test_widget_explicit_choice_group_spans_batches(monkeypatch, tmp_path):
         assert _sources(sub) == ["After the choices"]
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("contextual", [False, True])
+@pytest.mark.parametrize("plain, wrapped", [
+    ("One complete sentence.", "One complete\nsentence."),
+    ("彼は「はい」と言った。", "彼は「はい」と\n言った。"),
+])
+def test_widget_wrap_redraw_in_same_burst_calls_model_once(monkeypatch, tmp_path, contextual, plain, wrapped):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Translated"] * len(texts)
+    models.translate_contextual.return_value = "Translated"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=contextual)
+    emit = _widget_sender(send)
+    try:
+        emit("a", 1, plain)
+        emit("b", 1, wrapped)
+        assert _sources(_wait_for(session.poll)) == [wrapped]
+        assert models.translate.call_count + models.translate_contextual.call_count == 1
+        if contextual:
+            assert len(session._history) == 1
+        emit("a", 2)
+        emit("b", 2)
+        _wait_for(lambda: not session._slots[0].active_items)
+        assert session.poll() is None
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("contextual", [False, True])
+def test_widget_explicit_redraw_reuses_completed_turn_across_batches(monkeypatch, tmp_path, contextual):
+    models = Mock(last_token_count=1)
+    models.translate.return_value = ["Translated"]
+    models.translate_contextual.return_value = "Translated"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=contextual)
+    emit = _widget_sender(send)
+    turn = dict(id="line-1", role="dialogue", completeness="full")
+    try:
+        emit("a", 1, "One complete sentence.", turn=turn)
+        assert _wait_for(session.poll).source == "One complete sentence."
+        emit("b", 1, "One complete\nsentence.", turn=turn)
+        sub = _wait_for(lambda: (result := session.poll()) and not result.layout_only and result)
+        assert _sources(sub) == ["One complete\nsentence."]
+        assert models.translate.call_count + models.translate_contextual.call_count == 1
+        if contextual:
+            assert len(session._history) == 1
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("lines, evidence", [
+    (("Wait here.", "Do not wait\nhere."), ({}, {})),
+    (("Pay 10 coins.", "Pay 100\ncoins."), ({}, {})),
+    (("Wait here.", "Wait\nhere?"), ({}, {})),
+    (("Wait here.", "Wait here."), ({}, {})),
+    (("Wait here.", "Wait\nhere."), ({"speaker": "Alice"}, {"speaker": "Bob"})),
+    (("Wait here.", "Wait\nhere."), ({"turn": {"id": "one"}}, {"turn": {"id": "two"}})),
+    (("Wait here.", "Wait\nhere."), ({"turn": {"role": "choice"}}, {"turn": {"role": "choice"}})),
+])
+def test_widget_redraw_preserves_distinct_items(monkeypatch, tmp_path, lines, evidence):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Translated"] * len(texts)
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    emit = _widget_sender(send)
+    try:
+        for idx, (line, meta) in enumerate(zip(lines, evidence)):
+            emit(str(idx), 1, line, **meta)
+        assert _sources(_wait_for(session.poll)) == list(lines)
+        models.translate.assert_called_once_with(list(lines))
+    finally:
+        session.close()

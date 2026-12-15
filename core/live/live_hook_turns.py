@@ -1,12 +1,14 @@
 """Source evidence for Text Hook. No model, cache or overlay state."""
 
 from dataclasses import dataclass, field, replace
+import re
 
 from core.live.live_hook_widgets import WidgetVersion
 
 
 _MAX_GROUPS = 16
 _MAX_LINES = 32
+_CJK_LINE_WRAP = re.compile(r"(?<=[\u3040-\u30ff\u3400-\u9fff])[^\S\n]*\n[^\S\n]*(?=[\u3040-\u30ff\u3400-\u9fff])")
 
 
 @dataclass(frozen=True)
@@ -18,6 +20,7 @@ class HookTurn:
     sources: tuple[WidgetVersion, ...] = ()
     growing: bool = field(default=False, compare=False)
     completeness: str = "legacy"
+    speaker_evidence: str = ""
 
     @property
     def accepts_speaker(self):
@@ -108,6 +111,26 @@ class HookTurnAssembler:
 def _wrap_equivalent(a, b):
     # Keep punctuation, numbers, case and English word boundaries intact.
     return ("\n" in a or "\n" in b) and " ".join(a.split()) == " ".join(b.split())
+
+
+def is_widget_redraw(prior, new, *, same_burst=False):
+    """Require the same turn ID, or a wrap-only redraw within one bounded burst."""
+    if not prior.sources or not new.sources or prior.role not in ("unknown", "dialogue", "narration"):
+        return False
+    old, current = prior.sources[0], new.sources[0]
+    if old.stream != current.stream or old.object_id == current.object_id:
+        return False
+    if (prior.role, prior.speaker, prior.speaker_evidence, prior.completeness, prior.turn_id) != (
+        new.role, new.speaker, new.speaker_evidence, new.completeness, new.turn_id,
+    ):
+        return False
+    wrapped = prior.text != new.text and (
+        _wrap_equivalent(prior.text, new.text)
+        or _CJK_LINE_WRAP.sub("", prior.text) == _CJK_LINE_WRAP.sub("", new.text)
+    )
+    if new.turn_id:
+        return prior.text == new.text or wrapped
+    return same_burst and wrapped
 
 
 def _progressive_chain(a, b, c):

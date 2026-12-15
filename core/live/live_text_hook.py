@@ -25,7 +25,7 @@ from core.game.live_game_script import GameScript
 from core.live.live_hook_events import normalize_hook_event
 from core.live.live_hook_trace import HookTrace
 from core.live.live_hook_widgets import HookWidgets, WidgetVersion
-from core.live.live_hook_turns import HookTurn, HookTurnAssembler, add_to_burst
+from core.live.live_hook_turns import HookTurn, HookTurnAssembler, add_to_burst, is_widget_redraw
 from core.hook.auto_hook_store import (
     MAX_AUTO_HOOKS,
     SavedHookConfig,
@@ -402,10 +402,12 @@ class _ActiveSlotItem:
     turn_id: str = ""
     sources: tuple[WidgetVersion, ...] = ()
     completeness: str = "legacy"
+    speaker_evidence: str = ""
+    cache_key: object = None
 
     def as_turn(self) -> HookTurn:
         return HookTurn(self.source, self.speaker, self.role, self.turn_id, self.sources,
-                        completeness=self.completeness)
+                        completeness=self.completeness, speaker_evidence=self.speaker_evidence)
 
 
 @dataclass
@@ -451,6 +453,7 @@ class _PendingTranslateTask:
     translated: str | None
     record_history: bool = False
     retrying: bool = False
+    redraw_of: _ActiveSlotItem | None = None
 
 
 @dataclass(frozen=True)
@@ -1047,6 +1050,7 @@ class LiveTextHookSession:
             self._refresh_widget_layout()
         return self._queue_slot_text_locked(
             0, self._previous, norm_sp, role=current.role, turn_id=current.turn_id, sources=sources,
+            completeness=current.completeness, speaker_evidence=current.speaker_evidence,
         )
 
     def _queue_event(self, event, *, record_dialogue_time: bool = False, gather: bool = False):
@@ -1101,6 +1105,7 @@ class LiveTextHookSession:
                 slot_index, text, speaker, role=role, turn_id=turn_id,
                 sources=event.get("_sources", ()),
                 completeness=event.get("turn", {}).get("completeness", "legacy"),
+                speaker_evidence=_event_speaker(event),
                 record_dialogue_time=record_dialogue_time, gather=gather,
             )
         return False
@@ -1164,6 +1169,7 @@ class LiveTextHookSession:
         turn_id: str = "",
         sources: tuple[WidgetVersion, ...] = (),
         completeness: str = "legacy",
+        speaker_evidence: str = "",
     ) -> bool:
         if completeness not in ("legacy", "full") or role == "speaker":
             self._trace.record("incomplete_turn")
@@ -1177,7 +1183,10 @@ class LiveTextHookSession:
         if not normalized:
             return False
         now_pc = perf_counter()
-        turn = HookTurn(normalized, norm_speaker, role, turn_id, sources, completeness=completeness)
+        turn = HookTurn(
+            normalized, norm_speaker, role, turn_id, sources,
+            completeness=completeness, speaker_evidence=speaker_evidence,
+        )
         if not sources and role == "unknown" and not turn_id and self._is_cross_slot_duplicate_locked(
             slot_index, canonical_live_key(normalized), norm_speaker, now_pc,
         ):
@@ -1190,7 +1199,13 @@ class LiveTextHookSession:
 
         if use_burst_gather and slot.gathering and slot.dirty:
             limit = _MAX_CHOICE_ITEMS if sources or role == "choice" else _MAX_BURST_ITEMS
-            if not add_to_burst(slot.pending_items, turn, limit):
+            # Only compare adjacent items in an open burst. The latest widget
+            # becomes the owner, so clearing a superseded widget cannot hide it.
+            prior = slot.pending_items[-1]
+            if (now_pc <= slot.gather_deadline and is_widget_redraw(prior, turn, same_burst=True)
+                    and self._lookup_hook_script(prior.text) == self._lookup_hook_script(turn.text)):
+                slot.pending_items[-1] = turn
+            elif not add_to_burst(slot.pending_items, turn, limit):
                 return False
             slot.gather_deadline = min(
                 slot.gather_started_at + _BURST_MAX_WINDOW_SECONDS,
@@ -1900,6 +1915,9 @@ class LiveTextHookSession:
             ):
                 self._result = None
 
+    def _lookup_hook_script(self, text):
+        return self._game_script.lookup(text) if self._has_script_entries() else None
+
     def _make_translate_task_locked(
         self,
         slot_index: int,
@@ -1907,15 +1925,13 @@ class LiveTextHookSession:
         raw_history: tuple[tuple[str, str, str], ...],
     ) -> _PendingTranslateTask:
         text, speaker = turn.text, turn.speaker
-        if self._contextual and raw_history and raw_history[-1][:2] == (speaker, text):
-            history = raw_history[:-1]
-        else:
-            history = raw_history
-        script_hit = (
-            self._game_script.lookup(text)
-            if self._has_script_entries()
-            else None
-        )
+        redraw = next((
+            item for item in self._slots[slot_index].active_items
+            if is_widget_redraw(item.as_turn(), turn)
+        ), None)
+        echo = (speaker, redraw.source if redraw else text)
+        history = raw_history[:-1] if self._contextual and raw_history and raw_history[-1][:2] == echo else raw_history
+        script_hit = self._lookup_hook_script(text)
         role = "dialogue" if turn.role == "unknown" else turn.role
         cache_key = (
             contextual_cache_key(role, speaker, self._rules, text, (), history)
@@ -1926,6 +1942,14 @@ class LiveTextHookSession:
             if script_hit is not None
             else read_cached_translation(self._cache, cache_key)
         )
+        if (translated is None and redraw is not None and not self._contextual
+                and self._lookup_hook_script(redraw.source) is None):
+            translated = read_cached_translation(self._cache, redraw.cache_key)
+            if translated == redraw.translation:
+                # Keep using the original direct cache key for this redraw chain.
+                cache_key = redraw.cache_key
+            else:
+                translated = None
         from_script = script_hit is not None
         cache_hit = not from_script and translated is not None
         self._trace.record("script" if from_script else "cache_hit" if cache_hit else "model_item")
@@ -1937,6 +1961,7 @@ class LiveTextHookSession:
             from_script=from_script,
             cache_hit=cache_hit,
             translated=translated,
+            redraw_of=redraw,
         )
 
     @staticmethod
@@ -1950,6 +1975,10 @@ class LiveTextHookSession:
         if not widget_ids:
             return ()
         choice_groups = {task.turn.turn_id for task in tasks if task.turn.role == "choice" and task.turn.turn_id}
+        redraws = {id(task.redraw_of) for task in tasks if task.redraw_of is not None}
+        if redraws:
+            slot.active_items = [item for item in slot.active_items if id(item) not in redraws]
+            self._refresh_widget_layout()
         if widget_ids <= slot.display_widgets or choice_groups & slot.display_choice_groups:
             slot.display_widgets.update(widget_ids)
             if choice_groups:
@@ -2551,6 +2580,8 @@ class LiveTextHookSession:
                                     _ActiveSlotItem(
                                         source=task.turn.text,
                                         completeness=task.turn.completeness,
+                                        speaker_evidence=task.turn.speaker_evidence,
+                                        cache_key=task.cache_key,
                                         sources=task.turn.sources,
                                         role=task.turn.role,
                                         turn_id=task.turn.turn_id,
@@ -2603,6 +2634,8 @@ class LiveTextHookSession:
                                         _ActiveSlotItem(
                                             source=task.turn.text,
                                             completeness=task.turn.completeness,
+                                            speaker_evidence=task.turn.speaker_evidence,
+                                            cache_key=task.cache_key,
                                             sources=task.turn.sources,
                                             role=task.turn.role,
                                             turn_id=task.turn.turn_id,
@@ -2645,7 +2678,8 @@ class LiveTextHookSession:
                         if tasks_0 and tasks_0[0].record_history:
                             t0 = tasks_0[0]
                             entry = (t0.turn.speaker, t0.turn.text, t0.translated)
-                            if self._history and self._history[-1][:2] == entry[:2]:
+                            previous_source = t0.redraw_of.source if t0.redraw_of else t0.turn.text
+                            if self._history and self._history[-1][:2] == (t0.turn.speaker, previous_source):
                                 self._history[-1] = entry
                             else:
                                 self._trace.record("history_append")
