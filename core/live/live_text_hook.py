@@ -411,6 +411,8 @@ class _ActiveSlotItem:
 @dataclass
 class _SlotState:
     assembler: HookTurnAssembler = field(default_factory=HookTurnAssembler)
+    display_widgets: set[tuple[str, str]] = field(default_factory=set)
+    display_choice_groups: set[str] = field(default_factory=set)
     pending_items: list[HookTurn] = field(default_factory=list)
     active_items: list[_ActiveSlotItem] = field(default_factory=list)
     last_single: HookTurn | None = None
@@ -424,6 +426,8 @@ class _SlotState:
 
     def clear(self) -> None:
         self.assembler.clear()
+        self.display_widgets.clear()
+        self.display_choice_groups.clear()
         self.pending_items.clear()
         self.active_items.clear()
         self.last_single = None
@@ -1939,6 +1943,41 @@ class LiveTextHookSession:
     def _widget_order(item):
         return min((source.order for source in item.sources), default=-1)
 
+    def _advance_widget_display(self, slot, tasks):
+        widget_ids = {
+            (source.stream, source.object_id) for task in tasks for source in task.turn.sources
+        }
+        if not widget_ids:
+            return ()
+        choice_groups = {task.turn.turn_id for task in tasks if task.turn.role == "choice" and task.turn.turn_id}
+        if widget_ids <= slot.display_widgets or choice_groups & slot.display_choice_groups:
+            slot.display_widgets.update(widget_ids)
+            if choice_groups:
+                slot.display_choice_groups = choice_groups
+            return ()
+
+        # A new group in the same slot supersedes older fallback subtitles.
+        # Previously placed items can survive only with fresh OCR confirmation.
+        slot.display_widgets = widget_ids
+        slot.display_choice_groups = choice_groups
+        candidates = tuple(it for it in slot.active_items if it.sources and it.box is not None and it.matched_ocr)
+        if slot.active_items:
+            slot.active_items = []
+            self._refresh_widget_layout()
+        return candidates
+
+    def _restore_confirmed_widgets(self, slot, candidates, outcome, offset, completed):
+        if outcome is None or not outcome.frame_captured or not outcome.rec_used or not outcome.size:
+            return
+        occupied = {item.box for item in completed if item.box is not None}
+        for idx, item in enumerate(candidates, offset):
+            box = outcome.boxes[idx] if idx < len(outcome.boxes) else None
+            text = outcome.ocr_texts[idx] if idx < len(outcome.ocr_texts) else ""
+            same_reading = bool(text) and " ".join(text.split()) == " ".join(item.matched_ocr.split())
+            if box and same_reading and box not in occupied and self._widgets.current(item.sources):
+                slot.active_items.append(replace(item, size=outcome.size, box=box, matched_ocr=text))
+                occupied.add(box)
+
     def _finish_slot_tasks(self, slot, tasks, completed, now):
         submitted = {id(task.turn) for task in tasks}
         slot.pending_items = [t for t in slot.pending_items if id(t) not in submitted]
@@ -2118,7 +2157,10 @@ class LiveTextHookSession:
                             if dirty_1
                             else tuple(it.source for it in retained_1)
                         )
-                        all_targets = (*slot0_targets, *slot1_targets)
+                        prior_0 = self._advance_widget_display(slot0, tasks_0)
+                        prior_1 = self._advance_widget_display(slot1, tasks_1)
+                        base_targets = (*slot0_targets, *slot1_targets)
+                        all_targets = (*base_targets, *(it.source for it in (*prior_0, *prior_1)))
                         new_tasks = [*tasks_0, *tasks_1]
                         secondary_active = self._has_secondary_active_locked()
                         is_single_atri_cache_hit = (
@@ -2520,6 +2562,9 @@ class LiveTextHookSession:
                                         matched_ocr=ocr_t,
                                     )
                                 )
+                            self._restore_confirmed_widgets(
+                                self._slots[0], prior_0, outcome, len(base_targets), next_slot0,
+                            )
                             self._finish_slot_tasks(self._slots[0], tasks_0, next_slot0, now_pc)
                         else:
                             updated_ret0: list[_ActiveSlotItem] = []
@@ -2569,6 +2614,9 @@ class LiveTextHookSession:
                                             matched_ocr=ocr_t,
                                         )
                                     )
+                                self._restore_confirmed_widgets(
+                                    self._slots[1], prior_1, outcome, len(base_targets) + len(prior_0), next_slot1,
+                                )
                                 self._finish_slot_tasks(self._slots[1], tasks_1, next_slot1, now_pc)
                             else:
                                 updated_ret1: list[_ActiveSlotItem] = []

@@ -5112,3 +5112,82 @@ def test_hook_retry_ignores_late_partial_from_first_attempt(monkeypatch, tmp_pat
     finally:
         release.set()
         session.close()
+
+
+def test_widget_new_groups_without_clear_do_not_accumulate(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate_contextual.side_effect = lambda text, **_: "Vi: " + text
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    try:
+        for i in range(10):
+            text = f"Dialogue number {i}."
+            emit(str(i), 1, text)
+            result = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+            assert _sources(result) == [text]
+        session.configure_temperature(0.2)
+        assert _sources(_wait_for(session.poll)) == ["Dialogue number 9."]
+        emit("9", 2)
+        _wait_for(lambda: not session._slots[0].active_items)
+        assert session.streams()[0].preview == ""
+    finally:
+        session.close()
+
+
+def test_widget_new_display_group_requires_fresh_ocr_to_keep_old_box(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Vi: " + text for text in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    emit = _widget_sender(send)
+    old_box = (10, 10, 120, 40)
+    dialogue_box = (40, 400, 740, 520)
+
+    def locate():
+        targets = session._active_locate_targets
+        future = Future()
+        matched = {text: dialogue_box for text in targets[:1]}
+        if "Independent label" in targets:
+            matched["Independent label"] = old_box
+        boxes = tuple(matched.get(text) for text in targets)
+        recognized = tuple(
+            ("Different label" if targets[0] == "Changed scene" and text == "Independent label" else text)
+            if box else ""
+            for text, box in zip(targets, boxes)
+        )
+        future.set_result(live_text_hook._LocateOutcome((800, 600), boxes, recognized, True, True))
+        return future
+
+    def published():
+        sub = session.poll()
+        return sub if sub and not sub.layout_only else None
+
+    monkeypatch.setattr(session, "_submit_locate", locate)
+    try:
+        emit("label", 1, "Independent label")
+        assert _wait_for(published).box == old_box
+        emit("b", 1, "New dialogue")
+        assert _sources(_wait_for(published)) == ["Independent label", "New dialogue"]
+        emit("c", 1, "Changed scene")
+        assert _sources(_wait_for(published)) == ["Changed scene"]
+    finally:
+        session.close()
+
+
+def test_widget_explicit_choice_group_spans_batches(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Vi: " + text for text in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    emit = _widget_sender(send)
+    turn = {"id": "choices", "role": "choice"}
+    try:
+        for index in range(2):
+            emit(f"option-{index}", 1, "Continue", turn=turn)
+            sub = _wait_for(session.poll)
+            assert _sources(sub) == ["Continue"] * (index + 1)
+        emit("dialogue", 1, "After the choices")
+        sub = _wait_for(lambda: (result := session.poll()) and not result.layout_only and result)
+        assert _sources(sub) == ["After the choices"]
+    finally:
+        session.close()
