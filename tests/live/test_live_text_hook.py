@@ -4951,3 +4951,30 @@ def test_hook_trace_replay_is_bounded_and_private(monkeypatch, tmp_path):
         assert small.snapshot()["events"][0][2] != trace["events"][0][2]
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("state", ["partial", "unknown", "bad", None, 1])
+def test_hook_envelope_never_replays_incomplete_source(monkeypatch, tmp_path, state):
+    models = Mock(last_token_count=1)
+    models.translate.return_value = ["Done"]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    try:
+        send("main", "Fragment", auto_select=True, completeness=state)
+        send("main", "Fragment", auto_select=True, turn={"partial": True, "completeness": "full"})
+        send("main", "Finished", auto_select=True, completeness="full")
+        assert _wait_for(session.poll).source == "Finished"
+        models.translate.assert_called_once_with(["Finished"])
+        with session._condition:
+            assert session._snapshot_slots_for_requeue_locked()[0][0].completeness == "full"
+    finally:
+        session.close()
+
+
+def test_hook_envelope_keeps_raw_and_rejects_forged_versions():
+    event = dict(pid=7, hook="plain", text="Clean", raw_text="<b>Clean</b>", _sources=[1])
+    normalized = live_text_hook.normalize_hook_event(event, 7)
+    assert normalized["raw_text"] == event["raw_text"]
+    assert normalized["stream"] == "plain" and "turn" not in normalized
+    assert "_sources" not in normalized and "_sources" in event
+    assert live_text_hook.normalize_hook_event(dict(event, turn={"partial": "false"}), 7) is None
+    assert live_text_hook.normalize_hook_event(dict(event, source={"op": "clear"}), 7) is None

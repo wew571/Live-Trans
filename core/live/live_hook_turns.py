@@ -17,6 +17,7 @@ class HookTurn:
     turn_id: str = ""
     sources: tuple[WidgetVersion, ...] = ()
     growing: bool = field(default=False, compare=False)
+    completeness: str = "legacy"
 
     @property
     def accepts_speaker(self):
@@ -68,6 +69,7 @@ class HookTurnAssembler:
             return None
         text = event["text"]
         speaker = event.get("speaker") if isinstance(event.get("speaker"), str) else ""
+        completeness = meta.get("completeness", "legacy")
         if "index" in meta or "count" in meta:
             index, count = meta.get("index"), meta.get("count")
             if (not key or role == "choice" or type(count) is not int or type(index) is not int
@@ -93,13 +95,14 @@ class HookTurnAssembler:
             del self._parts[key]
             text, speaker = "\n".join(parts.lines), parts.speaker
             sources = parts.sources
+            completeness = "full"
         elif key:
             self._parts.pop(key, None)
         name = self._names.pop(key, None)
         if name and now - name[0] <= speaker_window and not speaker and role == "dialogue":
             speaker = name[1]
             sources += name[2]
-        return dict(event, text=text, speaker=speaker, _sources=sources, turn={"role": role, "id": key})
+        return dict(event, text=text, speaker=speaker, _sources=sources, turn={"role": role, "id": key, "completeness": completeness})
 
 
 def _wrap_equivalent(a, b):

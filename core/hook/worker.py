@@ -545,8 +545,11 @@ def run_worker(
                 }
                 if isinstance(source, dict) and source.get("op") == "update":
                     event_record["source"] = source
-                if isinstance(payload.get("turn"), dict):
-                    event_record["turn"] = payload["turn"]
+                if isinstance(payload.get("text"), str) and payload["text"] != cleaned.text:
+                    event_record["raw_text"] = payload["text"]
+                for field in ("turn", "completeness", "geometry", "timestamp"):
+                    if field in payload:
+                        event_record[field] = payload[field]
                 _safe_emit_record(event_record)
 
             script = session.create_script(bundle_source)

@@ -22,8 +22,9 @@ from pywintypes import error as Win32Error
 
 from core.config import config_dir
 from core.game.live_game_script import GameScript
+from core.live.live_hook_events import normalize_hook_event
 from core.live.live_hook_trace import HookTrace
-from core.live.live_hook_widgets import HookWidgets, WidgetVersion, widget_meta
+from core.live.live_hook_widgets import HookWidgets, WidgetVersion
 from core.live.live_hook_turns import HookTurn, HookTurnAssembler, add_to_burst
 from core.hook.auto_hook_store import (
     MAX_AUTO_HOOKS,
@@ -400,9 +401,11 @@ class _ActiveSlotItem:
     role: str = "unknown"
     turn_id: str = ""
     sources: tuple[WidgetVersion, ...] = ()
+    completeness: str = "legacy"
 
     def as_turn(self) -> HookTurn:
-        return HookTurn(self.source, self.speaker, self.role, self.turn_id, self.sources)
+        return HookTurn(self.source, self.speaker, self.role, self.turn_id, self.sources,
+                        completeness=self.completeness)
 
 
 @dataclass
@@ -774,7 +777,7 @@ class LiveTextHookSession:
                     last = next((t for t in reversed(turns) if t.sources and t.sources[0].stream == key), None)
                     if last:
                         replay.update(text=last.text, speaker=last.speaker, _sources=last.sources,
-                                      turn={"id": last.turn_id, "role": last.role})
+                                      turn={"id": last.turn_id, "role": last.role, "completeness": last.completeness})
                         break
                 self._stream_events[key] = replay
                 self._streams[key] = replace(self._streams[key], preview=replay["text"][:_MAX_PREVIEW_LENGTH])
@@ -785,20 +788,16 @@ class LiveTextHookSession:
         return self._trace.snapshot()
 
     def _read_event(self, event):
-        stream = event.get("stream", event.get("hook"))
-        if (event.get("pid") != self._target.pid or not isinstance(stream, str) or not stream
-                or self._closed):
+        if self._closed:
             return False
+        event = normalize_hook_event(event, self._target.pid)
+        if event is None:
+            self._trace.record("invalid_event")
+            return False
+        stream = event["stream"]
         self._trace.record("received", stream)
-        # Only this session can issue version tokens; never accept one from IPC.
-        if "_sources" in event:
-            event = {k: v for k, v in event.items() if k != "_sources"}
-        source = widget_meta(event)
+        source = event.get("source")
         if source:
-            if source["op"] == "update" and (
-                not isinstance(event.get("text"), str) or not event["text"].strip()
-            ):
-                return False
             version = self._widgets.accept(stream, event, source)
             if version is None:
                 self._trace.record("ignored_widget", stream)
@@ -808,8 +807,6 @@ class LiveTextHookSession:
                 self._trace.record("cleared", stream)
                 return self._cancel_obsolete_batch()
             event = dict(event, _sources=(version,))
-        elif isinstance(event.get("source"), dict) and event["source"].get("op") == "clear":
-            return False
         queued = self._read_text_event(event)
         return queued or (source is not None and self._cancel_obsolete_batch())
 
@@ -1071,6 +1068,7 @@ class LiveTextHookSession:
             return self._queue_slot_text_locked(
                 slot_index, text, speaker, role=role, turn_id=turn_id,
                 sources=event.get("_sources", ()),
+                completeness=event.get("turn", {}).get("completeness", "legacy"),
                 record_dialogue_time=record_dialogue_time, gather=gather,
             )
         return False
@@ -1133,6 +1131,7 @@ class LiveTextHookSession:
         role: str = "unknown",
         turn_id: str = "",
         sources: tuple[WidgetVersion, ...] = (),
+        completeness: str = "legacy",
     ) -> bool:
         normalized = normalize_live_text(text, True, minimum_alnum=1)
         norm_speaker = (
@@ -1143,7 +1142,7 @@ class LiveTextHookSession:
         if not normalized:
             return False
         now_pc = perf_counter()
-        turn = HookTurn(normalized, norm_speaker, role, turn_id, sources)
+        turn = HookTurn(normalized, norm_speaker, role, turn_id, sources, completeness=completeness)
         if not sources and role == "unknown" and not turn_id and self._is_cross_slot_duplicate_locked(
             slot_index, canonical_live_key(normalized), norm_speaker, now_pc,
         ):
@@ -2173,6 +2172,7 @@ class LiveTextHookSession:
                                     if not self._task_current(single_task):
                                         return
                                     streaming_item = _ActiveSlotItem(
+                                        completeness=single_task.turn.completeness,
                                         sources=single_task.turn.sources,
                                         source=text,
                                         speaker=speaker,
@@ -2454,6 +2454,7 @@ class LiveTextHookSession:
                                 next_slot0.append(
                                     _ActiveSlotItem(
                                         source=task.turn.text,
+                                        completeness=task.turn.completeness,
                                         sources=task.turn.sources,
                                         role=task.turn.role,
                                         turn_id=task.turn.turn_id,
@@ -2502,6 +2503,7 @@ class LiveTextHookSession:
                                     next_slot1.append(
                                         _ActiveSlotItem(
                                             source=task.turn.text,
+                                            completeness=task.turn.completeness,
                                             sources=task.turn.sources,
                                             role=task.turn.role,
                                             turn_id=task.turn.turn_id,
