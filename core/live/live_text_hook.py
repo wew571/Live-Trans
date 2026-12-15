@@ -96,6 +96,7 @@ _MAX_CHOICE_ITEMS = 32
 _BURST_GATHER_SECONDS = 0.045
 _BURST_EXTEND_STEP_SECONDS = 0.030
 _BURST_MAX_WINDOW_SECONDS = 0.110
+_WIDGET_REDRAW_WINDOW_SECONDS = 2.0
 _CROSS_SLOT_DEDUP_SECONDS = 1.50
 _STALE_SLOT_AGE_SECONDS = 0.15
 _TYPEWRITER_RELOCATE_DELAY_SECONDS = 0.26
@@ -1157,6 +1158,23 @@ class LiveTextHookSession:
                 return True
         return False
 
+    def _merge_pending_redraw_locked(self, slot: _SlotState, turn: HookTurn) -> bool:
+        if not turn.sources or not slot.pending_items:
+            return False
+        inflight_turns = {id(task.turn) for task in self._inflight_tasks}
+        turn_script = self._lookup_hook_script(turn.text)
+        for idx in range(len(slot.pending_items) - 1, -1, -1):
+            prior = slot.pending_items[idx]
+            if id(prior) in inflight_turns:
+                continue
+            if (
+                is_widget_redraw(prior, turn, same_burst=True)
+                and self._lookup_hook_script(prior.text) == turn_script
+            ):
+                slot.pending_items[idx] = turn
+                return True
+        return False
+
     def _queue_slot_text_locked(
         self,
         slot_index: int,
@@ -1199,13 +1217,11 @@ class LiveTextHookSession:
 
         if use_burst_gather and slot.gathering and slot.dirty:
             limit = _MAX_CHOICE_ITEMS if sources or role == "choice" else _MAX_BURST_ITEMS
-            # Only compare adjacent items in an open burst. The latest widget
-            # becomes the owner, so clearing a superseded widget cannot hide it.
-            prior = slot.pending_items[-1]
-            if (now_pc <= slot.gather_deadline and is_widget_redraw(prior, turn, same_burst=True)
-                    and self._lookup_hook_script(prior.text) == self._lookup_hook_script(turn.text)):
-                slot.pending_items[-1] = turn
-            elif not add_to_burst(slot.pending_items, turn, limit):
+            # Merge wrap-only redraws against any unsubmitted pending item.
+            # The latest widget becomes the owner, so clearing a superseded widget cannot hide it.
+            if not self._merge_pending_redraw_locked(slot, turn) and not add_to_burst(
+                slot.pending_items, turn, limit,
+            ):
                 return False
             slot.gather_deadline = min(
                 slot.gather_started_at + _BURST_MAX_WINDOW_SECONDS,
@@ -1225,7 +1241,8 @@ class LiveTextHookSession:
             # siblings until commit, then consume only the exact submitted turns.
             if turn in slot.pending_items or any(it.as_turn() == turn for it in slot.active_items):
                 return False
-            slot.pending_items.append(turn)
+            if not self._merge_pending_redraw_locked(slot, turn):
+                slot.pending_items.append(turn)
             slot.last_single = turn
             slot.dirty = True
             slot.gathering = use_burst_gather
@@ -1925,9 +1942,14 @@ class LiveTextHookSession:
         raw_history: tuple[tuple[str, str, str], ...],
     ) -> _PendingTranslateTask:
         text, speaker = turn.text, turn.speaker
+        slot = self._slots[slot_index]
+        within_redraw_window = (
+            slot.updated_at_pc > 0.0
+            and (perf_counter() - slot.updated_at_pc) <= _WIDGET_REDRAW_WINDOW_SECONDS
+        )
         redraw = next((
-            item for item in self._slots[slot_index].active_items
-            if is_widget_redraw(item.as_turn(), turn)
+            item for item in slot.active_items
+            if is_widget_redraw(item.as_turn(), turn, same_burst=within_redraw_window)
         ), None)
         echo = (speaker, redraw.source if redraw else text)
         history = raw_history[:-1] if self._contextual and raw_history and raw_history[-1][:2] == echo else raw_history
@@ -2381,10 +2403,15 @@ class LiveTextHookSession:
                         else:
                             with self._track_inflight(models, revision, uncached_tasks):
                                 if self._contextual:
+                                    batch_cache: dict[object, str] = {}
                                     for task in uncached_tasks:
                                         with self._condition:
                                             if revision != self._revision or not self._task_current(task):
                                                 continue
+                                        if task.cache_key in batch_cache:
+                                            task.translated = batch_cache[task.cache_key]
+                                            task.cache_hit = True
+                                            continue
                                         stripped_src = _strip_leading_ellipsis(task.turn.text)
                                         has_after_ellipsis = (
                                             stripped_src != task.turn.text
@@ -2420,6 +2447,12 @@ class LiveTextHookSession:
                                             self._trace.record("recoverable_item")
                                             continue
                                         task.translated = out_text
+                                        if (
+                                            isinstance(out_text, str)
+                                            and out_text.strip()
+                                            and assess_translation(task.turn.text, out_text).accepted
+                                        ):
+                                            batch_cache[task.cache_key] = out_text
                                         token_count += getattr(models, "last_token_count", 0)
                                         if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
                                             self.tokens_per_second = tps

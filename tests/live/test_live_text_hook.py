@@ -5261,3 +5261,89 @@ def test_widget_redraw_preserves_distinct_items(monkeypatch, tmp_path, lines, ev
         models.translate.assert_called_once_with(list(lines))
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("contextual", [False, True])
+def test_widget_wrap_redraw_with_intervening_speaker_in_same_burst_calls_model_once(
+    monkeypatch, tmp_path, contextual,
+):
+    plain = "No duh! This summer is my big chance! By the time we get back, I'm gonna be faster than Prez!"
+    wrapped = "No duh! This summer is my big chance!\nBy the time we get back, I'm gonna be\nfaster than Prez!"
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    models.translate_contextual.side_effect = lambda text, **_: f"Vi: {text}"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=contextual)
+    emit = _widget_sender(send)
+    try:
+        emit("main", 1, plain)
+        emit("name", 1, "Tokai Teio")
+        emit("log1", 1, wrapped)
+        sub = _wait_for(session.poll)
+        sources = _sources(sub)
+        assert sources == ["Tokai Teio", wrapped] or sources == [wrapped, "Tokai Teio"]
+        assert plain not in sources
+        if contextual:
+            assert models.translate_contextual.call_count == 2
+        else:
+            models.translate.assert_called_once()
+            assert len(models.translate.call_args.args[0]) == 2
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("contextual", [False, True])
+def test_widget_wrap_redraw_arriving_after_gather_window_reuses_cache_and_replaces_active(
+    monkeypatch, tmp_path, contextual,
+):
+    plain = "So once we're there, hit me with the toughest regimen you got!"
+    wrapped = "So once we're there, hit me with the\ntoughest regimen you got!"
+    models = Mock(last_token_count=1)
+    models.translate.return_value = ["Translated"]
+    models.translate_contextual.return_value = "Translated"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=contextual)
+    emit = _widget_sender(send)
+    try:
+        emit("main", 1, plain)
+        assert _wait_for(session.poll).source == plain
+        assert models.translate.call_count + models.translate_contextual.call_count == 1
+        sleep(0.08)
+        emit("log1", 1, wrapped)
+        sub = _wait_for(lambda: (result := session.poll()) and not result.layout_only and result)
+        assert _sources(sub) == [wrapped]
+        assert models.translate.call_count + models.translate_contextual.call_count == 1
+        if contextual:
+            assert len(session._history) == 1
+    finally:
+        session.close()
+
+
+def test_widget_wrap_redraw_while_inflight_does_not_cancel_and_reuses_result(monkeypatch, tmp_path):
+    plain = "Afterwards, Teio dives right in to her summer training with the same passion."
+    wrapped = "Afterwards, Teio dives right in to her\nsummer training with the same passion."
+    started, release = Event(), Event()
+    models = Mock(last_token_count=1)
+
+    def translate(text, **_kwargs):
+        started.set()
+        assert release.wait(4)
+        return "Translated"
+
+    models.translate_contextual.side_effect = translate
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    try:
+        emit("main", 1, plain)
+        assert started.wait(3)
+        emit("log1", 1, wrapped)
+        _wait_for(lambda: len(session._slots[0].pending_items) == 2)
+        release.set()
+        first = _wait_for(lambda: (result := session.poll()) and not result.layout_only and result)
+        assert _sources(first) == [plain]
+        second = _wait_for(lambda: (result := session.poll()) and not result.layout_only and result)
+        assert _sources(second) == [wrapped]
+        assert models.translate_contextual.call_count == 1
+        assert len(session._history) == 1
+        assert session.hook_diagnostics()["counts"].get("stale_result", 0) == 0
+    finally:
+        release.set()
+        session.close()
