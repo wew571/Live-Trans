@@ -6231,3 +6231,80 @@ def test_widget_layout_snapshot_clears_final_box_without_relogging(panel):
         dashboard._hook_session = None
         dashboard._hook_target = None
 
+
+
+def test_performance_window_charts_completed_translations_at_dashboard_size(panel, monkeypatch):
+    from core.live.live_translation import LiveUpdate, TranslatedLine
+    from frontend import ui
+    from frontend.performance_window import PerformanceHistory
+
+    dashboard, _session, overlay = panel
+    calls = []
+    monkeypatch.setattr(ui, "set_capture_exclusion", lambda win, enabled=True: calls.append((win, enabled)))
+    monkeypatch.setattr(dashboard, "_performance_history", PerformanceHistory())
+    monkeypatch.setattr(dashboard, "_last_performance_event", None)
+    previous_overlay = dashboard._live_overlay
+    dashboard._live_overlay = overlay
+    window = None
+    try:
+        window = dashboard.open_performance_window()
+        dashboard.update()
+        assert window is not None and window.winfo_exists()
+        assert dashboard.open_performance_window() is window
+        assert window.geometry().startswith("700x520")
+        assert calls == []
+
+        line = (TranslatedLine((0, 0, 50, 20), "Hi", "Chào"),)
+        partial = LiveUpdate((0, 0, 100, 50), line, is_partial=True, tokens_per_second=12.0, latency_ms=90.0)
+        dashboard._render_live_update(partial, (0, 0, 100, 50), record_history=False)
+        assert dashboard._performance_history.latest_translation() is None
+
+        final = LiveUpdate((0, 0, 100, 50), line, tokens_per_second=49.1, latency_ms=731.0)
+        dashboard._render_live_update(final, (0, 0, 100, 50), record_history=False)
+        dashboard._render_live_update(final, (0, 0, 100, 50), record_history=False)
+        pivot = LiveUpdate((0, 0, 100, 50), line, tokens_per_second=None, latency_ms=145.0)
+        dashboard._render_live_update(pivot, (0, 0, 100, 50), record_history=False)
+
+        items = dashboard._performance_history.translations_since(60)
+        assert [(s.tokens_per_second, s.latency_ms, s.source) for s in items] == [
+            (49.1, 731.0, "OCR"), (None, 145.0, "OCR"),
+        ]
+        assert window.metric_values["tps"].cget("text") == "—"
+        assert window.metric_values["latency"].cget("text") == "145ms"
+        assert window.recent_cells[1][2].cget("text") == "49.1"
+        assert window.recent_cells[1][3].cget("text") == "731ms"
+
+        dashboard._apply_system_snapshot(ui.SystemSnapshot(cpu_percent=91.0, ram_used_gb=12.0, ram_total_gb=32.0, ram_percent=37.5))
+        assert window.metric_values["cpu"].cget("text") == "91%"
+        assert window.metric_values["cpu"].cget("text_color") == "#f38ba8"
+        assert window.metric_values["ram"].cget("text") == "12.0/32G"
+        assert window.metric_values["gpu"].cget("text") == "—"
+
+        window.toggle_pause()
+        dashboard._apply_system_snapshot(ui.SystemSnapshot(cpu_percent=10.0))
+        assert window.metric_values["cpu"].cget("text") == "91%"
+        window.toggle_pause()
+        assert window.metric_values["cpu"].cget("text") == "10%"
+
+        dashboard._change_language("EN")
+        assert dashboard.btn_performance.cget("text") == "Charts"
+        assert window.title_label.cget("text") == "Performance"
+        dashboard._change_language("VI")
+        assert dashboard.btn_performance.cget("text") == "Biểu đồ"
+
+        dashboard._set_live_capture_mode("desktop")
+        dashboard._set_area((0, 0, 200, 100))
+        dashboard._start_live()
+        assert (window, True) in calls
+        dashboard._stop_live()
+
+        window.close()
+        assert dashboard._performance_window is None
+        assert window not in dashboard._excluded_controls
+    finally:
+        dashboard._stop_live()
+        dashboard._set_area(None)
+        dashboard._live_overlay = previous_overlay
+        if window is not None and window.winfo_exists():
+            window.destroy()
+        dashboard._performance_window = None

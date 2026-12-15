@@ -32,6 +32,10 @@ from frontend.live.game_dictionary_window import (
     GameDictionaryWindow, GameScriptWindow, SpeakerBoxesWindow, SpeakerLabelWindow, LABELS as DICTIONARY_LABELS,
 )
 from frontend.guide.guide_window import GuideWindow
+from frontend.performance_window import (
+    PerformanceHistory, PerformanceWindow, format_latency as _format_latency,
+    latency_color as _latency_color, metric_color as _metric_color,
+)
 from frontend.live.live_game_layout import (
     load_desktop_script_selection, load_desktop_selection, load_layout,
     save_desktop_script_selection, save_desktop_selection, save_layout,
@@ -64,6 +68,7 @@ LANG_TEXTS = {
         "sub_logo": "Trình dịch Desktop",
         "system_title": "HỆ THỐNG",
         "system_overlay_btn": "Overlay",
+        "system_chart_btn": "Biểu đồ",
         "system_speed": "Token/s",
         "btn_area": " Chọn vùng",
         "btn_clear": " Xóa đè",
@@ -136,6 +141,7 @@ LANG_TEXTS = {
         "sub_logo": "Desktop Translator",
         "system_title": "SYSTEM",
         "system_overlay_btn": "Overlay",
+        "system_chart_btn": "Charts",
         "system_speed": "Token/s",
         "btn_area": " Select Area",
         "btn_clear": " Clear Overlay",
@@ -372,34 +378,6 @@ class FloatingWidget(ctk.CTkToplevel):
             self.btn_area.pack(before=self.btn_quick_scan, side="right", padx=2)
 
 
-def _metric_color(percent: float | None) -> str:
-    if percent is None:
-        return "#585b70"
-    if percent >= 85.0:
-        return "#f38ba8"
-    if percent >= 70.0:
-        return "#f9e2af"
-    return "#a6e3a1"
-
-
-def _latency_color(latency_ms: float | None) -> str:
-    if latency_ms is None:
-        return "#7f849c"
-    if latency_ms >= 2000.0:
-        return "#f38ba8"
-    if latency_ms >= 800.0:
-        return "#f9e2af"
-    return "#a6e3a1"
-
-
-def _format_latency(latency_ms: float | None) -> str:
-    if latency_ms is None:
-        return "— ms"
-    if latency_ms >= 1000.0:
-        return f"{latency_ms / 1000.0:.2f}s"
-    return f"{latency_ms:.0f}ms"
-
-
 class SystemOverlayWindow(ctk.CTkToplevel):
     """Thanh HUD nổi hiển thị thông số CPU / GPU / VRAM / RAM / Token/s / Độ trễ đè lên game."""
 
@@ -552,6 +530,9 @@ class ControlPanel(ctk.CTk):
         self._system_snapshot = SystemSnapshot()
         self._system_overlay: SystemOverlayWindow | None = None
         self._system_overlay_pos: tuple[int, int] = (10, 10)
+        self._performance_history = PerformanceHistory()
+        self._performance_window: PerformanceWindow | None = None
+        self._last_performance_event: tuple[float | None, float | None] | None = None
         self._floating_dock_offset_y: int = 28
         self._system_poll_id = None
         self._settings_window = None
@@ -1322,6 +1303,14 @@ class ControlPanel(ctk.CTk):
             command=self.toggle_system_overlay,
         )
         self.btn_system_overlay.pack(side="right")
+        self.btn_performance = ctk.CTkButton(
+            sys_head, text=LANG_TEXTS[self.current_lang]["system_chart_btn"],
+            width=48, height=16, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
+            fg_color="#313244", hover_color="#45475a", text_color="#cdd6f4",
+            command=self.open_performance_window,
+        )
+        self.btn_performance.pack(side="right", padx=(0, 4))
 
         self._sys_bars: dict[str, ctk.CTkProgressBar] = {}
         self._sys_values: dict[str, ctk.CTkLabel] = {}
@@ -1751,6 +1740,8 @@ class ControlPanel(ctk.CTk):
         _set_row("ram", snap.ram_percent, _fmt_gb(snap.ram_used_gb))
         if self._system_overlay is not None and self._system_overlay.winfo_exists():
             self._system_overlay.update_metrics(snap, self._tokens_per_second, self._last_latency_ms)
+        self._performance_history.add_system(snap)
+        self._refresh_performance_window()
 
     def _update_speed_meter(self, tokens_per_second: float | None, latency_ms: float | None = None) -> None:
         valid_tps = (
@@ -1778,7 +1769,9 @@ class ControlPanel(ctk.CTk):
         if self._closing or "_sys_bars" not in self.__dict__:
             return
         self._system_poll_id = None
-        overlay_active = self._system_overlay is not None and self._system_overlay.winfo_exists()
+        overlay_active = (self._system_overlay is not None and self._system_overlay.winfo_exists()) or (
+            self._performance_window is not None and self._performance_window.winfo_exists()
+        )
         try:
             window_visible = self.state() != "withdrawn"
         except Exception:
@@ -1842,6 +1835,48 @@ class ControlPanel(ctk.CTk):
             hover_color="#b4befe" if active else "#45475a",
             text_color="#11111b" if active else "#cdd6f4",
         )
+
+    def _refresh_performance_window(self) -> None:
+        window = self._performance_window
+        if window is not None and window.winfo_exists():
+            window.refresh()
+
+    def _performance_source(self) -> str:
+        if self._hook_session is not None:
+            return "Text Hook"
+        settings = self._ocr_settings
+        return "Vision" if settings.flow == FLOW_DIRECT and settings.qwen_vision else "OCR"
+
+    def _record_performance_event(self, tokens_per_second: float | None, latency_ms: float | None) -> None:
+        # Completed renders may repeat the same session metrics (e.g. Text Hook resize); count each result once.
+        event = (tokens_per_second, latency_ms)
+        if event == self._last_performance_event:
+            return
+        self._last_performance_event = event
+        self._performance_history.add_translation(tokens_per_second, latency_ms, self._performance_source())
+        self._refresh_performance_window()
+
+    def _forget_performance_window(self) -> None:
+        window = self._performance_window
+        if window is not None and window in self._excluded_controls:
+            self._excluded_controls.remove(window)
+        self._performance_window = None
+
+    def open_performance_window(self) -> PerformanceWindow | None:
+        window = self._performance_window
+        if window is not None and window.winfo_exists():
+            window.deiconify()
+            window.lift()
+            window.focus_force()
+            return window
+        window = PerformanceWindow(
+            self, self._performance_history, self.current_lang, on_close=self._forget_performance_window,
+        )
+        self._performance_window = window
+        if not self._exclude_auxiliary_window(window):
+            self._performance_window = None
+            return None
+        return window
 
     def toggle_system_overlay(self) -> None:
         if self._system_overlay is not None and self._system_overlay.winfo_exists():
@@ -2082,6 +2117,9 @@ class ControlPanel(ctk.CTk):
 
         self.system_title.configure(text=texts["system_title"])
         self.btn_system_overlay.configure(text=texts["system_overlay_btn"])
+        self.btn_performance.configure(text=texts["system_chart_btn"])
+        if self._performance_window is not None and self._performance_window.winfo_exists():
+            self._performance_window.set_language(lang_code)
         self.system_speed_label.configure(text=texts["system_speed"])
         self.btn_area.configure(text=texts["btn_area"])
         self.btn_clear.configure(text=texts["btn_clear"])
@@ -3031,6 +3069,7 @@ class ControlPanel(ctk.CTk):
                     self._exclude_control(self.floating_widget)
                 for aux in (
                     self._system_overlay,
+                    self._performance_window,
                     self._dictionary_window,
                     self._script_window,
                     self._speaker_boxes_window,
@@ -3279,6 +3318,8 @@ class ControlPanel(ctk.CTk):
                 tps if has_tps else None,
                 lat if has_lat else None,
             )
+            if getattr(update, "is_partial", False) is not True:
+                self._record_performance_event(self._tokens_per_second, self._last_latency_ms)
         self._rendered_lines = update.lines
         self._live_overlay.render(region, update.lines)
         if getattr(update, "is_partial", False) is True or not record_history:
@@ -3418,7 +3459,7 @@ class ControlPanel(ctk.CTk):
         if self._live_overlay is not None:
             self._live_overlay.close()
         for window in (self._settings_window, self._dictionary_window, self._script_window,
-                       self._speaker_boxes_window, self._speaker_editor):
+                       self._speaker_boxes_window, self._speaker_editor, self._performance_window):
             if window is not None and window.winfo_exists():
                 window.destroy()
         self.destroy()
