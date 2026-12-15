@@ -1995,7 +1995,7 @@ class LiveTextHookSession:
             (source.stream, source.object_id) for task in tasks for source in task.turn.sources
         }
         if not widget_ids:
-            return ()
+            return (), False
         choice_groups = {task.turn.turn_id for task in tasks if task.turn.role == "choice" and task.turn.turn_id}
         redraws = {id(task.redraw_of) for task in tasks if task.redraw_of is not None}
         if redraws:
@@ -2005,7 +2005,12 @@ class LiveTextHookSession:
             slot.display_widgets.update(widget_ids)
             if choice_groups:
                 slot.display_choice_groups = choice_groups
-            return ()
+            verify = tuple(
+                it for it in slot.active_items
+                if it.sources and self._widgets.current(it.sources)
+                and not ({(s.stream, s.object_id) for s in it.sources} <= widget_ids)
+            )
+            return verify, False
 
         # A new group in the same slot supersedes older fallback subtitles.
         # Previously placed items can survive only with fresh OCR confirmation.
@@ -2015,19 +2020,37 @@ class LiveTextHookSession:
         if slot.active_items:
             slot.active_items = []
             self._refresh_widget_layout()
-        return candidates
+        return candidates, True
 
-    def _restore_confirmed_widgets(self, slot, candidates, outcome, offset, completed):
+    def _reconcile_slot_survivors(self, slot, candidates, reset_group, outcome, offset, completed):
         if outcome is None or not outcome.frame_captured or not outcome.rec_used or not outcome.size:
             return
         occupied = {item.box for item in completed if item.box is not None}
+        confirmed: list[_ActiveSlotItem] = []
         for idx, item in enumerate(candidates, offset):
             box = outcome.boxes[idx] if idx < len(outcome.boxes) else None
             text = outcome.ocr_texts[idx] if idx < len(outcome.ocr_texts) else ""
-            same_reading = bool(text) and " ".join(text.split()) == " ".join(item.matched_ocr.split())
+            if reset_group or item.matched_ocr:
+                same_reading = bool(text) and " ".join(text.split()) == " ".join(item.matched_ocr.split())
+            else:
+                same_reading = bool(text)
             if box and same_reading and box not in occupied and self._widgets.current(item.sources):
-                slot.active_items.append(replace(item, size=outcome.size, box=box, matched_ocr=text))
+                confirmed.append(replace(item, size=outcome.size, box=box, matched_ocr=text))
                 occupied.add(box)
+        if reset_group:
+            slot.active_items.extend(confirmed)
+            return
+        if candidates:
+            verified_ids = {id(item) for item in candidates}
+            slot.active_items = [*(it for it in slot.active_items if id(it) not in verified_ids), *confirmed]
+        live_widgets = {
+            (source.stream, source.object_id)
+            for item in (*slot.active_items, *completed)
+            for source in item.sources
+            if self._widgets.current(item.sources)
+        }
+        if live_widgets:
+            slot.display_widgets = live_widgets
 
     def _finish_slot_tasks(self, slot, tasks, completed, now):
         submitted = {id(task.turn) for task in tasks}
@@ -2104,11 +2127,38 @@ class LiveTextHookSession:
                     else:
                         raw_s1.append((it, cand_box))
 
-                new_s0 = [it for it, _ in raw_s0]
-                new_s1 = [it for it, _ in raw_s1]
+                def _prune_disappeared_located(raw_slot, slot):
+                    items = [it for it, _ in raw_slot]
+                    if (
+                        not refined.rec_used
+                        or len(raw_slot) < 2
+                        or not any(cand_box is not None for _, cand_box in raw_slot)
+                    ):
+                        return items, False
+                    kept = [it for it, cand_box in raw_slot if cand_box is not None or it.box is None]
+                    if len(kept) != len(raw_slot) and kept:
+                        live_widgets = {
+                            (source.stream, source.object_id)
+                            for item in kept
+                            for source in item.sources
+                            if self._widgets.current(item.sources)
+                        }
+                        if live_widgets:
+                            slot.display_widgets = live_widgets
+                        return kept, True
+                    return items, False
+
+                new_s0, pruned_0 = _prune_disappeared_located(raw_s0, self._slots[0])
+                new_s1, pruned_1 = (
+                    _prune_disappeared_located(raw_s1, self._slots[1])
+                    if self._dual_streams
+                    else ([], False)
+                )
+                if pruned_0 or pruned_1:
+                    any_changed = True
                 if self._dual_streams and refined.rec_used:
                     if self._slots[0].updated_at_pc > self._slots[1].updated_at_pc + _STALE_SLOT_AGE_SECONDS:
-                        kept_s1 = [it for it, cand_box in raw_s1 if cand_box is not None or it.sources]
+                        kept_s1 = [it for it, cand_box in raw_s1 if cand_box is not None]
                         if len(kept_s1) != len(new_s1) and (new_s0 or kept_s1):
                             new_s1 = kept_s1
                             any_changed = True
@@ -2116,7 +2166,7 @@ class LiveTextHookSession:
                                 self._slots[1].last_single = None
                                 self._slots[1].shadow_active_hit = None
                     elif self._slots[1].updated_at_pc > self._slots[0].updated_at_pc + _STALE_SLOT_AGE_SECONDS:
-                        kept_s0 = [it for it, cand_box in raw_s0 if cand_box is not None or it.sources]
+                        kept_s0 = [it for it, cand_box in raw_s0 if cand_box is not None]
                         if len(kept_s0) != len(new_s0) and (kept_s0 or new_s1):
                             new_s0 = kept_s0
                             any_changed = True
@@ -2208,8 +2258,8 @@ class LiveTextHookSession:
                             if dirty_1
                             else tuple(it.source for it in retained_1)
                         )
-                        prior_0 = self._advance_widget_display(slot0, tasks_0)
-                        prior_1 = self._advance_widget_display(slot1, tasks_1)
+                        prior_0, reset_0 = self._advance_widget_display(slot0, tasks_0)
+                        prior_1, reset_1 = self._advance_widget_display(slot1, tasks_1)
                         base_targets = (*slot0_targets, *slot1_targets)
                         all_targets = (*base_targets, *(it.source for it in (*prior_0, *prior_1)))
                         new_tasks = [*tasks_0, *tasks_1]
@@ -2626,8 +2676,8 @@ class LiveTextHookSession:
                                         matched_ocr=ocr_t,
                                     )
                                 )
-                            self._restore_confirmed_widgets(
-                                self._slots[0], prior_0, outcome, len(base_targets), next_slot0,
+                            self._reconcile_slot_survivors(
+                                self._slots[0], prior_0, reset_0, outcome, len(base_targets), next_slot0,
                             )
                             self._finish_slot_tasks(self._slots[0], tasks_0, next_slot0, now_pc)
                         else:
@@ -2647,7 +2697,7 @@ class LiveTextHookSession:
                                 and outcome.rec_used
                                 and self._slots[0].updated_at_pc < now_pc - _STALE_SLOT_AGE_SECONDS
                             ):
-                                updated_ret0 = [it for it in updated_ret0 if it.box is not None or it.sources]
+                                updated_ret0 = [it for it in updated_ret0 if it.box is not None]
                                 if not updated_ret0:
                                     self._slots[0].last_single = None
                                     self._slots[0].shadow_active_hit = None
@@ -2680,8 +2730,8 @@ class LiveTextHookSession:
                                             matched_ocr=ocr_t,
                                         )
                                     )
-                                self._restore_confirmed_widgets(
-                                    self._slots[1], prior_1, outcome, len(base_targets) + len(prior_0), next_slot1,
+                                self._reconcile_slot_survivors(
+                                    self._slots[1], prior_1, reset_1, outcome, len(base_targets) + len(prior_0), next_slot1,
                                 )
                                 self._finish_slot_tasks(self._slots[1], tasks_1, next_slot1, now_pc)
                             else:
@@ -2702,7 +2752,7 @@ class LiveTextHookSession:
                                     and outcome.rec_used
                                     and self._slots[1].updated_at_pc < now_pc - _STALE_SLOT_AGE_SECONDS
                                 ):
-                                    updated_ret1 = [it for it in updated_ret1 if it.box is not None or it.sources]
+                                    updated_ret1 = [it for it in updated_ret1 if it.box is not None]
                                     if not updated_ret1:
                                         self._slots[1].last_single = None
                                         self._slots[1].shadow_active_hit = None

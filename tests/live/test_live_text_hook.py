@@ -5347,3 +5347,99 @@ def test_widget_wrap_redraw_while_inflight_does_not_cancel_and_reuses_result(mon
     finally:
         release.set()
         session.close()
+
+
+def test_widget_pool_subset_updates_retire_offscreen_backlog_and_hidden_nameplate_via_ocr(
+    monkeypatch, tmp_path,
+):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models)
+    emit = _widget_sender(send)
+    name_box = (240, 680, 380, 720)
+    dialogue_box = (160, 760, 900, 860)
+    visible_screen: dict[str, tuple[int, int, int, int]] = {
+        "Turn one dialogue.": dialogue_box,
+        "Tokai Teio": name_box,
+    }
+
+    def locate():
+        targets = session._active_locate_targets
+        future = Future()
+        boxes = tuple(visible_screen.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        future.set_result(live_text_hook._LocateOutcome((1000, 900), boxes, recognized, True, True))
+        return future
+
+    def published():
+        sub = session.poll()
+        return sub if sub and not sub.layout_only else None
+
+    monkeypatch.setattr(session, "_submit_locate", locate)
+    try:
+        # Initial burst populates a widget pool with visible dialogue/nameplate + hidden UI/backlog items.
+        emit("main", 1, "Turn one dialogue.")
+        emit("name", 1, "Tokai Teio")
+        emit("hello", 1, "Hello")
+        emit("log0", 1, "Earlier backlog line.")
+        assert _wait_for(published) is not None
+
+        # Turn 2: only w_main updates (subset of display_widgets). OCR confirms main + nameplate only.
+        visible_screen.clear()
+        visible_screen.update({"Turn two dialogue.": dialogue_box, "Tokai Teio": name_box})
+        emit("main", 2, "Turn two dialogue.")
+        turn2 = _wait_for(published)
+        assert set(_sources(turn2)) == {"Turn two dialogue.", "Tokai Teio"}
+
+        # Turn 3 (narration): game hides nameplate via SetActive(false) without op='clear'.
+        visible_screen.clear()
+        visible_screen["Narration line without speaker."] = dialogue_box
+        emit("main", 3, "Narration line without speaker.")
+        turn3 = _wait_for(published)
+        assert _sources(turn3) == ["Narration line without speaker."]
+        assert turn3.box == dialogue_box
+    finally:
+        session.close()
+
+
+def test_delayed_relocate_retires_located_widget_when_disappeared_from_screen(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models)
+    emit = _widget_sender(send)
+    name_box = (240, 680, 380, 720)
+    dialogue_box = (160, 760, 900, 860)
+    visible_screen = {"Dialogue line.": dialogue_box, "Tokai Teio": name_box}
+
+    def locate_targets(targets):
+        boxes = tuple(visible_screen.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        return live_text_hook._LocateOutcome((1000, 900), boxes, recognized, True, True)
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.01)
+    try:
+        emit("main", 1, "Dialogue line.")
+        emit("name", 1, "Tokai Teio")
+        first = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert set(_sources(first)) == {"Dialogue line.", "Tokai Teio"}
+
+        # Nameplate disappears from screen before relocate runs (no op='clear').
+        visible_screen.pop("Tokai Teio")
+        session._schedule_relocate_timer(session._revision)
+        refined = _wait_for(session.poll)
+        assert _sources(refined) == ["Dialogue line."]
+        assert refined.box == dialogue_box
+    finally:
+        session.close()
