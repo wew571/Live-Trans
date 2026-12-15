@@ -15,6 +15,7 @@ from core.translation.live_ct2_assets import CT2_ASSETS, require_ct2_checkpoint
 from core.translation.live_ct2_tokenizers import load_nllb_onnx_tokenizer, load_portable_tokenizer as _load_portable_tokenizer
 from core.settings.ocr_settings import DEFAULT_JA_MODEL, JA_MODEL_KEYS
 from core.setup.setup_models import NLLB_CUSTOM_MODEL_KEY, NLLB_ONNX_FILES, resolve_model
+from core.translation.quality import assess_translation
 
 _ROOT = Path(__file__).resolve().parents[2]
 _BATCH_SIZE = 32
@@ -107,6 +108,7 @@ def _load_portable_ct2(key: str, target_token: str | None = None, input_limit: i
             "max_decoding_length": _MAX_NEW_TOKENS,
             "max_batch_size": _BATCH_SIZE,
             "suppress_sequences": [["<pad>"]],
+            "return_end_token": True,
         }
         try:
             results = model.translate_batch(batch, **options)
@@ -117,7 +119,15 @@ def _load_portable_ct2(key: str, target_token: str | None = None, input_limit: i
             model = load_cpu()
             device = "cpu"
             results = model.translate_batch(batch, **options)
-        return [tokenizer.decode(result.hypotheses[0]) for result in results]
+        translations = []
+        for result in results:
+            tokens = result.hypotheses[0]
+            if len(tokens) >= _MAX_NEW_TOKENS and tokens[-1] != "</s>":
+                _LOG.warning("Discarding truncated CTranslate2 output for %s", key)
+                translations.append("")
+            else:
+                translations.append(tokenizer.decode(tokens))
+        return translations
 
     return translate
 
@@ -191,7 +201,8 @@ def _load_custom_nllb_translator():
                 finished |= token == end
                 if finished.all():
                     break
-            translations.extend(tokenizer.decode_batch(np.stack(generated, axis=1).tolist(), skip_special_tokens=True))
+            decoded = tokenizer.decode_batch(np.stack(generated, axis=1).tolist(), skip_special_tokens=True)
+            translations.extend(text if done else "" for text, done in zip(decoded, finished, strict=True))
         return translations
 
     return translate
@@ -205,7 +216,13 @@ def _translate_batch(translator, texts):
         or any(not isinstance(line, str) for line in translated)
     ):
         raise ValueError("The live translator must return one string per input")
-    return translated
+    result = []
+    for source, output in zip(texts, translated, strict=True):
+        assessment = assess_translation(source, output)
+        if not assessment.accepted:
+            _LOG.warning("Discarding invalid translation output: %s", assessment.issues)
+        result.append(output if assessment.accepted else "")
+    return result
 
 
 def load_translator(ja_model=DEFAULT_JA_MODEL, *, direct_japanese=False):
@@ -264,7 +281,7 @@ def load_translator(ja_model=DEFAULT_JA_MODEL, *, direct_japanese=False):
                 for index, line in zip(japanese, lines, strict=True):
                     translations[index] = line
             else:
-                english.update(zip(japanese, lines, strict=True))
+                english.update((index, line) for index, line in zip(japanese, lines, strict=True) if line.strip())
 
         if english:
             positions = sorted(english)

@@ -93,8 +93,8 @@ def test_qwen_rejects_thinking_in_the_response(monkeypatch):
         translator(["Message"])
 
 
-def test_long_ocr_gets_more_output_tokens_and_marks_a_truncated_translation(monkeypatch):
-    from core.translation.live_qwen import QwenTranslator
+def test_long_ocr_gets_more_output_tokens_and_rejects_a_truncated_translation(monkeypatch):
+    from core.translation.live_qwen import QwenOutputError, QwenTranslator
 
     translator = QwenTranslator(Path("test.gguf"), Path("llama-server.exe"), 3000)
     request = Mock(return_value={
@@ -102,7 +102,8 @@ def test_long_ocr_gets_more_output_tokens_and_marks_a_truncated_translation(monk
     })
     monkeypatch.setattr(translator, "_start", Mock())
     monkeypatch.setattr(translator, "_request", request)
-    assert translator(["Dialogue from OCR. " * 15]) == ["Bản dịch còn thiếu…"]
+    with pytest.raises(QwenOutputError, match="truncated"):
+        translator(["Dialogue from OCR. " * 15])
     assert request.call_args.args[1]["max_tokens"] > 132
 
 def test_contextual_qwen_uses_recent_dialogue_and_current_crop_rules(monkeypatch):

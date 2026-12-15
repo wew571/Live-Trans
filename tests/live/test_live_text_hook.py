@@ -4978,3 +4978,137 @@ def test_hook_envelope_keeps_raw_and_rejects_forged_versions():
     assert "_sources" not in normalized and "_sources" in event
     assert live_text_hook.normalize_hook_event(dict(event, turn={"partial": "false"}), 7) is None
     assert live_text_hook.normalize_hook_event(dict(event, source={"op": "clear"}), 7) is None
+
+
+def test_hook_recoverable_choice_keeps_valid_siblings(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate_contextual.side_effect = [
+        "First", live_text_hook.RecoverableLiveModelError("truncated"), "Third",
+    ]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        for text in ("Option A", "Option B", "Option C"):
+            send("main", text, auto_select=True, turn={"role": "choice", "completeness": "full"})
+        sub = _wait_for(session.poll)
+        assert [item.translation for item in (sub, *sub.extra)] == ["First", "Third"]
+        assert len(session._cache) == 2 and not session._history
+        assert models.translate_contextual.call_count == 3
+    finally:
+        session.close()
+
+
+def test_hook_bad_final_can_retry_same_line_without_stale_overlay(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate_contextual.side_effect = ["Earlier", "<think>broken", "Correct"]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        send("main", "Before", auto_select=True)
+        assert _wait_for(session.poll).translation == "Earlier"
+        send("main", "Current")
+        _wait_for(lambda: session.hook_diagnostics()["counts"].get("invalid_result"))
+        assert session.poll() is None
+        assert len(session._cache) == len(session._history) == 1
+        send("main", "Current")
+        assert _wait_for(session.poll).translation == "Correct"
+        assert len(session._cache) == len(session._history) == 2
+    finally:
+        session.close()
+
+
+def test_hook_short_batch_cannot_shift_results(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.return_value = ["Ambiguous"]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    try:
+        for text in ("Buy 10", "Buy 100"):
+            send("main", text, auto_select=True, turn={"role": "choice"})
+        _wait_for(lambda: session.hook_diagnostics()["counts"].get("recoverable_batch"))
+        assert not session._cache and not session._history and session.poll() is None
+    finally:
+        session.close()
+
+
+def test_hook_pivot_drops_truncated_intermediate_without_shifting_choices(monkeypatch, tmp_path):
+    from core.translation import live_translator
+
+    pivot = Mock(return_value=["", "Continue"])
+    english = Mock(side_effect=lambda texts: ["Translated " + text for text in texts])
+    monkeypatch.setattr(live_translator, "_load_mitsua_translator", lambda: pivot)
+    monkeypatch.setattr(live_translator, "_load_mbart_translator", lambda: english)
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = live_translator.load_translator()
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    try:
+        for text in ("戻る", "Save", "進む"):
+            send("main", text, auto_select=True, turn={"role": "choice"})
+        sub = _wait_for(session.poll)
+        assert [(it.source, it.translation) for it in (sub, *sub.extra)] == [
+            ("Save", "Translated Save"), ("進む", "Translated Continue"),
+        ]
+        english.assert_called_once_with(["Save", "Continue"])
+        assert len(session._cache) == 2 and not session._history
+    finally:
+        session.close()
+
+
+def test_hook_late_stream_callback_cannot_publish_into_next_request(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1, supports_streaming=True)
+    callbacks = []
+    ready, release = Event(), Event()
+
+    def translate(text, on_partial=None, **kwargs):
+        callbacks.append(on_partial)
+        if text == "Second":
+            on_partial("Current preview")
+            ready.set()
+            assert release.wait(4)
+        return "Final " + text
+
+    models.translate_contextual.side_effect = translate
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        send("main", "First", auto_select=True)
+        assert _wait_for(session.poll).translation == "Final First"
+        send("main", "Second")
+        assert ready.wait(3)
+        callbacks[0]("Late preview")
+        assert session.poll().translation == "Current preview"
+        release.set()
+        _wait_for(lambda: len(session._history) == 2)
+        assert session.poll().translation == "Final Second"
+        assert len(session._cache) == 2
+    finally:
+        release.set()
+        session.close()
+
+
+def test_hook_retry_ignores_late_partial_from_first_attempt(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1, supports_streaming=True)
+    callbacks = []
+    ready, release = Event(), Event()
+
+    def translate(text, on_partial=None, **kwargs):
+        callbacks.append(on_partial)
+        if len(callbacks) == 1:
+            return "..."
+        on_partial("Current")
+        callbacks[0]("Wrong")
+        ready.set()
+        assert release.wait(4)
+        return "Complete"
+
+    models.translate_contextual.side_effect = translate
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        send("main", "...Wait for me", auto_select=True)
+        assert ready.wait(3)
+        assert "Current" in session.poll().translation
+        assert not session._history and not session._cache
+        release.set()
+        _wait_for(lambda: len(session._history) == 1)
+        assert "Complete" in session.poll().translation
+        counts = session.hook_diagnostics()["counts"]
+        assert counts["retry"] == counts["stale_partial"] == counts["cache_write"] == 1
+    finally:
+        release.set()
+        session.close()

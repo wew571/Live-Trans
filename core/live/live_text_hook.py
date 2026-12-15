@@ -445,6 +445,34 @@ class _PendingTranslateTask:
     from_script: bool
     cache_hit: bool
     translated: str | None
+    record_history: bool = False
+    retrying: bool = False
+
+
+@dataclass(frozen=True)
+class _HookDecision:
+    publish: bool = False
+    cache: bool = False
+    history: bool = False
+
+
+def _decide_hook_result(task, *, current, single_context):
+    turn, output = task.turn, task.translated
+    if not current or turn.completeness not in ("full", "legacy") or turn.role == "speaker":
+        return _HookDecision()
+    if not isinstance(output, str) or not output.strip():
+        return _HookDecision()
+    if not task.from_script and not assess_translation(turn.text, output).accepted:
+        return _HookDecision()
+    substantive = _has_alnum_content(output)
+    return _HookDecision(
+        publish=True,
+        cache=not task.from_script and not task.cache_hit and (
+            substantive or sum(ch.isalnum() for ch in _strip_leading_ellipsis(turn.text)) < 2
+        ),
+        history=single_context and task.slot_index == 0 and turn.role != "choice"
+        and (task.from_script or substantive),
+    )
 
 
 def _normalize_anchor_text(text: str) -> str:
@@ -1133,6 +1161,9 @@ class LiveTextHookSession:
         sources: tuple[WidgetVersion, ...] = (),
         completeness: str = "legacy",
     ) -> bool:
+        if completeness not in ("legacy", "full") or role == "speaker":
+            self._trace.record("incomplete_turn")
+            return False
         normalized = normalize_live_text(text, True, minimum_alnum=1)
         norm_speaker = (
             normalize_live_text(speaker, False, minimum_alnum=1)
@@ -1912,6 +1943,12 @@ class LiveTextHookSession:
         submitted = {id(task.turn) for task in tasks}
         slot.pending_items = [t for t in slot.pending_items if id(t) not in submitted]
         slot.dirty = bool(slot.pending_items)
+        if any(task.turn is slot.last_single and not task.translated for task in tasks):
+            # A failed item must not suppress a later retry of the same text.
+            slot.last_single = None
+            if slot is self._slots[0]:
+                self._previous = None
+                self._previous_speaker = ""
         survivors = [it for it in slot.active_items if it.sources and self._widgets.current(it.sources)]
         slot.active_items = sorted([*survivors, *completed], key=self._widget_order)
         slot.updated_at_pc = now
@@ -2198,22 +2235,29 @@ class LiveTextHookSession:
                                     )
                                     emitted_partial = True
 
-                            def emit_partial(partial_text: str) -> None:
-                                if has_substantive_after_ellipsis and not _has_alnum_content(partial_text):
-                                    return
-                                publish_partial(partial_text)
-
-                            def emit_retry_partial(partial_text: str) -> None:
-                                if not _has_alnum_content(partial_text):
-                                    return
-                                publish_partial(_prepend_ellipsis_to_translation(partial_text))
+                            # Freeze the request and attempt. The worker loop reuses its
+                            # local variables while a previous callback may still exist.
+                            def bind_partial(task, *, retry):
+                                def emit(partial_text: str) -> None:
+                                    with self._condition:
+                                        if not any(item is task for item in self._inflight_tasks) or task.retrying != retry:
+                                            self._trace.record("stale_partial")
+                                            return
+                                        if not isinstance(partial_text, str):
+                                            return
+                                        if (retry or has_substantive_after_ellipsis) and not _has_alnum_content(partial_text):
+                                            return
+                                        publish_partial(
+                                            _prepend_ellipsis_to_translation(partial_text) if retry else partial_text
+                                        )
+                                return emit
 
                             with self._track_inflight(models, revision, uncached_tasks):
                                 if self._contextual:
                                     call_kwargs = {}
                                     if getattr(models, "supports_streaming", False) is True:
                                         call_kwargs = _supported_kwargs(
-                                            models.translate_contextual, on_partial=emit_partial,
+                                            models.translate_contextual, on_partial=bind_partial(single_task, retry=False),
                                         )
                                     self._trace.record("model_call")
                                     out_text = models.translate_contextual(
@@ -2226,10 +2270,12 @@ class LiveTextHookSession:
                                         and not _has_alnum_content(out_text)
                                         and self._can_retry(revision, single_task)
                                     ):
+                                        with self._condition:
+                                            single_task.retrying = True
                                         retry_kwargs = {}
                                         if getattr(models, "supports_streaming", False) is True:
                                             retry_kwargs = _supported_kwargs(
-                                                models.translate_contextual, on_partial=emit_retry_partial,
+                                                models.translate_contextual, on_partial=bind_partial(single_task, retry=True),
                                             )
                                         self._trace.record("retry")
                                         retried = models.translate_contextual(
@@ -2273,30 +2319,35 @@ class LiveTextHookSession:
                                             stripped_src != task.turn.text
                                             and sum(ch.isalnum() for ch in stripped_src) >= 2
                                         )
-                                        self._trace.record("model_call")
-                                        out_text = models.translate_contextual(
-                                            task.turn.text,
-                                            role="dialogue",
-                                            rules=rules,
-                                            speaker=task.turn.speaker,
-                                            history=task.history,
-                                        )
-                                        if (
-                                            has_after_ellipsis
-                                            and isinstance(out_text, str)
-                                            and not _has_alnum_content(out_text)
-                                            and self._can_retry(revision, task)
-                                        ):
-                                            self._trace.record("retry")
-                                            retried = models.translate_contextual(
-                                                stripped_src,
+                                        try:
+                                            self._trace.record("model_call")
+                                            out_text = models.translate_contextual(
+                                                task.turn.text,
                                                 role="dialogue",
                                                 rules=rules,
                                                 speaker=task.turn.speaker,
                                                 history=task.history,
                                             )
-                                            if _has_alnum_content(retried):
-                                                out_text = _prepend_ellipsis_to_translation(retried)
+                                            if (
+                                                has_after_ellipsis
+                                                and isinstance(out_text, str)
+                                                and not _has_alnum_content(out_text)
+                                                and self._can_retry(revision, task)
+                                            ):
+                                                self._trace.record("retry")
+                                                retried = models.translate_contextual(
+                                                    stripped_src,
+                                                    role="dialogue",
+                                                    rules=rules,
+                                                    speaker=task.turn.speaker,
+                                                    history=task.history,
+                                                )
+                                                if _has_alnum_content(retried):
+                                                    out_text = _prepend_ellipsis_to_translation(retried)
+                                        except RecoverableLiveModelError:
+                                            # Contextual calls are independent even in a shared visual batch.
+                                            self._trace.record("recoverable_item")
+                                            continue
                                         task.translated = out_text
                                         token_count += getattr(models, "last_token_count", 0)
                                         if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
@@ -2306,6 +2357,8 @@ class LiveTextHookSession:
                                 else:
                                     self._trace.record("model_call")
                                     batch_outputs = models.translate([task.turn.text for task in uncached_tasks])
+                                    if len(batch_outputs) != len(uncached_tasks):
+                                        raise RecoverableLiveModelError("Mismatched Text Hook batch length")
                                     token_count = getattr(models, "last_token_count", 0)
                                     if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
                                         self.tokens_per_second = tps
@@ -2337,6 +2390,7 @@ class LiveTextHookSession:
                         )
                         continue
                     except RecoverableLiveModelError as error:
+                        self._trace.record("recoverable_batch")
                         _LOG.warning("Skipping text hook line after recoverable translation error: %s", error)
                         if locate_future is not None:
                             locate_future.cancel()
@@ -2421,22 +2475,22 @@ class LiveTextHookSession:
                 with self._condition:
                     if not self._closed and revision == self._revision:
                         if not any(self._task_current(task) for task in new_tasks):
+                            self._trace.record("stale_batch")
                             continue
                         now_pc = perf_counter()
                         for task in new_tasks:
-                            if not self._task_current(task):
+                            current = self._task_current(task)
+                            decision = _decide_hook_result(
+                                task, current=current, single_context=self._contextual and len(tasks_0) == 1,
+                            )
+                            if not decision.publish:
+                                self._trace.record("invalid_result" if current else "stale_result")
                                 task.translated = ""
                                 continue
-                            tr = task.translated or ""
-                            if not task.from_script and not assess_translation(task.turn.text, tr).accepted:
-                                task.translated = ""
-                                continue
-                            if not task.from_script and (
-                                _has_alnum_content(tr)
-                                or sum(ch.isalnum() for ch in _strip_leading_ellipsis(task.turn.text)) < 2
-                            ):
+                            task.record_history = decision.history
+                            if decision.cache:
                                 self._trace.record("cache_write")
-                                remember_translation(self._cache, task.cache_key, tr)
+                                remember_translation(self._cache, task.cache_key, task.translated)
 
                         loc_size = outcome.size if outcome is not None else None
                         loc_boxes = outcome.boxes if outcome is not None else ()
@@ -2540,22 +2594,22 @@ class LiveTextHookSession:
                                         self._slots[1].shadow_active_hit = None
                                 self._slots[1].active_items = [it for it in updated_ret1 if self._widgets.current(it.sources)]
 
-                        if dirty_0 and len(tasks_0) == 1 and self._contextual and tasks_0[0].turn.role != "choice":
+                        if tasks_0 and tasks_0[0].record_history:
                             t0 = tasks_0[0]
-                            tr0 = t0.translated or ""
-                            if tr0.strip() and (t0.from_script or _has_alnum_content(tr0)):
-                                if self._history and self._history[-1][:2] == (t0.turn.speaker, t0.turn.text):
-                                    self._history[-1] = (t0.turn.speaker, t0.turn.text, tr0)
-                                else:
-                                    self._trace.record("history_append")
-                                    self._history.append((t0.turn.speaker, t0.turn.text, tr0))
-                                self._published_revision = revision
+                            entry = (t0.turn.speaker, t0.turn.text, t0.translated)
+                            if self._history and self._history[-1][:2] == entry[:2]:
+                                self._history[-1] = entry
+                            else:
+                                self._trace.record("history_append")
+                                self._history.append(entry)
+                            self._published_revision = revision
 
                         combined_active = [
                             *self._slots[0].active_items,
                             *(self._slots[1].active_items if self._dual_streams else ()),
                         ]
                         if combined_active:
+                            self._trace.record("published")
                             first_active = combined_active[0]
                             if first_active.size is not None and first_active.box is not None:
                                 self._last_box = (first_active.size, first_active.box)
@@ -2594,7 +2648,7 @@ class LiveTextHookSession:
                                     )
                                 ):
                                     needs_relocate = True
-                        elif emitted_partial or (self._result is not None and self._result.is_partial):
+                        elif emitted_partial or self._result is not None:
                             self._result = None
                             self._layout_revision += 1
                         self.token_count = token_count

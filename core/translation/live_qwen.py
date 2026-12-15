@@ -41,6 +41,7 @@ from core.settings.ocr_settings import (
     normalize_qwen_temperature,
 )
 from core.settings.qwen_rules import parse_crop_rule
+from core.translation.quality import assess_translation
 
 _LOG = logging.getLogger(__name__)
 
@@ -773,6 +774,8 @@ class QwenTranslator:
                 on_delta=on_delta, cancel_event=cancel_event,
             ),
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise QwenCancelledError("Qwen translation cancelled.")
         norm = normalize_live_text(text, True)
         self._update_kv_state(
             system, prefix, used_history, role=role, speaker=speaker,
@@ -948,8 +951,9 @@ class QwenTranslator:
         except (ValueError, TypeError, KeyError, IndexError) as error:
             raise QwenOutputError("Qwen did not return a valid translation.") from error
         self._record_token_count(response)
-        if content and finish == "length":
-            return content.rstrip(".…") + "…"
+        assessment = assess_translation(text, content, complete=finish != "length")
+        if not assessment.accepted:
+            raise QwenOutputError("Invalid translation: " + ", ".join(assessment.issues))
         return content
 
     def _final_answer(self, response):
