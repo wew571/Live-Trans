@@ -6290,8 +6290,10 @@ def test_performance_window_charts_completed_translations_at_dashboard_size(pane
         dashboard._change_language("EN")
         assert dashboard.btn_performance.cget("text") == "Charts"
         assert window.title_label.cget("text") == "Performance"
+        assert window.title() == "Live Trans · Performance"
         dashboard._change_language("VI")
         assert dashboard.btn_performance.cget("text") == "Biểu đồ"
+        assert window.title() == "Live Trans · Hiệu năng"
 
         dashboard._set_live_capture_mode("desktop")
         dashboard._set_area((0, 0, 200, 100))

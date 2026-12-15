@@ -11,7 +11,7 @@ from typing import Callable
 
 import customtkinter as ctk
 
-from core.config import APP_ICON_PATH
+from core.config import APP_ICON_PATH, APP_NAME
 from core.live.system_monitor import SystemSnapshot
 
 MAX_AGE_S = 15 * 60.0
@@ -363,7 +363,7 @@ class PerformanceWindow(ctk.CTkToplevel):
     def set_language(self, lang: str) -> None:
         self.lang = lang if lang in LABELS else "VI"
         texts = LABELS[self.lang]
-        self.title(f"MangaLens · {texts['title']}")
+        self.title(f"{APP_NAME} · {texts['title']}")
         self.title_label.configure(text=texts["title"])
         self.range_buttons.configure(values=list(texts["ranges"]))
         self.range_buttons.set(texts["ranges"][RANGES_S.index(self.range_s)])
