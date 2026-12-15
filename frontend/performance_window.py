@@ -231,6 +231,8 @@ class PerformanceWindow(ctk.CTkToplevel):
         self.configure(fg_color=BG)
         self.geometry(f"{WINDOW_SIZE[0]}x{WINDOW_SIZE[1]}")
         self.resizable(False, False)
+        # Owned by the control panel so it always stays above it, even when the panel is clicked.
+        self.transient(parent)
         self.attributes("-topmost", True)
         try:
             self.iconbitmap(str(APP_ICON_PATH))
@@ -240,6 +242,8 @@ class PerformanceWindow(ctk.CTkToplevel):
         self.bind("<Escape>", lambda _event: self.close())
         self._build()
         self.set_language(self.lang)
+        self.lift()
+        self.focus_force()
 
     # ── layout ──────────────────────────────────────────────────────────────
     def _card(self, master, **grid):

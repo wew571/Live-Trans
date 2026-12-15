@@ -6252,6 +6252,7 @@ def test_performance_window_charts_completed_translations_at_dashboard_size(pane
         assert window is not None and window.winfo_exists()
         assert dashboard.open_performance_window() is window
         assert window.geometry().startswith("700x520")
+        assert str(window.transient()) == str(dashboard)
         assert calls == []
 
         line = (TranslatedLine((0, 0, 50, 20), "Hi", "Chào"),)
