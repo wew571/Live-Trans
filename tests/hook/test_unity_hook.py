@@ -833,7 +833,12 @@ assert compile_calls == init_compile_calls, "mono_compile_method must NEVER be c
 
 sys.stdout.write("MONO_EMITTED\\n")
 sys.stdout.flush()
-sys.stdin.readline()
+if sys.stdin.readline().strip() == "CLEAR":
+    caller_dialogue(addr_jitted_tmp, WIDGET_SUBTITLE_B, make_mono_string("Pending redraw"))
+    caller_dialogue(addr_jitted_tmp, WIDGET_SUBTITLE_B, make_mono_string(""))
+    caller_dialogue(addr_jitted_tmp, WIDGET_SUBTITLE_B, make_mono_string(""))
+    caller_dialogue(addr_jitted_tmp, WIDGET_SUBTITLE_B, make_mono_string("Reused widget"))
+    sys.stdin.readline()
 
 s_after = make_mono_string("解除後のMono文字列")
 assert caller_dialogue(addr_jitted_tmp, WIDGET_DIALOGUE, s_after) == s_after
@@ -856,12 +861,16 @@ sys.stdout.flush()
         assert child.stdout.readline().strip() == "READY_BEFORE_MONO"
 
         events: list[dict[str, Any]] = []
+        clears = []
         errors: list[Any] = []
         lock = threading.Lock()
 
         def on_message(message: dict[str, Any], _data: Any) -> None:
             if message.get("type") == "send":
                 payload = message.get("payload")
+                if isinstance(payload, dict) and payload.get("type") == "widget_clear":
+                    with lock:
+                        clears.append(payload)
                 if isinstance(payload, dict) and payload.get("type") == "text_event":
                     with lock:
                         events.append(payload)
@@ -918,6 +927,22 @@ sys.stdout.flush()
             False,
         ) in pairs
 
+        shared = {ev["text"]: ev["source"] for ev in captured if ev["stream"].endswith(":RenderLine")}
+        assert len({source["object_id"] for source in shared.values()}) == 3
+        assert all("0x" not in source["object_id"] for source in shared.values())
+        original = shared["「朝ごはんの時間だ。」"]
+        child.stdin.write("CLEAR\n")
+        child.stdin.flush()
+        assert _wait_for_count(events, lock, 6, timeout=2)
+        with lock:
+            assert len(clears) == 1 and not errors
+            cleared = clears[0]["source"]
+            assert cleared["op"] == "clear" and cleared["seq"] > original["seq"]
+            assert events[-1]["text"] == "Reused widget"
+            newer = events[-1]["source"]
+            assert newer["object_id"] == cleared["object_id"] == original["object_id"]
+            assert newer["generation"] > cleared["generation"] == original["generation"]
+
         script.exports_sync.dispose()
         script.unload()
         script = None
@@ -929,7 +954,7 @@ sys.stdout.flush()
         assert child.stdout.readline().strip() == "MONO_CLEAN_EXIT"
         assert child.wait(timeout=3.0) == 0
         with lock:
-            assert len(events) == 5
+            assert len(events) == 6
     finally:
         if script is not None:
             try:

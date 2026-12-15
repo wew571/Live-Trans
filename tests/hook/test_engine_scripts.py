@@ -355,6 +355,7 @@ sys.stdout.flush()
 
         assert ev1["stream"] == "renpy:say"
         assert ev1["hook"] == "RenPy"
+        assert ev1["turn"] == ev2["turn"] == {"role": "dialogue"}
         assert ev1["label"] == "Ren'Py · Lời thoại (renpy:say)"
         assert ev1["auto_select"] is True
         assert ev1["priority"] == 100

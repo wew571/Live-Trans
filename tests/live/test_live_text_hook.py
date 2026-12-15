@@ -139,6 +139,27 @@ def _game_session(monkeypatch, root, game, models, *, contextual=False, models_f
     return session, send
 
 
+@pytest.mark.parametrize("contextual", [False, True])
+def test_hook_invalid_output_does_not_enter_cache_or_history(monkeypatch, tmp_path, contextual):
+    models = SimpleNamespace(
+        translate=lambda texts: ["<think>hidden</think>"] * len(texts),
+        translate_contextual=lambda text, **kw: "<think>hidden</think>",
+        last_token_count=0,
+        close=lambda: None,
+    )
+    session, send = _game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=contextual)
+    try:
+        send("dialogue", "こんにちは。")
+        _wait_for(session.streams)
+        session.select_stream("dialogue")
+        _wait_for(lambda: session._slots[0].active_items or session._slots[0].pending_items == [])
+        assert session.poll() is None
+        assert not session._cache
+        assert not session._history
+    finally:
+        session.close()
+
+
 def test_generic_hook_lazily_translates_the_selected_stream_and_restores_it(monkeypatch, tmp_path):
     game = tmp_path / "Novel.exe"
     models = Mock(last_token_count=8)
@@ -4455,4 +4476,446 @@ def test_atri_english_dialogue_on_kirikiri_tjs_translates_while_filtering_menu_t
 
 
 
+
+
+@pytest.mark.parametrize("lines", [
+    ["Go", "Go back"],
+    ["Go back", "Go"],
+    ["Buy 10", "Buy 100"],
+    ["行く", "行く？"],
+    ["行く", "行くな"],
+    ["No", "None"],
+    ["Time for a song!", "Could you pass the mic?", "This is number one,", "singing now!"],
+])
+def test_turn_plain_independent_sources_keep_order(monkeypatch, tmp_path, lines):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Bản dịch" for _ in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    try:
+        for line in lines:
+            send("dialogue", line, auto_select=True)
+        result = _wait_for(session.poll)
+        assert [item.source for item in (result, *result.extra)] == lines
+        models.translate.assert_called_once_with(lines)
+    finally:
+        session.close()
+
+
+def test_turn_provenance_speaker_partial_choice_and_requeue(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    calls = []
+
+    def translate(text, *, speaker, **kwargs):
+        calls.append((text, speaker))
+        return "Xin chào"
+
+    models.translate_contextual.side_effect = translate
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        def emit(text, **turn):
+            send("story", text, auto_select=True, turn=turn)
+
+        emit("Alice", role="speaker", id="a")
+        emit("Please", role="dialogue", id="a", partial=True)
+        emit("Please pass", role="dialogue", id="a", index=0, count=2)
+        emit("the mic!", role="dialogue", id="a", index=1, count=2)
+        first = _wait_for(session.poll)
+        assert first.source == "Please pass\nthe mic!"
+        assert not first.extra
+        assert calls == [(first.source, "Alice")]
+        assert len(session._history) == len(session._cache) == 1
+
+        emit("Go", role="choice")
+        second = _wait_for(session.poll)
+        assert second.source == "Go"
+        assert calls[-1] == ("Go", "")
+        assert len(session._history) == 1
+        session.configure_context(history_turns=3, rules="Use short answers")
+        assert _wait_for(session.poll).source == "Go"
+        assert not session._history
+
+        emit("Go", role="choice", id="x")
+        emit("Go back", role="choice", id="y")
+        emit("Go", role="choice", id="z")
+        menu = _wait_for(session.poll)
+        assert [x.source for x in (menu, *menu.extra)] == ["Go", "Go back", "Go"]
+        assert not session._history
+    finally:
+        session.close()
+
+
+def test_turn_same_burst_distinct_speakers_and_wrapped_redraw(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate_contextual.return_value = "Đồng ý"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        for speaker in ("Alice", "Bob"):
+            send("story", "Yes!", auto_select=True, speaker=speaker)
+        result = _wait_for(session.poll)
+        assert [result.source, result.extra[0].source] == ["Yes!", "Yes!"]
+        assert [c.kwargs["speaker"] for c in models.translate_contextual.call_args_list] == ["Alice", "Bob"]
+        send("story", "Here we go!", auto_select=True)
+        send("story", "Here\nwe go!", auto_select=True)
+        assert not _wait_for(session.poll).extra
+        assert models.translate_contextual.call_count == 3
+    finally:
+        session.close()
+
+
+def test_turn_incomplete_parts_never_reach_model_or_replay(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate_contextual.return_value = "Được rồi"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        send("story", "Never", auto_select=True, turn={"partial": True})
+        send("story", "Part one", auto_select=True, turn={"id": "a", "index": 0, "count": 2})
+        send("other", "Part two", turn={"id": "a", "index": 1, "count": 2})
+        send("story", "Ready", auto_select=True)
+        assert _wait_for(session.poll).source == "Ready"
+        session.clear_context()
+        send("story", "Part two", turn={"id": "a", "index": 1, "count": 2})
+        send("story", "Next")
+        assert _wait_for(session.poll).source == "Next"
+        assert [c.args[0] for c in models.translate_contextual.call_args_list] == ["Ready", "Next"]
+        assert len(session._history) == len(session._cache) == 1
+    finally:
+        session.close()
+
+
+
+@pytest.mark.parametrize("speaker_mode, expected", [(None, "Alice"), ("", "")])
+def test_turn_late_name_only_applies_to_matching_dialogue(monkeypatch, tmp_path, speaker_mode, expected):
+    models = Mock(last_token_count=1)
+    models.translate_contextual.return_value = "Chào bạn"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    try:
+        if speaker_mode is not None:
+            session.select_speaker_stream(speaker_mode)
+        send("story", "Hi", auto_select=True, turn={"role": "dialogue", "id": "first"})
+        send("story", "Bob", turn={"role": "speaker", "id": "other"})
+        send("story", "Alice", turn={"role": "speaker", "id": "first"})
+        assert _wait_for(session.poll).source == "Hi"
+        assert models.translate_contextual.call_args.kwargs["speaker"] == expected
+        send("story", "Night fell.", speaker="Alice", turn={"role": "narration", "id": "other"})
+        assert _wait_for(session.poll).source == "Night fell."
+        assert models.translate_contextual.call_args.kwargs["speaker"] == ""
+        assert models.translate_contextual.call_count == 2
+    finally:
+        session.close()
+
+
+def test_turn_explicit_line_boundaries_and_choice_batch(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Bản dịch" for _ in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    try:
+        lines = ["Time for a song!", "Please pass the mic.", "This is number one,", "singing now!"]
+        for i, text in enumerate(lines):
+            send("s", text, auto_select=True, turn={"role": "dialogue", "id": "t", "index": i, "count": 4})
+        assert _wait_for(session.poll).source == "\n".join(lines)
+        models.translate.assert_called_once_with(["\n".join(lines)])
+        options = ["Go", "Go back", "Go back now", "Go", "Stay"]
+        for i, text in enumerate(options):
+            send("s", text, turn={"role": "choice", "id": str(i)})
+        result = _wait_for(session.poll)
+        assert [x.source for x in (result, *result.extra)] == options
+        models.translate.assert_called_with(options)
+    finally:
+        session.close()
+
+
+def test_turn_invalid_and_expired_fragments_do_not_complete():
+    from core.live.live_hook_turns import HookTurnAssembler
+
+    assembler = HookTurnAssembler()
+
+    def part(t, index, count=2, speaker="Alice", role="dialogue"):
+        return assembler.feed(
+            {"text": "Text", "speaker": speaker,
+             "turn": {"role": role, "id": "line", "index": index, "count": count}},
+            t, 0.11, 0.6,
+        )
+
+    assert part(0, 0) is None
+    assert part(0.2, 1) is None
+    for bad in ({"speaker": "Bob"}, {"role": "narration"}, {"count": 3}, {"count": True}):
+        assert part(1, 0) is None
+        assert part(1.02, 1, **bad) is None
+        assert part(1.03, 1) is None
+    assert part(2, 0, count=3) is None
+    assert part(2.01, 2, count=3) is None
+    assert part(2.02, 1, count=3) is None
+
+
+
+def test_turn_two_streams_do_not_share_fragment_ids(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Bản dịch" for _ in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    try:
+        session.configure_dual_streams(True)
+        send("left", "First", auto_select=True)
+        send("right", "Second")
+        _wait_for(session.poll)
+        _wait_for(lambda: len(session.streams()) == 2)
+        session.select_secondary_stream("right")
+        _wait_for(session.poll)
+        models.translate.reset_mock()
+        for i, pair in enumerate((("One", "Two"), ("left", "right"))):
+            for stream, text in zip(("left", "right"), pair):
+                send(stream, text, turn={"id": "shared", "index": i, "count": 2, "role": "dialogue"})
+        result = _wait_for(session.poll)
+        assert [result.source, result.extra[0].source] == ["One\nleft", "Two\nright"]
+        models.translate.assert_called_once_with(["One\nleft", "Two\nright"])
+    finally:
+        session.close()
+
+
+def test_turn_plain_hover_does_not_make_a_prefix_into_typewriter(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Bản dịch" for _ in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    try:
+        for text in ("No", "None", "No"):
+            send("menu", text, auto_select=True)
+        result = _wait_for(session.poll)
+        assert [result.source, result.extra[0].source] == ["No", "None"]
+        for text in ("行", "行か", "行かな", "行かない。"):
+            send("menu", text)
+        result = _wait_for(session.poll)
+        assert result.source == "行かない。"
+        assert not result.extra
+    finally:
+        session.close()
+
+
+def _widget_sender(send, stream="story"):
+    def emit(key, seq, text=None, *, generation=1, **extra):
+        source = dict(object_id=key, seq=seq, generation=generation, op="clear" if text is None else "update")
+        send(stream, text, source=source, auto_select=True, **extra)
+    return emit
+
+
+def _sources(result):
+    return [it.source for it in (result, *result.extra)]
+
+
+def test_widget_replace_clear_reuse_and_stale_redraw(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Bản dịch" for _ in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    emit = _widget_sender(send)
+    try:
+        emit("a", 1, "Go")
+        emit("b", 1, "Go")
+        assert _sources(_wait_for(session.poll)) == ["Go", "Go"]
+        emit("a", 2, "Go back")
+        interim = _wait_for(session.poll)
+        if interim.layout_only:
+            assert _sources(interim) == ["Go"]
+            interim = _wait_for(session.poll)
+        assert _sources(interim) == ["Go back", "Go"]
+        emit("a", 3)
+        assert _sources(_wait_for(session.poll)) == ["Go"]
+        emit("a", 2, "Too late")
+        emit("a", 4, "Old lifetime")
+        emit("b", 2, "Go")
+        emit("a", 1, "Again", generation=2)
+        assert _sources(_wait_for(session.poll)) == ["Go", "Again"]
+        assert models.translate.call_count == 3
+        emit("a", 99)
+        emit("b", 3)
+        assert _sources(_wait_for(session.poll)) == ["Again"]
+        rev = session.source_revision
+        emit("a", 2, generation=2)
+        _wait_for(lambda: session.source_revision != rev)
+        assert session.poll() is None and not session._slots[0].active_items
+        assert session.streams()[0].preview == ""
+        session.configure_temperature(0.2)
+        assert not session._slots[0].pending_items
+    finally:
+        session.close()
+
+
+def test_widget_cancel_during_batch_keeps_other_result_once(monkeypatch, tmp_path):
+    started, release = Event(), Event()
+    models = Mock(last_token_count=1)
+
+    def translate(texts):
+        started.set()
+        assert release.wait(4)
+        return ["Cũ", "Đúng"] if len(texts) == 2 else ["Mới"]
+
+    models.translate.side_effect = translate
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    emit = _widget_sender(send)
+    try:
+        emit("a", 1, "Old line")
+        emit("b", 1, "Still here")
+        assert started.wait(3)
+        emit("a", 2, "New line")
+        _wait_for(lambda: session.streams()[0].preview == "New line")
+        release.set()
+        _wait_for(lambda: len(session._cache) == 2)
+        assert "Old line" not in session._cache
+        assert _sources(_wait_for(session.poll)) == ["New line", "Still here"]
+        assert [c.args[0] for c in models.translate.call_args_list] == [["Old line", "Still here"], ["New line"]]
+    finally:
+        release.set()
+        session.close()
+
+
+def test_widget_clear_while_streaming_rejects_late_result(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1, supports_streaming=True)
+    started, release = Event(), Event()
+
+    def translate(text, on_partial=None, **kwargs):
+        if text == "Slow":
+            on_partial("Tạm")
+            started.set()
+            assert release.wait(4)
+            on_partial("Muộn")
+            return "Cũ"
+        return "Mới"
+
+    models.translate_contextual.side_effect = translate
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    try:
+        emit("a", 1, "Slow")
+        assert started.wait(3)
+        assert _wait_for(session.poll).is_partial
+        rev = session.source_revision
+        emit("a", 2)
+        _wait_for(lambda: session.source_revision != rev)
+        assert session.poll() is None
+        emit("b", 1, "Next")
+        release.set()
+        assert _wait_for(session.poll).source == "Next"
+        assert len(session._history) == len(session._cache) == 1
+        assert session._history[-1][1] == "Next"
+    finally:
+        release.set()
+        session.close()
+
+
+def test_widget_assembled_turn_depends_on_all_sources(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate_contextual.return_value = "Chào bạn"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    try:
+        for i, text in enumerate(["Hello", "world"]):
+            emit(f"w{i}", 1, text, turn=dict(id="t1", role="dialogue", index=i, count=2))
+        assert _wait_for(session.poll).source == "Hello\nworld"
+        rev = session.source_revision
+        emit("w0", 2)
+        _wait_for(lambda: session.source_revision != rev)
+        assert session.poll() is None
+        assert len(session._history) == 1
+        session.configure_context(history_turns=3, rules="Short")
+        assert not session._slots[0].pending_items
+        emit("2", 1, "First", turn=dict(id="t2", index=0, count=2))
+        emit("2", 2)
+        emit("3", 1, "Last", turn=dict(id="t2", index=1, count=2))
+        emit("4", 1, "Done")
+        assert _sources(_wait_for(session.poll)) == ["Done"]
+    finally:
+        session.close()
+
+
+
+def test_widget_clear_is_scoped_to_stream_and_does_not_select(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Bản dịch" for _ in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    left = _widget_sender(send, "main")
+    right = _widget_sender(send, "other")
+    try:
+        session.configure_dual_streams(True)
+        _widget_sender(send, "empty")("a", 1)
+        left("a", 1, "Main")
+        assert _wait_for(session.poll).source == "Main"
+        right("a", 1, "Other")
+        _wait_for(lambda: len(session.streams()) == 2)
+        session.select_secondary_stream("other")
+        assert _sources(_wait_for(session.poll)) == ["Main", "Other"]
+        left("a", 2)
+        assert _sources(_wait_for(session.poll)) == ["Other"]
+        session.select_stream(None)
+        session.select_stream("main")
+        assert session._slots[0].pending_items == []
+        assert models.translate.call_count == 2
+    finally:
+        session.close()
+
+
+def test_widget_invalid_clear_wrong_pid_stale_and_plain_fallback(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Bản dịch" for _ in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    emit = _widget_sender(send)
+    try:
+        emit("a", 10, "Keep")
+        assert _wait_for(session.poll).source == "Keep"
+        rev = session.source_revision
+        emit("a", 11, pid=8)
+        emit("a", 9)
+        emit("a", True)
+        emit("0x0", 12)
+        emit("a", 12, "Keep")
+        emit("a", 11, "Old")
+        emit("0x0", 1, "Legacy")
+        assert _sources(_wait_for(session.poll)) == ["Legacy", "Keep"]
+        assert session.source_revision == rev + 1
+        assert models.translate.call_count == 2
+    finally:
+        session.close()
+
+
+def test_widget_clear_during_delayed_ocr_does_not_move_replacement(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: ["Bản dịch" for _ in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    emit = _widget_sender(send)
+    started, release, finished = Event(), Event(), Event()
+
+    def locate(targets):
+        started.set()
+        assert release.wait(4)
+        return live_text_hook._LocateOutcome((800, 600), ((1, 2, 3, 4),), ("Before",), True, True)
+
+    try:
+        emit("a", 1, "Before")
+        assert _wait_for(session.poll).source == "Before"
+        monkeypatch.setattr(session, "_should_locate", lambda: True)
+        monkeypatch.setattr(session, "_locate_subtitles", locate)
+        monkeypatch.setattr(session, "_submit_locate", lambda: None)
+        monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.001)
+        real_thread = live_text_hook.Thread
+
+        def tracked_thread(*args, **kwargs):
+            target = kwargs.pop("target")
+
+            def run():
+                try:
+                    target()
+                finally:
+                    finished.set()
+            return real_thread(*args, **kwargs, target=run)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(live_text_hook, "Thread", tracked_thread)
+            session._schedule_relocate_timer(session._revision)
+        assert started.wait(3)
+        emit("a", 2)
+        emit("a", 1, "After", generation=2)
+        assert _wait_for(session.poll).source == "After"
+        release.set()
+        assert finished.wait(3)
+        assert session.poll() is None
+        assert session._slots[0].active_items[0].box is None
+    finally:
+        release.set()
+        session.close()
 

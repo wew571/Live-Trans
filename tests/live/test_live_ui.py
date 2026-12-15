@@ -6187,3 +6187,47 @@ def test_dual_hook_ui_handles_single_hook_game_and_disabling_either_hook_indepen
 
 
 
+
+
+def test_widget_layout_snapshot_clears_final_box_without_relogging(panel):
+    from core.live.live_text_hook import HookSubtitle
+
+    dashboard, _, overlay = panel
+
+    class Session:
+        selected_stream = "main"
+        selected_secondary_stream = selected_speaker_stream = None
+        token_count = 0
+        streams = Mock(return_value=())
+        poll_hook_notice = Mock(return_value=None)
+        close = Mock()
+
+        def poll_snapshot(self):
+            return self.snapshot
+
+    hook = Session()
+    dashboard._hook_session = hook
+    dashboard._hook_target = Mock()
+    dashboard._hook_region = (0, 0, 800, 600)
+    dashboard._hook_target.bounds.return_value = dashboard._hook_region
+    dashboard._hook_target.is_foreground.return_value = True
+    dashboard._live_overlay = overlay
+    try:
+        hook.snapshot = 1, HookSubtitle("A", "Một", extra=(HookSubtitle("B", "Hai"),))
+        dashboard._poll_text_hook()
+        assert len(overlay.render.call_args.args[1]) == 2
+        history = dashboard.history_box.get("1.0", "end")
+        hook.snapshot = 2, HookSubtitle("B", "Hai", layout_only=True)
+        dashboard._poll_text_hook()
+        assert [line.source for line in overlay.render.call_args.args[1]] == ["B"]
+        assert dashboard.history_box.get("1.0", "end") == history
+        overlay.reset_mock()
+        hook.snapshot = 3, None
+        dashboard._poll_text_hook()
+        overlay.clear.assert_called_once()
+        overlay.render.assert_not_called()
+        assert dashboard._hook_pair is None
+    finally:
+        dashboard._hook_session = None
+        dashboard._hook_target = None
+

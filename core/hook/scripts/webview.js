@@ -1079,6 +1079,7 @@
       RT.emit({
         stream: "webview:rmmv_message",
         hook: "WebView:RMMV",
+        turn: { role: "dialogue" },
         label: "RPG Maker MV/MZ · Lời thoại",
         speaker: speaker,
         text: text,

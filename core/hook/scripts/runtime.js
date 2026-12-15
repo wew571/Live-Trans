@@ -488,7 +488,8 @@
       "|" +
       (finalHex !== null ? "H:" + finalHex : "") +
       "|S:" +
-      (state.speaker || "");
+      (state.speaker || "") +
+      (state.turn ? "|T:" + JSON.stringify(state.turn) : "");
     const now = Date.now();
     const prev = lastEmittedByStream.get(stream);
     if (prev && prev.key === dedupKey && now - prev.ts < 500) {
@@ -500,6 +501,7 @@
     const hookName = state.hook || "Hook";
     send({
       type: "text_event",
+      ...(state.turn ? { turn: state.turn } : {}),
       stream: state.stream,
       hook: hookName,
       label: state.label || hookName + " (" + state.stream + ")",
@@ -747,6 +749,28 @@
       }
 
       const stream = opts.stream;
+      // A widget snapshot is already framed. Keep it out of stream-level
+      // glyph buffering and dedup, including two identical menu labels.
+      const source = opts.source;
+      if (source && typeof source.object_id === "string" && source.object_id.trim()
+          && source.object_id !== "0x0" && Number.isSafeInteger(source.seq) && source.seq > 0
+          && Number.isSafeInteger(source.generation) && source.generation > 0) {
+        if (source.op === "clear") {
+          send({ type: "widget_clear", stream: stream, source: source });
+          return;
+        }
+        if (source.op === "update" && typeof opts.text === "string" && opts.text.length) {
+          send({
+            type: "text_event", stream: stream, source: source, text: opts.text,
+            hook: opts.hook || "Hook", label: opts.label || opts.hook || stream,
+            speaker: opts.speaker || "", encoding: opts.encoding || "utf-8",
+            auto_select: Boolean(opts.autoSelect || opts.auto_select), priority: opts.priority || 0,
+            ...(opts.turn ? { turn: opts.turn } : {}),
+          });
+          return;
+        }
+      }
+      if (source && source.op === "clear") return;
       const hasText = typeof opts.text === "string" && opts.text.length > 0;
       const chunkText = hasText ? opts.text : "";
 
@@ -765,10 +789,20 @@
       const flushMs = typeof opts.flushMs === "number" && opts.flushMs >= 0 ? opts.flushMs : 20;
       const incomingAuto = opts.autoSelect !== undefined ? opts.autoSelect : opts.auto_select;
 
+      // An annotated event is a discrete source update, not a character buffer.
+      const turn = opts.turn && typeof opts.turn === "object" ? opts.turn : null;
       let state = pendingByStream.get(stream);
+      if (state && (turn || state.turn)) {
+        if (state.timer !== null) {
+          clearTimeout(state.timer);
+        }
+        flushStream(stream);
+        state = null;
+      }
       if (!state) {
         state = {
           stream: stream,
+          turn: turn,
           hook: opts.hook || "Hook",
           label: opts.label || "",
           speaker: opts.speaker || "",

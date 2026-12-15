@@ -94,6 +94,7 @@
       hook: HOOK_NAME,
       label: STREAM_LABEL,
       speaker: item.speaker,
+      turn: { role: "dialogue" },
       text: item.text,
       encoding: "utf-8",
       flushMs: FLUSH_MS,

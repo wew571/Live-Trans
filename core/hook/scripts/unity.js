@@ -134,6 +134,46 @@
   const reentrantWidgets = new Set();
   const pendingByWidget = new Map();
   const lastByWidget = new Map();
+  const widgetIds = new Map();
+  let nextWidgetId = 0;
+
+  // The native instance never leaves this adapter. A reused slot after clear
+  // gets a new generation so a late timer cannot revive the previous text.
+  function widgetSource(key, op) {
+    let widget = widgetIds.get(key);
+    if (!widget) {
+      if (op === "clear") return null;
+      if (widgetIds.size >= MAX_CACHE_ENTRIES) {
+        // Capacity pressure is not evidence that a visible widget disappeared.
+        for (const [oldKey, old] of widgetIds) {
+          if (old.cleared) {
+            widgetIds.delete(oldKey);
+            break;
+          }
+        }
+        if (widgetIds.size >= MAX_CACHE_ENTRIES) return null;
+      }
+      widget = { id: String(++nextWidgetId), generation: 1, seq: 0, cleared: false };
+    }
+    if (widget.cleared) {
+      if (op === "clear") return null;
+      widget.generation++;
+      widget.cleared = false;
+    }
+    widgetIds.delete(key);
+    widgetIds.set(key, widget);
+    widget.cleared = op === "clear";
+    return { object_id: widget.id, generation: widget.generation, seq: ++widget.seq, op: op };
+  }
+
+  function clearWidget(key, stream) {
+    const entry = pendingByWidget.get(key);
+    if (entry && entry.timer !== null) clearTimeout(entry.timer);
+    pendingByWidget.delete(key);
+    lastByWidget.delete(key);
+    const source = widgetSource(key, "clear");
+    if (source) RT.emit({ stream: stream, source: source });
+  }
   const streamQueues = new Map();
   const monoPmipCache = new Map();
 
@@ -306,6 +346,7 @@
       hook: item.hook,
       label: item.label,
       text: item.text,
+      source: item.source,
       encoding: "utf-16-le",
       flushMs: 0,
       autoSelect: false,
@@ -379,7 +420,11 @@
       visText: entry.visText,
       ts: now,
     });
-    enqueueStreamEmit({
+    // Identified widgets already have independent timers. Only legacy text
+    // needs the stream queue to avoid concatenation in the character buffer.
+    const deliver = entry.source ? emitToRuntimeNow : enqueueStreamEmit;
+    deliver({
+      source: entry.source,
       stream: entry.stream,
       hook: entry.hook,
       label: entry.label,
@@ -393,7 +438,7 @@
     }
     entry.timer = setTimeout(function () {
       entry.timer = null;
-      flushWidgetPending(widgetKey);
+      if (pendingByWidget.get(widgetKey) === entry) flushWidgetPending(widgetKey);
     }, COALESCE_MS);
   }
 
@@ -404,7 +449,12 @@
     const stream = "unity:" + target.kind + "|" + callerSite;
     const widgetKey = stream + "#" + instanceKey;
 
+    const identified = instanceKey !== "0x0";
     if (rawText.length === 0 || rawText.trim().length === 0) {
+      if (identified) {
+        clearWidget(widgetKey, stream);
+        return;
+      }
       if (pendingByWidget.has(widgetKey)) {
         flushWidgetPending(widgetKey);
       }
@@ -425,6 +475,7 @@
       }
       if (visText.length >= existing.visText.length && visText.startsWith(existing.visText)) {
         // Progressive typewriter extension (including closing rich-text tags or <alpha=#00> reveal).
+        if (identified) existing.source = widgetSource(widgetKey, "update");
         existing.text = rawText;
         existing.visText = visText;
         scheduleWidgetTimer(widgetKey, existing);
@@ -434,8 +485,12 @@
         // Shorter prefix redraw on same widget; retain fuller text.
         return;
       }
-      // Fast-skipped onto a brand-new line on the same widget before 110 ms elapsed.
-      flushWidgetPending(widgetKey);
+      if (identified) {
+        if (existing.timer !== null) clearTimeout(existing.timer);
+        pendingByWidget.delete(widgetKey);
+      } else {
+        flushWidgetPending(widgetKey);
+      }
     } else {
       const now = Date.now();
       const prev = lastByWidget.get(widgetKey);
@@ -451,6 +506,7 @@
 
     const entry = {
       stream: stream,
+      source: identified ? widgetSource(widgetKey, "update") : null,
       hook: target.hookName,
       label: target.uiTitle + " (" + callerSite + ")",
       text: rawText,
@@ -875,6 +931,7 @@
     streamQueues.clear();
 
     lastByWidget.clear();
+    widgetIds.clear();
     monoPmipCache.clear();
     reentrantWidgets.clear();
     hookedAddresses.clear();

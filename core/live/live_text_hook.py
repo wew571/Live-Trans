@@ -22,6 +22,8 @@ from pywintypes import error as Win32Error
 
 from core.config import config_dir
 from core.game.live_game_script import GameScript
+from core.live.live_hook_widgets import HookWidgets, WidgetVersion, widget_meta
+from core.live.live_hook_turns import HookTurn, HookTurnAssembler, add_to_burst
 from core.hook.auto_hook_store import (
     MAX_AUTO_HOOKS,
     SavedHookConfig,
@@ -55,6 +57,7 @@ from core.live.live_translation import (
     _vision_text_regions,
 )
 from core.settings.ocr_settings import normalize_qwen_temperature, valid_history_turns
+from core.translation.quality import assess_translation, contextual_cache_key
 from core.window_capture import list_windows, open_window_capture
 from core.window_capture import window_executable as _window_executable
 
@@ -87,6 +90,7 @@ _MAX_SPEAKER_LENGTH = 40
 _MAX_OCR_DISCOVERY_SAMPLES = 3
 _MIN_OCR_SAMPLE_CHARS = 4
 _MAX_BURST_ITEMS = 4
+_MAX_CHOICE_ITEMS = 32
 _BURST_GATHER_SECONDS = 0.045
 _BURST_EXTEND_STEP_SECONDS = 0.030
 _BURST_MAX_WINDOW_SECONDS = 0.110
@@ -363,6 +367,7 @@ class HookSubtitle:
     box: Box | None = None
     is_partial: bool = False
     extra: tuple["HookSubtitle", ...] = ()
+    layout_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -391,14 +396,21 @@ class _ActiveSlotItem:
     size: tuple[int, int] | None = None
     box: Box | None = None
     matched_ocr: str = ""
+    role: str = "unknown"
+    turn_id: str = ""
+    sources: tuple[WidgetVersion, ...] = ()
+
+    def as_turn(self) -> HookTurn:
+        return HookTurn(self.source, self.speaker, self.role, self.turn_id, self.sources)
 
 
 @dataclass
 class _SlotState:
-    pending_items: list[tuple[str, str]] = field(default_factory=list)
+    assembler: HookTurnAssembler = field(default_factory=HookTurnAssembler)
+    pending_items: list[HookTurn] = field(default_factory=list)
     active_items: list[_ActiveSlotItem] = field(default_factory=list)
-    last_single: tuple[str, str] | None = None
-    shadow_active_hit: tuple[str, str, float] | None = None
+    last_single: HookTurn | None = None
+    shadow_active_hit: tuple[HookTurn, float] | None = None
     dirty: bool = False
     gathering: bool = False
     gather_started_at: float = 0.0
@@ -407,6 +419,7 @@ class _SlotState:
     updated_at_pc: float = 0.0
 
     def clear(self) -> None:
+        self.assembler.clear()
         self.pending_items.clear()
         self.active_items.clear()
         self.last_single = None
@@ -421,9 +434,8 @@ class _SlotState:
 
 @dataclass
 class _PendingTranslateTask:
+    turn: HookTurn
     slot_index: int
-    text: str
-    speaker: str
     history: tuple[tuple[str, str, str], ...]
     cache_key: object
     from_script: bool
@@ -537,6 +549,7 @@ class LiveTextHookSession:
         self._hook_notices: deque[tuple[str, str]] = deque(maxlen=16)
         self._models = None
         self._inflight_models = None
+        self._inflight_tasks = ()
         self._detector = None
         self._detector_errors = 0
         self._detector_retry_at = 0.0
@@ -554,6 +567,8 @@ class LiveTextHookSession:
         self._pending_speaker: str = ""
         self._closed = False
         self._stop = Event()
+        self._widgets = HookWidgets()
+        self._layout_revision = 0
         self._revision = 0
         self._published_revision = None
         self.token_count = 0
@@ -703,11 +718,105 @@ class LiveTextHookSession:
         except (OSError, RuntimeError, ValueError) as error:
             self._fail(error)
 
+    def _refresh_widget_layout(self):
+        """Wake the UI even when the last box was removed and poll() returns None."""
+        self._layout_revision += 1
+        combined = _build_combined_subtitle([it for slot in self._slots for it in slot.active_items])
+        self._result = replace(combined, layout_only=True) if combined else None
+        self._condition.notify_all()
+
+    def _task_current(self, task):
+        # Called under the session lock. A late speaker can replace a pending
+        # task without changing the source text or its widget sequence.
+        return self._widgets.current(task.turn.sources) and any(
+            turn is task.turn for turn in self._slots[task.slot_index].pending_items
+        )
+
+    def _can_retry(self, revision, task):
+        with self._condition:
+            return not self._closed and revision == self._revision and self._task_current(task)
+
+    def _cancel_obsolete_batch(self):
+        return bool(self._inflight_tasks) and not any(
+            self._task_current(task) for task in self._inflight_tasks
+        )
+
+    def _retire_widget_sources(self):
+        current = self._widgets.current
+        changed = False
+        for index, slot in enumerate(self._slots):
+            slot.assembler.discard_stale(current)
+            before = len(slot.active_items), len(slot.pending_items)
+            slot.active_items = [it for it in slot.active_items if current(it.sources)]
+            slot.pending_items = [it for it in slot.pending_items if current(it.sources)]
+            if before != (len(slot.active_items), len(slot.pending_items)):
+                changed = True
+                if not slot.pending_items:
+                    slot.dirty = slot.gathering = False
+            if slot.last_single and not current(slot.last_single.sources):
+                slot.last_single = None
+                if index == 0:
+                    self._previous = self._pending = None
+                    self._previous_speaker = self._pending_speaker = ""
+                    self._published_revision = None
+            if slot.shadow_active_hit and not current(slot.shadow_active_hit[0].sources):
+                slot.shadow_active_hit = None
+        for key, saved in self._stream_events.items():
+            if not current(saved.get("_sources", ())):
+                if key == self._selected_speaker_stream:
+                    self._paired_speaker_text = ""
+                    self._paired_speaker_at = 0.0
+                replay = {"pid": self._target.pid, "stream": key, "text": ""}
+                for slot in self._slots:
+                    turns = [it.as_turn() for it in slot.active_items] + slot.pending_items
+                    last = next((t for t in reversed(turns) if t.sources and t.sources[0].stream == key), None)
+                    if last:
+                        replay.update(text=last.text, speaker=last.speaker, _sources=last.sources,
+                                      turn={"id": last.turn_id, "role": last.role})
+                        break
+                self._stream_events[key] = replay
+                self._streams[key] = replace(self._streams[key], preview=replay["text"][:_MAX_PREVIEW_LENGTH])
+        if changed:
+            self._refresh_widget_layout()
+
     def _read_event(self, event):
+        stream = event.get("stream", event.get("hook"))
+        if (event.get("pid") != self._target.pid or not isinstance(stream, str) or not stream
+                or self._closed):
+            return False
+        # Only this session can issue version tokens; never accept one from IPC.
+        if "_sources" in event:
+            event = {k: v for k, v in event.items() if k != "_sources"}
+        source = widget_meta(event)
+        if source:
+            if source["op"] == "update" and (
+                not isinstance(event.get("text"), str) or not event["text"].strip()
+            ):
+                return False
+            version = self._widgets.accept(stream, event, source)
+            if version is None:
+                return False
+            self._retire_widget_sources()
+            if source["op"] == "clear":
+                return self._cancel_obsolete_batch()
+            event = dict(event, _sources=(version,))
+        elif isinstance(event.get("source"), dict) and event["source"].get("op") == "clear":
+            return False
+        queued = self._read_text_event(event)
+        return queued or (source is not None and self._cancel_obsolete_batch())
+
+    def _read_text_event(self, event):
         raw = event.get("text")
         stream_id = event.get("stream", event.get("hook"))
-        if (event.get("pid") != self._target.pid or not isinstance(stream_id, str) or not stream_id
-                or not isinstance(raw, str)):
+        if not isinstance(raw, str):
+            return False
+        meta = event.get("turn")
+        if isinstance(meta, dict) and meta.get("partial") is True:
+            # Never promote a partial to a preview that can be replayed on selection.
+            if stream_id == self._selected_stream:
+                self._slots[0].assembler.discard(meta.get("id"))
+            elif stream_id == self._selected_secondary_stream:
+                self._slots[1].assembler.discard(meta.get("id"))
             return False
         preview = normalize_live_text(raw, True, minimum_alnum=1)
         if not preview:
@@ -722,6 +831,7 @@ class LiveTextHookSession:
                 ),
                 next(iter(self._stream_events)),
             )
+            self._widgets.forget_stream(oldest)
             self._streams.pop(oldest)
             self._stream_events.pop(oldest)
             self._stream_priorities.pop(oldest, None)
@@ -736,7 +846,10 @@ class LiveTextHookSession:
         self._streams[stream_id] = HookStream(
             stream_id, label if isinstance(label, str) else stream_id, preview[:_MAX_PREVIEW_LENGTH],
         )
-        self._stream_events[stream_id] = event
+        # On a dialogue stream only a complete turn may replace the replay source.
+        if (stream_id not in self._stream_events or not isinstance(meta, dict)
+                or stream_id not in (self._selected_stream, self._selected_secondary_stream)):
+            self._stream_events[stream_id] = event
         self._stream_events.move_to_end(stream_id)
         if (
             self._selected_speaker_stream is None
@@ -858,23 +971,27 @@ class LiveTextHookSession:
             return ""
         return _event_speaker(event)
 
-    def _requeue_late_speaker_locked(self, speaker: str) -> bool:
+    def _requeue_late_speaker_locked(self, speaker: str, name_sources=()) -> bool:
         if not self._previous:
             return False
         slot0 = self._slots[0]
         norm_sp = normalize_live_text(speaker, False, minimum_alnum=1) if isinstance(speaker, str) and speaker else ""
         if not norm_sp:
             return False
+        current = slot0.last_single
+        if current is None or not current.accepts_speaker:
+            return False
+        sources = current.sources + name_sources
         if self._dialogue is not None:
             self._dialogue.update_speaker(norm_sp)
         if (
             slot0.gathering
             and slot0.dirty
             and len(slot0.pending_items) == 1
-            and slot0.pending_items[0] == (self._previous, "")
+            and slot0.pending_items[0] == current and not current.speaker
         ):
-            slot0.pending_items[0] = (self._previous, norm_sp)
-            slot0.last_single = (self._previous, norm_sp)
+            slot0.last_single = replace(current, speaker=norm_sp, sources=sources)
+            slot0.pending_items[0] = slot0.last_single
             self._previous_speaker = norm_sp
             self._pending_speaker = norm_sp
             return False
@@ -886,7 +1003,13 @@ class LiveTextHookSession:
         ):
             self._history.pop()
             self._published_revision = None
-        return self._queue_slot_text_locked(0, self._previous, norm_sp, gather=False)
+        if current.sources:
+            slot0.pending_items = [t for t in slot0.pending_items if t != current]
+            slot0.active_items = [it for it in slot0.active_items if it.as_turn() != current]
+            self._refresh_widget_layout()
+        return self._queue_slot_text_locked(
+            0, self._previous, norm_sp, role=current.role, turn_id=current.turn_id, sources=sources,
+        )
 
     def _queue_event(self, event, *, record_dialogue_time: bool = False, gather: bool = False):
         return self._queue_slot_event_locked(0, event, record_dialogue_time=record_dialogue_time, gather=gather)
@@ -899,14 +1022,46 @@ class LiveTextHookSession:
         record_dialogue_time: bool = False,
         gather: bool = False,
     ) -> bool:
-        speaker = self._resolve_effective_speaker_locked(event) if slot_index == 0 else ""
+        if not self._widgets.current(event.get("_sources", ())):
+            return False
+        role, turn_id = "unknown", ""
+        meta = event.get("turn")
+        if isinstance(meta, dict):
+            slot = self._slots[slot_index]
+            if (slot_index == 0 and meta.get("role") == "speaker" and meta.get("partial") is not True
+                    and self._selected_speaker_stream is None and slot.last_single
+                    and slot.last_single.role == "dialogue" and slot.last_single.turn_id
+                    and slot.last_single.turn_id == meta.get("id") and not slot.last_single.speaker
+                    and monotonic() - self._last_dialogue_queued_at <= _LATE_SPEAKER_CATCHUP_SECONDS):
+                name = event["text"][:_MAX_SPEAKER_LENGTH]
+                stream = event.get("stream", event.get("hook"))
+                if stream in self._stream_events:
+                    self._stream_events[stream] = dict(
+                        self._stream_events[stream], speaker=name,
+                        _sources=slot.last_single.sources + event.get("_sources", ()),
+                    )
+                return self._requeue_late_speaker_locked(name, event.get("_sources", ()))
+            event = slot.assembler.feed(
+                event, perf_counter(), _BURST_MAX_WINDOW_SECONDS, _SPEAKER_PAIR_WINDOW_SECONDS,
+            )
+            if event is None:
+                return False
+            role, turn_id = event["turn"]["role"], event["turn"]["id"]
+            stream = event.get("stream", event.get("hook"))
+            if stream in self._stream_events:
+                self._stream_events[stream] = event
+        speaker = ""
+        if slot_index == 0 and role not in ("choice", "narration"):
+            speaker = self._resolve_effective_speaker_locked(event)
         if slot_index == 0 and self._dialogue is not None and event.get("hook") in ("EmbedKrkrZ", "Kirikiri"):
             text = self._dialogue.read(event, speaker=speaker)
         else:
             text = event.get("text")
         if isinstance(text, str) and text:
             return self._queue_slot_text_locked(
-                slot_index, text, speaker, record_dialogue_time=record_dialogue_time, gather=gather,
+                slot_index, text, speaker, role=role, turn_id=turn_id,
+                sources=event.get("_sources", ()),
+                record_dialogue_time=record_dialogue_time, gather=gather,
             )
         return False
 
@@ -934,12 +1089,16 @@ class LiveTextHookSession:
     ) -> bool:
         if not self._is_dual_active_locked() or not canon_key:
             return False
+
+        def is_duplicate(item):
+            return not item.sources and item.role == "unknown" and not item.turn_id and canonical_live_key(item.text) == canon_key
+
         other = self._slots[1 - slot_index]
         if other.pending_items and (now_pc - other.last_queued_pc) <= _CROSS_SLOT_DEDUP_SECONDS:
-            if any(canonical_live_key(p_text) == canon_key for p_text, _ in other.pending_items):
+            if any(is_duplicate(item) for item in other.pending_items):
                 if slot_index == 0 and norm_speaker and other.gathering:
                     other.pending_items = [
-                        pair for pair in other.pending_items if canonical_live_key(pair[0]) != canon_key
+                        item for item in other.pending_items if not is_duplicate(item)
                     ]
                     if not other.pending_items:
                         other.dirty = False
@@ -948,7 +1107,8 @@ class LiveTextHookSession:
                     return False
                 return True
         if other.active_items and (now_pc - other.updated_at_pc) <= _CROSS_SLOT_DEDUP_SECONDS:
-            if any(it.canon_key == canon_key for it in other.active_items):
+            if any(not it.sources and it.role == "unknown" and not it.turn_id and it.canon_key == canon_key
+                   for it in other.active_items):
                 return True
         return False
 
@@ -960,6 +1120,9 @@ class LiveTextHookSession:
         *,
         record_dialogue_time: bool = False,
         gather: bool = False,
+        role: str = "unknown",
+        turn_id: str = "",
+        sources: tuple[WidgetVersion, ...] = (),
     ) -> bool:
         normalized = normalize_live_text(text, True, minimum_alnum=1)
         norm_speaker = (
@@ -970,8 +1133,10 @@ class LiveTextHookSession:
         if not normalized:
             return False
         now_pc = perf_counter()
-        canon_key = canonical_live_key(normalized)
-        if self._is_cross_slot_duplicate_locked(slot_index, canon_key, norm_speaker, now_pc):
+        turn = HookTurn(normalized, norm_speaker, role, turn_id, sources)
+        if not sources and role == "unknown" and not turn_id and self._is_cross_slot_duplicate_locked(
+            slot_index, canonical_live_key(normalized), norm_speaker, now_pc,
+        ):
             return False
 
         use_burst_gather = gather and not (
@@ -980,62 +1145,50 @@ class LiveTextHookSession:
         slot = self._slots[slot_index]
 
         if use_burst_gather and slot.gathering and slot.dirty:
-            for idx, (prev_text, prev_sp) in enumerate(slot.pending_items):
-                if prev_text == normalized:
-                    if prev_sp == norm_speaker:
-                        return False
-                    slot.pending_items[idx] = (normalized, norm_speaker)
-                    slot.last_queued_pc = now_pc
-                    if len(slot.pending_items) == 1:
-                        slot.last_single = (normalized, norm_speaker)
-                        if slot_index == 0:
-                            self._previous = normalized
-                            self._previous_speaker = norm_speaker
-                            self._pending = normalized
-                            self._pending_speaker = norm_speaker
-                    return False
-                if normalized.startswith(prev_text):
-                    slot.pending_items[idx] = (normalized, norm_speaker)
-                    slot.gather_deadline = min(
-                        slot.gather_started_at + _BURST_MAX_WINDOW_SECONDS,
-                        max(slot.gather_deadline, now_pc + _BURST_EXTEND_STEP_SECONDS),
-                    )
-                    slot.last_queued_pc = now_pc
-                    if record_dialogue_time and slot_index == 0:
-                        self._last_dialogue_queued_at = monotonic()
-                    if len(slot.pending_items) == 1:
-                        slot.last_single = (normalized, norm_speaker)
-                        if slot_index == 0:
-                            self._previous = normalized
-                            self._previous_speaker = norm_speaker
-                            self._pending = normalized
-                            self._pending_speaker = norm_speaker
-                    return False
-                if prev_text.startswith(normalized) and prev_sp == norm_speaker:
-                    return False
-
-            if len(slot.pending_items) < _MAX_BURST_ITEMS:
-                slot.pending_items.append((normalized, norm_speaker))
-                slot.last_single = None
-                slot.gather_deadline = min(
-                    slot.gather_started_at + _BURST_MAX_WINDOW_SECONDS,
-                    max(slot.gather_deadline, now_pc + _BURST_EXTEND_STEP_SECONDS),
-                )
-                slot.last_queued_pc = now_pc
-                if slot_index == 0:
-                    self._previous = None
-                    self._previous_speaker = ""
+            limit = _MAX_CHOICE_ITEMS if sources or role == "choice" else _MAX_BURST_ITEMS
+            if not add_to_burst(slot.pending_items, turn, limit):
+                return False
+            slot.gather_deadline = min(
+                slot.gather_started_at + _BURST_MAX_WINDOW_SECONDS,
+                max(slot.gather_deadline, now_pc + _BURST_EXTEND_STEP_SECONDS),
+            )
+            slot.last_queued_pc = now_pc
+            slot.last_single = slot.pending_items[0] if len(slot.pending_items) == 1 else None
+            if slot_index == 0:
+                if record_dialogue_time:
+                    self._last_dialogue_queued_at = monotonic()
+                self._previous = self._pending = slot.last_single.text if slot.last_single else None
+                self._previous_speaker = self._pending_speaker = norm_speaker if slot.last_single else ""
             return False
 
-        if slot.last_single == (normalized, norm_speaker):
+        if sources:
+            # A pending batch may already be inside the model. Keep its valid
+            # siblings until commit, then consume only the exact submitted turns.
+            if turn in slot.pending_items or any(it.as_turn() == turn for it in slot.active_items):
+                return False
+            slot.pending_items.append(turn)
+            slot.last_single = turn
+            slot.dirty = True
+            slot.gathering = use_burst_gather
+            slot.last_queued_pc = slot.gather_started_at = now_pc
+            slot.gather_deadline = now_pc + (_BURST_GATHER_SECONDS if use_burst_gather else 0)
+            if slot_index == 0:
+                self._published_revision = None
+                self._previous = self._pending = normalized
+                self._previous_speaker = self._pending_speaker = norm_speaker
+                if record_dialogue_time:
+                    self._last_dialogue_queued_at = monotonic()
+            self._condition.notify_all()
             return False
 
+        if slot.last_single == turn:
+            return False
         if (
             not slot.pending_items
             and len(slot.active_items) > 1
-            and any((it.source, it.speaker) == (normalized, norm_speaker) for it in slot.active_items)
+            and any(it.as_turn() == turn for it in slot.active_items)
         ):
-            slot.shadow_active_hit = (normalized, norm_speaker, now_pc)
+            slot.shadow_active_hit = (turn, now_pc)
             return False
 
         prev_shadow, slot.shadow_active_hit = slot.shadow_active_hit, None
@@ -1044,14 +1197,14 @@ class LiveTextHookSession:
         if (
             use_burst_gather
             and prev_shadow is not None
-            and (now_pc - prev_shadow[2]) <= _BURST_EXTEND_STEP_SECONDS
-            and prev_shadow[:2] != (normalized, norm_speaker)
+            and (now_pc - prev_shadow[1]) <= _BURST_EXTEND_STEP_SECONDS
+            and prev_shadow[0] != turn
         ):
-            slot.pending_items = [prev_shadow[:2], (normalized, norm_speaker)]
+            slot.pending_items = [prev_shadow[0], turn]
             slot.last_single = None
         else:
-            slot.pending_items = [(normalized, norm_speaker)]
-            slot.last_single = (normalized, norm_speaker)
+            slot.pending_items = [turn]
+            slot.last_single = turn
         slot.dirty = True
         slot.last_queued_pc = now_pc
         if use_burst_gather:
@@ -1245,7 +1398,7 @@ class LiveTextHookSession:
                             inflight = self._capture_inflight(self._inflight_models)
                         else:
                             self._revision += 1
-                            self._result = _build_combined_subtitle(
+                            self._result = None if self._slots[1].dirty else _build_combined_subtitle(
                                 self._slots[0].active_items, is_partial=False,
                             )
                             inflight = self._capture_inflight(self._inflight_models)
@@ -1388,31 +1541,21 @@ class LiveTextHookSession:
             speaker_stream=next_speaker,
         )
 
-    def _snapshot_slots_for_requeue_locked(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-        slot0, slot1 = self._slots
-        if slot0.pending_items:
-            items0 = list(slot0.pending_items)
-        elif slot0.active_items:
-            items0 = [(it.source, it.speaker) for it in slot0.active_items]
-        elif self._previous is not None:
-            items0 = [(self._previous, self._previous_speaker)]
-        else:
-            items0 = []
-        if self._dual_streams:
-            if slot1.pending_items:
-                items1 = list(slot1.pending_items)
-            elif slot1.active_items:
-                items1 = [(it.source, "") for it in slot1.active_items]
-            else:
-                items1 = []
-        else:
-            items1 = []
-        return items0, items1
+    def _snapshot_slots_for_requeue_locked(self) -> tuple[list[HookTurn], list[HookTurn]]:
+        def snapshot(slot):
+            if slot.pending_items:
+                return [item.as_turn() for item in slot.active_items if item.sources] + list(slot.pending_items)
+            return [item.as_turn() for item in slot.active_items]
+
+        items0 = snapshot(self._slots[0])
+        if not items0 and self._previous is not None:
+            items0 = [self._slots[0].last_single or HookTurn(self._previous, self._previous_speaker)]
+        return items0, snapshot(self._slots[1]) if self._dual_streams else []
 
     def _restore_requeued_slots_locked(
         self,
-        items0: list[tuple[str, str]],
-        items1: list[tuple[str, str]],
+        items0: list[HookTurn],
+        items1: list[HookTurn],
     ) -> None:
         now_pc = perf_counter()
         slot0, slot1 = self._slots
@@ -1426,8 +1569,8 @@ class LiveTextHookSession:
             slot0.gather_deadline = now_pc
             slot0.last_queued_pc = now_pc
             if len(items0) == 1:
-                self._previous, self._previous_speaker = items0[0]
-                self._pending, self._pending_speaker = items0[0]
+                self._previous, self._previous_speaker = items0[0].text, items0[0].speaker
+                self._pending, self._pending_speaker = self._previous, self._previous_speaker
         if self._dual_streams and items1:
             slot1.pending_items = list(items1)
             slot1.last_single = items1[0] if len(items1) == 1 else None
@@ -1506,17 +1649,24 @@ class LiveTextHookSession:
         )
 
     @contextmanager
-    def _track_inflight(self, models, revision: int):
+    def _track_inflight(self, models, revision: int, tasks):
         with self._condition:
             if self._closed or revision != self._revision:
                 raise LiveRequestCancelled("Stale text hook translation request cancelled")
+            if not any(self._task_current(task) for task in tasks):
+                raise LiveRequestCancelled("Source changed before translation")
             self._inflight_models = models
+            self._inflight_tasks = tuple(tasks)
         try:
             yield
+            with self._condition:
+                if self._closed or revision != self._revision:
+                    raise LiveRequestCancelled("Stale text hook result discarded")
         finally:
             with self._condition:
                 if self._inflight_models is models:
                     self._inflight_models = None
+                    self._inflight_tasks = ()
 
     def _requeue_for_script_change_locked(self):
         if self._contextual and self._history and self._published_revision == self._revision:
@@ -1709,10 +1859,10 @@ class LiveTextHookSession:
     def _make_translate_task_locked(
         self,
         slot_index: int,
-        text: str,
-        speaker: str,
+        turn: HookTurn,
         raw_history: tuple[tuple[str, str, str], ...],
     ) -> _PendingTranslateTask:
+        text, speaker = turn.text, turn.speaker
         if self._contextual and raw_history and raw_history[-1][:2] == (speaker, text):
             history = raw_history[:-1]
         else:
@@ -1722,10 +1872,10 @@ class LiveTextHookSession:
             if self._has_script_entries()
             else None
         )
+        role = "dialogue" if turn.role == "unknown" else turn.role
         cache_key = (
-            (speaker, text, history)
-            if (self._contextual and speaker)
-            else ((text, history) if self._contextual else text)
+            contextual_cache_key(role, speaker, self._rules, text, (), history)
+            if self._contextual else text
         )
         translated = (
             script_hit
@@ -1735,15 +1885,26 @@ class LiveTextHookSession:
         from_script = script_hit is not None
         cache_hit = not from_script and translated is not None
         return _PendingTranslateTask(
+            turn=turn,
             slot_index=slot_index,
-            text=text,
-            speaker=speaker,
             history=history,
             cache_key=cache_key,
             from_script=from_script,
             cache_hit=cache_hit,
             translated=translated,
         )
+
+    @staticmethod
+    def _widget_order(item):
+        return min((source.order for source in item.sources), default=-1)
+
+    def _finish_slot_tasks(self, slot, tasks, completed, now):
+        submitted = {id(task.turn) for task in tasks}
+        slot.pending_items = [t for t in slot.pending_items if id(t) not in submitted]
+        slot.dirty = bool(slot.pending_items)
+        survivors = [it for it in slot.active_items if it.sources and self._widgets.current(it.sources)]
+        slot.active_items = sorted([*survivors, *completed], key=self._widget_order)
+        slot.updated_at_pc = now
 
     def _schedule_relocate_timer(self, revision: int) -> None:
         def _delayed_relocate() -> None:
@@ -1774,7 +1935,8 @@ class LiveTextHookSession:
                     return
                 cur_s0 = self._slots[0].active_items
                 cur_s1 = self._slots[1].active_items if self._dual_streams else []
-                if len(cur_s0) + len(cur_s1) != len(targets):
+                # Same length is insufficient when a widget was replaced during OCR.
+                if tuple(cur_s0) != s0 or tuple(cur_s1) != s1:
                     return
                 any_changed = False
                 idx = 0
@@ -1809,7 +1971,7 @@ class LiveTextHookSession:
                 new_s1 = [it for it, _ in raw_s1]
                 if self._dual_streams and refined.rec_used:
                     if self._slots[0].updated_at_pc > self._slots[1].updated_at_pc + _STALE_SLOT_AGE_SECONDS:
-                        kept_s1 = [it for it, cand_box in raw_s1 if cand_box is not None]
+                        kept_s1 = [it for it, cand_box in raw_s1 if cand_box is not None or it.sources]
                         if len(kept_s1) != len(new_s1) and (new_s0 or kept_s1):
                             new_s1 = kept_s1
                             any_changed = True
@@ -1817,7 +1979,7 @@ class LiveTextHookSession:
                                 self._slots[1].last_single = None
                                 self._slots[1].shadow_active_hit = None
                     elif self._slots[1].updated_at_pc > self._slots[0].updated_at_pc + _STALE_SLOT_AGE_SECONDS:
-                        kept_s0 = [it for it, cand_box in raw_s0 if cand_box is not None]
+                        kept_s0 = [it for it, cand_box in raw_s0 if cand_box is not None or it.sources]
                         if len(kept_s0) != len(new_s0) and (kept_s0 or new_s1):
                             new_s0 = kept_s0
                             any_changed = True
@@ -1886,26 +2048,26 @@ class LiveTextHookSession:
                         rules = self._rules
 
                         tasks_0 = (
-                            [self._make_translate_task_locked(0, t, sp, raw_history) for t, sp in slot0.pending_items]
+                            [self._make_translate_task_locked(0, turn, raw_history) for turn in slot0.pending_items]
                             if dirty_0
                             else []
                         )
                         retained_0 = () if dirty_0 else tuple(slot0.active_items)
 
                         tasks_1 = (
-                            [self._make_translate_task_locked(1, t, sp, raw_history) for t, sp in slot1.pending_items]
+                            [self._make_translate_task_locked(1, turn, raw_history) for turn in slot1.pending_items]
                             if dirty_1
                             else []
                         )
                         retained_1 = () if (dirty_1 or not self._dual_streams) else tuple(slot1.active_items)
 
                         slot0_targets = (
-                            tuple(task.text for task in tasks_0)
+                            tuple(task.turn.text for task in tasks_0)
                             if dirty_0
                             else tuple(it.source for it in retained_0)
                         )
                         slot1_targets = (
-                            tuple(task.text for task in tasks_1)
+                            tuple(task.turn.text for task in tasks_1)
                             if dirty_1
                             else tuple(it.source for it in retained_1)
                         )
@@ -1960,8 +2122,8 @@ class LiveTextHookSession:
                     try:
                         if len(new_tasks) == 1:
                             single_task = uncached_tasks[0]
-                            text = single_task.text
-                            speaker = single_task.speaker
+                            text = single_task.turn.text
+                            speaker = single_task.turn.speaker
                             history = single_task.history
                             stripped_ellipsis_source = _strip_leading_ellipsis(text)
                             has_substantive_after_ellipsis = (
@@ -1997,7 +2159,10 @@ class LiveTextHookSession:
                                 with self._condition:
                                     if self._closed or revision != self._revision:
                                         return
+                                    if not self._task_current(single_task):
+                                        return
                                     streaming_item = _ActiveSlotItem(
+                                        sources=single_task.turn.sources,
                                         source=text,
                                         speaker=speaker,
                                         translation=partial_text,
@@ -2005,10 +2170,15 @@ class LiveTextHookSession:
                                         size=partial_size,
                                         box=partial_box,
                                     )
-                                    if single_task.slot_index == 0:
-                                        partial_items = [streaming_item, *retained_1]
-                                    else:
-                                        partial_items = [*retained_0, streaming_item]
+                                    partial_items = []
+                                    for index, slot in enumerate(self._slots):
+                                        if index == single_task.slot_index:
+                                            partial_items.extend(sorted(
+                                                [*(it for it in slot.active_items if it.sources), streaming_item],
+                                                key=self._widget_order,
+                                            ))
+                                        else:
+                                            partial_items.extend(slot.active_items)
                                     first_partial = partial_items[0]
                                     if first_partial.size is not None and first_partial.box is not None:
                                         self._last_box = (first_partial.size, first_partial.box)
@@ -2027,7 +2197,7 @@ class LiveTextHookSession:
                                     return
                                 publish_partial(_prepend_ellipsis_to_translation(partial_text))
 
-                            with self._track_inflight(models, revision):
+                            with self._track_inflight(models, revision, uncached_tasks):
                                 if self._contextual:
                                     call_kwargs = {}
                                     if getattr(models, "supports_streaming", False) is True:
@@ -2042,6 +2212,7 @@ class LiveTextHookSession:
                                         has_substantive_after_ellipsis
                                         and isinstance(out_text, str)
                                         and not _has_alnum_content(out_text)
+                                        and self._can_retry(revision, single_task)
                                     ):
                                         retry_kwargs = {}
                                         if getattr(models, "supports_streaming", False) is True:
@@ -2064,6 +2235,7 @@ class LiveTextHookSession:
                                         has_substantive_after_ellipsis
                                         and isinstance(out_text, str)
                                         and not _has_alnum_content(out_text)
+                                        and self._can_retry(revision, single_task)
                                     ):
                                         retried = models.translate([stripped_ellipsis_source])[0]
                                         if _has_alnum_content(retried):
@@ -2075,31 +2247,35 @@ class LiveTextHookSession:
                             if (lat := getattr(models, "last_latency_ms", None)) is not None:
                                 self.latency_ms = lat
                         else:
-                            with self._track_inflight(models, revision):
+                            with self._track_inflight(models, revision, uncached_tasks):
                                 if self._contextual:
                                     for task in uncached_tasks:
-                                        stripped_src = _strip_leading_ellipsis(task.text)
+                                        with self._condition:
+                                            if revision != self._revision or not self._task_current(task):
+                                                continue
+                                        stripped_src = _strip_leading_ellipsis(task.turn.text)
                                         has_after_ellipsis = (
-                                            stripped_src != task.text
+                                            stripped_src != task.turn.text
                                             and sum(ch.isalnum() for ch in stripped_src) >= 2
                                         )
                                         out_text = models.translate_contextual(
-                                            task.text,
+                                            task.turn.text,
                                             role="dialogue",
                                             rules=rules,
-                                            speaker=task.speaker,
+                                            speaker=task.turn.speaker,
                                             history=task.history,
                                         )
                                         if (
                                             has_after_ellipsis
                                             and isinstance(out_text, str)
                                             and not _has_alnum_content(out_text)
+                                            and self._can_retry(revision, task)
                                         ):
                                             retried = models.translate_contextual(
                                                 stripped_src,
                                                 role="dialogue",
                                                 rules=rules,
-                                                speaker=task.speaker,
+                                                speaker=task.turn.speaker,
                                                 history=task.history,
                                             )
                                             if _has_alnum_content(retried):
@@ -2111,22 +2287,23 @@ class LiveTextHookSession:
                                         if (lat := getattr(models, "last_latency_ms", None)) is not None:
                                             self.latency_ms = lat
                                 else:
-                                    batch_outputs = models.translate([task.text for task in uncached_tasks])
+                                    batch_outputs = models.translate([task.turn.text for task in uncached_tasks])
                                     token_count = getattr(models, "last_token_count", 0)
                                     if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
                                         self.tokens_per_second = tps
                                     if (lat := getattr(models, "last_latency_ms", None)) is not None:
                                         self.latency_ms = lat
                                     for task, out_text in zip(uncached_tasks, batch_outputs):
-                                        stripped_src = _strip_leading_ellipsis(task.text)
+                                        stripped_src = _strip_leading_ellipsis(task.turn.text)
                                         has_after_ellipsis = (
-                                            stripped_src != task.text
+                                            stripped_src != task.turn.text
                                             and sum(ch.isalnum() for ch in stripped_src) >= 2
                                         )
                                         if (
                                             has_after_ellipsis
                                             and isinstance(out_text, str)
                                             and not _has_alnum_content(out_text)
+                                            and self._can_retry(revision, task)
                                         ):
                                             retried = models.translate([stripped_src])[0]
                                             if _has_alnum_content(retried):
@@ -2145,22 +2322,16 @@ class LiveTextHookSession:
                         if locate_future is not None:
                             locate_future.cancel()
                         with self._condition:
-                            if dirty_0 and not self._slots[0].dirty:
-                                self._slots[0].pending_items.clear()
-                            if dirty_1 and not self._slots[1].dirty:
-                                self._slots[1].pending_items.clear()
                             if not self._closed and revision == self._revision:
                                 was_partial = emitted_partial or (
                                     self._result is not None and self._result.is_partial
                                 )
-                                if dirty_0 and not self._slots[0].dirty:
-                                    self._slots[0].active_items.clear()
-                                    self._slots[0].last_single = None
-                                    self._slots[0].shadow_active_hit = None
-                                if dirty_1 and not self._slots[1].dirty:
-                                    self._slots[1].active_items.clear()
-                                    self._slots[1].last_single = None
-                                    self._slots[1].shadow_active_hit = None
+                                for slot, tasks in zip(self._slots, (tasks_0, tasks_1)):
+                                    if tasks:
+                                        self._finish_slot_tasks(slot, tasks, [], perf_counter())
+                                        if not slot.dirty:
+                                            slot.last_single = None
+                                            slot.shadow_active_hit = None
                                 surviving = [
                                     *self._slots[0].active_items,
                                     *(self._slots[1].active_items if self._dual_streams else ()),
@@ -2178,7 +2349,7 @@ class LiveTextHookSession:
                         live_perf.record(
                             "text_hook_translate",
                             contextual=self._contextual,
-                            chars_in=sum(len(t.text) for t in uncached_tasks),
+                            chars_in=sum(len(t.turn.text) for t in uncached_tasks),
                             chars_out=sum(len(t.translated or "") for t in uncached_tasks),
                             ttft_ms=round((t_first_partial - t_translate_start) * 1000, 2) if t_first_partial else None,
                             total_ms=round((t_end - t_translate_start) * 1000, 2),
@@ -2230,12 +2401,20 @@ class LiveTextHookSession:
                 needs_relocate = False
                 with self._condition:
                     if not self._closed and revision == self._revision:
+                        if not any(self._task_current(task) for task in new_tasks):
+                            continue
                         now_pc = perf_counter()
                         for task in new_tasks:
+                            if not self._task_current(task):
+                                task.translated = ""
+                                continue
                             tr = task.translated or ""
+                            if not task.from_script and not assess_translation(task.turn.text, tr).accepted:
+                                task.translated = ""
+                                continue
                             if not task.from_script and (
                                 _has_alnum_content(tr)
-                                or sum(ch.isalnum() for ch in _strip_leading_ellipsis(task.text)) < 2
+                                or sum(ch.isalnum() for ch in _strip_leading_ellipsis(task.turn.text)) < 2
                             ):
                                 remember_translation(self._cache, task.cache_key, tr)
 
@@ -2254,18 +2433,19 @@ class LiveTextHookSession:
                                 ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
                                 next_slot0.append(
                                     _ActiveSlotItem(
-                                        source=task.text,
-                                        speaker=task.speaker,
+                                        source=task.turn.text,
+                                        sources=task.turn.sources,
+                                        role=task.turn.role,
+                                        turn_id=task.turn.turn_id,
+                                        speaker=task.turn.speaker,
                                         translation=tr,
-                                        canon_key=canonical_live_key(task.text),
+                                        canon_key=canonical_live_key(task.turn.text),
                                         size=loc_size,
                                         box=b,
                                         matched_ocr=ocr_t,
                                     )
                                 )
-                            self._slots[0].pending_items.clear()
-                            self._slots[0].active_items = next_slot0
-                            self._slots[0].updated_at_pc = now_pc
+                            self._finish_slot_tasks(self._slots[0], tasks_0, next_slot0, now_pc)
                         else:
                             updated_ret0: list[_ActiveSlotItem] = []
                             for idx, it in enumerate(retained_0):
@@ -2283,11 +2463,11 @@ class LiveTextHookSession:
                                 and outcome.rec_used
                                 and self._slots[0].updated_at_pc < now_pc - _STALE_SLOT_AGE_SECONDS
                             ):
-                                updated_ret0 = [it for it in updated_ret0 if it.box is not None]
+                                updated_ret0 = [it for it in updated_ret0 if it.box is not None or it.sources]
                                 if not updated_ret0:
                                     self._slots[0].last_single = None
                                     self._slots[0].shadow_active_hit = None
-                            self._slots[0].active_items = updated_ret0
+                            self._slots[0].active_items = [it for it in updated_ret0 if self._widgets.current(it.sources)]
 
                         if self._dual_streams:
                             if dirty_1:
@@ -2301,18 +2481,19 @@ class LiveTextHookSession:
                                     ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
                                     next_slot1.append(
                                         _ActiveSlotItem(
-                                            source=task.text,
+                                            source=task.turn.text,
+                                            sources=task.turn.sources,
+                                            role=task.turn.role,
+                                            turn_id=task.turn.turn_id,
                                             speaker="",
                                             translation=tr,
-                                            canon_key=canonical_live_key(task.text),
+                                            canon_key=canonical_live_key(task.turn.text),
                                             size=loc_size,
                                             box=b,
                                             matched_ocr=ocr_t,
                                         )
                                     )
-                                self._slots[1].pending_items.clear()
-                                self._slots[1].active_items = next_slot1
-                                self._slots[1].updated_at_pc = now_pc
+                                self._finish_slot_tasks(self._slots[1], tasks_1, next_slot1, now_pc)
                             else:
                                 updated_ret1: list[_ActiveSlotItem] = []
                                 for rel_idx, it in enumerate(retained_1):
@@ -2331,20 +2512,20 @@ class LiveTextHookSession:
                                     and outcome.rec_used
                                     and self._slots[1].updated_at_pc < now_pc - _STALE_SLOT_AGE_SECONDS
                                 ):
-                                    updated_ret1 = [it for it in updated_ret1 if it.box is not None]
+                                    updated_ret1 = [it for it in updated_ret1 if it.box is not None or it.sources]
                                     if not updated_ret1:
                                         self._slots[1].last_single = None
                                         self._slots[1].shadow_active_hit = None
-                                self._slots[1].active_items = updated_ret1
+                                self._slots[1].active_items = [it for it in updated_ret1 if self._widgets.current(it.sources)]
 
-                        if dirty_0 and len(tasks_0) == 1 and self._contextual:
+                        if dirty_0 and len(tasks_0) == 1 and self._contextual and tasks_0[0].turn.role != "choice":
                             t0 = tasks_0[0]
                             tr0 = t0.translated or ""
                             if tr0.strip() and (t0.from_script or _has_alnum_content(tr0)):
-                                if self._history and self._history[-1][:2] == (t0.speaker, t0.text):
-                                    self._history[-1] = (t0.speaker, t0.text, tr0)
+                                if self._history and self._history[-1][:2] == (t0.turn.speaker, t0.turn.text):
+                                    self._history[-1] = (t0.turn.speaker, t0.turn.text, tr0)
                                 else:
-                                    self._history.append((t0.speaker, t0.text, tr0))
+                                    self._history.append((t0.turn.speaker, t0.turn.text, tr0))
                                 self._published_revision = revision
 
                         combined_active = [
@@ -2392,7 +2573,7 @@ class LiveTextHookSession:
                                     needs_relocate = True
                         elif emitted_partial or (self._result is not None and self._result.is_partial):
                             self._result = None
-                            self._revision += 1
+                            self._layout_revision += 1
                         self.token_count = token_count
 
                 if needs_relocate:
@@ -2879,7 +3060,11 @@ class LiveTextHookSession:
     @property
     def source_revision(self):
         with self._condition:
-            return self._revision
+            return self._revision + self._layout_revision
+
+    def poll_snapshot(self):
+        with self._condition:
+            return self._revision + self._layout_revision, self.poll()
 
     def clear(self):
         inflight = (None, None)
@@ -2889,6 +3074,7 @@ class LiveTextHookSession:
         self._invoke_cancel(*inflight)
 
     def _clear_subtitle(self):
+        self._widgets.reset()
         self._revision += 1
         if self._dialogue is not None:
             self._dialogue.clear()

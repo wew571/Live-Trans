@@ -2854,8 +2854,11 @@ class ControlPanel(ctk.CTk):
     def _poll_text_hook(self):
         try:
             region = self._hook_target.bounds()
-            revision = self._hook_session.source_revision
-            subtitle = self._hook_session.poll()
+            if callable(getattr(type(self._hook_session), "poll_snapshot", None)):
+                revision, subtitle = self._hook_session.poll_snapshot()
+            else:
+                revision = self._hook_session.source_revision
+                subtitle = self._hook_session.poll()
             has_streams = self._sync_hook_stream_controls()
             if self._status[0] in ("status_hook_waiting", "status_hook_pick_stream"):
                 secondary_selected = bool(
@@ -2937,7 +2940,10 @@ class ControlPanel(ctk.CTk):
                 tokens_per_second=raw_tps if isinstance(raw_tps, (int, float)) and not isinstance(raw_tps, bool) else None,
                 latency_ms=raw_lat if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) else None,
             )
-            self._render_live_update(update, self._hook_region, record_history=subtitle is not None)
+            self._render_live_update(
+                update, self._hook_region,
+                record_history=subtitle is not None and getattr(subtitle, "layout_only", False) is not True,
+            )
 
     def _close_text_hook(self):
         if self._hook_session is not None:

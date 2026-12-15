@@ -423,6 +423,7 @@ sys.stdout.flush()
         }
 
         rmmv = by_stream["webview:rmmv_message"]
+        assert rmmv["turn"] == {"role": "dialogue"}
         assert rmmv["speaker"] == "アトリ"
         assert rmmv["text"] == "\\C[2]「おはよう！」\\C[0]"
         assert rmmv["label"] == "RPG Maker MV/MZ · Lời thoại"

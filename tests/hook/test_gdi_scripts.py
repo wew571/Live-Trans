@@ -151,6 +151,22 @@ def test_runtime_coalesces_both_cumulative_prefixes_and_disjoint_glyphs() -> Non
         assert second["text"] == "こんにちは"
         assert second["auto_select"] is False
 
+        # Explicit line boundaries and choice identities survive the legacy buffer.
+        turns = [
+            ("Please", {"role": "dialogue", "id": "a", "index": 0, "count": 2}),
+            ("wait", {"role": "dialogue", "id": "a", "index": 1, "count": 2}),
+            ("Go", {"role": "choice", "id": "b"}),
+            ("Go", {"role": "choice", "id": "c"}),
+        ]
+        for text, turn in turns:
+            script.exports_sync.test_emit(
+                {"stream": "test:turns", "text": text, "turn": turn, "flushMs": 55}
+            )
+        assert _wait_for_count(events, lock, 6, timeout=2.0)
+        with lock:
+            assert not errors
+            assert [(event["text"], event["turn"]) for event in events[2:]] == turns
+
         script.exports_sync.dispose()
         script.unload()
         script = None

@@ -521,6 +521,11 @@ def run_worker(
                     )
                     return
 
+                source = payload.get("source")
+                if msg_type == "widget_clear":
+                    if not stopping.is_set() and isinstance(source, dict) and source.get("op") == "clear":
+                        _safe_emit_record({"pid": pid, "stream": payload.get("stream"), "source": source})
+                    return
                 if msg_type != "text_event":
                     return
 
@@ -538,6 +543,10 @@ def run_worker(
                     "auto_select": cleaned.auto_select,
                     "priority": cleaned.priority,
                 }
+                if isinstance(source, dict) and source.get("op") == "update":
+                    event_record["source"] = source
+                if isinstance(payload.get("turn"), dict):
+                    event_record["turn"] = payload["turn"]
                 _safe_emit_record(event_record)
 
             script = session.create_script(bundle_source)
