@@ -22,6 +22,7 @@ from pywintypes import error as Win32Error
 
 from core.config import config_dir
 from core.game.live_game_script import GameScript
+from core.live.live_hook_trace import HookTrace
 from core.live.live_hook_widgets import HookWidgets, WidgetVersion, widget_meta
 from core.live.live_hook_turns import HookTurn, HookTurnAssembler, add_to_burst
 from core.hook.auto_hook_store import (
@@ -568,6 +569,7 @@ class LiveTextHookSession:
         self._closed = False
         self._stop = Event()
         self._widgets = HookWidgets()
+        self._trace = HookTrace()
         self._layout_revision = 0
         self._revision = 0
         self._published_revision = None
@@ -779,11 +781,15 @@ class LiveTextHookSession:
         if changed:
             self._refresh_widget_layout()
 
+    def hook_diagnostics(self):
+        return self._trace.snapshot()
+
     def _read_event(self, event):
         stream = event.get("stream", event.get("hook"))
         if (event.get("pid") != self._target.pid or not isinstance(stream, str) or not stream
                 or self._closed):
             return False
+        self._trace.record("received", stream)
         # Only this session can issue version tokens; never accept one from IPC.
         if "_sources" in event:
             event = {k: v for k, v in event.items() if k != "_sources"}
@@ -795,9 +801,11 @@ class LiveTextHookSession:
                 return False
             version = self._widgets.accept(stream, event, source)
             if version is None:
+                self._trace.record("ignored_widget", stream)
                 return False
             self._retire_widget_sources()
             if source["op"] == "clear":
+                self._trace.record("cleared", stream)
                 return self._cancel_obsolete_batch()
             event = dict(event, _sources=(version,))
         elif isinstance(event.get("source"), dict) and event["source"].get("op") == "clear":
@@ -812,6 +820,7 @@ class LiveTextHookSession:
             return False
         meta = event.get("turn")
         if isinstance(meta, dict) and meta.get("partial") is True:
+            self._trace.record("partial_source", stream_id)
             # Never promote a partial to a preview that can be replayed on selection.
             if stream_id == self._selected_stream:
                 self._slots[0].assembler.discard(meta.get("id"))
@@ -1045,6 +1054,7 @@ class LiveTextHookSession:
                 event, perf_counter(), _BURST_MAX_WINDOW_SECONDS, _SPEAKER_PAIR_WINDOW_SECONDS,
             )
             if event is None:
+                self._trace.record("no_turn")
                 return False
             role, turn_id = event["turn"]["role"], event["turn"]["id"]
             stream = event.get("stream", event.get("hook"))
@@ -1884,6 +1894,7 @@ class LiveTextHookSession:
         )
         from_script = script_hit is not None
         cache_hit = not from_script and translated is not None
+        self._trace.record("script" if from_script else "cache_hit" if cache_hit else "model_item")
         return _PendingTranslateTask(
             turn=turn,
             slot_index=slot_index,
@@ -2204,6 +2215,7 @@ class LiveTextHookSession:
                                         call_kwargs = _supported_kwargs(
                                             models.translate_contextual, on_partial=emit_partial,
                                         )
+                                    self._trace.record("model_call")
                                     out_text = models.translate_contextual(
                                         text, role="dialogue", rules=rules, speaker=speaker, history=history,
                                         **call_kwargs,
@@ -2219,6 +2231,7 @@ class LiveTextHookSession:
                                             retry_kwargs = _supported_kwargs(
                                                 models.translate_contextual, on_partial=emit_retry_partial,
                                             )
+                                        self._trace.record("retry")
                                         retried = models.translate_contextual(
                                             stripped_ellipsis_source,
                                             role="dialogue",
@@ -2230,6 +2243,7 @@ class LiveTextHookSession:
                                         if _has_alnum_content(retried):
                                             out_text = _prepend_ellipsis_to_translation(retried)
                                 else:
+                                    self._trace.record("model_call")
                                     out_text = models.translate([text])[0]
                                     if (
                                         has_substantive_after_ellipsis
@@ -2237,6 +2251,7 @@ class LiveTextHookSession:
                                         and not _has_alnum_content(out_text)
                                         and self._can_retry(revision, single_task)
                                     ):
+                                        self._trace.record("retry")
                                         retried = models.translate([stripped_ellipsis_source])[0]
                                         if _has_alnum_content(retried):
                                             out_text = _prepend_ellipsis_to_translation(retried)
@@ -2258,6 +2273,7 @@ class LiveTextHookSession:
                                             stripped_src != task.turn.text
                                             and sum(ch.isalnum() for ch in stripped_src) >= 2
                                         )
+                                        self._trace.record("model_call")
                                         out_text = models.translate_contextual(
                                             task.turn.text,
                                             role="dialogue",
@@ -2271,6 +2287,7 @@ class LiveTextHookSession:
                                             and not _has_alnum_content(out_text)
                                             and self._can_retry(revision, task)
                                         ):
+                                            self._trace.record("retry")
                                             retried = models.translate_contextual(
                                                 stripped_src,
                                                 role="dialogue",
@@ -2287,6 +2304,7 @@ class LiveTextHookSession:
                                         if (lat := getattr(models, "last_latency_ms", None)) is not None:
                                             self.latency_ms = lat
                                 else:
+                                    self._trace.record("model_call")
                                     batch_outputs = models.translate([task.turn.text for task in uncached_tasks])
                                     token_count = getattr(models, "last_token_count", 0)
                                     if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
@@ -2305,6 +2323,7 @@ class LiveTextHookSession:
                                             and not _has_alnum_content(out_text)
                                             and self._can_retry(revision, task)
                                         ):
+                                            self._trace.record("retry")
                                             retried = models.translate([stripped_src])[0]
                                             if _has_alnum_content(retried):
                                                 out_text = _prepend_ellipsis_to_translation(retried)
@@ -2416,6 +2435,7 @@ class LiveTextHookSession:
                                 _has_alnum_content(tr)
                                 or sum(ch.isalnum() for ch in _strip_leading_ellipsis(task.turn.text)) < 2
                             ):
+                                self._trace.record("cache_write")
                                 remember_translation(self._cache, task.cache_key, tr)
 
                         loc_size = outcome.size if outcome is not None else None
@@ -2525,6 +2545,7 @@ class LiveTextHookSession:
                                 if self._history and self._history[-1][:2] == (t0.turn.speaker, t0.turn.text):
                                     self._history[-1] = (t0.turn.speaker, t0.turn.text, tr0)
                                 else:
+                                    self._trace.record("history_append")
                                     self._history.append((t0.turn.speaker, t0.turn.text, tr0))
                                 self._published_revision = revision
 

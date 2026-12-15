@@ -4919,3 +4919,35 @@ def test_widget_clear_during_delayed_ocr_does_not_move_replacement(monkeypatch, 
         release.set()
         session.close()
 
+
+
+def _replay_hook(send, events, wait):
+    """Replay sanitized events through the worker JSON reader, with relative delays."""
+    for delay_ms, payload in events:
+        if delay_ms:
+            wait(delay_ms / 1000)
+        send(**payload)
+
+
+def test_hook_trace_replay_is_bounded_and_private(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1)
+    models.translate.return_value = ["Translated"]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    try:
+        event = dict(stream="private-stream", text="private-source", auto_select=True)
+        delays = []
+        _replay_hook(send, [(0, dict(event, turn={"partial": True})), (12, event)], delays.append)
+        assert _wait_for(session.poll).translation == "Translated"
+        trace = session.hook_diagnostics()
+        assert delays == [0.012]
+        assert trace["counts"]["partial_source"] == trace["counts"]["model_item"] == 1
+        assert trace["counts"]["received"] == 2
+        assert "private" not in repr(trace) and "Translated" not in repr(trace)
+        assert trace["events"][0][2] == trace["events"][1][2]
+        small = live_text_hook.HookTrace(limit=2)
+        for _ in range(3):
+            small.record("received", event["stream"])
+        assert [row[0] for row in small.snapshot()["events"]] == [2, 3]
+        assert small.snapshot()["events"][0][2] != trace["events"][0][2]
+    finally:
+        session.close()
