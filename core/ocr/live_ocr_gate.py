@@ -6,8 +6,16 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from core.ocr.native_gate import load_native_gate
+
+_native = load_native_gate()
+
 
 def _stroke_edge_mask(roi: np.ndarray, gradient_threshold: int) -> np.ndarray:
+    if _native is not None:
+        mask = _native.edge_mask(roi, gradient_threshold)
+        if mask is not None:
+            return mask
     y = np.empty(roi.shape[:2], dtype=np.int16)
     tmp = np.empty_like(y)
     np.add(roi[:, :, 0], roi[:, :, 2], out=y, dtype=np.int16)
@@ -26,7 +34,7 @@ def _stroke_edge_mask(roi: np.ndarray, gradient_threshold: int) -> np.ndarray:
 
 
 class TextStrokeSignature:
-    """Pure-NumPy glyph-stroke persistence gate anchored on detected text boxes."""
+    """Glyph-stroke persistence gate anchored on detected text boxes."""
 
     def __init__(
         self,
@@ -148,6 +156,10 @@ def _dilate1(mask: np.ndarray) -> np.ndarray:
 
 def _stroke_similarity(first: np.ndarray, second: np.ndarray) -> tuple[float, float]:
     """Return (symmetric 1px-dilated recall, column-occupancy IoU) for two edge masks."""
+    if _native is not None:
+        scores = _native.similarity(first, second)
+        if scores is not None:
+            return scores
     first_count = int(np.count_nonzero(first))
     second_count = int(np.count_nonzero(second))
     if first_count == 0 or second_count == 0:
@@ -226,6 +238,10 @@ class CropOcrGate:
     def _different(self, first: np.ndarray, second: np.ndarray) -> bool:
         if first.shape != second.shape:
             return True
+        if _native is not None:
+            changed = _native.different(first, second, self._noise_threshold)
+            if changed is not None:
+                return changed
         if np.array_equal(first, second):
             return False
         # Keep temporary arrays small while checking every pixel. Subtract

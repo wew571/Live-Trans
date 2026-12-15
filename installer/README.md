@@ -1,6 +1,8 @@
 # Build bộ cài Windows x64
 
-Trên Windows có Git và [Inno Setup 6](https://jrsoftware.org/isdl.php), chạy từ thư mục repo:
+Máy build cần Git, [Inno Setup 6](https://jrsoftware.org/isdl.php), Rust hỗ trợ edition 2024 với target `x86_64-pc-windows-msvc` và MSVC Build Tools. Script biên dịch DLL kiểm tra vùng OCR từ commit được chọn và kiểm tra ABI trước khi đóng gói. Máy người dùng chỉ cần bộ cài. Khi thiếu DLL hoặc sai ABI, ứng dụng tự dùng NumPy.
+
+Chạy từ thư mục repo:
 
 ```powershell
 .\installer\build.ps1 -Version 0.1.0 -Ref HEAD -Iscc 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'

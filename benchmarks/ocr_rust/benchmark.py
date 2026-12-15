@@ -1,11 +1,11 @@
 """Windows-only standalone benchmark. See README.md for commands and input details."""
 import argparse
-import ctypes as ct
 import hashlib
 import importlib.util
 import json
 import math
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -14,16 +14,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DLL = HERE / "target/release/ocr_gate_bench.dll"
-lib = ct.CDLL(str(DLL))
-ptr = ct.c_void_p
-size = ct.c_size_t
-lib.edge_mask.argtypes = [ptr, ptr, size, size, ct.c_uint8]
-lib.edge_mask.restype = None
-lib.different.argtypes = [ptr, ptr, size, ct.c_uint8]
-lib.different.restype = ct.c_bool
-lib.similarity.argtypes = [ptr, ptr, size, size, ct.POINTER(ct.c_double)]
-lib.similarity.restype = None
+sys.path.insert(0, str(ROOT))
 
 
 def load_gate():
@@ -36,52 +27,17 @@ def load_gate():
 
 
 baseline = load_gate()
-
-
-def bgr(frame):
-    return frame.dtype == np.uint8 and frame.ndim == 3 and frame.shape[2] == 3
-
-
-def edge(frame, threshold):
-    if not bgr(frame) or min(frame.shape[:2]) < 2 or not 0 <= threshold <= 255:
-        return baseline._stroke_edge_mask(frame, threshold)
-    h, w = frame.shape[:2]
-    source = np.ascontiguousarray(frame)
-    out = np.empty((h - 1, w - 1), dtype=np.bool_)
-    lib.edge_mask(source.ctypes.data, out.ctypes.data, w, h, threshold)
-    return out
-
-
-def different(self, first, second):
-    if first.shape != second.shape:
-        return True
-    if not (bgr(first) and bgr(second) and first.size and 0 <= self._noise_threshold <= 255):
-        return baseline.CropOcrGate._different(self, first, second)
-    a = np.ascontiguousarray(first)
-    b = np.ascontiguousarray(second)
-    return lib.different(a.ctypes.data, b.ctypes.data, a.size // 3, self._noise_threshold)
-
-
-def similarity(first, second):
-    if (first.ndim != 2 or not first.size or first.shape != second.shape
-            or first.dtype != np.bool_ or second.dtype != np.bool_):
-        return baseline._stroke_similarity(first, second)
-    a = np.ascontiguousarray(first)
-    b = np.ascontiguousarray(second)
-    scores = (ct.c_double * 2)()
-    lib.similarity(a.ctypes.data, b.ctypes.data, a.shape[1], a.shape[0], scores)
-    return tuple(scores)
-
-
-mask_only = load_gate()
-mask_only._stroke_edge_mask = edge
-mask_diff = load_gate()
-mask_diff._stroke_edge_mask = edge
-mask_diff.CropOcrGate._different = different
+baseline._native = None
 native = load_gate()
-native._stroke_edge_mask = edge
-native._stroke_similarity = similarity
-native.CropOcrGate._different = different
+if native._native is None:
+    raise RuntimeError("Build native/ocr_gate/build.ps1 before running the benchmark")
+edge = native._stroke_edge_mask
+similarity = native._stroke_similarity
+mask_only = load_gate()
+mask_only._stroke_similarity = baseline._stroke_similarity
+mask_only.CropOcrGate._different = baseline.CropOcrGate._different
+mask_diff = load_gate()
+mask_diff._stroke_similarity = baseline._stroke_similarity
 variants = {"numpy": baseline, "rust_mask": mask_only, "rust_pair": mask_diff, "rust_all": native}
 
 
@@ -218,6 +174,7 @@ def main():
     for label, frame in [("crop", full[740:980, 320:1600].copy()), ("full", full)]:
         print(label, frame.shape)
         data[label] = run(frame, args)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 

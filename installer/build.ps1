@@ -44,12 +44,20 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Private CPython runtime check failed.' }
 
     $sourceArchive = Join-Path $stage 'source.zip'
+    # Older release refs predate the optional OCR accelerator.
+    $native = @(& git -C $repo ls-tree -d --name-only $commit -- native/ocr_gate)
+    if ($LASTEXITCODE -ne 0) { throw "Could not inspect $commit." }
     & git -C $repo archive --format=zip --output=$sourceArchive $commit -- `
-        core frontend installer main.py LICENSE `
+        core frontend installer main.py LICENSE @native `
         requirements.txt requirements-live.txt requirements-nodeps.txt
     if ($LASTEXITCODE -ne 0) { throw "Could not export $commit." }
     $source = Join-Path $stage 'source'
     Expand-Archive -LiteralPath $sourceArchive -DestinationPath $source
+    if ($native.Count) {
+        & (Join-Path $source 'native/ocr_gate/build.ps1')
+        & $python -I -c 'import ctypes, sys; assert ctypes.CDLL(sys.argv[1]).ocr_gate_abi() == 1' (Join-Path $source 'core/ocr/live_ocr_gate_v1.dll')
+        if ($LASTEXITCODE -ne 0) { throw 'OCR gate DLL check failed.' }
+    }
     $definition = Join-Path $source 'installer/LiveTrans.iss'
     Set-Content -LiteralPath (Join-Path $source 'installer/app-version.txt') -Encoding ASCII -Value $Version
     & $compiler /Q "/DAppVersion=$Version" "/DAppCommit=$commit" "/DRuntimeDir=$stage\python" "/O$stage" $definition

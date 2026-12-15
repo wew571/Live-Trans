@@ -1,7 +1,12 @@
-//! Benchmark-only kernels. All buffers are contiguous, borrowed for one call.
+//! OCR kernels. All buffers are contiguous, borrowed for one call.
 use std::slice;
 
-// SAFETY contract for the Python harness: dimensions must describe the live
+#[unsafe(no_mangle)]
+extern "C" fn ocr_gate_abi() -> u32 {
+    1
+}
+
+// SAFETY contract for the Python wrapper: dimensions must describe the live
 // arrays exactly. Output buffers must be writable and disjoint from inputs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn edge_mask(
@@ -66,21 +71,22 @@ fn matches(source: &[u8], reference: &[u8], width: usize, columns: &mut [u8]) ->
         let below_start = (start + width).min(reference.len() - width);
         let below = &reference[below_start..below_start + width];
         for x in 0..width {
-            expanded[x] = above[x] | center[x] | below[x];
+            expanded[x] = ((above[x] | center[x] | below[x]) != 0) as u8;
         }
         for x in 1..width.saturating_sub(1) {
-            expanded[x] |= center[x - 1] | center[x + 1];
+            expanded[x] |= ((center[x - 1] | center[x + 1]) != 0) as u8;
         }
         if width > 1 {
-            expanded[0] |= center[1];
-            expanded[width - 1] |= center[width - 2];
+            expanded[0] |= (center[1] != 0) as u8;
+            expanded[width - 1] |= (center[width - 2] != 0) as u8;
         }
         let mut row_count = 0u32;
         let mut row_hits = 0u32;
         for x in 0..width {
-            columns[x] |= line[x];
-            row_count += line[x] as u32;
-            row_hits += (line[x] & expanded[x]) as u32;
+            let occupied = (line[x] != 0) as u8;
+            columns[x] |= occupied;
+            row_count += occupied as u32;
+            row_hits += (occupied & expanded[x]) as u32;
         }
         count += row_count as usize;
         matched += row_hits as usize;
