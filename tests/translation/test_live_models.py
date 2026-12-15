@@ -44,6 +44,76 @@ def test_invalid_or_empty_input_does_not_launch_worker(monkeypatch, client_type)
         client.close()
 
 
+def test_preview_shares_loaded_ocr_and_runs_during_translation(monkeypatch, tmp_path, client_type, child_modules):
+    from concurrent.futures import ThreadPoolExecutor
+    from core.translation import live_models
+
+    child_modules("parallel_worker", """
+        import sys
+        from pathlib import Path
+        from threading import Event
+        sys.path.insert(0, str(Path.cwd() / "core" / "translation"))
+        import live_inference_worker as worker
+
+        recognized = Event()
+        model = object()
+
+        def recognize(engine, frame):
+            assert engine is model
+            if frame[0, 0, 0] == 3:
+                raise RuntimeError("transient preview failure")
+            if frame[0, 0, 0] == 2:
+                recognized.set()
+            return [[[0, 0, 2, 2], str(frame[0, 0, 0])]]
+
+        def translate(texts):
+            assert recognized.wait(4), "OCR was serialized behind translation"
+            return ["translated"]
+
+        worker._load_translation = lambda request, resources: translate
+        worker._load_ocr = lambda settings: model
+        worker._recognize = recognize
+        worker.main()
+    """)
+    monkeypatch.setattr(live_models, "_WORKER", tmp_path / "parallel_worker.py")
+    client = client_type(request_timeout=8)
+    image = np.ones((2, 2, 3), dtype=np.uint8)
+    try:
+        assert client.ocr(image) == [((0, 0, 2, 2), "1")]
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            translation = executor.submit(client.translate, ["one"])
+            deadline = time.monotonic() + 3
+            while client.inference_phase != "translating" and time.monotonic() < deadline:
+                time.sleep(.005)
+            assert client.inference_phase == "translating"
+            active = client.active_request_id
+            failed = client.prefetch_ocr(image * 3)
+            assert failed.result(timeout=2) is None
+            assert client.active_request_id == active
+            preview = client.prefetch_ocr(image * 2)
+            assert preview is not None
+            assert client.finish_ocr(preview, image * 2) == [((0, 0, 2, 2), "2")]
+            assert translation.result(timeout=4) == ["translated"]
+        assert client.finish_ocr(failed, image) == [((0, 0, 2, 2), "1")]
+    finally:
+        client.close()
+
+
+def test_preview_is_bounded_and_close_wakes_waiter(client_type):
+    from queue import Queue
+
+    client = client_type()
+    client._write_queue = Queue()
+    client._active_request_id = 12
+    frame = np.ones((2, 3, 3), dtype=np.uint8)
+    first = client.prefetch_ocr(frame)
+    assert client.prefetch_ocr(frame) is None
+    assert client.active_request_id == 12
+    assert client._write_queue.qsize() == 1
+    client.close()
+    assert first.result(timeout=1) is None
+
+
 def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_path):
     from dataclasses import replace
 

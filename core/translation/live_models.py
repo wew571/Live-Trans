@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
 from contextlib import suppress
 import json
 import logging
@@ -98,8 +99,16 @@ def _worker_environment():
     return env
 
 
+@dataclass(frozen=True)
+class _PendingOCR:
+    request_id: int
+    future: Future
+    width: int
+    height: int
+
+
 class LiveModelClient:
-    """Run OCR and translation synchronously on one inference thread.
+    """Serialize foreground requests, with one independent OCR preview slot.
 
     The process starts on the first nonempty request. Another thread may call
     close() to interrupt a pending request and release the child process.
@@ -119,6 +128,7 @@ class LiveModelClient:
         self._closed = False
         self._next_request_id = 0
         self._active_request_id: int | None = None
+        self._preview: _PendingOCR | None = None
         # A prepare reply precedes readiness. The first Qwen translation confirms it.
         self.qwen_startup_pending = ocr_settings.flow == FLOW_DIRECT
         self.inference_phase: str | None = None
@@ -154,6 +164,34 @@ class LiveModelClient:
             "op": "ocr", "height": height, "width": width,
             "det": self._ocr_settings.det, "rec": self._ocr_settings.rec,
         }, binary)
+        return self._ocr_rows(rows, width, height)
+
+    def prefetch_ocr(self, frame: np.ndarray) -> Future | None:
+        """Queue at most one preview without taking over the active translation ID."""
+        height, width, binary = self._frame_packet(frame, "OCR")
+        with self._lock:
+            if self._preview is not None or self._write_queue is None or self._active_request_id is None:
+                return None
+            self._next_request_id += 1
+            future = Future()
+            self._preview = _PendingOCR(self._next_request_id, future, width, height)
+            self._write_queue.put(({
+                "op": "ocr_preview", "request_id": self._next_request_id,
+                "height": height, "width": width,
+            }, binary))
+            return future
+
+    def finish_ocr(self, future: Future, frame: np.ndarray):
+        try:
+            rows = future.result(timeout=self._request_timeout)
+        except TimeoutError:
+            self.close()
+            raise LiveWorkerDisconnected("OCR preview timed out") from None
+        if rows is None:
+            return self.ocr(frame)
+        return rows
+
+    def _ocr_rows(self, rows, width, height):
         if not isinstance(rows, list):
             self._invalid_response("invalid OCR result")
         result = []
@@ -367,6 +405,24 @@ class LiveModelClient:
                 self._start_io_threads(self._process)
             return self._process
 
+    def _receive_preview(self, process, message, data):
+        with self._lock:
+            preview = self._preview
+            if (self._process is not process or preview is None or data
+                    or message.keys() != {"ocr_preview", "result"}
+                    or type(message["ocr_preview"]) is not int
+                    or message["ocr_preview"] != preview.request_id):
+                raise ValueError("Unexpected OCR preview reply")
+            self._preview = None
+        rows = message["result"]
+        try:
+            if rows is not None:
+                rows = self._ocr_rows(rows, preview.width, preview.height)
+        except LiveModelError as error:
+            preview.future.set_result(None)
+            raise ValueError(str(error)) from error
+        preview.future.set_result(rows)
+
     def _start_io_threads(self, process) -> None:
         events: Queue = Queue()
         write_queue: Queue = Queue()
@@ -382,6 +438,9 @@ class LiveModelClient:
                         events.put(("reply", None))
                         return
                     message, data = packet
+                    if "ocr_preview" in message:
+                        self._receive_preview(process, message, data)
+                        continue
                     if "phase" in message:
                         phase = message["phase"]
                         if (message.keys() != {"phase"} or data
@@ -412,6 +471,13 @@ class LiveModelClient:
                     events.put(("reply", packet))
             except (OSError, ValueError) as error:
                 events.put(("error", error))
+            finally:
+                with self._lock:
+                    pending = self._preview if self._process is process else None
+                    if pending is not None:
+                        self._preview = None
+                if pending is not None:
+                    pending.future.set_result(None)
 
         def write_loop() -> None:
             try:
@@ -535,9 +601,12 @@ class LiveModelClient:
             self._closed = True
             self._active_request_id = None
             process, self._process = self._process, None
+            preview, self._preview = self._preview, None
             write_queue, self._write_queue = self._write_queue, None
             self._events = None
             self._io_process = None
+        if preview is not None:
+            preview.future.set_result(None)
         if write_queue is not None:
             write_queue.put(None)
         if process is None:

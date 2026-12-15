@@ -468,6 +468,23 @@ def _serve(input_stream, output_stream, resources):
 
     stop_reader = Event()
     pipe_input = _pipe_input_stream(input_stream, stop_reader)
+    # A single ONNX instance is shared with foreground OCR. Translation remains
+    # on the main worker thread, including all streaming and cancellation state.
+    ocr_lock = Lock()
+    preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-ocr")
+
+    def preview_ocr(request, pixels):
+        rows = None
+        try:
+            frame = _decode_frame(request, pixels)
+            with ocr_lock:
+                if ocr is not None:
+                    rows = _recognize(ocr, frame)
+        except Exception:
+            # The ordinary OCR path will retry and report any persistent error.
+            rows = None
+        with suppress(OSError, ValueError):
+            send_packet({"ocr_preview": request["request_id"], "result": rows})
 
     def read_stdin() -> None:
         try:
@@ -475,6 +492,9 @@ def _serve(input_stream, output_stream, resources):
                 request, binary = packet
                 if request.get("op") == "cancel" and not binary and type(rid := request.get("request_id")) is int:
                     register_cancel(rid)
+                    continue
+                if request.get("op") == "ocr_preview" and type(request.get("request_id")) is int:
+                    preview_pool.submit(preview_ocr, request, binary)
                     continue
                 request_queue.put(("packet", packet))
         except (OSError, ValueError) as error:
@@ -620,7 +640,8 @@ def _serve(input_stream, output_stream, resources):
                         report_phase("loading_ocr")
                         ocr = _load_ocr(OCRSettings(request.get("det", "small"), request.get("rec", "small")))
                     report_phase("recognizing")
-                    result = _recognize(ocr, frame)
+                    with ocr_lock:
+                        result = _recognize(ocr, frame)
                 elif operation == "detect_text":
                     frame = _decode_frame(request, binary)
                     size = request.get("det", VISION_DET_SIZE)
@@ -813,6 +834,7 @@ def _serve(input_stream, output_stream, resources):
     finally:
         stop_reader.set()
         reader_thread.join(timeout=0.1)
+        preview_pool.shutdown(wait=True, cancel_futures=True)
 
 
 def main():

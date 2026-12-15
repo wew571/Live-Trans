@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 from collections import OrderedDict, deque
+from concurrent.futures import Future, wait
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from math import isfinite
@@ -42,6 +43,8 @@ Box = tuple[int, int, int, int]  # left, top, right, bottom, relative to region
 Frame = NDArray[np.uint8]
 _DIALOGUE_EXTENSION_SECONDS = 3
 _STROKE_CHECK_INTERVAL = 0.04
+# A short CT2 translation can finish before the next full-screen OCR pass.
+_PREVIEW_CONFIRM_SECONDS = 0.20
 _SPEAKER_CACHE_SIZE = 128
 _CONTEXTUAL_CACHE_SIZE = 256
 _AMBIGUOUS_SPEAKERS = frozenset({
@@ -87,6 +90,10 @@ class _Models(Protocol):
     def prepare(self) -> None: ...
 
     def ocr(self, frame: Frame) -> list[tuple[Box, str]]: ...
+
+    def prefetch_ocr(self, frame: Frame) -> Future | None: ...
+
+    def finish_ocr(self, future: Future, frame: Frame) -> list[tuple[Box, str]]: ...
 
     def translate(self, texts: list[str]) -> list[str]: ...
 
@@ -383,6 +390,16 @@ class _DialogueTurn:
         )
 
 
+@dataclass(frozen=True)
+class _OcrPreview:
+    frame: Frame
+    index: int
+    generation: int
+    revision: int
+    models: _Models
+    future: Future
+
+
 class LiveTranslationSession:
     """A latest-frame pipeline. Only ``poll()`` delivers updates to the UI."""
 
@@ -452,6 +469,12 @@ class LiveTranslationSession:
         self._models: _Models | None = None
         self._inflight_models: _Models | None = None
         self._inflight_signature: TextStrokeSignature | None = None
+        self._inflight_cancelled = False
+        self._ocr_preview: _OcrPreview | None = None
+        self._preview_checked: Frame | None = None
+        self._active_frame: Frame | None = None
+        self._active_ocr_index = 0
+        self._active_ocr_text: tuple[str, ...] = ()
         self._preparing_models = False
         self._model_close_thread: Thread | None = None
 
@@ -480,13 +503,24 @@ class LiveTranslationSession:
                 raise LiveRequestCancelled("Stale live inference request cancelled")
             self._inflight_models = models
             self._inflight_signature = stroke_signature
+            self._inflight_cancelled = False
         try:
             yield
+            with self._state:
+                preview = None if self._inflight_cancelled else self._pending_preview()
+            if preview is not None and not preview.future.done():
+                # Never block capture or the pipe reader while confirming a changed frame.
+                wait([preview.future], timeout=_PREVIEW_CONFIRM_SECONDS)
         finally:
             with self._state:
+                superseded = self._inflight_cancelled or self._preview_replaces_dialogue()
+                stale = analysis is not None and not self._analysis_is_current(analysis)
                 if self._inflight_models is models:
                     self._inflight_models = None
                     self._inflight_signature = None
+                    self._inflight_cancelled = False
+        if superseded or stale:
+            raise LiveRequestCancelled("Dialogue changed during translation")
 
     def start(self, region: Region, *, reset_context=True) -> None:
         if region[2] <= 0 or region[3] <= 0:
@@ -821,6 +855,9 @@ class LiveTranslationSession:
         self._once_needs_frame = False
         self._completed_once = None
         self._last_captured = None
+        self._active_frame = None
+        self._ocr_preview = None
+        self._preview_checked = None
         self._last_capture_box = None
         self._completed_context_frame = None
         self._pending_frame = None
@@ -951,6 +988,50 @@ class LiveTranslationSession:
                 raise TimeoutError('Timed out waiting for a matching frame from the capture source.')
             sleep(min(self._interval, remaining))
 
+    def _prefetch_pending(self, models, frame, boxes):
+        """Called under _state after two matching samples. Never wait for OCR here."""
+        prefetch = getattr(models, "prefetch_ocr", None)
+        if (prefetch is None or self._active_frame is None or frame is self._active_frame
+                or (len(self._frame_crops) > 1 and not boxes)):
+            return
+        if self._preview_checked is frame:
+            return
+        # Ignore small capture jitter just as foreground OCR does. A saturated
+        # preview slot is retried on the next tick for the newest frame only.
+        self._preview_checked = frame
+        gate = CropOcrGate()
+        index, tile = 0, frame
+        if boxes:
+            for index, (left, top, right, bottom) in enumerate(boxes):
+                tile = frame[top:bottom, left:right]
+                if gate._different(tile, self._active_frame[top:bottom, left:right]):
+                    break
+            else:
+                return
+        elif not gate._different(frame, self._active_frame):
+            return
+        future = prefetch(tile)
+        if future is None:
+            self._preview_checked = None
+        else:
+            self._ocr_preview = _OcrPreview(
+                frame, index, self._generation, self._context_revision, models, future,
+            )
+
+    def _read_ocr(self, models, tile, frame, index):
+        with self._state:
+            preview = self._ocr_preview
+            if (preview is not None and frame is preview.frame and preview.index == index
+                    and preview.generation == self._generation and preview.revision == self._context_revision
+                    and preview.models is models):
+                self._ocr_preview = None
+            else:
+                preview = None
+        rows = models.finish_ocr(preview.future, tile) if preview else models.ocr(tile)
+        self._active_ocr_index = index
+        self._active_ocr_text = tuple(text for _, text in rows)
+        return rows
+
     def _capture_frames(self, capture: _Capture, region: Region) -> None:
         size = region[2:]
         supports_crop_box = self._supports_crop_box(capture)
@@ -1004,18 +1085,26 @@ class LiveTranslationSession:
                         self._pending_capture_box = self._last_capture_box
                         self._state.notify_all()
                     sample = frame if frame is not None else self._last_captured
+                    if changed:
+                        self._ocr_preview = None
+                        self._preview_checked = None
+                    if (not changed and self._pending_frame is not None and self._inflight_models is not None
+                            and not self._use_vision and not self._inflight_cancelled):
+                        self._prefetch_pending(self._inflight_models, self._pending_frame, diff_boxes)
                     if (
                         sample is not None
                         and self._inflight_models is not None
                         and self._once_id is None
                         and self._inflight_signature is not None
-                        and self._inflight_signature.should_cancel(sample, perf_counter())
+                        and (self._preview_replaces_dialogue()
+                             or self._inflight_signature.should_cancel(sample, perf_counter()))
                     ):
                         inflight_to_cancel = self._capture_inflight(self._inflight_models)
                         if inflight_to_cancel[1] is not None or not hasattr(
                             inflight_to_cancel[0], "active_request_id",
                         ):
                             self._inflight_signature = None
+                            self._inflight_cancelled = True
                         else:
                             inflight_to_cancel = (None, None)
             if inflight_to_cancel[0] is not None:
@@ -1030,6 +1119,21 @@ class LiveTranslationSession:
                     wait_fn(remaining)
                 else:
                     sleep(remaining)
+
+    def _pending_preview(self):
+        preview = self._ocr_preview
+        if (preview is None or preview.index != self._active_ocr_index
+                or preview.models is not self._inflight_models or preview.frame is not self._pending_frame
+                or preview.generation != self._generation or preview.revision != self._context_revision):
+            return None
+        return preview
+
+    def _preview_replaces_dialogue(self):
+        preview = self._pending_preview()
+        if preview is None or not preview.future.done():
+            return False
+        rows = preview.future.result()
+        return bool(rows) and tuple(text for _, text in rows) != self._active_ocr_text
 
     def _analysis_is_current(self, key: tuple[int, int | None]) -> bool:
         """Check the captured generation and, for contextual work, its history revision under lock."""
@@ -1055,7 +1159,8 @@ class LiveTranslationSession:
         if not lines:
             return
         with self._state:
-            if not self._analysis_is_current(analysis) or self._region is None or self._render_gate is not None:
+            if (self._inflight_cancelled or not self._analysis_is_current(analysis)
+                    or self._region is None or self._render_gate is not None):
                 return
             self._update = LiveUpdate(
                 self._region,
@@ -1149,6 +1254,7 @@ class LiveTranslationSession:
                     frame_capture_box = None
                 else:
                     frame, self._pending_frame = self._pending_frame, None
+                    self._active_frame = frame
                     frame_capture_box, self._pending_capture_box = self._pending_capture_box, None
                     script_refresh, self._script_refresh = self._script_refresh, False
                     temp_refresh, self._temp_refresh = self._temp_refresh, False
@@ -1457,7 +1563,7 @@ class LiveTranslationSession:
                         if not needs_ocr:
                             continue
                         active_gate = gate
-                    detected = models.ocr(ocr_frame)
+                    detected = self._read_ocr(models, ocr_frame, frame, 0)
                     sig = (
                         TextStrokeSignature.from_boxes(
                             ocr_frame, [b for b, _ in detected], check_interval=_STROKE_CHECK_INTERVAL,
@@ -1581,7 +1687,8 @@ class LiveTranslationSession:
             )
         perf_on = live_perf.is_enabled()
         t_ocr0 = perf_counter() if perf_on else 0.0
-        detected = [(box, strip_lone_surrogates(text)) for box, text in models.ocr(np.ascontiguousarray(tile))]
+        rows = self._read_ocr(models, np.ascontiguousarray(tile), capture_frame, crop_index)
+        detected = [(box, strip_lone_surrogates(text)) for box, text in rows]
         if perf_on:
             live_perf.record(
                 "ocr_crop",

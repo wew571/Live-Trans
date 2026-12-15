@@ -251,6 +251,133 @@ class Models:
         self.closed.set()
 
 
+@pytest.mark.parametrize("contextual", [False, True])
+def test_parallel_ocr_only_commits_the_latest_frame(contextual):
+    from concurrent.futures import Future
+
+    screen = Screen()
+    started, release, previewed = (threading.Event() for _ in range(3))
+    received = []
+    histories = []
+
+    class Overlap(Models):
+        def prefetch_ocr(self, frame):
+            future = Future()
+            future.set_result(self.ocr(frame))
+            previewed.set()
+            return future
+
+        def finish_ocr(self, future, frame):
+            received.append(int(frame[0, 0, 0]))
+            return future.result()
+
+        def translate(self, texts):
+            if not started.is_set():
+                started.set()
+                assert release.wait(4)
+            return super().translate(texts)
+
+        def translate_contextual(self, text, **context):
+            histories.append(context["history"])
+            return self.translate([text])[0]
+
+    models = Overlap()
+    models.text[2] = "Intermediate sentence"
+    session = LiveTranslationSession(lambda: models, capture_factory=screen.open,
+                                     group_dialogue=contextual, history_turns=2 if contextual else 0)
+    try:
+        session.start(REGION)
+        assert started.wait(3)
+        for value in (2, 3):
+            previewed.clear()
+            screen.show(value)
+            assert previewed.wait(3)
+        release.set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None:
+                assert not update.error
+                if update.lines:
+                    assert update.lines[0].source == "Third line"
+                    break
+            time.sleep(.005)
+        else:
+            pytest.fail("Missing latest dialogue")
+        assert models.ocr_values == [1, 2, 3]
+        assert received == [3]
+        assert models.batches == [["First line"], ["Third line"]]
+        if contextual:
+            assert histories == [(), ()]
+        # A late first result must not be cached for the next occurrence.
+        screen.show(1)
+        deadline = time.monotonic() + 3
+        while len(models.batches) < 3 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert models.batches[-1] == ["First line"]
+    finally:
+        release.set()
+        session.close()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_preview_matches_crop_and_session_generation(restart):
+    from concurrent.futures import Future
+
+    started, release, previewed = (threading.Event() for _ in range(3))
+    screen = Screen()
+    used = []
+
+    class Crops(Models):
+        def prefetch_ocr(self, frame):
+            # Both regions changed. Only the first changed tile is eligible.
+            assert frame.shape == (4, 4, 3)
+            future = Future()
+            future.set_result(self.ocr(frame))
+            previewed.set()
+            return future
+
+        def finish_ocr(self, future, frame):
+            used.append(int(frame[0, 0, 0]))
+            return future.result()
+
+        def translate_contextual(self, text, **kwargs):
+            if not started.is_set():
+                started.set()
+                assert release.wait(4)
+            return "VI " + text
+
+    models = Crops()
+    region = (0, 0, 8, 4)
+    crops = ((live_translation.WindowCrop(0, 0, .5, 1), "dialogue", ""),
+             (live_translation.WindowCrop(.5, 0, 1, 1), "dialogue", ""))
+    session = LiveTranslationSession(lambda: models, capture_factory=screen.open,
+                                     frame_crops=crops, group_dialogue=True)
+    try:
+        session.start(region)
+        assert started.wait(3)
+        screen.show(3)
+        assert previewed.wait(3)
+        if restart:
+            session.stop()
+            session.start(region)
+        release.set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            update = session.poll()
+            if update is not None:
+                assert not update.error
+                if [line.source for line in update.lines] == ["Third line", "Third line"]:
+                    break
+            time.sleep(.005)
+        else:
+            pytest.fail("Both crops must reach the latest frame")
+        assert used == ([] if restart else [3])
+    finally:
+        release.set()
+        session.close()
+
+
 def test_model_shutdown_reports_busy_until_worker_is_closed():
     screen, models = Screen(), Models()
     release = threading.Event()
