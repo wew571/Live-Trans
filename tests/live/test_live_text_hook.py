@@ -5443,3 +5443,121 @@ def test_delayed_relocate_retires_located_widget_when_disappeared_from_screen(mo
         assert refined.box == dialogue_box
     finally:
         session.close()
+
+
+def test_initial_multi_widget_burst_holds_unlocated_hidden_siblings_without_flashing_fallback(
+    monkeypatch, tmp_path,
+):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models)
+    emit = _widget_sender(send)
+    dialogue_box = (160, 760, 900, 860)
+    visible_screen = {"Main dialogue line.": dialogue_box}
+    relocate_done = Event()
+
+    def locate_targets(targets):
+        boxes = tuple(visible_screen.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        if len(targets) == 3:
+            relocate_done.set()
+        return live_text_hook._LocateOutcome((1000, 900), boxes, recognized, True, True)
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.02)
+    try:
+        emit("main", 1, "Main dialogue line.")
+        emit("hello", 1, "Hello")
+        emit("log0", 1, "Hidden backlog line.")
+        first = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert _sources(first) == ["Main dialogue line."]
+        assert first.box == dialogue_box
+        assert relocate_done.wait(3)
+        _wait_for(lambda: not session._slots[0].pending_relocate_items)
+        assert session.poll() is None
+    finally:
+        session.close()
+
+
+def test_staggered_choice_fade_in_held_at_45ms_promotes_at_260ms_relocate(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models)
+    emit = _widget_sender(send)
+    box1 = (240, 300, 640, 340)
+    box2 = (240, 370, 640, 410)
+    box3 = (240, 440, 640, 480)
+    pass_count = [0]
+
+    def locate_targets(targets):
+        pass_count[0] += 1
+        if pass_count[0] == 1:
+            visible = {"Choice A": box1}
+        else:
+            visible = {"Choice A": box1, "Choice B": box2, "Choice C": box3}
+        boxes = tuple(visible.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        return live_text_hook._LocateOutcome((1000, 900), boxes, recognized, True, True)
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.02)
+    try:
+        emit("c1", 1, "Choice A")
+        emit("c2", 1, "Choice B")
+        emit("c3", 1, "Choice C")
+        first = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert _sources(first) == ["Choice A"]
+        assert first.box == box1
+
+        promoted = _wait_for(session.poll)
+        assert _sources(promoted) == ["Choice A", "Choice B", "Choice C"]
+        assert [it.box for it in (promoted, *promoted.extra)] == [box1, box2, box3]
+    finally:
+        session.close()
+
+
+def test_single_or_all_unlocated_stylized_font_still_renders_fallback(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Stylized.exe", models)
+    emit = _widget_sender(send)
+
+    def submit_locate():
+        targets = session._active_locate_targets
+        future = Future()
+        future.set_result(
+            live_text_hook._LocateOutcome(
+                (1000, 900), (None,) * len(targets), ("",) * len(targets), True, True,
+            )
+        )
+        return future
+
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    try:
+        emit("c1", 1, "Stylized Option 1")
+        emit("c2", 1, "Stylized Option 2")
+        sub = _wait_for(lambda: (res := session.poll()) and not res.layout_only and res)
+        assert _sources(sub) == ["Stylized Option 1", "Stylized Option 2"]
+        assert [it.box for it in (sub, *sub.extra)] == [None, None]
+    finally:
+        session.close()

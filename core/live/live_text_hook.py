@@ -418,6 +418,7 @@ class _SlotState:
     display_choice_groups: set[str] = field(default_factory=set)
     pending_items: list[HookTurn] = field(default_factory=list)
     active_items: list[_ActiveSlotItem] = field(default_factory=list)
+    pending_relocate_items: list[_ActiveSlotItem] = field(default_factory=list)
     last_single: HookTurn | None = None
     shadow_active_hit: tuple[HookTurn, float] | None = None
     dirty: bool = False
@@ -433,6 +434,7 @@ class _SlotState:
         self.display_choice_groups.clear()
         self.pending_items.clear()
         self.active_items.clear()
+        self.pending_relocate_items.clear()
         self.last_single = None
         self.shadow_active_hit = None
         self.dirty = False
@@ -790,6 +792,7 @@ class LiveTextHookSession:
             before = len(slot.active_items), len(slot.pending_items)
             slot.active_items = [it for it in slot.active_items if current(it.sources)]
             slot.pending_items = [it for it in slot.pending_items if current(it.sources)]
+            slot.pending_relocate_items = [it for it in slot.pending_relocate_items if current(it.sources)]
             if before != (len(slot.active_items), len(slot.pending_items)):
                 changed = True
                 if not slot.pending_items:
@@ -2052,6 +2055,21 @@ class LiveTextHookSession:
         if live_widgets:
             slot.display_widgets = live_widgets
 
+    @staticmethod
+    def _split_unlocated_siblings(slot, next_slot, outcome):
+        slot.pending_relocate_items.clear()
+        if (
+            outcome is not None
+            and outcome.frame_captured
+            and outcome.rec_used
+            and len(next_slot) >= 2
+            and any(it.box is not None for it in next_slot)
+            and any(it.box is None and it.sources for it in next_slot)
+        ):
+            slot.pending_relocate_items = [it for it in next_slot if it.box is None and it.sources]
+            return [it for it in next_slot if it.box is not None or not it.sources]
+        return next_slot
+
     def _finish_slot_tasks(self, slot, tasks, completed, now):
         submitted = {id(task.turn) for task in tasks}
         slot.pending_items = [t for t in slot.pending_items if id(t) not in submitted]
@@ -2075,14 +2093,16 @@ class LiveTextHookSession:
                     return
                 s0 = tuple(self._slots[0].active_items)
                 s1 = tuple(self._slots[1].active_items) if self._dual_streams else ()
-                if not s0 and not s1:
+                p0 = tuple(self._slots[0].pending_relocate_items)
+                p1 = tuple(self._slots[1].pending_relocate_items) if self._dual_streams else ()
+                if not s0 and not s1 and not p0 and not p1:
                     return
                 if self._locate_executor is None:
                     self._locate_executor = ThreadPoolExecutor(
                         max_workers=1, thread_name_prefix="text-hook-locate",
                     )
                 executor = self._locate_executor
-                targets = tuple(it.source for it in (*s0, *s1))
+                targets = tuple(it.source for it in (*s0, *s1, *p0, *p1))
             try:
                 future = executor.submit(self._locate_subtitles, targets)
                 refined = future.result()
@@ -2095,8 +2115,15 @@ class LiveTextHookSession:
                     return
                 cur_s0 = self._slots[0].active_items
                 cur_s1 = self._slots[1].active_items if self._dual_streams else []
+                cur_p0 = self._slots[0].pending_relocate_items
+                cur_p1 = self._slots[1].pending_relocate_items if self._dual_streams else []
                 # Same length is insufficient when a widget was replaced during OCR.
-                if tuple(cur_s0) != s0 or tuple(cur_s1) != s1:
+                if (
+                    tuple(cur_s0) != s0
+                    or tuple(cur_s1) != s1
+                    or tuple(cur_p0) != p0
+                    or tuple(cur_p1) != p1
+                ):
                     return
                 any_changed = False
                 idx = 0
@@ -2156,6 +2183,56 @@ class LiveTextHookSession:
                 )
                 if pruned_0 or pruned_1:
                     any_changed = True
+
+                def _promote_pending(pending_items, active_list, slot):
+                    nonlocal idx
+                    promoted: list[_ActiveSlotItem] = []
+                    occupied = {it.box for it in active_list if it.box is not None}
+                    for it in pending_items:
+                        cand_box = refined.boxes[idx] if idx < len(refined.boxes) else None
+                        cand_ocr = refined.ocr_texts[idx] if idx < len(refined.ocr_texts) else ""
+                        idx += 1
+                        if (
+                            refined.rec_used
+                            and cand_box is not None
+                            and cand_box not in occupied
+                            and self._widgets.current(it.sources)
+                        ):
+                            promoted.append(
+                                replace(it, size=refined.size, box=cand_box, matched_ocr=cand_ocr),
+                            )
+                            occupied.add(cand_box)
+                    slot.pending_relocate_items.clear()
+                    if promoted:
+                        merged = sorted([*active_list, *promoted], key=self._widget_order)
+                        live_widgets = {
+                            (source.stream, source.object_id)
+                            for item in merged
+                            for source in item.sources
+                            if self._widgets.current(item.sources)
+                        }
+                        if live_widgets:
+                            slot.display_widgets = live_widgets
+                        return merged, True
+                    if pending_items:
+                        live_widgets = {
+                            (source.stream, source.object_id)
+                            for item in active_list
+                            for source in item.sources
+                            if self._widgets.current(item.sources)
+                        }
+                        if live_widgets:
+                            slot.display_widgets = live_widgets
+                    return active_list, False
+
+                if p0:
+                    new_s0, promoted_0 = _promote_pending(p0, new_s0, self._slots[0])
+                    if promoted_0:
+                        any_changed = True
+                if self._dual_streams and p1:
+                    new_s1, promoted_1 = _promote_pending(p1, new_s1, self._slots[1])
+                    if promoted_1:
+                        any_changed = True
                 if self._dual_streams and refined.rec_used:
                     if self._slots[0].updated_at_pc > self._slots[1].updated_at_pc + _STALE_SLOT_AGE_SECONDS:
                         kept_s1 = [it for it, cand_box in raw_s1 if cand_box is not None]
@@ -2676,6 +2753,7 @@ class LiveTextHookSession:
                                         matched_ocr=ocr_t,
                                     )
                                 )
+                            next_slot0 = self._split_unlocated_siblings(self._slots[0], next_slot0, outcome)
                             self._reconcile_slot_survivors(
                                 self._slots[0], prior_0, reset_0, outcome, len(base_targets), next_slot0,
                             )
@@ -2730,6 +2808,7 @@ class LiveTextHookSession:
                                             matched_ocr=ocr_t,
                                         )
                                     )
+                                next_slot1 = self._split_unlocated_siblings(self._slots[1], next_slot1, outcome)
                                 self._reconcile_slot_survivors(
                                     self._slots[1], prior_1, reset_1, outcome, len(base_targets) + len(prior_0), next_slot1,
                                 )
@@ -2784,6 +2863,11 @@ class LiveTextHookSession:
                                 and not outcome.is_legacy_atri
                                 and outcome.frame_captured
                             ):
+                                if (
+                                    self._slots[0].pending_relocate_items
+                                    or (self._dual_streams and self._slots[1].pending_relocate_items)
+                                ):
+                                    needs_relocate = True
                                 for it in combined_active:
                                     norm_src = _normalize_anchor_text(it.source)
                                     norm_ocr = _normalize_anchor_text(it.matched_ocr)
