@@ -41,7 +41,8 @@ from frontend.live.live_game_layout import (
     save_desktop_script_selection, save_desktop_selection, save_layout,
 )
 from frontend.live.live_overlay import (
-    LiveOverlay, RegionPicker, primary_screen_region, set_capture_exclusion, virtual_screen_region,
+    HOOK_FALLBACK_POLICY, LiveOverlay, RegionPicker, hook_fallback_boxes,
+    primary_screen_region, set_capture_exclusion, virtual_screen_region,
 )
 from frontend.settings.ocr_settings_window import OCRSettingsWindow
 from frontend.settings.web_settings import WebSettingsSession
@@ -2940,25 +2941,16 @@ class ControlPanel(ctk.CTk):
             raw_extra = getattr(line, "extra", ())
             extra = tuple(raw_extra) if isinstance(raw_extra, (tuple, list)) else ()
             items = (line, *extra)
-            margin = width // 16
-            base_top = height * 4 // 5
-            base_bottom = height * 9 // 10
-            band_h = max(28, base_bottom - base_top)
-            fallback_count = 0
+            anchors = tuple(
+                item.box if item.box is not None and item.size == (width, height) else None
+                for item in items
+            )
+            fallback = iter(hook_fallback_boxes(width, height, anchors))
             translated_lines = []
-            for item in items:
-                detected = item.box if item.box is not None and item.size == (width, height) else None
-                if detected is not None:
-                    box = detected
-                elif fallback_count == 0:
-                    box = (margin, base_top, width - margin, base_bottom)
-                    fallback_count += 1
-                else:
-                    shift = fallback_count * (band_h + 8)
-                    top = max(0, base_top - shift)
-                    bottom = min(height, top + band_h)
-                    box = (margin, top, width - margin, bottom)
-                    fallback_count += 1
+            for item, detected in zip(items, anchors):
+                box = detected if detected is not None else next(fallback, None)
+                if box is None:
+                    continue
                 translated_lines.append(
                     TranslatedLine(
                         box,
@@ -2966,6 +2958,7 @@ class ControlPanel(ctk.CTk):
                         item.translation,
                         compact_background=detected is None,
                         cover_source=detected is not None,
+                        box_policy=HOOK_FALLBACK_POLICY if detected is None else "cover_box",
                     )
                 )
             raw_tps = getattr(self._hook_session, "tokens_per_second", None)
@@ -2981,6 +2974,7 @@ class ControlPanel(ctk.CTk):
             self._render_live_update(
                 update, self._hook_region,
                 record_history=subtitle is not None and getattr(subtitle, "layout_only", False) is not True,
+                history_lines=items if len(translated_lines) < len(items) else None,
             )
 
     def _close_text_hook(self):
@@ -3305,7 +3299,7 @@ class ControlPanel(ctk.CTk):
             self._live_overlay.hide()
             self._set_status("status_once_empty", "#f9e2af")
 
-    def _render_live_update(self, update, region, *, record_history=True):
+    def _render_live_update(self, update, region, *, record_history=True, history_lines=None):
         token_count = getattr(update, "token_count", None)
         if token_count is not None and token_count != self._token_count:
             self._update_token_meter(token_count)
@@ -3341,9 +3335,10 @@ class ControlPanel(ctk.CTk):
             and getattr(self._hook_session, "selected_stream", None)
             and getattr(self._hook_session, "selected_secondary_stream", None)
         )
+        history_lines = update.lines if history_lines is None else history_lines
         dedup_active_hook = is_hook and (
             same_rev_hook_dedup
-            or len(update.lines) > 1
+            or len(history_lines) > 1
             or len(self._hook_active_canon_pairs) > 1
             or both_hook_slots_active
             or self._hook_logged_dual
@@ -3351,7 +3346,7 @@ class ControlPanel(ctk.CTk):
         current_canon_pairs: set[tuple[str, str]] = set()
         pairs = set()
         seen_in_update = set()
-        for line in update.lines:
+        for line in history_lines:
             pair = (line.source, line.translation)
             pairs.add(pair)
             canonical_key = canonical_live_key(line.source)

@@ -6309,3 +6309,77 @@ def test_performance_window_charts_completed_translations_at_dashboard_size(pane
         if window is not None and window.winfo_exists():
             window.destroy()
         dashboard._performance_window = None
+
+
+def test_hook_fallback_overflow_stays_in_lower_half_and_preserves_history(panel):
+    from core.live.live_text_hook import HookSubtitle
+
+    dashboard, _, overlay = panel
+    hook = Mock(selected_stream="main", selected_secondary_stream=None, selected_speaker_stream=None,
+                token_count=0, source_revision=1)
+    hook.streams.return_value = ()
+    hook.poll_hook_notice.return_value = None
+    hook.poll.return_value = HookSubtitle(
+        "Main", "Bản dịch chính",
+        extra=(HookSubtitle("Anchored", "Vị trí gốc", (480, 320), (10, 201, 470, 235)),
+               *(HookSubtitle(f"Option {i}", f"Lựa chọn số {i}.") for i in range(1, 33))),
+    )
+    dashboard._live_overlay = overlay
+    dashboard._hook_session = hook
+    dashboard._hook_region = (0, 0, 480, 320)
+    dashboard._hook_target = Mock()
+    dashboard._hook_target.bounds.return_value = dashboard._hook_region
+    dashboard._hook_target.is_foreground.return_value = True
+    try:
+        dashboard._poll_text_hook()
+        _, lines = overlay.render.call_args.args
+        assert lines[0].source == "Main"
+        assert lines[1].box == (10, 201, 470, 235) and lines[1].cover_source
+        fallback = sorted((line.box for line in lines if not line.cover_source), key=lambda box: box[1])
+        assert 1 < len(fallback) < 33
+        assert all(160 <= top < bottom <= 288 and (bottom <= 201 or top >= 235)
+                   for _, top, _, bottom in fallback)
+        assert all(a[3] <= b[1] for a, b in zip(fallback, fallback[1:]))
+        history = dashboard.history_box.get("1.0", "end")
+        assert "Lựa chọn số 32." in history
+
+        # Resize between hook events; the cached snapshot is laid out again.
+        hook.poll.return_value = None
+        dashboard._hook_target.bounds.return_value = (0, 0, 1920, 1080)
+        dashboard._poll_text_hook()
+        _, resized_lines = overlay.render.call_args.args
+        assert len(resized_lines) > len(lines)
+        assert not any(line.cover_source for line in resized_lines)
+        assert all(540 <= line.box[1] < line.box[3] <= 972 for line in resized_lines)
+        assert dashboard.history_box.get("1.0", "end") == history
+    finally:
+        dashboard._hook_session = None
+
+
+def test_hook_long_fallback_draws_inside_its_band(panel):
+    import numpy as np
+    from core.live.live_translation import TranslatedLine
+    from frontend.live.live_overlay import HOOK_FALLBACK_POLICY, LiveOverlay
+
+    dashboard, _, _ = panel
+    overlay = LiveOverlay(dashboard)
+    region = (0, 0, 320, 240)
+    boxes = ((20, 180, 300, 208), (20, 140, 300, 168))
+    try:
+        overlay.prepare(region)
+        overlay._font_scale = 200
+        overlay.render(region, tuple(
+            TranslatedLine(box, f"Source {i}", "Một lựa chọn hội thoại rất dài. " * 100,
+                           compact_background=True, box_policy=HOOK_FALLBACK_POLICY)
+            for i, box in enumerate(boxes)
+        ))
+        drawn = overlay.rendered_boxes
+        assert len(drawn) == 2
+        for box, band in zip(drawn, reversed(boxes)):
+            assert band[1] <= box[1] < box[3] <= band[3]
+        _, tile, bounds = overlay._last_tile
+        alpha = np.asarray(tile)[:, :, 3]
+        painted = set(np.where(alpha.any(axis=1))[0] + bounds[1])
+        assert painted and painted <= {y for _, top, _, bottom in boxes for y in range(top, bottom)}
+    finally:
+        overlay.close()

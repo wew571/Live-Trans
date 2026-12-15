@@ -871,10 +871,59 @@ def _overlapping_min_top(
     return min_top
 
 
+HOOK_FALLBACK_POLICY = "hook_fallback"
+
+
+def hook_fallback_boxes(width, height, anchors):
+    """Pack unlocated Text Hook items in the lower half, clear of located text."""
+    count = anchors.count(None)
+    if not count or width <= 0 or height <= 0:
+        return []
+    gap, min_row = 8, 28
+    top, bottom = height // 2, height * 9 // 10
+    free = []
+    cursor = top
+    for start, end in sorted((box[1] - gap, box[3] + gap) for box in anchors if box is not None):
+        if end <= cursor:
+            continue
+        if start >= bottom:
+            break
+        if start > cursor:
+            free.append((cursor, start))
+        cursor = end
+    if cursor < bottom:
+        free.append((cursor, bottom))
+
+    def capacity(row):
+        return sum((end - start + gap) // (row + gap) for start, end in free)
+
+    # Keep the normal subtitle height when space allows, then compress rows.
+    preferred = max(min_row, bottom - height * 4 // 5)
+    low, high = min_row, preferred
+    row = min_row
+    while low <= high:
+        mid = (low + high) // 2
+        if capacity(mid) >= count:
+            row = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+
+    margin = width // 16
+    boxes = []
+    for start, end in reversed(free):
+        while end - row >= start and len(boxes) < count:
+            boxes.append((margin, end - row, width - margin, end))
+            end -= row + gap
+    return boxes
+
+
 _VALID_BOX_POLICIES = frozenset({"cover_box", "fit_text", "compact_bottom"})
 
 
 def _normalize_box_policy(box_policy: object, *, compact_background: bool = False) -> str:
+    if box_policy == HOOK_FALLBACK_POLICY:
+        return HOOK_FALLBACK_POLICY
     if compact_background:
         return "compact_bottom"
     return box_policy if box_policy in _VALID_BOX_POLICIES else "cover_box"
@@ -1278,7 +1327,7 @@ class LiveOverlay:
                 (canvas_box(line.box, region, size), index, line)
                 for index, line in enumerate(active_lines)
             ),
-            key=lambda item: (item[0][1], item[0][0], item[1]),
+            key=lambda item: (_resolve_box_policy(item[2]) == HOOK_FALLBACK_POLICY, item[0][1], item[0][0], item[1]),
         )
 
         placed_boxes: list[tuple[int, int, int, int]] = []
@@ -1287,6 +1336,12 @@ class LiveOverlay:
         for box, _order, line in projected:
             compact = bool(getattr(line, "compact_background", False))
             box_policy = _resolve_box_policy(line)
+            if box_policy == HOOK_FALLBACK_POLICY and any(
+                box[0] < placed[2] and placed[0] < box[2]
+                and box[1] < placed[3] and placed[1] < box[3]
+                for placed in placed_boxes
+            ):
+                continue
             plan = self._plan_label(
                 _SCRATCH_DRAW, line.translation, box, size,
                 placed_boxes=placed_boxes,
@@ -1301,6 +1356,10 @@ class LiveOverlay:
             if self._edit_speaker is not None and getattr(line, "role", "") == "speaker":
                 if self._draw_edit_button(edit_count, line, tile_box, size):
                     edit_count += 1
+
+        if not plans:
+            self.clear()
+            return
 
         pad = max(stroke_width + 6, 8)
         dirty_left = canvas_width
@@ -1381,7 +1440,8 @@ class LiveOverlay:
         local_min_top = _overlapping_min_top(placed_boxes, est_left, est_right, min_box_top)
 
         def _fit_for_min_top(bound_top: int):
-            max_region_h = max(1, canvas_height - max(_PAD_Y, bound_top + _PAD_Y) - _PAD_Y)
+            fit_bottom = bottom if effective_policy == HOOK_FALLBACK_POLICY else canvas_height
+            max_region_h = max(1, fit_bottom - max(_PAD_Y, bound_top + _PAD_Y) - _PAD_Y)
 
             def _measure_size(candidate_size: int):
                 font = _get_font(candidate_size)
@@ -1425,6 +1485,26 @@ class LiveOverlay:
                 t_right = min(canvas_width, ink_x + text_w + _PAD_X)
                 t_h = text_h + 2 * _PAD_Y
             return ink_x, t_left, t_right, t_h
+
+        if effective_policy == HOOK_FALLBACK_POLICY:
+            top, bottom = round(top), round(bottom)
+            wrapped, measured = _fit_for_min_top(top)
+            available = bottom - top - 2 * _PAD_Y
+            if measured.text_h > available:
+                parts = wrapped.split("\n")
+                # Only the drawn label is shortened. The full text is in history.
+                keep = min(len(parts) - 1, max(0, available // _MIN_FONT_SIZE))
+                while keep >= 0:
+                    wrapped = "\n".join((*parts[:keep], "…"))
+                    measured = _measure_multiline(draw, wrapped, _MIN_FONT_SIZE, spacing, stroke_width)
+                    if measured.text_h <= available:
+                        break
+                    keep -= 1
+            ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(measured.text_w, measured.text_h, top)
+            tile_top = max(top, bottom - tile_h)
+            bg_alpha = round(255 * self._bg_opacity / 100)
+            return ((tile_left, tile_top, tile_right, bottom - 1), ink_x, tile_top + _PAD_Y,
+                    wrapped, measured, bg_alpha, spacing)
 
         wrapped, measured = _fit_for_min_top(local_min_top)
         ink_x, tile_left, tile_right, tile_h = _compute_tile_bounds(
