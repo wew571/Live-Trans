@@ -229,6 +229,9 @@ class FloatingWidget(ctk.CTkToplevel):
         self._drag_offset_x = 0
         self._drag_offset_y = 0
         self.overrideredirect(True)
+        if os.name == "nt":
+            self.attributes("-toolwindow", True)
+        self.title(f"{APP_NAME} · Controls")
         self.attributes("-topmost", True)
         self.configure(fg_color="#181825")
 
@@ -390,6 +393,9 @@ class SystemOverlayWindow(ctk.CTkToplevel):
         self._drag_x = 0
         self._drag_y = 0
         self.overrideredirect(True)
+        if os.name == "nt":
+            self.attributes("-toolwindow", True)
+        self.title(f"{APP_NAME} · System")
         self.attributes("-topmost", True)
         try:
             self.attributes("-alpha", 0.88)

@@ -238,6 +238,8 @@ class PerformanceWindow(ctk.CTkToplevel):
             self.iconbitmap(str(APP_ICON_PATH))
         except tk.TclError:
             pass
+        # CTk schedules its default Windows icon 200 ms after constructing a toplevel.
+        self.after(250, self._restore_app_icon)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda _event: self.close())
         self._build()
@@ -360,6 +362,10 @@ class PerformanceWindow(ctk.CTkToplevel):
         self.footer_label.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 6))
 
     # ── controls ────────────────────────────────────────────────────────────
+    def _restore_app_icon(self) -> None:
+        if self.winfo_exists():
+            self.iconbitmap(str(APP_ICON_PATH))
+
     def set_language(self, lang: str) -> None:
         self.lang = lang if lang in LABELS else "VI"
         texts = LABELS[self.lang]

@@ -260,6 +260,27 @@ def test_system_overlay_remains_capturable_outside_desktop_ocr(panel, monkeypatc
             dashboard.toggle_system_overlay()
 
 
+def test_floating_controls_are_tool_windows_not_taskbar_entries(panel):
+    import win32con
+    import win32gui
+    from frontend.ui import FloatingWidget
+
+    dashboard, _, _ = panel
+    floating = FloatingWidget(dashboard)
+    try:
+        sleep(0.3)
+        dashboard.update()
+        for window in (dashboard._system_overlay, floating):
+            assert window is not None and window.winfo_exists()
+            hwnd = win32gui.GetAncestor(window.winfo_id(), win32con.GA_ROOT)
+            style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            assert style & win32con.WS_EX_TOOLWINDOW
+            assert not style & win32con.WS_EX_APPWINDOW
+            assert window.title().startswith("Live Trans · ")
+    finally:
+        floating.destroy()
+
+
 def test_minimized_floating_widget_docks_under_system_overlay_and_reverts_when_closed(panel):
     dashboard, _, _ = panel
     previous_pos = dashboard._system_overlay_pos
