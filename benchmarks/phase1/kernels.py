@@ -15,6 +15,7 @@ if "--installed" not in sys.argv:
 
 import cv2
 import numpy as np
+from core.game import live_game_dictionary as game
 from core.game.live_game_dictionary import GameDictionary, GameTerm
 from core.ocr import live_ocr_onnx as ocr
 import candidates as c
@@ -66,18 +67,26 @@ def terms(n, shared):
         yield GameTerm(prefix + chr(0x5000+i) + "大学", str(i), "both")
 
 
+def scan(d, query, names):
+    threshold = game._INDEX_MIN_TERMS
+    try:
+        game._INDEX_MIN_TERMS = sys.maxsize
+        return d.dialogue(query, include_speaker_names=names)
+    finally:
+        game._INDEX_MIN_TERMS = threshold
+
+
 def dictionary(results, costs):
     for n in (0, 50, 500, 2000, 10000):
         for shared in (False, True):
             d = GameDictionary()
             d.replace(terms(n, shared))
-            new = c.Indexed(d)
             query = "明日は東京都内の学校へ電車で行きます"
             key = f"dict/{n}/{'shared' if shared else 'mixed'}"
             def base():
-                return d.dialogue(query, include_speaker_names=True)
+                return scan(d, query, True)
             def trial():
-                return new.dialogue(query, include_speaker_names=True)
+                return d.dialogue(query, include_speaker_names=True)
             costs[key] = ms(trial)[0]
             assert base() == trial()
             results[key] = paired(base, trial)
@@ -97,7 +106,6 @@ def dictionary(results, costs):
 def check_index():
     rng = random.Random(19)
     d = GameDictionary()
-    new = c.Indexed(d)
     count = hits = 0
     for version in range(2):
         items = list(terms(50, True)) + [
@@ -119,8 +127,8 @@ def check_index():
                     samples.append("今日は" + key[:i] + mid + key[end:] + "さん")
         for query in samples:
             for names in (False, True):
-                expected = d.dialogue(query, include_speaker_names=names)
-                assert expected == new.dialogue(query, include_speaker_names=names), query
+                expected = scan(d, query, names)
+                assert expected == d.dialogue(query, include_speaker_names=names), query
                 count += 1
                 hits += bool(expected)
     return [count, hits]
@@ -203,7 +211,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--installed", action="store_true")
     parser.add_argument("--gameplay", action="store_true")
-    parser.add_argument("--stage", choices=["p0"])
+    parser.add_argument("--stage", choices=["p0", "p2"])
     args = parser.parse_args()
     OUT.mkdir(exist_ok=True, parents=True)
     results, costs = {}, {}
@@ -211,6 +219,9 @@ if __name__ == "__main__":
     if args.stage == "p0":
         from core.capture_pixels import capture_bgr
         capture(results, [1, cv2.getNumThreads()], capture_bgr)
+    elif args.stage == "p2":
+        info["dictionary_checks_hits"] = check_index()
+        dictionary(results, costs)
     else:
         capture(results, [1, ocr._cpu_threads()])
         info["polygons"] = polygons(results)

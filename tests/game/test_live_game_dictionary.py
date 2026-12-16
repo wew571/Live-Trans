@@ -448,6 +448,36 @@ def test_compiled_state_precompiles_fuzzy_tuples_longest_first():
     ]
 
 
+def test_large_dictionary_matches_small_scan_across_scopes_and_edits():
+    small, large = GameDictionary(), GameDictionary()
+    padding = [GameTerm("東京都" + chr(0x5000+i) + "大学", str(i), "both") for i in range(80)]
+    entries = [
+        GameTerm("ブエナビスタ", "Buena", "both"),
+        GameTerm("アグネスタキオン", "Agnes", "dialogue"),
+        GameTerm("アグネスタキアン", "Other", "speaker"),
+        GameTerm("デアリングタクト", "Tact", "speaker"),
+        GameTerm("カレンブーケドール", "Curren", "dialogue", ("カレンブーケド一ル",)),
+        GameTerm("カナカナカナ", "Kana", "both"),
+    ]
+    small.replace(entries)
+    large.replace(padding + entries)
+    samples = ["アグネスタキエンが走った", "ﾃﾞｱﾘﾉﾝｸﾞﾀｸﾄさんとブエナビス夕",
+               "カレンブーケドオルとブエナビスタ", "デアリングタク様", "カナカナキナ"]
+    for term in entries:
+        for i in range(len(term.source)):
+            for skip, extra in [(1, ""), (0, "ノ"), (1, "ア")]:
+                samples.append(term.source[:i] + extra + term.source[i+skip:] + "さん")
+    for names in (False, True):
+        for text in samples:
+            assert large.dialogue(text, include_speaker_names=names) == small.dialogue(
+                text, include_speaker_names=names)
+    assert large.dialogue("ブエナビス夕さん") == (("ブエナビス夕", "Buena"),)
+    large.replace(padding + [GameTerm("ブエナビスタ", "Changed", "both")])
+    assert large.dialogue("ブエナビス夕さん") == (("ブエナビス夕", "Changed"),)
+    large.delete()
+    assert large.dialogue("ブエナビス夕さん") == ()
+
+
 def test_fuzzy_lookup_rejects_trailing_particles_symmetric_honorifics_and_kanji_swaps():
     dictionary = GameDictionary()
     dictionary.replace([

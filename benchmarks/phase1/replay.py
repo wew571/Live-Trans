@@ -91,6 +91,19 @@ class Client(live_models.LiveModelClient):
         return result
 
 
+def replay_dictionary(variant):
+    from core.game import live_game_dictionary as game
+    if variant == "base":
+        game._INDEX_MIN_TERMS = sys.maxsize
+    dictionary = game.GameDictionary()
+    dictionary.replace([
+        *(game.GameTerm("明日は" + chr(0x5000+i) + "大学", str(i), "dialogue") for i in range(500)),
+        game.GameTerm("学校", "trường học", "dialogue"),
+        game.GameTerm("train", "tàu", "dialogue"),
+    ])
+    return dictionary
+
+
 def run(label, flow, size):
     variant = label.rstrip("0123456789")
     assert variant in ("base", "trial")
@@ -109,8 +122,11 @@ def run(label, flow, size):
         convert = capture_bgr
     screen = client.screen = Screen(convert)
     event = Event()
+    from core.game import live_game_dictionary as game
+    threshold = game._INDEX_MIN_TERMS
+    dictionary = replay_dictionary(variant) if stage == "p2" else None
     session = LiveTranslationSession(lambda: client, capture_factory=lambda: contextlib.nullcontext(screen),
-                                     capture_fps=60, group_dialogue=True, history_turns=0, on_update=event.set)
+                                     game_dictionary=dictionary, capture_fps=60, group_dialogue=True, history_turns=0, on_update=event.set)
     print(stem, "rust gate", bool(live_ocr_gate._native), flush=True)
     parent = psutil.Process()
     try:
@@ -155,6 +171,7 @@ def run(label, flow, size):
     finally:
         session.close()
         client.close()
+        game._INDEX_MIN_TERMS = threshold
 
 
 if __name__ == "__main__":

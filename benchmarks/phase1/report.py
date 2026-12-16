@@ -88,6 +88,8 @@ if __name__ == "__main__":
             raise SystemExit("Expected --stage p0, p2 or p4")
         if stage == "p0":
             replay([11, 12], stage)
+        elif stage == "p2":
+            replay([21, 22], stage, sizes=(1280,))
         kernels(stage)
         sys.exit()
     replay([1, 2], "default")

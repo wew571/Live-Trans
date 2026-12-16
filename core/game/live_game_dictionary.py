@@ -6,6 +6,7 @@ import ntpath
 import os
 import re
 from dataclasses import asdict, dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
@@ -311,6 +312,34 @@ def _parse_speaker_list(text: str) -> dict[str, tuple[int, GameTerm]]:
     return parsed
 
 
+_INDEX_MIN_TERMS = 32
+
+
+def _pair_index(candidates) -> dict[str, list[int]]:
+    """Index three disjoint character pairs per fuzzy key (length >= 6)."""
+    postings: dict[str, list[int]] = {}
+    for i, (key, _, _) in enumerate(candidates):
+        for start in (0, len(key) // 3, 2 * len(key) // 3):
+            postings.setdefault(key[start:start + 2], []).append(i)
+    return postings
+
+
+def _shortlist(candidates, postings, text):
+    # One edit can disrupt only one pair. Keep duplicate postings for keys
+    # containing the same pair twice. False positives still go through the
+    # existing matcher and the full ambiguity pool, in original priority order.
+    seen, keep = set(), set()
+    for pair in {text[i:i + 2] for i in range(len(text) - 1)}:
+        for index in postings.get(pair, ()):
+            if index in seen:
+                keep.add(index)
+            else:
+                seen.add(index)
+    if len(keep) == len(candidates):
+        return candidates
+    return (candidates[i] for i in sorted(keep))
+
+
 @dataclass(frozen=True)
 class _DictionaryState:
     entries: tuple[GameTerm, ...]
@@ -325,6 +354,17 @@ class _DictionaryState:
     fuzzy_glossary: tuple[tuple[str, str, GameTerm], ...]
     fuzzy_dialogue_pool: tuple[tuple[str, GameTerm], ...] = ()
     fuzzy_glossary_pool: tuple[tuple[str, GameTerm], ...] = ()
+
+    # Each edit publishes a fresh state. Readers never mix revisions or scopes.
+    @cached_property
+    def dialogue_index(self):
+        return _pair_index(self.fuzzy_dialogue)
+
+    @cached_property
+    def glossary_index(self):
+        if self.fuzzy_glossary == self.fuzzy_dialogue:
+            return self.dialogue_index
+        return _pair_index(self.fuzzy_glossary)
 
 
 class GameDictionary:
@@ -469,6 +509,9 @@ class GameDictionary:
         if fuzzy_candidates:
             segments = _uncovered_cjk_segments(normalized, covered)
             if segments:
+                if len(fuzzy_candidates) >= _INDEX_MIN_TERMS:
+                    index = state.glossary_index if include_speaker_names else state.dialogue_index
+                    fuzzy_candidates = _shortlist(fuzzy_candidates, index, normalized)
                 has_fuzzy = False
                 for cand_key, _, term in fuzzy_candidates:
                     cand_len = len(cand_key)
