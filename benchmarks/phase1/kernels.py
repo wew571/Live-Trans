@@ -135,21 +135,21 @@ def check_index():
 
 
 @contextmanager
-def optimized():
+def legacy_ocr():
     old = ocr._quad, ocr._confidence
     try:
-        ocr._quad, ocr._confidence = c.quad, c.confidence
+        ocr._quad, ocr._confidence = c._quad, c._confidence
         yield
     finally:
         ocr._quad, ocr._confidence = old
 
 
 def check_polygons(scores, width, height, options, results=None, key=None):
-    def base():
-        return ocr._text_polygons(scores, width, height, **options)
     def trial():
-        with optimized():
-            return base()
+        return ocr._text_polygons(scores, width, height, **options)
+    def base():
+        with legacy_ocr():
+            return trial()
     a, b = base(), trial()
     assert len(a) == len(b)
     for (x, conf), (y, other) in zip(a, b):
@@ -200,10 +200,10 @@ def gameplay(results):
     if counts:
         def batch():
             return [original(s, w, h, **opts) for s, w, h, opts in inputs]
-        def fast_batch():
-            with optimized():
+        def old_batch():
+            with legacy_ocr():
                 return batch()
-        results["post/game_batch"] = paired(batch, fast_batch)
+        results["post/game_batch"] = paired(old_batch, batch)
     return counts
 
 
@@ -211,7 +211,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--installed", action="store_true")
     parser.add_argument("--gameplay", action="store_true")
-    parser.add_argument("--stage", choices=["p0", "p2"])
+    parser.add_argument("--stage", choices=["p0", "p2", "p4"])
     args = parser.parse_args()
     OUT.mkdir(exist_ok=True, parents=True)
     results, costs = {}, {}
@@ -219,6 +219,8 @@ if __name__ == "__main__":
     if args.stage == "p0":
         from core.capture_pixels import capture_bgr
         capture(results, [1, cv2.getNumThreads()], capture_bgr)
+    elif args.stage == "p4":
+        info["polygons"] = polygons(results)
     elif args.stage == "p2":
         info["dictionary_checks_hits"] = check_index()
         dictionary(results, costs)

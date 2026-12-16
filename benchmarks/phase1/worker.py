@@ -14,8 +14,8 @@ from core.translation import live_translator
 import candidates
 
 stage = os.environ.get("PHASE1_STAGE")
-if not stage and os.environ["PHASE1_VARIANT"] == "trial":
-    ocr._quad, ocr._confidence = candidates.quad, candidates.confidence
+if stage in ("p0", "p2") or os.environ["PHASE1_VARIANT"] == "base":
+    ocr._quad, ocr._confidence = candidates._quad, candidates._confidence
 
 stats = {}
 if os.environ.get("PHASE1_CPU_ONLY") == "1":

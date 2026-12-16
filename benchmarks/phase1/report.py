@@ -90,6 +90,13 @@ if __name__ == "__main__":
             replay([11, 12], stage)
         elif stage == "p2":
             replay([21, 22], stage, sizes=(1280,))
+            if "--repeat" in sys.argv:
+                replay([23, 24], "p2-repeat", sizes=(1280,))
+                replay([21, 22, 23, 24], "p2-all", sizes=(1280,))
+        elif stage == "p4":
+            replay([41, 42], stage)
+            if "--cpu" in sys.argv:
+                replay([51, 52], "integrated-cpu", True)
         kernels(stage)
         sys.exit()
     replay([1, 2], "default")

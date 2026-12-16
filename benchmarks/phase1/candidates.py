@@ -1,5 +1,4 @@
 """Only loaded in the standalone benchmark processes."""
-from math import ceil, floor
 
 import numpy as np
 try:
@@ -22,21 +21,19 @@ def convert(frame, backend=cv2):
     return baseline(frame)
 
 
-def quad(rect):
-    # Stable order matters for axis-aligned rectangles and tied coordinates.
-    a, b, c, d = sorted(cv2.boxPoints(rect), key=lambda p: p[0])
-    if a[1] > b[1]:
-        a, b = b, a
-    if c[1] > d[1]:
-        c, d = d, c
-    return np.array((a, c, d, b), dtype=np.float32)
+# Frozen pre-P4 operations for paired comparisons.
+def _quad(rectangle):
+    points = cv2.boxPoints(rectangle)
+    left, right = np.split(points[np.argsort(points[:, 0], kind="stable")], 2)
+    tl, bl = sorted(left, key=lambda point: point[1])
+    tr, br = sorted(right, key=lambda point: point[1])
+    return np.array([tl, tr, br, bl], dtype=np.float32)
 
 
-def confidence(scores, points):
-    h, w = scores.shape
-    x, y = points.T
-    left, top = max(0, floor(min(x))), max(0, floor(min(y)))
-    right, bottom = min(w - 1, ceil(max(x))), min(h - 1, ceil(max(y)))
+def _confidence(scores, points):
+    height, width = scores.shape
+    left, top = np.floor(points.min(axis=0)).astype(int).clip(0, (width - 1, height - 1))
+    right, bottom = np.ceil(points.max(axis=0)).astype(int).clip(0, (width - 1, height - 1))
     mask = np.zeros((bottom - top + 1, right - left + 1), dtype=np.uint8)
     cv2.fillConvexPoly(mask, (points - (left, top)).astype(np.int32), 1)
     return cv2.mean(scores[top:bottom + 1, left:right + 1], mask=mask)[0]

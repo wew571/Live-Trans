@@ -1,4 +1,6 @@
-# Đợt 1 · Thử P0–P4 ngoài ứng dụng
+# Đợt 1 · Bộ đo P0–P4
+
+Xem [kết quả và lệnh đo sau tích hợp](INTEGRATION.md). Phần dưới mô tả thí nghiệm ban đầu tại commit 21a2c6c. Để tái lập chính xác bản thử cũ cần dùng mã của commit đó. Các phép đo từ điển và polygon trên mã hiện tại gọi thẳng bản đã tích hợp.
 
 Thư mục này chỉ chứa mã thử nghiệm. Chạy từng script bằng tiến trình Python riêng. Không import replay.py hoặc worker.py vào ứng dụng vì chúng thay hàm trong bộ nhớ tiến trình đo. Không ghi settings, từ điển, model hay bộ cài. Script ghi kết quả vào outputs/phase1 và ghi đè những lượt trùng nhãn.
 

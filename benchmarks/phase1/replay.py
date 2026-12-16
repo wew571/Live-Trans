@@ -117,7 +117,7 @@ def run(label, flow, size):
     client = Client(ocr_settings=settings)
     convert = candidates.baseline if variant == "base" else candidates.convert
     stage = os.environ.get("PHASE1_STAGE")
-    if stage and (variant == "trial" or stage != "p0"):
+    if stage and (variant == "trial" or stage not in ("p0", "all")):
         from core.capture_pixels import capture_bgr
         convert = capture_bgr
     screen = client.screen = Screen(convert)

@@ -1,5 +1,7 @@
 # Live Trans · Quyết định sau thử nghiệm đợt 1
 
+Đây là số đo bản thử trước tích hợp. Xem [báo cáo sau tích hợp](INTEGRATION.md) để đánh giá bản hiện tại.
+
 Ngày 16/12/2026 trên Windows 11 Home x64, i5-12450HX, RTX 3050 Laptop 6 GiB, Python 3.12.10, NumPy 2.3.5, ONNX Runtime 1.26.0. Đối chứng và bản thử dùng cùng cây làm việc tại b7a7342, gồm các chỉnh sửa dịch và chuẩn hóa có sẵn chưa commit. Graphify ở 9885073f cũ hơn HEAD nên đã đối chiếu trực tiếp với mã đang chạy. Xem [phương pháp và cách chạy lại](README.md).
 
 ## Ưu tiên P0 để tiết kiệm CPU

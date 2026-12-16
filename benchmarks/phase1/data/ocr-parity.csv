@@ -1,0 +1,4 @@
+det_rec,provider,opencv,images,matching_boxes
+tiny,CPUExecutionProvider,4.10.0,32,492
+small,CPUExecutionProvider,4.10.0,32,470
+medium,CPUExecutionProvider,4.10.0,32,427

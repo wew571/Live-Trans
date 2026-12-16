@@ -572,3 +572,27 @@ def test_onnx_hardware_ep_selection_fallback_and_dml_fixed_buckets(monkeypatch, 
     assert live_ocr_onnx._snap_dml_width(512) == 640
     assert live_ocr_onnx._snap_dml_width(704) == 960
     assert live_ocr_onnx._snap_dml_width(3200) == 3200
+
+
+@pytest.mark.parametrize("angle", [0, 30, 45, 90, -45])
+def test_polygon_order_and_confidence_at_image_edges(angle):
+    import cv2
+    from core.ocr.live_ocr_onnx import _confidence, _quad
+
+    scores = np.random.default_rng(11).random((47, 81), dtype=np.float32)
+    for center in [(0, 0), (80, 46), (40.5, 20.25)]:
+        rect = (center, (19.5, 19.5), angle)
+        raw = cv2.boxPoints(rect)
+        left, right = np.split(raw[np.argsort(raw[:, 0], kind="stable")], 2)
+        tl, bl = sorted(left, key=lambda p: p[1])
+        tr, br = sorted(right, key=lambda p: p[1])
+        expected = np.array([tl, tr, br, bl], dtype=np.float32)
+        actual = _quad(rect)
+        np.testing.assert_array_equal(actual, expected, strict=True)
+
+        x, y = np.floor(expected.min(axis=0)).astype(int).clip(0, (80, 46))
+        end_x, end_y = np.ceil(expected.max(axis=0)).astype(int).clip(0, (80, 46))
+        roi = scores[y:end_y+1, x:end_x+1]
+        mask = np.zeros(roi.shape, np.uint8)
+        cv2.fillConvexPoly(mask, (expected - (x, y)).astype(np.int32), 1)
+        assert _confidence(scores, actual) == cv2.mean(roi, mask=mask)[0]
