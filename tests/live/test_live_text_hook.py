@@ -5561,3 +5561,256 @@ def test_single_or_all_unlocated_stylized_font_still_renders_fallback(monkeypatc
         assert [it.box for it in (sub, *sub.extra)] == [None, None]
     finally:
         session.close()
+
+
+def test_multi_widget_burst_streams_located_dialogue_without_flashing_hidden_siblings(
+    monkeypatch, tmp_path,
+):
+    from concurrent.futures import Future
+
+    dialogue_box = (160, 760, 900, 860)
+    visible_screen = {"Main dialogue line.": dialogue_box}
+    locate_future_holder = []
+    hidden1_partial_done = Event()
+    release_hidden1 = Event()
+    main_partial_sent = Event()
+    release_main = Event()
+    hidden2_started = Event()
+    release_hidden2 = Event()
+
+    class StreamingBatchModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 10
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            assert on_partial is not None
+            if text == "Hidden first.":
+                # Partial before locate finishes must not flash at fallback box.
+                on_partial("Ẩn trước 1")
+                hidden1_partial_done.set()
+                assert release_hidden1.wait(3)
+                # Partial after locate finishes must still stay suppressed for hidden sibling.
+                on_partial("Ẩn trước 2")
+                return "Vi: Hidden first."
+            if text == "Main dialogue line.":
+                on_partial("Đang dịch")
+                on_partial("Đang dịch lời thoại")
+                main_partial_sent.set()
+                assert release_main.wait(3)
+                return "Lời thoại chính hoàn chỉnh."
+            if text == "Hidden backlog.":
+                hidden2_started.set()
+                on_partial("Ẩn sau")
+                assert release_hidden2.wait(3)
+                return "Vi: Hidden backlog."
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    session, send = _frida_game_session(
+        monkeypatch, tmp_path, tmp_path / "Umamusume.exe", StreamingBatchModels(), contextual=True,
+    )
+    emit = _widget_sender(send)
+
+    def locate_targets(targets):
+        boxes = tuple(visible_screen.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        return live_text_hook._LocateOutcome((1000, 900), boxes, recognized, True, True)
+
+    def submit_locate():
+        future = Future()
+        locate_future_holder.append((future, session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 5.0)
+    try:
+        emit("h1", 1, "Hidden first.")
+        emit("main", 1, "Main dialogue line.")
+        emit("h2", 1, "Hidden backlog.")
+        assert hidden1_partial_done.wait(3)
+        # No fallback flash before locate finishes.
+        assert session.poll() is None
+
+        # Finish locate, then let hidden1 emit again and finish.
+        future, targets = locate_future_holder[0]
+        future.set_result(locate_targets(targets))
+        release_hidden1.set()
+
+        # Visible main dialogue streams live onto its exact box.
+        assert main_partial_sent.wait(3)
+        partial = _wait_for(lambda: (sub := session.poll()) and sub.is_partial and sub)
+        assert partial.is_partial is True
+        assert _sources(partial) == ["Main dialogue line."]
+        assert partial.translation == "Đang dịch lời thoại"
+        assert partial.box == dialogue_box
+
+        # Release main dialogue: its finished text publishes immediately while hidden2 runs,
+        # and hidden2 never flashes.
+        release_main.set()
+        assert hidden2_started.wait(3)
+        mid = _wait_for(lambda: (sub := session.poll()) and sub.is_partial and sub)
+        assert _sources(mid) == ["Main dialogue line."]
+        assert mid.translation == "Lời thoại chính hoàn chỉnh."
+        assert mid.box == dialogue_box
+
+        release_hidden2.set()
+        final = _wait_for(lambda: (sub := session.poll()) and not sub.is_partial and not sub.layout_only and sub)
+        assert _sources(final) == ["Main dialogue line."]
+        assert final.translation == "Lời thoại chính hoàn chỉnh."
+        assert final.box == dialogue_box
+    finally:
+        release_hidden1.set()
+        release_main.set()
+        release_hidden2.set()
+        session.close()
+
+
+def test_multi_widget_burst_streams_visible_widgets_and_with_cached_sibling(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    name_box = (120, 680, 360, 720)
+    dialogue_box = (160, 760, 900, 860)
+    visible_screen = {
+        "カレンブーケドール": name_box,
+        "Line one": dialogue_box,
+        "Line two": dialogue_box,
+    }
+    name_partial_ready = Event()
+    release_name = Event()
+    line1_partial_ready = Event()
+    release_line1 = Event()
+    line2_partial_ready = Event()
+    release_line2 = Event()
+
+    class StreamingVisibleModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 8
+            self.calls = []
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.calls.append(text)
+            assert on_partial is not None
+            if text == "カレンブーケドール":
+                on_partial("Curren")
+                name_partial_ready.set()
+                assert release_name.wait(3)
+                return "Curren Bouquetd'or"
+            if text == "Line one":
+                on_partial("Dòng")
+                line1_partial_ready.set()
+                assert release_line1.wait(3)
+                return "Dòng một"
+            if text == "Line two":
+                on_partial("Dòng hai đang")
+                line2_partial_ready.set()
+                assert release_line2.wait(3)
+                return "Dòng hai xong"
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    models = StreamingVisibleModels()
+    session, send = _frida_game_session(
+        monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models, contextual=True,
+    )
+    emit = _widget_sender(send)
+
+    def locate_targets(targets):
+        boxes = tuple(visible_screen.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        return live_text_hook._LocateOutcome((1000, 900), boxes, recognized, True, True)
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 5.0)
+    try:
+        # Burst 1: both nameplate and dialogue are uncached; both stream in place.
+        emit("name", 1, "カレンブーケドール")
+        emit("body", 1, "Line one")
+        assert name_partial_ready.wait(3)
+        p1 = _wait_for(lambda: (sub := session.poll()) and sub.is_partial and sub)
+        assert _sources(p1) == ["カレンブーケドール"]
+        assert p1.translation == "Curren"
+        assert p1.box == name_box
+
+        release_name.set()
+        assert line1_partial_ready.wait(3)
+        p2 = _wait_for(lambda: (sub := session.poll()) and sub.is_partial and sub)
+        assert _sources(p2) == ["カレンブーケドール", "Line one"]
+        assert [it.translation for it in (p2, *p2.extra)] == ["Curren Bouquetd'or", "Dòng"]
+        assert [it.box for it in (p2, *p2.extra)] == [name_box, dialogue_box]
+
+        release_line1.set()
+        f1 = _wait_for(lambda: (sub := session.poll()) and not sub.is_partial and not sub.layout_only and sub)
+        assert [it.translation for it in (f1, *f1.extra)] == ["Curren Bouquetd'or", "Dòng một"]
+
+        # Burst 2: nameplate hits cache while dialogue is uncached (len(new_tasks)==2, len(uncached)==1).
+        emit("name2", 1, "カレンブーケドール")
+        emit("body2", 1, "Line two")
+        assert line2_partial_ready.wait(3)
+        p3 = _wait_for(lambda: (sub := session.poll()) and sub.is_partial and sub)
+        assert _sources(p3) == ["カレンブーケドール", "Line two"]
+        assert [it.translation for it in (p3, *p3.extra)] == ["Curren Bouquetd'or", "Dòng hai đang"]
+        assert [it.box for it in (p3, *p3.extra)] == [name_box, dialogue_box]
+
+        release_line2.set()
+        f2 = _wait_for(lambda: (sub := session.poll()) and not sub.is_partial and not sub.layout_only and sub)
+        assert [it.translation for it in (f2, *f2.extra)] == ["Curren Bouquetd'or", "Dòng hai xong"]
+        assert models.calls == ["カレンブーケドール", "Line one", "Line two"]
+    finally:
+        release_name.set()
+        release_line1.set()
+        release_line2.set()
+        session.close()
+
+
+def test_multi_widget_burst_retry_ignores_stale_partial_and_streams_second_attempt(monkeypatch, tmp_path):
+    models = Mock(last_token_count=1, supports_streaming=True)
+    callbacks = []
+    ready, release = Event(), Event()
+
+    def translate(text, on_partial=None, **kwargs):
+        callbacks.append(on_partial)
+        if text == "First":
+            return "Vi First"
+        if text == "...Wait for me":
+            return "..."
+        on_partial("Current")
+        callbacks[-2]("Wrong")
+        ready.set()
+        assert release.wait(4)
+        return "Complete"
+
+    models.translate_contextual.side_effect = translate
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    try:
+        emit("w1", 1, "First")
+        emit("w2", 1, "...Wait for me")
+        assert ready.wait(3)
+        partial = _wait_for(lambda: (sub := session.poll()) and sub.is_partial and sub)
+        assert [it.translation for it in (partial, *partial.extra)] == ["Vi First", "...Current"]
+        release.set()
+        final = _wait_for(lambda: (sub := session.poll()) and not sub.is_partial and not sub.layout_only and sub)
+        assert [it.translation for it in (final, *final.extra)] == ["Vi First", "...Complete"]
+        counts = session.hook_diagnostics()["counts"]
+        assert counts["retry"] == 1
+        assert counts["stale_partial"] == 1
+    finally:
+        release.set()
+        session.close()

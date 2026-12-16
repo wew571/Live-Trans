@@ -2385,6 +2385,163 @@ class LiveTextHookSession:
                     perf_on = live_perf.is_enabled()
                     t_translate_start = perf_counter() if perf_on else 0.0
                     t_first_partial = 0.0
+                    slot0_len = len(tasks_0) if dirty_0 else len(retained_0)
+                    slot_tasks_by_index = (tasks_0, tasks_1)
+                    slot_offsets = (0, slot0_len)
+                    last_partial_key = None
+
+                    def _ready_locate_outcome():
+                        if locate_future is None or not locate_future.done():
+                            return None
+                        try:
+                            return self._unpack_locate_result(
+                                locate_future.result(), len(all_targets),
+                            )
+                        except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
+                            return None
+
+                    def publish_partial(
+                        current_task: _PendingTranslateTask,
+                        partial_text: str,
+                        *,
+                        retry: bool | None = None,
+                    ) -> None:
+                        nonlocal t_first_partial, emitted_partial, last_partial_key
+                        if not isinstance(partial_text, str) or not partial_text.strip():
+                            return
+                        if perf_on and t_first_partial == 0.0:
+                            t_first_partial = perf_counter()
+
+                        part_outcome = _ready_locate_outcome()
+                        slot_tasks = slot_tasks_by_index[current_task.slot_index]
+                        # Hold multi-widget partials until OCR locate finishes so
+                        # hidden offscreen siblings cannot flash at the fallback box.
+                        if (
+                            len(slot_tasks) >= 2
+                            and current_task.turn.sources
+                            and locate_future is not None
+                            and part_outcome is None
+                        ):
+                            return
+
+                        loc_size = part_outcome.size if part_outcome is not None else None
+                        loc_boxes = part_outcome.boxes if part_outcome is not None else ()
+                        can_split_hidden = (
+                            part_outcome is not None
+                            and part_outcome.frame_captured
+                            and part_outcome.rec_used
+                        )
+                        atri_fallback = (
+                            self._cached_dialogue_box()
+                            if (
+                                len(new_tasks) == 1
+                                and loc_size is None
+                                and self._dialogue is not None
+                                and not secondary_active
+                            )
+                            else None
+                        )
+
+                        with self._condition:
+                            if self._closed or revision != self._revision:
+                                return
+                            if not self._task_current(current_task):
+                                return
+                            if retry is not None and (
+                                not any(item is current_task for item in self._inflight_tasks)
+                                or current_task.retrying != retry
+                            ):
+                                return
+
+                            partial_items: list[_ActiveSlotItem] = []
+                            current_included = False
+                            has_new_item = False
+                            for slot_idx, slot in enumerate(self._slots):
+                                if slot_idx == 1 and not self._dual_streams:
+                                    continue
+                                tasks_for_slot = slot_tasks_by_index[slot_idx]
+                                if not tasks_for_slot:
+                                    partial_items.extend(slot.active_items)
+                                    continue
+                                offset = slot_offsets[slot_idx]
+                                slot_has_located = (
+                                    can_split_hidden
+                                    and len(tasks_for_slot) >= 2
+                                    and any(
+                                        (offset + i) < len(loc_boxes) and loc_boxes[offset + i] is not None
+                                        for i in range(len(tasks_for_slot))
+                                    )
+                                )
+                                slot_new_items: list[_ActiveSlotItem] = []
+                                for rel_idx, item_task in enumerate(tasks_for_slot):
+                                    if not self._task_current(item_task):
+                                        continue
+                                    tr = partial_text if item_task is current_task else (item_task.translated or "")
+                                    if not isinstance(tr, str) or not tr.strip():
+                                        continue
+                                    idx = offset + rel_idx
+                                    box = loc_boxes[idx] if idx < len(loc_boxes) else None
+                                    size = loc_size
+                                    if atri_fallback is not None and item_task is current_task and size is None:
+                                        size, box = atri_fallback
+                                    if slot_has_located and box is None and item_task.turn.sources:
+                                        continue
+                                    if item_task is current_task:
+                                        current_included = True
+                                    slot_new_items.append(
+                                        _ActiveSlotItem(
+                                            completeness=item_task.turn.completeness,
+                                            sources=item_task.turn.sources,
+                                            source=item_task.turn.text,
+                                            speaker=item_task.turn.speaker,
+                                            translation=tr,
+                                            canon_key="",
+                                            size=size,
+                                            box=box,
+                                        )
+                                    )
+                                if slot_new_items:
+                                    has_new_item = True
+                                partial_items.extend(sorted(
+                                    [*(it for it in slot.active_items if it.sources), *slot_new_items],
+                                    key=self._widget_order,
+                                ))
+
+                            if not has_new_item or not partial_items:
+                                return
+                            partial_key = tuple(
+                                (it.source, it.translation, it.size, it.box) for it in partial_items
+                            )
+                            if not current_included and partial_key == last_partial_key:
+                                return
+                            last_partial_key = partial_key
+
+                            first_partial = partial_items[0]
+                            if first_partial.size is not None and first_partial.box is not None:
+                                self._last_box = (first_partial.size, first_partial.box)
+                            self._result = _build_combined_subtitle(
+                                partial_items, is_partial=True,
+                            )
+                            emitted_partial = True
+
+                    # Freeze the request and attempt. The worker loop reuses its
+                    # local variables while a previous callback may still exist.
+                    def bind_partial(task, *, retry, has_after_ellipsis: bool):
+                        def emit(partial_text: str) -> None:
+                            with self._condition:
+                                if not any(item is task for item in self._inflight_tasks) or task.retrying != retry:
+                                    self._trace.record("stale_partial")
+                                    return
+                            if not isinstance(partial_text, str):
+                                return
+                            if (retry or has_after_ellipsis) and not _has_alnum_content(partial_text):
+                                return
+                            publish_partial(
+                                task,
+                                _prepend_ellipsis_to_translation(partial_text) if retry else partial_text,
+                                retry=retry,
+                            )
+                        return emit
 
                     try:
                         if len(new_tasks) == 1:
@@ -2398,86 +2555,17 @@ class LiveTextHookSession:
                                 and sum(ch.isalnum() for ch in stripped_ellipsis_source) >= 2
                             )
 
-                            def publish_partial(partial_text: str) -> None:
-                                nonlocal t_first_partial, emitted_partial
-                                if not isinstance(partial_text, str) or not partial_text.strip():
-                                    return
-                                if perf_on and t_first_partial == 0.0:
-                                    t_first_partial = perf_counter()
-                                partial_size, partial_box = None, None
-                                target_idx = len(retained_0) if single_task.slot_index == 1 else 0
-                                if locate_future is not None and locate_future.done():
-                                    try:
-                                        part_outcome = self._unpack_locate_result(
-                                            locate_future.result(), len(all_targets),
-                                        )
-                                        if part_outcome is not None:
-                                            partial_size = part_outcome.size
-                                            if target_idx < len(part_outcome.boxes):
-                                                partial_box = part_outcome.boxes[target_idx]
-                                    except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
-                                        partial_size, partial_box = None, None
-                                if (
-                                    partial_size is None
-                                    and self._dialogue is not None
-                                    and not secondary_active
-                                ):
-                                    partial_size, partial_box = self._cached_dialogue_box()
-                                with self._condition:
-                                    if self._closed or revision != self._revision:
-                                        return
-                                    if not self._task_current(single_task):
-                                        return
-                                    streaming_item = _ActiveSlotItem(
-                                        completeness=single_task.turn.completeness,
-                                        sources=single_task.turn.sources,
-                                        source=text,
-                                        speaker=speaker,
-                                        translation=partial_text,
-                                        canon_key="",
-                                        size=partial_size,
-                                        box=partial_box,
-                                    )
-                                    partial_items = []
-                                    for index, slot in enumerate(self._slots):
-                                        if index == single_task.slot_index:
-                                            partial_items.extend(sorted(
-                                                [*(it for it in slot.active_items if it.sources), streaming_item],
-                                                key=self._widget_order,
-                                            ))
-                                        else:
-                                            partial_items.extend(slot.active_items)
-                                    first_partial = partial_items[0]
-                                    if first_partial.size is not None and first_partial.box is not None:
-                                        self._last_box = (first_partial.size, first_partial.box)
-                                    self._result = _build_combined_subtitle(
-                                        partial_items, is_partial=True,
-                                    )
-                                    emitted_partial = True
-
-                            # Freeze the request and attempt. The worker loop reuses its
-                            # local variables while a previous callback may still exist.
-                            def bind_partial(task, *, retry):
-                                def emit(partial_text: str) -> None:
-                                    with self._condition:
-                                        if not any(item is task for item in self._inflight_tasks) or task.retrying != retry:
-                                            self._trace.record("stale_partial")
-                                            return
-                                        if not isinstance(partial_text, str):
-                                            return
-                                        if (retry or has_substantive_after_ellipsis) and not _has_alnum_content(partial_text):
-                                            return
-                                        publish_partial(
-                                            _prepend_ellipsis_to_translation(partial_text) if retry else partial_text
-                                        )
-                                return emit
-
                             with self._track_inflight(models, revision, uncached_tasks):
                                 if self._contextual:
                                     call_kwargs = {}
                                     if getattr(models, "supports_streaming", False) is True:
                                         call_kwargs = _supported_kwargs(
-                                            models.translate_contextual, on_partial=bind_partial(single_task, retry=False),
+                                            models.translate_contextual,
+                                            on_partial=bind_partial(
+                                                single_task,
+                                                retry=False,
+                                                has_after_ellipsis=has_substantive_after_ellipsis,
+                                            ),
                                         )
                                     self._trace.record("model_call")
                                     out_text = models.translate_contextual(
@@ -2495,7 +2583,12 @@ class LiveTextHookSession:
                                         retry_kwargs = {}
                                         if getattr(models, "supports_streaming", False) is True:
                                             retry_kwargs = _supported_kwargs(
-                                                models.translate_contextual, on_partial=bind_partial(single_task, retry=True),
+                                                models.translate_contextual,
+                                                on_partial=bind_partial(
+                                                    single_task,
+                                                    retry=True,
+                                                    has_after_ellipsis=has_substantive_after_ellipsis,
+                                                ),
                                             )
                                         self._trace.record("retry")
                                         retried = models.translate_contextual(
@@ -2531,7 +2624,8 @@ class LiveTextHookSession:
                             with self._track_inflight(models, revision, uncached_tasks):
                                 if self._contextual:
                                     batch_cache: dict[object, str] = {}
-                                    for task in uncached_tasks:
+                                    can_stream = getattr(models, "supports_streaming", False) is True
+                                    for task_idx, task in enumerate(uncached_tasks):
                                         with self._condition:
                                             if revision != self._revision or not self._task_current(task):
                                                 continue
@@ -2544,6 +2638,18 @@ class LiveTextHookSession:
                                             stripped_src != task.turn.text
                                             and sum(ch.isalnum() for ch in stripped_src) >= 2
                                         )
+                                        call_kwargs = (
+                                            _supported_kwargs(
+                                                models.translate_contextual,
+                                                on_partial=bind_partial(
+                                                    task,
+                                                    retry=False,
+                                                    has_after_ellipsis=has_after_ellipsis,
+                                                ),
+                                            )
+                                            if can_stream
+                                            else {}
+                                        )
                                         try:
                                             self._trace.record("model_call")
                                             out_text = models.translate_contextual(
@@ -2552,6 +2658,7 @@ class LiveTextHookSession:
                                                 rules=rules,
                                                 speaker=task.turn.speaker,
                                                 history=task.history,
+                                                **call_kwargs,
                                             )
                                             if (
                                                 has_after_ellipsis
@@ -2559,6 +2666,20 @@ class LiveTextHookSession:
                                                 and not _has_alnum_content(out_text)
                                                 and self._can_retry(revision, task)
                                             ):
+                                                with self._condition:
+                                                    task.retrying = True
+                                                retry_kwargs = (
+                                                    _supported_kwargs(
+                                                        models.translate_contextual,
+                                                        on_partial=bind_partial(
+                                                            task,
+                                                            retry=True,
+                                                            has_after_ellipsis=has_after_ellipsis,
+                                                        ),
+                                                    )
+                                                    if can_stream
+                                                    else {}
+                                                )
                                                 self._trace.record("retry")
                                                 retried = models.translate_contextual(
                                                     stripped_src,
@@ -2566,6 +2687,7 @@ class LiveTextHookSession:
                                                     rules=rules,
                                                     speaker=task.turn.speaker,
                                                     history=task.history,
+                                                    **retry_kwargs,
                                                 )
                                                 if _has_alnum_content(retried):
                                                     out_text = _prepend_ellipsis_to_translation(retried)
@@ -2580,6 +2702,8 @@ class LiveTextHookSession:
                                             and assess_translation(task.turn.text, out_text).accepted
                                         ):
                                             batch_cache[task.cache_key] = out_text
+                                            if can_stream and task_idx + 1 < len(uncached_tasks):
+                                                publish_partial(task, out_text)
                                         token_count += getattr(models, "last_token_count", 0)
                                         if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
                                             self.tokens_per_second = tps
