@@ -1582,13 +1582,18 @@ def test_worker_recognize_boxes_returns_texts_or_none_when_rec_missing(
     ))
     try:
         assert client.recognize_boxes(frame, []) == []
+        assert client.recognition_cache_scope() is None
         client.prepare()
+        scope = client.recognition_cache_scope()
+        assert scope is not None
         # translate_image asserts ("rec_init", "live-ocr-rec") already happened during prepare!
         assert client.translate_image(frame, role="dialogue", rules="", speaker="", history=()) == ("src", "trans")
         texts = client.recognize_boxes(frame, [(10, 10, 70, 30), (20, 10, 50, 100)])
         assert texts == ["live-ocr-rec:1:20x60", "live-ocr-rec:1:30x90"]
+        assert client.recognition_cache_scope() == scope
     finally:
         client.close()
+    assert client.recognition_cache_scope() is None
 
     # 2. game_script_enabled=False -> prepare does NOT preload rec.
     monkeypatch.setenv("TEST_MODEL_DIR", str(tmp_path / "models_no_preload"))

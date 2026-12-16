@@ -5814,3 +5814,130 @@ def test_multi_widget_burst_retry_ignores_stale_partial_and_streams_second_attem
     finally:
         release.set()
         session.close()
+
+
+@pytest.fixture
+def anchor_session(tmp_path):
+    rec = SimpleNamespace(
+        recognition_cache_scope=Mock(return_value=(object(), "small")),
+        recognize_boxes=Mock(side_effect=lambda frame, boxes: ["No", "13"][:len(boxes)]),
+        close=Mock(),
+    )
+    obj = live_text_hook.LiveTextHookSession(
+        tmp_path, SimpleNamespace(pid=7), lambda: None, ocr_probe_factory=lambda: rec,
+    )
+    frame = np.zeros((30, 40, 3), dtype=np.uint8)
+    boxes = [(1, 1, 9, 18), (20, 12, 36, 26)]
+
+    def run(image=frame, coords=boxes):
+        return obj._run_anchor_recognizer(image, coords, (obj._revision, obj._capture_generation))
+
+    try:
+        yield obj, rec, frame, boxes, run
+    finally:
+        obj.close()
+
+
+def test_anchor_only_reuses_exact_ordered_crops(anchor_session):
+    obj, rec, frame, boxes, run = anchor_session
+    result = run()
+    result.clear()
+    frame[0, 0] = 255
+    assert run(np.asfortranarray(frame)) == ["No", "13"]
+    assert rec.recognize_boxes.call_count == 1
+    frame[25, 35, 2] ^= 1
+    assert run() == ["No", "13"]
+    run(coords=boxes[::-1])
+    run(coords=[(21, 12, 37, 26), boxes[0]])
+    run(coords=boxes[:1])
+    run(frame[:-1], boxes[:1])
+    assert rec.recognize_boxes.call_count == 6
+    assert obj._cache == {} and not obj._history
+
+
+@pytest.mark.parametrize("reset", ["clear", "clear_context", "_reset_capture"])
+def test_anchor_reset_during_and_after_recognition(anchor_session, reset):
+    obj, rec, _, _, run = anchor_session
+    run()
+    getattr(obj, reset)()
+    assert obj._anchor_batch is None
+
+    def delayed(*args):
+        getattr(obj, reset)()
+        return ["No", "13"]
+
+    rec.recognize_boxes.side_effect = delayed
+    run()
+    assert obj._anchor_batch is None
+    rec.recognize_boxes.side_effect = None
+    rec.recognize_boxes.return_value = ["Yes", "12"]
+    assert run() == run() == ["Yes", "12"]
+    assert rec.recognize_boxes.call_count == 3
+    obj.close()
+    assert obj._anchor_batch is None
+
+
+@pytest.mark.parametrize("bad", [None, ["No"], [None, "13"], RuntimeError("worker exited")])
+def test_anchor_failed_or_incomplete_batch_never_reused(anchor_session, bad):
+    obj, rec, frame, _, run = anchor_session
+    run()
+    frame[1, 1, 0] = 1
+    rec.recognize_boxes.side_effect = [bad, ["Yes", "12"]]
+    run()
+    assert obj._anchor_batch is None
+    obj._anchor_rec_retry_at = 0
+    assert run() == ["Yes", "12"]
+    assert rec.recognize_boxes.call_count == 3
+
+
+def test_anchor_worker_model_and_memory_limits(anchor_session, monkeypatch):
+    obj, rec, _, _, run = anchor_session
+    run()
+    worker = object()
+    for scope in ((worker, "small"), (worker, "medium"), None, None):
+        rec.recognition_cache_scope.return_value = scope
+        run()
+    assert rec.recognize_boxes.call_count == 5
+    assert obj._anchor_batch is None
+    rec.recognition_cache_scope.return_value = (worker, "medium")
+    monkeypatch.setattr(live_text_hook, "_ANCHOR_PIXEL_BUDGET", 1)
+    run()
+    run()
+    assert obj._anchor_batch is None
+    assert rec.recognize_boxes.call_count == 7
+
+
+def test_anchor_hit_recomputes_matching_for_new_targets(anchor_session):
+    obj, rec, _, _, _ = anchor_session
+    frame = np.zeros((540, 960, 3), dtype=np.uint8)
+    boxes = [(100, 100, 760, 160), (100, 300, 760, 360)]
+    obj._should_locate = lambda: True
+    obj._grab_dialogue_frame = lambda: (frame, (0, 0, 960, 540))
+    obj._run_detector = Mock(return_value=[(box, .98) for box in boxes])
+    rec.recognize_boxes.side_effect = None
+    rec.recognize_boxes.return_value = ["I cannot go.", "I can go."]
+    first = obj._locate_subtitles(("I cannot go.", "I can go."))
+    second = obj._locate_subtitles(("I can go.", "I cannot go."))
+    assert all(first.boxes) and first.boxes[0] != first.boxes[1]
+    assert second.boxes == first.boxes[::-1]
+    assert obj._run_detector.call_count == 2
+    assert rec.recognize_boxes.call_count == 1
+
+
+def test_anchor_late_revision_and_low_memory_fall_back(anchor_session, monkeypatch):
+    obj, rec, _, _, run = anchor_session
+
+    def obsolete(*args):
+        with obj._condition:
+            obj._revision += 1
+        return ["No", "13"]
+
+    rec.recognize_boxes.side_effect = obsolete
+    run()
+    assert obj._anchor_batch is None
+    rec.recognize_boxes.side_effect = None
+    rec.recognize_boxes.return_value = ["Yes", "12"]
+    assert run() == ["Yes", "12"]
+    monkeypatch.setattr(np, "array_equal", Mock(side_effect=MemoryError))
+    assert run() == ["Yes", "12"]
+    assert rec.recognize_boxes.call_count == 3

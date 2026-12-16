@@ -44,7 +44,7 @@ def main():
             det = client.detect_text(frame,size="tiny")
             obj._grab_dialogue_frame = lambda: (frame,region)
             obj._run_detector = lambda _: det
-            obj._run_anchor_recognizer = lambda _,boxes: samples.append((frame,list(boxes)))
+            obj._run_anchor_recognizer = lambda _,boxes,revision: samples.append((frame,list(boxes)))
             obj._locate_subtitles(("Go","選択"))
         assert samples
         for _ in range(2):

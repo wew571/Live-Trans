@@ -98,7 +98,7 @@ def locations():
             detections = client.detect_text(img,size="tiny")
             det = ms()-t
             records = []
-            def recognize(frame,boxes):
+            def recognize(frame,boxes,revision):
                 start = ms()
                 lines = client.recognize_boxes(frame,boxes)
                 assert lines is not None
@@ -120,7 +120,7 @@ def locations():
             for img,region,detections,boxes,lines,targets in corpus:
                 obj._grab_dialogue_frame = lambda: (img,region)
                 obj._run_detector = lambda frame: detections
-                def recorded(frame, requested):
+                def recorded(frame, requested, revision):
                     assert tuple(requested) == boxes
                     return lines
                 obj._run_anchor_recognizer = recorded

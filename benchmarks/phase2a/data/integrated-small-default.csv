@@ -1,0 +1,7 @@
+model,profile,case,metric,n,hits,positions,base50,base95,trial50,trial95,base_sum,trial_sum
+small,default,original,rec,32,7,161,179.0442,323.3686,164.2341,325.8593,6178,5110
+small,default,original,locator,32,7,161,181.889,333.4989,167.1646,336.0426,6291,5223
+small,default,original,miss,25,7,161,227.7191,323.3686,233.8771,325.8593,5071,5108
+small,default,repeat,rec,64,39,322,178.9965,329.5092,0.3668,262.5932,12014,4992
+small,default,repeat,locator,64,39,322,181.764,337.9766,4.3852,268.1155,12244,5215
+small,default,repeat,miss,25,39,322,212.1456,331.8536,222.1226,324.4909,4957,4981

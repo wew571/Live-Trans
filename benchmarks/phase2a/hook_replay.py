@@ -4,6 +4,10 @@ from hook_trial import h, session, submit, trial, event
 from core.settings.ocr_settings import OCRSettings
 from core.translation.live_models import LiveModelClient
 import json
+import sys
+import numpy as np
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 from threading import Thread
 from time import sleep
@@ -38,15 +42,30 @@ class Borrowed:
         pass
 
 
-def replay(client, direct, mode, lines):
+def replay(client, direct, mode, lines, cache=None):
     proxy = Borrowed(client)
     obj = session(proxy, dual=mode == "dual", contextual=direct)
     if mode == "single":
         lines = lines[:1]
     boxes = {line: (100, 100+200*i, 760, 180+200*i) for i,line in enumerate(lines)}
     obj._should_locate = lambda: True
-    obj._locate_subtitles = lambda targets: h._LocateOutcome(
-        (960, 540), tuple(boxes.get(text) for text in targets), tuple(targets), True, True)
+    if cache is None:
+        obj._locate_subtitles = lambda targets: h._LocateOutcome(
+            (960, 540), tuple(boxes.get(text) for text in targets), tuple(targets), True, True)
+    else:
+        # Exercise the real locator with deterministic OCR evidence for each event.
+        frame = np.zeros((540, 960, 3), np.uint8)
+        by_box = {box: text for text, box in boxes.items()}
+        reads = []
+        def recognize(image, requested):
+            reads.append(1)
+            return [by_box[tuple(box)] for box in requested]
+        probe = SimpleNamespace(recognize_boxes=recognize, close=lambda: None,
+                                recognition_cache_scope=lambda: "fixed" if cache else None)
+        obj._ocr_probe_factory = lambda: probe
+        obj._grab_dialogue_frame = lambda: (frame, (0, 0, 960, 540))
+        obj._run_detector = lambda _: [(box, .99) for box in by_box]
+        assert all(obj._locate_subtitles(lines).boxes)
     thread = Thread(target=obj._translate, daemon=True)
     thread.start()
     events = []
@@ -76,6 +95,9 @@ def replay(client, direct, mode, lines):
             assert counts["received"] == len(events)
             assert counts["ignored_widget"] == 3*len(lines)
             assert len(proxy.starts) == counts["model_call"] + counts.get("retry",0)
+            if cache is not None:
+                assert all(it.box for it in items)
+                assert len(reads) == 1 if cache else len(reads) >= 2
             return dict(submit=submitted-start, queue=proxy.starts[0]-start,
                         first=partials[0] if partials else None, total=end-start,
                         calls=len(proxy.starts), retries=counts.get("retry",0),
@@ -89,6 +111,8 @@ def replay(client, direct, mode, lines):
 
 
 def main():
+    integrated = "--integrated" in sys.argv
+    prefix = "integrated-hook" if integrated else "hook"
     report = []
     for flow in ("pivot", "direct"):
         settings = OCRSettings(flow=flow, history_turns=0, qwen_temperature=0.0, qwen_context=3000,
@@ -97,15 +121,20 @@ def main():
         try:
             for mode in ("single", "burst", "dual"):
                 rows = [[],[]]
-                for i, lines in enumerate(PAIRS):
-                    for j in (i%2, 1-i%2):
-                        with trial(j):
-                            row = replay(client, flow=="direct", mode, lines)
+                pairs = PAIRS[:2] + PAIRS[2:] * 4 if integrated else PAIRS
+                for i, lines in enumerate(pairs):
+                    first = (i + max(0, i-2)//10) % 2 if integrated else i%2
+                    for j in (first, 1-first):
+                        with nullcontext() if integrated else trial(j):
+                            row = replay(client, flow=="direct", mode, lines, j if integrated else None)
                         rows[j].append(row)
                     assert rows[0][-1]["output"] == rows[1][-1]["output"], (mode,i)
+                    if integrated:
+                        for key in ("calls", "retries", "cache", "ignored"):
+                            assert rows[0][-1][key] == rows[1][-1][key]
                 if flow == "direct":
                     assert client.last_qwen_engine == "cpp-eagle3", client.last_qwen_engine
-                (OUT/f"hook-{flow}-{mode}.json").write_text(json.dumps(rows,ensure_ascii=False),encoding="utf8")
+                (OUT/f"{prefix}-{flow}-{mode}.json").write_text(json.dumps(rows,ensure_ascii=False),encoding="utf8")
                 for name, group in zip(("base","trial"), rows):
                     for metric in ("submit","queue","first","total","calls","retries","cache","ignored"):
                         values = [r[metric] for r in group[2:] if r[metric] is not None]
@@ -113,7 +142,7 @@ def main():
                             report.append([flow,mode,name,metric,len(values),*summary(values)])
                 print(flow,mode,[(summary([r["total"] for r in g[2:]]),
                                  sum(r["first"] is not None for r in g[2:])) for g in rows],flush=True)
-                table("hook.csv","flow mode variant metric n p50 p95",report)
+                table(f"{prefix}.csv","flow mode variant metric n p50 p95",report)
         finally:
             client.close()
 

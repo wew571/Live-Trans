@@ -38,6 +38,7 @@ from core.hook.auto_hook_store import (
     stream_config_path,
 )
 from core.translation.live_models import (
+    _validate_recognition_boxes,
     LiveRequestCancelled,
     RecoverableLiveModelError,
     cancel_inflight_request,
@@ -104,6 +105,7 @@ _TYPEWRITER_PARTIAL_OCR_RATIO = 0.72
 _ANCHOR_MIN_DET_SCORE = 0.45
 _ANCHOR_MIN_SIMILARITY = 0.42
 _MAX_ANCHOR_CANDIDATES = 12
+_ANCHOR_PIXEL_BUDGET = 8 * 1024 * 1024
 _KEEP = object()
 _LOG = logging.getLogger(__name__)
 _SHUTDOWNS_LOCK = Lock()
@@ -373,6 +375,33 @@ class HookSubtitle:
     layout_only: bool = False
 
 
+@dataclass(frozen=True, eq=False)
+class _AnchorBatch:
+    scope: object
+    shape: tuple[int, ...]
+    boxes: list[list[int]]
+    pixels: tuple[np.ndarray, ...]
+    lines: tuple[str, ...]
+
+    @staticmethod
+    def regions(frame, flat_boxes):
+        if (not isinstance(frame, np.ndarray) or frame.ndim != 3
+                or frame.shape[2] != 3 or frame.dtype != np.uint8):
+            return [], ()
+        boxes = _validate_recognition_boxes(flat_boxes, frame.shape[1], frame.shape[0])
+        if sum((r - x) * (b - y) * 3 for x, y, r, b in boxes) > _ANCHOR_PIXEL_BUDGET:
+            return [], ()
+        return boxes, tuple(frame[y:b, x:r] for x, y, r, b in boxes)
+
+    def matches(self, scope, frame, boxes, crops):
+        if self.scope != scope or self.shape != frame.shape or self.boxes != boxes:
+            return False
+        try:
+            return all(np.array_equal(old, new) for old, new in zip(self.pixels, crops, strict=True))
+        except MemoryError:
+            return False
+
+
 @dataclass(frozen=True)
 class _CandidateBlock:
     box: Box
@@ -596,6 +625,8 @@ class LiveTextHookSession:
         self._detector_errors = 0
         self._detector_retry_at = 0.0
         self._anchor_rec = None
+        self._anchor_batch: _AnchorBatch | None = None
+        self._capture_generation = 0
         self._anchor_rec_errors = 0
         self._anchor_rec_retry_at = 0.0
         self._anchor_rec_disabled = False
@@ -3033,6 +3064,8 @@ class LiveTextHookSession:
 
     def _reset_capture(self):
         with self._condition:
+            self._capture_generation += 1
+            self._anchor_batch = None
             capture_stack, self._capture_stack = self._capture_stack, None
             self._capture = None
             self._last_capture_frame = None
@@ -3146,7 +3179,7 @@ class LiveTextHookSession:
                 Thread(target=failed_detector.close, daemon=False).start()
             return None
 
-    def _run_anchor_recognizer(self, frame, flat_boxes: list[Box]) -> list[str] | None:
+    def _run_anchor_recognizer(self, frame, flat_boxes: list[Box], revision) -> list[str] | None:
         if not flat_boxes:
             return []
         try:
@@ -3156,11 +3189,39 @@ class LiveTextHookSession:
             recognize_fn = getattr(anchor_rec, "recognize_boxes", None)
             if not callable(recognize_fn):
                 return None
+            # The locate executor is serial. Never hold the session lock during
+            # pixel comparisons or worker I/O. A clear can race either operation.
+            with self._condition:
+                previous, self._anchor_batch = self._anchor_batch, None
+            scope_fn = getattr(anchor_rec, "recognition_cache_scope", None)
+            crops = ()
+            if callable(scope_fn):
+                boxes, crops = _AnchorBatch.regions(frame, flat_boxes)
+                if crops and previous is not None and previous.matches(scope_fn(), frame, boxes, crops):
+                    with self._condition:
+                        if (not self._closed and anchor_rec is self._anchor_rec
+                                and revision == (self._revision, self._capture_generation)):
+                            self._anchor_batch = previous
+                            return list(previous.lines)
+            del previous
             rec_lines = recognize_fn(frame, flat_boxes)
+            valid = isinstance(rec_lines, (list, tuple)) and len(rec_lines) == len(flat_boxes)
+            batch = None
+            if crops and valid and all(isinstance(line, str) for line in rec_lines):
+                scope = scope_fn()
+                if scope is not None:
+                    try:
+                        pixels = tuple(crop.copy() for crop in crops)
+                        batch = _AnchorBatch(scope, frame.shape, boxes, pixels, tuple(rec_lines))
+                    except MemoryError:
+                        pass  # Optional storage must never discard successful OCR.
             with self._condition:
                 self._anchor_rec_errors = 0
                 self._anchor_rec_retry_at = 0.0
-            if isinstance(rec_lines, (list, tuple)) and len(rec_lines) == len(flat_boxes):
+                if (not self._closed and anchor_rec is self._anchor_rec
+                        and revision == (self._revision, self._capture_generation)):
+                    self._anchor_batch = batch
+            if valid:
                 return [s if isinstance(s, str) else "" for s in rec_lines]
             return None
         except (OSError, RuntimeError, ValueError, Win32Error) as error:
@@ -3168,6 +3229,7 @@ class LiveTextHookSession:
                 if self._closed:
                     return None
                 failed_rec, self._anchor_rec = self._anchor_rec, None
+                self._anchor_batch = None
                 self._anchor_rec_errors += 1
                 if self._anchor_rec_errors >= _MAX_DETECTOR_ERRORS:
                     self._anchor_rec_disabled = True
@@ -3187,6 +3249,7 @@ class LiveTextHookSession:
         target_count = len(target_texts)
         empty = _LocateOutcome(None, (None,) * target_count, ("",) * target_count, False, False)
         with self._condition:
+            revision = self._revision, self._capture_generation
             if (
                 self._closed
                 or not self._should_locate()
@@ -3310,7 +3373,7 @@ class LiveTextHookSession:
             return _LocateOutcome(size, (None,) * target_count, ("",) * target_count, False, True)
 
         flat_boxes = [m_box for cand in candidates for m_box in cand.member_boxes]
-        rec_lines = self._run_anchor_recognizer(frame, flat_boxes)
+        rec_lines = self._run_anchor_recognizer(frame, flat_boxes, revision)
         matched_boxes: list[Box | None] = [None] * target_count
         matched_ocrs: list[str] = [""] * target_count
 
@@ -3524,6 +3587,7 @@ class LiveTextHookSession:
         self._invoke_cancel(*inflight)
 
     def _clear_subtitle(self):
+        self._anchor_batch = None
         self._widgets.reset()
         self._revision += 1
         if self._dialogue is not None:
@@ -3536,6 +3600,7 @@ class LiveTextHookSession:
         self._result = self._pending = None
 
     def _clear_slot0_and_context_locked(self):
+        self._anchor_batch = None
         self._revision += 1
         if self._dialogue is not None:
             self._dialogue.clear()
@@ -3570,6 +3635,7 @@ class LiveTextHookSession:
             if self._closed:
                 return
             self._closed = True
+            self._anchor_batch = None
             self._stop.set()
             inflight = self._capture_inflight(self._inflight_models)
             self._inflight_models = None
