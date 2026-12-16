@@ -1,0 +1,3 @@
+case,metric,n,hits,positions,base50,base95,trial50,trial95,base_sum,trial_sum
+original,det,64,14,322,94.6371,113.1726,94.1559,110.4224,6237.56,4925.3
+original,locator,64,14,322,270.6469,431.9647,289.2288,438.471,16428.98,15249.45

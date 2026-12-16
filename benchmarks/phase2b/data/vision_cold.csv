@@ -1,0 +1,17 @@
+case,variant,round,cold_ms,rss_mib,gpu_mib
+q4,base,0,6570,3204,4761
+q4,default,0,5608,3205,4761
+q4,base,1,5649,3205,4762
+q4,default,1,5811,3205,4761
+q4fast,base,0,5674,3257,4763
+q4fast,default,0,5741,3258,4778
+q4fast,base,1,5797,3257,4760
+q4fast,default,1,5544,3257,4760
+q5,base,0,11899,3690,5250
+q5,default,0,6224,3694,5248
+q5,base,1,5712,3694,5246
+q5,default,1,6345,3691,5247
+q5fast,base,0,6327,3744,5243
+q5fast,default,0,6152,3743,5247
+q5fast,base,1,5688,3742,5246
+q5fast,default,1,5625,3739,5246
