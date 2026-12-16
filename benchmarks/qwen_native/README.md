@@ -1,5 +1,7 @@
 # Mục 7 · Qwen 4B gọi trực tiếp llama.cpp trên Vulkan
 
+Xem [thử nghiệm tiếp theo với DLL + EAGLE 3 v3](EAGLE3.md) để đối chiếu cả bốn cấu hình và câu dài.
+
 Ngày 16/12/2026 · [Kế hoạch](../../docs/ke-hoach-toi-uu-live-trans.md) · [Số đo từng lượt](measurements.csv)
 
 **Kết luận.** Giữ bản thử tách khỏi ứng dụng. Trong tập câu ngắn, gọi DLL giảm trung vị 75,17 ms (26,6%) so với HTTP tắt speculative và 31,32 ms (13,1%) so với HTTP EAGLE 3 v3. Lợi thế tập trung ở giai đoạn trước token đầu. EAGLE vẫn sinh phần còn lại nhanh hơn. Cần thử hội thoại dài, lịch sử thay đổi và xử lý lần khởi động đầu trước khi đưa vào worker thật.

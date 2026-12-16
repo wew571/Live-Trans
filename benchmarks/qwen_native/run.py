@@ -42,6 +42,17 @@ Can you hear my voice?
 時間がありません。
 We have to hurry.""".splitlines()
 
+LONG = SAMPLES[:3] + [
+    "昨日、田中さんから借りた本はまだ返していないから、明日の朝、学校に着いたらすぐに返すつもりです。",
+    "昨日、田中さんから借りた本はもう返したから、明日の朝、学校に持っていく必要はありません。",
+    "集合時間は午後三時じゃなくて午後四時です。駅の北口で待っていてください。",
+    "集合時間は午後四時じゃなくて午後三時です。駅の北口で待っていてください。",
+    "I promised Mia I would wait by the old bridge until midnight, even if the last train left without me.",
+    "I never promised Mia I would wait by the old bridge until midnight, even if the last train left without me.",
+    "If you find the missing key, leave it in room 307 and tell Anna that the two children are safe.",
+    "If you find the missing key, leave it in room 370 and tell Anna that the two children are safe.",
+]
+
 
 def ms():
     return perf_counter() * 1000
@@ -64,8 +75,8 @@ def translate(q, source, callback, cancel=None):
 
 
 def run(mode, label):
-    eagle = mode == "eagle"
-    cls = {"native": Native, "http": Server, "eagle": Server}[mode]
+    eagle = mode in ("eagle", "combined")
+    cls = {"native": Native, "combined": Native, "http": Server, "eagle": Server}[mode]
     start = ms()
     q = cls(MODEL, RT / "llama-server.exe", CTX, temperature=0, backend="vulkan",
             speculative="eagle3_v3" if eagle else "none", eagle3_v3_path=DRAFT)
@@ -75,7 +86,7 @@ def run(mode, label):
         q._start()
         cold = ms() - start
         assert q.active_speculative == eagle and q.active_backend == "vulkan"
-        for i, text in enumerate(SAMPLES):
+        for i, text in enumerate(LONG if label == "long" else SAMPLES):
             times = []
             begin = ms()
             answer = translate(q, text, lambda _: times.append(ms()))
@@ -85,7 +96,9 @@ def run(mode, label):
                              prepare=q.sent-begin, **q.last_timings))
             print(i, round(total), answer, q.last_timings if i == 0 else "", flush=True)
         probes = []
-        if mode != "native":
+        if eagle:
+            assert sum(row.get("draft_n_accepted", 0) for row in rows) > 0
+        if cls is Server:
             for _ in range(20):
                 begin = ms()
                 q._request("/health")

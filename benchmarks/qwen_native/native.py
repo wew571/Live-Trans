@@ -14,7 +14,7 @@ INTS = C.POINTER(C.c_int)
 
 class Native(QwenTranslator):
     session = None
-    bridge = Path(__file__).resolve().parents[2] / "outputs/native7/bridge.dll"
+    bridge = Path(__file__).resolve().parents[2] / "outputs/native7/bridge_v2.dll"
 
     def _start(self):
         if self.session:
@@ -30,16 +30,19 @@ class Native(QwenTranslator):
         self.ggml.ggml_backend_load_all_from_path.restype = None
         self.ggml.ggml_backend_load_all_from_path(str(runtime).encode())
         lib = self.lib = C.CDLL(str(self.bridge))
-        lib.start_session.argtypes = [C.c_char_p, C.c_int, C.c_int]
+        lib.start_session.argtypes = [C.c_char_p, C.c_int, C.c_int, C.c_char_p]
         lib.start_session.restype = C.c_void_p
         lib.end_session.argtypes = [C.c_void_p]
         lib.end_session.restype = None
         lib.encode.argtypes = [C.c_void_p, C.c_char_p, C.c_int, INTS, C.c_int]
         lib.generate.argtypes = [C.c_void_p, INTS, C.c_int, C.c_int, EMIT, INTS,
-                                 C.POINTER(C.c_double), C.c_int, INTS]
-        self.session = lib.start_session(str(self._model_path).encode(), _llama_cpu_threads(), self._context_size)
+                                 C.POINTER(C.c_double), C.c_int, INTS, INTS, INTS]
+        draft = str(self._eagle3_v3_path).encode() if self._speculative == "eagle3_v3" else None
+        self.session = lib.start_session(str(self._model_path).encode(), _llama_cpu_threads(),
+                                         self._context_size, draft)
         if not self.session:
             raise RuntimeError("Native model/context initialization failed")
+        self.active_speculative = draft is not None
 
     def close(self):
         if self.session:
@@ -89,10 +92,11 @@ class Native(QwenTranslator):
                 return 0
 
         stopped, cached, prefill = C.c_int(), C.c_int(), C.c_double()
+        proposed, accepted = C.c_int(), C.c_int()
         buf = (C.c_int * len(ids))(*ids)
         begin = perf_counter()
         count = self.lib.generate(self.session, buf, len(ids), payload["max_tokens"], emit,
-                                  stopped, prefill, self.prefix_n, cached)
+                                  stopped, prefill, self.prefix_n, cached, proposed, accepted)
         elapsed = (perf_counter() - begin) * 1000
         if errors:
             raise errors[0]
@@ -105,5 +109,6 @@ class Native(QwenTranslator):
         on_chunk({"choices": [{"delta": {}, "finish_reason": "stop" if stopped.value else "length"}],
                   "usage": {"total_tokens": len(ids) + count},
                   "timings": dict(cache_n=cached.value, prompt_n=len(ids)-cached.value,
+                                  draft_n=proposed.value, draft_n_accepted=accepted.value,
                                   prompt_ms=prefill.value, predicted_n=count,
                                   predicted_ms=elapsed-prefill.value)})

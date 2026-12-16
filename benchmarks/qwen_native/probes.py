@@ -2,13 +2,16 @@
 import gc
 import json
 import subprocess
+import sys
 import time
+from threading import Event
 from http.client import HTTPConnection, HTTPResponse
 from unittest.mock import patch
 
 import psutil
 
-from run import CTX, MODEL, RT, SAMPLES, Server, ms, translate
+from run import CTX, DRAFT, MODEL, RT, SAMPLES, Server, ms, translate
+from core.translation.live_qwen import QwenCancelledError
 from native import Native
 from report import pair
 
@@ -20,14 +23,51 @@ def memory(label):
     print(label, "RSS MiB", round(psutil.Process().memory_info().rss / 2**20), "GPU MiB", vram)
 
 
-def lifecycle():
-    q = Native(MODEL, RT / "llama-server.exe", CTX, temperature=0, backend="vulkan")
+def check_draft(q):
+    # Cancel after the first verification batch, then retry from the prefix.
+    source = SAMPLES[20]
+    partials = []
+    answer = translate(q, source, partials.append)
+    assert partials[-1] == answer and all(answer.startswith(p) for p in partials)
+    assert q.last_timings["draft_n"] > q.last_timings["draft_n_accepted"] > 0
+    messages = q.payload["messages"]
+    cancel = Event()
+    seen = []
+
+    def stop(text):
+        seen.append(text)
+        if len(seen) == 3:
+            cancel.set()
+
+    try:
+        translate(q, source, stop, cancel)
+        raise AssertionError("Cancellation ignored")
+    except QwenCancelledError:
+        assert seen == partials[:3]
+
+    for limit in (2, 3, 4):
+        response = q._complete(messages, limit, on_delta=lambda _: None)
+        assert response["choices"][0]["finish_reason"] == "length"
+        assert response["timings"]["predicted_n"] == limit
+    changed = [dict(messages[0], content=messages[0]["content"] + "\nUse Vietnamese."), messages[1]]
+    for prompt, hit in ((changed, False), (changed, True), (messages, False)):
+        result = q._complete(prompt, 64, on_delta=lambda _: None)
+        assert bool(result["timings"]["cache_n"]) == hit
+    assert translate(q, source, lambda _: None) == answer
+    print("Verified rejection, cancellation, limits, prefix invalidation and recovery")
+
+
+def lifecycle(combined=False):
+    q = Native(MODEL, RT / "llama-server.exe", CTX, temperature=0, backend="vulkan",
+               speculative="eagle3_v3" if combined else "none", eagle3_v3_path=DRAFT)
     memory("before")
     answers = []
     for _ in range(3):
         try:
             answers.append(translate(q, SAMPLES[0], lambda _: None))
             assert q.last_timings["cache_n"] == 0
+            if combined:
+                check_draft(q)
             memory("loaded")
         finally:
             q.close()
@@ -71,5 +111,8 @@ def transport():
 
 
 if __name__ == "__main__":
-    transport()
-    lifecycle()
+    if "--combined" in sys.argv:
+        lifecycle(combined=True)
+    else:
+        transport()
+        lifecycle()
