@@ -9,6 +9,35 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.mark.parametrize("language", ["mitsua", "vinai"])
+def test_ct2_compacts_only_exact_rows_in_one_batch(monkeypatch, language):
+    from core.translation import live_translator as lt
+
+    calls = []
+
+    class Model:
+        def translate_batch(self, batch, **options):
+            calls.append(batch)
+            if language == "vinai":
+                assert options["target_prefix"] == [["vi_VN"]] * len(batch)
+            return [SimpleNamespace(hypotheses=[row]) for row in batch]
+
+    monkeypatch.setattr(lt, "require_ct2_checkpoint", lambda *_: Path("fixture"))
+    monkeypatch.setattr(lt, "_load_portable_tokenizer", lambda *_: SimpleNamespace(
+        encode=lambda text: [text], decode=lambda row: row[0]))
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(
+        Translator=lambda *a, **kw: Model(), get_cuda_device_count=lambda: 0))
+    translate = lt._load_mitsua_translator() if language == "mitsua" else lt._load_mbart_translator()
+    lines = ["Go 3", "Not 3", "Go 3", "Go 4", "Not 3"]
+    assert translate(lines) == lines
+    assert calls[-1] == [["Go 3"], ["Not 3"], ["Go 4"]]
+    assert translate(["Go 3"] * 5) == ["Go 3"] * 5
+    assert calls[-1] == [["Go 3"], ["Go 3"]]
+    assert translate(["Go 3"]) == ["Go 3"]
+    assert calls[-1] == [["Go 3"]]
+    assert len(calls) == 3
+
+
 def test_flash_uses_cpu_when_cuda_fails_at_first_inference(monkeypatch):
     from core.translation import live_translator
 

@@ -1450,6 +1450,12 @@ class QwenTranslator:
             image_tokens = min(512, max(256, self._context_size // 6))
             projector = ["--mmproj", str(self._mmproj_path), "--image-max-tokens", str(image_tokens)]
         backend_args: list[str] = []
+        # Reduce Vulkan scratch buffers for the 4B projector. Keep the image
+        # token budget and the JSON grammar identical in both Vision modes.
+        if (self._mmproj_path is not None and plan.backend == QWEN_BACKEND_VULKAN
+                and self._model_path.name in ("Qwen3.5-4B-Q4_K_M.gguf", "Qwen3.5-4B-UD-Q5_K_XL.gguf")
+                and os.environ.get("LIVE_QWEN_NATIVE") != "0"):
+            backend_args.extend(["-ub", "128"])
         if plan.backend == QWEN_BACKEND_CUDA:
             backend_args.extend(["-fa", "on"])
             if plan.kv_q8:

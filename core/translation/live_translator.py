@@ -99,9 +99,20 @@ def _load_portable_ct2(key: str, target_token: str | None = None, input_limit: i
     if model is None:
         model = load_cpu()
 
+    compact = (key in (JA_MODEL_KEYS[DEFAULT_JA_MODEL], "live-translate-en-vi")
+               and os.environ.get("LIVE_CT2_COMPACT") != "0")
+
     def translate(texts: list[str]) -> list[str]:
         nonlocal model, device
-        batch = [tokenizer.encode(text) for text in texts]
+        # Greedy CT2 has one fixed target language per model. Share identical
+        # rows within this call only. Never merge by tokenized/truncated input.
+        inputs = texts
+        if compact and len(texts) > 2:
+            unique = list(dict.fromkeys(texts))
+            # Keep the batched path. Collapsing to one row changed a pronoun
+            # in the CUDA Mitsua replay.
+            inputs = unique if len(unique) > 1 else texts[:2]
+        batch = [tokenizer.encode(text) for text in inputs]
         options = {
             "target_prefix": None if target_token is None else [[target_token] for _ in batch],
             "beam_size": 1,
@@ -127,6 +138,9 @@ def _load_portable_ct2(key: str, target_token: str | None = None, input_limit: i
                 translations.append("")
             else:
                 translations.append(tokenizer.decode(tokens))
+        if len(inputs) != len(texts):
+            by_input = dict(zip(inputs, translations, strict=True))
+            return [by_input[text] for text in texts]
         return translations
 
     return translate

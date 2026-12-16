@@ -8,7 +8,11 @@ from time import perf_counter
 
 from core.translation.live_qwen import (
     QwenTranslator, QwenCancelledError, QwenContextLimitError, _llama_cpu_threads,
+    _EAGLE3_V1_DRAFT_N_MAX, _EAGLE3_V2_DRAFT_N_MAX, _EAGLE3_V3_DRAFT_N_MAX,
 )
+
+DRAFT_LIMITS = {"none": 0, "eagle3_v1": _EAGLE3_V1_DRAFT_N_MAX,
+                "eagle3_v2": _EAGLE3_V2_DRAFT_N_MAX, "eagle3_v3": _EAGLE3_V3_DRAFT_N_MAX}
 
 EMIT = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int)
 INTS = C.POINTER(C.c_int)
@@ -34,7 +38,7 @@ def render_chat(messages):
 
 class Native(QwenTranslator):
     session = None
-    bridge = Path(__file__).with_name("qwen_bridge_v3.dll")
+    bridge = Path(__file__).with_name("qwen_bridge_v4.dll")
 
     def _start(self):
         if self.session:
@@ -50,18 +54,19 @@ class Native(QwenTranslator):
         self.ggml.ggml_backend_load_all_from_path.restype = None
         self.ggml.ggml_backend_load_all_from_path(str(runtime).encode())
         lib = self.lib = C.CDLL(str(self.bridge))
-        if lib.qwen_bridge_abi() != 3:
+        if lib.qwen_bridge_abi() != 4:
             raise RuntimeError("Incompatible Qwen bridge")
-        lib.start_session.argtypes = [C.c_char_p, C.c_int, C.c_int, C.c_char_p]
+        lib.start_session.argtypes = [C.c_char_p, C.c_int, C.c_int, C.c_char_p, C.c_int]
         lib.start_session.restype = C.c_void_p
         lib.end_session.argtypes = [C.c_void_p]
         lib.end_session.restype = None
         lib.encode.argtypes = [C.c_void_p, C.c_char_p, C.c_int, INTS, C.c_int]
         lib.generate.argtypes = [C.c_void_p, INTS, C.c_int, C.c_int, EMIT, INTS,
                                  C.POINTER(C.c_double), C.c_int, INTS, INTS, INTS, C.POINTER(Sampling)]
-        draft = str(self._eagle3_v3_path).encode() if self._speculative == "eagle3_v3" else None
+        limit = DRAFT_LIMITS[self._speculative]
+        draft = getattr(self, f"_{self._speculative}_path") if limit else None
         self.session = lib.start_session(str(self._model_path).encode(), _llama_cpu_threads(),
-                                         self._context_size, draft)
+                                         self._context_size, str(draft).encode() if draft else None, limit)
         if not self.session:
             raise RuntimeError("Native model/context initialization failed")
         self.active_speculative = draft is not None

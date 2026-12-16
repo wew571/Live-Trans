@@ -9,7 +9,7 @@
 struct Session {
     llama_model * model = nullptr;
     llama_sampler * sampler = nullptr;
-    llama_sampler_seq_config config{};
+    int draft_limit = 0;
     llama_context * ctx = nullptr;
     std::vector<llama_token> prefix;
     std::vector<llama_token> continuation;
@@ -27,7 +27,7 @@ struct Session {
 
 #define API extern "C" __declspec(dllexport)
 
-API int qwen_bridge_abi() { return 3; }
+API int qwen_bridge_abi() { return 4; }
 
 struct Sampling {
     float temperature;
@@ -37,7 +37,9 @@ struct Sampling {
     float repeat;
 };
 
-API Session * start_session(const char * path, int threads, int context, const char * draft) try {
+API Session * start_session(const char * path, int threads, int context,
+                            const char * draft, int draft_limit) try {
+    if (draft ? (draft_limit < 1 || draft_limit > 2) : draft_limit != 0) return nullptr;
     auto s = std::make_unique<Session>();
     llama_backend_init();
     auto mp = llama_model_default_params();
@@ -46,18 +48,13 @@ API Session * start_session(const char * path, int threads, int context, const c
     if (!s->model) return nullptr;
     s->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(s->sampler, llama_sampler_init_greedy());
-    s->config = {0, s->sampler};
+    s->draft_limit = draft_limit;
     auto cp = llama_context_default_params();
     cp.n_ctx = context;
     cp.n_threads = cp.n_threads_batch = threads;
-    if (draft) {
-        cp.n_batch = 512;
-        cp.n_ubatch = 128;
-        cp.n_rs_seq = 2;
-    } else {
-        cp.samplers = &s->config;
-        cp.n_samplers = 1;
-    }
+    cp.n_batch = draft ? 512 : context;
+    cp.n_ubatch = 128;
+    cp.n_rs_seq = draft_limit;
     s->ctx = llama_init_from_model(s->model, cp);
     if (draft && s->ctx) {
         s->eagle = std::make_unique<Eagle>();
@@ -87,7 +84,7 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
     // A shorter, edited or shifted history must restore the system checkpoint.
     auto prior = std::move(s->continuation);
     s->continuation.clear();
-    const bool extend = e && !prior.empty() && prior.size() < n &&
+    const bool extend = !prior.empty() && prior.size() < n &&
         std::equal(prior.begin(), prior.end(), ids);
     if (!extend) {
         llama_memory_clear(llama_get_memory(ctx), false);
@@ -101,7 +98,6 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampled(nullptr, llama_sampler_free);
     auto target = s->sampler;
     if (params->temperature > 0) {
-        if (!e) return -10;
         sampled.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
         target = sampled.get();
         llama_sampler_chain_add(target, llama_sampler_init_penalties(
@@ -142,7 +138,7 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
     llama_token batch[3];
     for (int i = 1; i <= limit; ++i) {
         if (llama_vocab_is_eog(vocab, token)) {
-            if (e && i > 1) s->continuation = std::move(turn);
+            if (i > 1) s->continuation = std::move(turn);
             *stopped = 1;
             return i;
         }
@@ -154,12 +150,12 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
         if (i == limit) break;
         if (!e) {
             if (llama_decode(ctx, llama_batch_get_one(&token, 1))) return -2;
-            token = llama_sampler_sample(s->sampler, ctx, -1);
+            token = llama_sampler_sample(target, ctx, -1);
             continue;
         }
         if (!drafted) {
             batch[0] = token;
-            drafted = std::min(2, limit-i);
+            drafted = std::min(s->draft_limit, limit-i);
             matches = 0;
             e->propose(batch, drafted, pos, s->sampler);
             *proposed += drafted;

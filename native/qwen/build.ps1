@@ -16,6 +16,6 @@ if (!$exports) { throw "No llama exports" }
 @("LIBRARY llama.dll", "EXPORTS") + $exports | Set-Content "$out/llama.def" -Encoding ascii
 lib.exe /nologo /def:$out/llama.def /machine:x64 /out:$out/llama.lib
 if ($LASTEXITCODE) { throw "Import library failed" }
-cl.exe /nologo /O2 /LD /EHsc /std:c++17 /I$out native/qwen/bridge.cpp $out/llama.lib /Fo$out/bridge.obj /Fe$out/bridge_v3.dll /link /IMPLIB:$out/bridge_v3.lib
+cl.exe /nologo /O2 /LD /EHsc /std:c++17 /I$out native/qwen/bridge.cpp $out/llama.lib /Fo$out/bridge.obj /Fe$out/bridge_v4.dll /link /IMPLIB:$out/bridge_v4.lib
 if ($LASTEXITCODE) { throw "Compilation failed" }
-Copy-Item "$out/bridge_v3.dll" core/translation/qwen_bridge_v3.dll -Force
+Copy-Item "$out/bridge_v4.dll" core/translation/qwen_bridge_v4.dll -Force

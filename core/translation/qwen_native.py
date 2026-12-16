@@ -10,19 +10,21 @@ from core.translation.live_qwen import (
     QwenCancelledError, QwenContextLimitError, QwenOutputError, QwenTranslator,
     _kill_with_worker, _nvidia_vram_mib, resolve_qwen_launch_plan,
 )
-from core.translation.qwen_assets import qwen_asset, qwen_eagle3_v3_asset
-from core.translation.qwen_dll import Native
+from core.translation.qwen_assets import (
+    qwen_asset, qwen_eagle3_v1_asset, qwen_eagle3_v2_asset, qwen_eagle3_v3_asset,
+)
+from core.translation.qwen_dll import Native, DRAFT_LIMITS
 
 _LOG = logging.getLogger(__name__)
 
 
-def _host(pipe, cancelled, model, server, context, draft):
+def _host(pipe, cancelled, model, server, context, spec, draft):
     # Process exit releases Vulkan allocations even after a driver/ABI failure.
     if not os.environ.get("LIVE_QWEN_NATIVE_DEBUG"):
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), 2)
-    q = Native(model, server, context, backend="vulkan", speculative="eagle3_v3",
-               eagle3_v3_path=draft)
+    q = Native(model, server, context, backend="vulkan", speculative=spec,
+               **({f"{spec}_path": draft} if draft else {}))
     try:
         q._start()
         pipe.send(("ready", None))
@@ -61,26 +63,42 @@ class WorkerQwen(QwenTranslator):
 
     @property
     def engine_name(self):
-        return "cpp-eagle3" if self._loaded else "http"
+        if not self._loaded:
+            return "http"
+        return "cpp-eagle3" if self._speculative != "none" else "cpp"
+
+    @property
+    def _draft(self):
+        return getattr(self, f"_{self._speculative}_path", None)
 
     def _eligible(self):
-        if (self._mmproj_path or self._thinking or self._speculative != "eagle3_v3"
+        if (self._mmproj_path or self._thinking or self._speculative not in DRAFT_LIMITS
                 or self._backend not in ("auto", "vulkan") or self._context_size > 3000
                 or not self._server_path or not self._server_path.is_file()
                 or not Native.bridge.is_file()):
             return False
-        for path, asset in ((self._model_path, qwen_asset("4b", "Q4_K_M")),
-                            (self._eagle3_v3_path, qwen_eagle3_v3_asset("4b"))):
-            if not path or not asset or path.name != asset.filename or path.stat().st_size != asset.size:
-                return False
+
+        def matches(path, asset):
+            return (path and asset and path.name == asset.filename and path.is_file()
+                    and path.stat().st_size == asset.size)
+
+        q5 = matches(self._model_path, qwen_asset("4b", "UD-Q5_K_XL"))
+        if not q5 and not matches(self._model_path, qwen_asset("4b", "Q4_K_M")):
+            return False
         vram = _nvidia_vram_mib()
         if not vram:
+            return False
+        if self._speculative == "none":
+            return q5 and vram[0] >= self._model_path.stat().st_size / 2**20 + 600
+        asset = {"eagle3_v1": qwen_eagle3_v1_asset, "eagle3_v2": qwen_eagle3_v2_asset,
+                 "eagle3_v3": qwen_eagle3_v3_asset}[self._speculative]("4b")
+        if not matches(self._draft, asset):
             return False
         plan = resolve_qwen_launch_plan(
             backend=self._backend, vulkan_server=self._server_path, cuda_server=self._cuda_server_path,
             model_path=self._model_path, speculative=self._speculative,
-            eagle3_v3_path=self._eagle3_v3_path, vram_mib=vram)
-        return plan.backend == "vulkan" and plan.eagle3_path == self._eagle3_v3_path
+            vram_mib=vram, **{f"{self._speculative}_path": self._draft})
+        return plan.backend == "vulkan" and plan.eagle3_path == self._draft
 
     def launch(self):
         if self._child is not None:
@@ -95,7 +113,7 @@ class WorkerQwen(QwenTranslator):
                         self._child = ctx.Process(
                             target=_host, daemon=True, name="Live-Qwen-C++",
                             args=(child_pipe, self._stop, self._model_path, self._server_path,
-                                  self._context_size, self._eagle3_v3_path))
+                                  self._context_size, self._speculative, self._draft))
                         self._child.start()
                         self._native_job = _kill_with_worker(self._child)
                     return
@@ -129,7 +147,8 @@ class WorkerQwen(QwenTranslator):
             try:
                 if self._receive(monotonic() + 90)[0] != "ready":
                     raise NativeFailure("DLL did not initialize")
-                self._loaded = self.active_speculative = True
+                self._loaded = True
+                self.active_speculative = self._draft is not None
                 self.active_backend = "vulkan"
                 return
             except (OSError, EOFError, NativeFailure) as exc:

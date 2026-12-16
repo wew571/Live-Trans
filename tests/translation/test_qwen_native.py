@@ -106,7 +106,67 @@ def test_crash_before_output_replays_once_over_http(worker, monkeypatch):
     {"thinking": True}, {"mmproj_path": Path("vision")}, {"backend": "cuda"},
     {"speculative": "dflash"}, {"speculative": "eagle3_v2"}, {"speculative": "none"},
 ])
-def test_unsupported_modes_stay_on_http(options):
+def test_unsupported_modes_or_missing_files_stay_on_http(options):
     q = native.WorkerQwen(Path("model"), Path("server"), 2500,
                           **({"backend": "vulkan", "speculative": "eagle3_v3"} | options))
     assert not q._eligible()
+
+
+@pytest.mark.parametrize("quant", ["Q4_K_M", "UD-Q5_K_XL"])
+@pytest.mark.parametrize("spec,limit", [
+    ("eagle3_v1", 1), ("eagle3_v2", 2), ("eagle3_v3", 2), ("none", 0),
+])
+def test_native_selection_requires_exact_assets_and_headroom(tmp_path, monkeypatch, quant, spec, limit):
+    from types import SimpleNamespace
+
+    def asset(name):
+        return SimpleNamespace(filename=name, size=1)
+
+    def file(name):
+        path = tmp_path / name
+        path.write_bytes(b"x")
+        return path
+
+    monkeypatch.setattr(native.Native, "bridge", file("bridge.dll"))
+    monkeypatch.setattr(native, "qwen_asset", lambda _, name: asset(name))
+    monkeypatch.setattr(native, "_nvidia_vram_mib", lambda: (4096, 6144))
+    options = {}
+    if limit:
+        monkeypatch.setattr(native, f"qwen_{spec}_asset", lambda _: asset(spec))
+        options[f"{spec}_path"] = file(spec)
+    q = native.WorkerQwen(file(quant), file("server"), 2500, backend="auto",
+                          speculative=spec, **options)
+    assert native.DRAFT_LIMITS[spec] == limit
+    assert q._eligible() == (bool(limit) or quant == "UD-Q5_K_XL")
+    if limit:
+        assert q._draft == tmp_path / spec
+        q._draft.write_bytes(b"corrupt")
+        assert not q._eligible()
+        q._draft.write_bytes(b"x")
+    monkeypatch.setattr(native, "_nvidia_vram_mib", lambda: (200, 6144))
+    assert not q._eligible()
+
+
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_vision_vulkan_ubatch_keeps_image_budget(tmp_path, monkeypatch, fast, enabled):
+    from core.translation import live_qwen
+
+    model = tmp_path / "Qwen3.5-4B-Q4_K_M.gguf"
+    server, projector = tmp_path / "server", tmp_path / "projector"
+    for path in (model, server, projector):
+        path.touch()
+    monkeypatch.setenv("LIVE_QWEN_NATIVE", str(int(enabled)))
+    popen = Mock()
+    monkeypatch.setattr(live_qwen.subprocess, "Popen", popen)
+    monkeypatch.setattr(live_qwen, "_kill_with_worker", lambda _: None)
+    q = QwenTranslator(model, server, 2500, backend="vulkan", mmproj_path=projector, vision_fast=fast)
+    try:
+        q.launch()
+        args = popen.call_args.args[0]
+        assert args[args.index("--image-max-tokens")+1] == "416"
+        assert ("-ub" in args) == enabled
+        if enabled:
+            assert args[args.index("-ub")+1] == "128"
+    finally:
+        q.close()
