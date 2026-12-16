@@ -8,6 +8,7 @@ __pycache__/
 /config/
 /native/ocr_gate/target/
 /core/ocr/live_ocr_gate_v1.dll
+/core/translation/qwen_bridge_v3.dll
 
 # Local Graphify tools and generated output
 /Graphify/

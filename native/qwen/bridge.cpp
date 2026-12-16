@@ -1,4 +1,4 @@
-// Single-session benchmark only. Build against b13024 headers and DLLs.
+// Single session per helper process. Build against b13024 headers and DLLs.
 #include "llama.h"
 #include <chrono>
 #include <memory>
@@ -12,6 +12,7 @@ struct Session {
     llama_sampler_seq_config config{};
     llama_context * ctx = nullptr;
     std::vector<llama_token> prefix;
+    std::vector<llama_token> continuation;
     std::vector<uint8_t> state;
     std::unique_ptr<Eagle> eagle;
 
@@ -25,6 +26,16 @@ struct Session {
 };
 
 #define API extern "C" __declspec(dllexport)
+
+API int qwen_bridge_abi() { return 3; }
+
+struct Sampling {
+    float temperature;
+    int top_k;
+    float top_p;
+    float min_p;
+    float repeat;
+};
 
 API Session * start_session(const char * path, int threads, int context, const char * draft) try {
     auto s = std::make_unique<Session>();
@@ -66,18 +77,47 @@ API int encode(Session * s, const char * text, int bytes, llama_token * ids, int
 // Positive result counts tokens including EOG. Zero means cancelled.
 API int generate(Session * s, llama_token * ids, int n, int limit,
                  int (*emit)(const char *, int), int * stopped, double * prefill_ms,
-                 int prefix, int * cached, int * proposed, int * accepted) try {
+                 int prefix, int * cached, int * proposed, int * accepted, const Sampling * params) try {
     using namespace std::chrono;
     auto ctx = s->ctx;
-    if (n <= 0 || limit <= 0 || n + limit > llama_n_ctx(ctx) || n > llama_n_batch(ctx)) return -1;
-    llama_memory_clear(llama_get_memory(ctx), false);
+    if (n <= 0 || limit <= 0 || n + limit > llama_n_ctx(ctx) ||
+        (!s->eagle && n > llama_n_batch(ctx))) return -1;
     auto e = s->eagle.get();
-    if (e) llama_memory_clear(llama_get_memory(e->draft), false);
+    // A completed turn leaves both models positioned immediately before EOG.
+    // A shorter, edited or shifted history must restore the system checkpoint.
+    auto prior = std::move(s->continuation);
+    s->continuation.clear();
+    const bool extend = e && !prior.empty() && prior.size() < n &&
+        std::equal(prior.begin(), prior.end(), ids);
+    if (!extend) {
+        llama_memory_clear(llama_get_memory(ctx), false);
+        if (e) llama_memory_clear(llama_get_memory(e->draft), false);
+    }
+    std::vector<llama_token> turn(ids, ids+n);
     llama_sampler_reset(s->sampler);
     auto vocab = llama_model_get_vocab(s->model);
+    // The draft is always greedy. Only verified target tokens enter the
+    // per-request penalty window, never a rejected speculative token.
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampled(nullptr, llama_sampler_free);
+    auto target = s->sampler;
+    if (params->temperature > 0) {
+        if (!e) return -10;
+        sampled.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        target = sampled.get();
+        llama_sampler_chain_add(target, llama_sampler_init_penalties(
+            llama_vocab_n_tokens(vocab), 64, params->repeat, 0, 0));
+        llama_sampler_chain_add(target, llama_sampler_init_top_k(params->top_k));
+        llama_sampler_chain_add(target, llama_sampler_init_top_p(params->top_p, 1));
+        llama_sampler_chain_add(target, llama_sampler_init_min_p(params->min_p, 1));
+        llama_sampler_chain_add(target, llama_sampler_init_temp(params->temperature));
+        llama_sampler_chain_add(target, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        for (int i = std::max(0, n-64); i < n; ++i) llama_sampler_accept(target, ids[i]);
+    }
     auto begin = steady_clock::now();
     if (prefix <= 0 || prefix >= n) return -4;
-    if (s->prefix.size() == prefix && std::equal(s->prefix.begin(), s->prefix.end(), ids)) {
+    if (extend) {
+        *cached = prefix = static_cast<int>(prior.size());
+    } else if (s->prefix.size() == prefix && std::equal(s->prefix.begin(), s->prefix.end(), ids)) {
         if (llama_state_seq_set_data(ctx, s->state.data(), s->state.size(), 0) != s->state.size()) return -5;
         if (e) e->checkpoint(true);
         *cached = prefix;
@@ -96,12 +136,13 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
     n -= prefix;
     if (e) e->feed(ids, n, prefix);
     else if (llama_decode(ctx, llama_batch_get_one(ids, n))) return -2;
-    llama_token token = llama_sampler_sample(s->sampler, ctx, -1);
+    llama_token token = llama_sampler_sample(target, ctx, -1);
     *prefill_ms = duration<double, std::milli>(steady_clock::now()-begin).count();
     int pos = prefix+n, drafted = 0, matches = 0;
     llama_token batch[3];
     for (int i = 1; i <= limit; ++i) {
         if (llama_vocab_is_eog(vocab, token)) {
+            if (e && i > 1) s->continuation = std::move(turn);
             *stopped = 1;
             return i;
         }
@@ -109,6 +150,7 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
         int len = llama_token_to_piece(vocab, token, buf, sizeof(buf), 0, false);
         if (len < 0) return -3;
         if (!emit(buf, len)) return 0;
+        turn.push_back(token);
         if (i == limit) break;
         if (!e) {
             if (llama_decode(ctx, llama_batch_get_one(&token, 1))) return -2;
@@ -125,8 +167,8 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
         }
         // Each logit row predicts the next token, including one bonus row
         // when both proposals match. Never emit a draft prediction directly.
-        token = llama_sampler_sample(s->sampler, ctx, matches);
-        if (matches < drafted && token == batch[matches+1]) {
+        token = llama_sampler_sample(target, ctx, matches);
+        if (matches < drafted && token == batch[matches+1] && !llama_vocab_is_eog(vocab, token)) {
             ++*accepted;
             ++matches;
             continue;

@@ -396,7 +396,16 @@ def _load_translation(request, resources):
         options["speculative"] = settings.qwen_speculative
     if "vision_fast" in params:
         options["vision_fast"] = settings.qwen_vision_fast
-    translator = QwenTranslator(model_path, qwen_server_path(_ROOT), settings.qwen_context, **options)
+    translator_type = QwenTranslator
+    if (os.name == "nt" and os.environ.get("LIVE_QWEN_NATIVE") != "0"
+            and settings.qwen_speculative == "eagle3_v3" and not settings.qwen_vision
+            and not settings.qwen_thinking and settings.qwen_model == QWEN_4B
+            and settings.qwen_quant == DEFAULT_QWEN_QUANT
+            and settings.qwen_backend in ("auto", "vulkan")
+            and Path(__file__).with_name("qwen_bridge_v3.dll").is_file()):
+        from core.translation.qwen_native import WorkerQwen
+        translator_type = WorkerQwen
+    translator = translator_type(model_path, qwen_server_path(_ROOT), settings.qwen_context, **options)
     resources.callback(translator.close)
     return translator
 
@@ -582,7 +591,7 @@ def _serve(input_stream, output_stream, resources):
                             translator = _load_translation(request, resources)
                             translator.report_phase = report_phase
                             report_phase("loading_qwen")
-                            # llama-server loads its weights while this worker initializes OCR.
+                            # Load Qwen in parallel with OCR initialization.
                             translator.launch()
                         else:
                             translator.report_phase = report_phase
@@ -797,6 +806,8 @@ def _serve(input_stream, output_stream, resources):
                 else:
                     raise ValueError("Unknown live inference request")
                 reply = {"ok": True, "result": result}
+                if operation == "translate" and request.get("flow") == FLOW_DIRECT:
+                    reply["qwen_engine"] = getattr(translator, "engine_name", "http")
                 if token_count is not None:
                     reply["token_count"] = token_count
                 if tokens_per_second is not None:

@@ -1686,9 +1686,16 @@ class ControlPanel(ctk.CTk):
         self.token_bar.configure(progress_color=color)
         self.token_bar.set(min(1.0, count / limit))
         self.token_percent.configure(text=f"{min(percent, 100)}%", text_color=color)
-        self.token_tooltip.configure(text=f"{count}/{limit} token")
+        self._refresh_token_tooltip()
+
+    def _refresh_token_tooltip(self):
+        session = self._hook_session or self._live_session
+        engine = getattr(getattr(session, "_models", None), "last_qwen_engine", None)
+        suffix = {"cpp-eagle3": " · C++ EAGLE 3", "http": " · HTTP"}.get(engine, "")
+        self.token_tooltip.configure(text=f"{self._token_count}/{self._active_qwen_context} token{suffix}")
 
     def _show_token_tooltip(self, _event=None):
+        self._refresh_token_tooltip()
         self.token_tooltip.place(in_=self.token_card, relx=1, y=-3, anchor="se")
         self.token_tooltip.lift()
 

@@ -135,6 +135,7 @@ class LiveModelClient:
         self.last_token_count: int | None = None
         self.last_tokens_per_second: float | None = None
         self.last_latency_ms: float | None = None
+        self.last_qwen_engine: str | None = None
 
     def set_qwen_temperature(self, temperature: float) -> None:
         normalized = normalize_qwen_temperature(temperature)
@@ -580,6 +581,7 @@ class LiveModelClient:
             self._invalid_response("invalid response packet")
         if operation in ("translate", "translate_image"):
             if self._ocr_settings.flow == FLOW_DIRECT:
+                self.last_qwen_engine = message.get("qwen_engine")
                 count = message.get("token_count")
                 if type(count) is int and count >= 0:
                     self.last_token_count = count

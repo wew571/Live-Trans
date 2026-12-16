@@ -54,6 +54,18 @@ def check_draft(q):
         result = q._complete(prompt, 64, on_delta=lambda _: None)
         assert bool(result["timings"]["cache_n"]) == hit
     assert translate(q, source, lambda _: None) == answer
+    prefix = q.prefix_n
+    previous = q.tokens(q.payload)
+    # Reuse only a complete token prefix, never an approximate match.
+    history = messages + [{"role": "assistant", "content": answer}]
+    follow = {"role": "user", "content": "Lời thoại:\nWhere are you?"}
+    result = q._complete(history + [follow], 64, on_delta=lambda _: None)
+    assert result["timings"]["cache_n"] >= len(previous)
+    edited = history[:-1] + [{"role": "assistant", "content": "Không."}]
+    result = q._complete(edited + [follow], 64, on_delta=lambda _: None)
+    assert result["timings"]["cache_n"] == prefix
+    assert translate(q, source, lambda _: None) == answer
+    assert q.last_timings["cache_n"] == prefix
     print("Verified rejection, cancellation, limits, prefix invalidation and recovery")
 
 

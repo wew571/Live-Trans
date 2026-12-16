@@ -722,6 +722,14 @@ def test_token_card_shows_latest_qwen_usage_to_the_right_of_text_hook(panel):
         dashboard._show_token_tooltip()
         assert dashboard.token_tooltip.cget("text") == "2400/3000 token"
         assert dashboard.token_tooltip.winfo_manager() == "place"
+        from types import SimpleNamespace
+        session._models = SimpleNamespace(last_qwen_engine="cpp-eagle3")
+        dashboard._show_token_tooltip()
+        assert dashboard.token_tooltip.cget("text").endswith(" · C++ EAGLE 3")
+        session._models.last_qwen_engine = "http"
+        dashboard._show_token_tooltip()
+        assert dashboard.token_tooltip.cget("text").endswith(" · HTTP")
+        session._models = None
         dashboard._hide_token_tooltip()
         assert not dashboard.token_tooltip.winfo_manager()
         dashboard._stop_live()
