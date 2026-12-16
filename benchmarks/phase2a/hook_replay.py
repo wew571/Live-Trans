@@ -42,7 +42,7 @@ class Borrowed:
         pass
 
 
-def replay(client, direct, mode, lines, cache=None):
+def replay(client, direct, mode, lines, cache=None, *, detection=None):
     proxy = Borrowed(client)
     obj = session(proxy, dual=mode == "dual", contextual=direct)
     if mode == "single":
@@ -63,8 +63,20 @@ def replay(client, direct, mode, lines, cache=None):
         probe = SimpleNamespace(recognize_boxes=recognize, close=lambda: None,
                                 recognition_cache_scope=lambda: "fixed" if cache else None)
         obj._ocr_probe_factory = lambda: probe
-        obj._grab_dialogue_frame = lambda: (frame, (0, 0, 960, 540))
-        obj._run_detector = lambda _: [(box, .99) for box in by_box]
+        if detection is None:
+            obj._grab_dialogue_frame = lambda: (frame, (0, 0, 960, 540))
+            obj._run_detector = lambda _: [(box, .99) for box in by_box]
+        else:
+            detections = []
+            def detect(image, *, size):
+                detections.append(1)
+                return [(box, .99) for box in by_box]
+            scope = object()
+            obj._target.bounds = lambda: (0, 0, 960, 540)
+            obj._capture = SimpleNamespace(grab=lambda region: frame)
+            obj._detector_factory = lambda: SimpleNamespace(
+                detect_text=detect, close=lambda: None, ocr_worker_scope=lambda: scope if detection else None,
+            )
         assert all(obj._locate_subtitles(lines).boxes)
     thread = Thread(target=obj._translate, daemon=True)
     thread.start()
@@ -98,6 +110,8 @@ def replay(client, direct, mode, lines, cache=None):
             if cache is not None:
                 assert all(it.box for it in items)
                 assert len(reads) == 1 if cache else len(reads) >= 2
+                if detection is not None:
+                    assert len(detections) == 1 if detection else len(detections) >= 2
             return dict(submit=submitted-start, queue=proxy.starts[0]-start,
                         first=partials[0] if partials else None, total=end-start,
                         calls=len(proxy.starts), retries=counts.get("retry",0),

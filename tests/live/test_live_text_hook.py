@@ -5941,3 +5941,127 @@ def test_anchor_late_revision_and_low_memory_fall_back(anchor_session, monkeypat
     monkeypatch.setattr(np, "array_equal", Mock(side_effect=MemoryError))
     assert run() == ["Yes", "12"]
     assert rec.recognize_boxes.call_count == 3
+
+
+@pytest.fixture
+def capture_detector(tmp_path, monkeypatch):
+    detector = SimpleNamespace(
+        ocr_worker_scope=Mock(return_value=object()),
+        detect_text=Mock(return_value=[((10, 10, 110, 34), .98)]), close=Mock(),
+    )
+    target = SimpleNamespace(pid=7, hwnd=2, bounds=lambda: (0, 0, 160, 90))
+    obj = live_text_hook.LiveTextHookSession(
+        tmp_path, target, lambda: None, detector_factory=lambda: detector,
+    )
+    obj._should_locate = lambda: True
+    frame = np.zeros((90, 160, 3), np.uint8)
+    monkeypatch.setattr(live_text_hook, "_CAPTURE_POLL_STEP_SECONDS", 0)
+
+    def locate(*frames):
+        seq = iter(frames or (frame,))
+        if obj._capture is None:
+            obj._capture = SimpleNamespace()
+        obj._capture.grab = lambda region: next(seq, None)
+        return obj._locate_subtitles(("Yes",))
+
+    try:
+        yield obj, detector, frame, locate
+    finally:
+        obj.close()
+
+
+def test_detection_cache_uses_final_poll_and_independent_snapshot(capture_detector, monkeypatch):
+    obj, detector, frame, locate = capture_detector
+    first = locate()
+    original = np.array_equal
+    compare = Mock(side_effect=original)
+    monkeypatch.setattr(np, "array_equal", compare)
+    assert locate(frame.copy()) == first
+    assert compare.call_count == 1
+    assert detector.detect_text.call_count == 1
+    changed = frame.copy()
+    changed[-1, -1, 2] = 1
+    locate(frame, None, changed)
+    assert detector.detect_text.call_count == 2
+    changed[-1, -1, 2] = 0
+    locate(changed)
+    assert detector.detect_text.call_count == 3
+    assert locate(None) == first
+    assert detector.detect_text.call_count == 3
+    locate(None, frame, None, frame.copy())
+    assert detector.detect_text.call_count == 3
+
+
+@pytest.mark.parametrize("action", ["clear", "clear_context", "_reset_capture"])
+def test_detection_cache_reset_and_late_completion(capture_detector, action):
+    obj, detector, _, locate = capture_detector
+    locate()
+    getattr(obj, action)()
+    assert obj._last_detection is None
+
+    def late(*args, **kwargs):
+        getattr(obj, action)()
+        return []
+
+    detector.detect_text.side_effect = late
+    locate()
+    assert obj._last_detection is None
+    detector.detect_text.side_effect = None
+    locate()
+    locate()
+    assert detector.detect_text.call_count == 3
+    obj.close()
+    assert obj._last_detection is None and obj._last_capture_frame is None
+
+
+def test_detection_cache_discovery_resize_and_worker_scope(capture_detector):
+    obj, detector, frame, locate = capture_detector
+    locate()
+    other = frame.copy()
+    other[1, 1] = 255
+    obj._capture.grab = lambda region: other
+    obj._grab_dialogue_frame()  # Concurrent discovery advanced the capture without detection.
+    locate(other)
+    obj._target.bounds = lambda: (0, 0, 160, 80)
+    locate(other[:80])
+    obj._detector_size = "small" if obj._detector_size != "small" else "medium"
+    locate(other[:80])
+    detector.ocr_worker_scope.return_value = object()
+    locate(other[:80])
+    detector.ocr_worker_scope.return_value = None
+    locate(other[:80])
+    locate(other[:80])
+    assert detector.detect_text.call_count == 7
+
+
+def test_detection_cache_skips_failed_and_cropped_inputs(capture_detector):
+    obj, detector, frame, locate = capture_detector
+    locate()
+    obj._run_detector(frame[20:40])
+    assert detector.detect_text.call_count == 2
+    detector.detect_text.side_effect = RuntimeError("lost worker")
+    frame[0, 0] = 1
+    locate()
+    assert obj._last_detection is None
+    obj._detector_retry_at = 0
+    detector.detect_text.side_effect = None
+    locate()
+    assert detector.detect_text.call_count == 4
+
+
+def test_detection_cache_does_not_freeze_selection_or_share_mutable_results(capture_detector):
+    obj, detector, frame, _ = capture_detector
+    boxes = [(10, 10, 110, 34), (10, 60, 110, 84)]
+    detector.detect_text.return_value = [(box, .99) for box in boxes]
+    rec = SimpleNamespace(ocr_worker_scope=lambda: None, close=Mock(),
+                          recognition_cache_scope=lambda: "worker",
+                          recognize_boxes=Mock(return_value=["12 tickets", "13 tickets"]))
+    obj._ocr_probe_factory = lambda: rec
+    obj._capture = SimpleNamespace(grab=lambda _: frame.copy())
+    first = obj._locate_subtitles(("12 tickets", "13 tickets"))
+    obj._run_detector(obj._last_capture_frame).clear()
+    second = obj._locate_subtitles(("13 tickets", "12 tickets"))
+    assert all(first.boxes) and first.boxes[0] != first.boxes[1]
+    assert second.boxes == first.boxes[::-1]
+    assert detector.detect_text.call_count == rec.recognize_boxes.call_count == 1
+    assert not obj._cache and not obj._history

@@ -256,13 +256,20 @@ class LiveModelClient:
         if result is not None:
             self._invalid_response("invalid model preparation result")
 
-    def recognition_cache_scope(self):
-        """Identify a running recognition worker and its configured model."""
+    def ocr_worker_scope(self):
+        """Identity shared by OCR cache entries while this worker is alive."""
         with self._lock:
             process = self._process
             if self._closed or process is None or process.poll() is not None:
                 return None
-            return process, VISION_SCRIPT_REC_SIZE if self._ocr_settings.qwen_vision else self._ocr_settings.rec
+            return process
+
+    def recognition_cache_scope(self):
+        """Identify a running recognition worker and its configured model."""
+        process = self.ocr_worker_scope()
+        if process is None:
+            return None
+        return process, VISION_SCRIPT_REC_SIZE if self._ocr_settings.qwen_vision else self._ocr_settings.rec
 
     def recognize_boxes(
         self, frame: np.ndarray, boxes: list[tuple[int, int, int, int]],

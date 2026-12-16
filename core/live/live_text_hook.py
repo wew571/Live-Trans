@@ -633,6 +633,7 @@ class LiveTextHookSession:
         self._capture_stack = None
         self._capture = None
         self._last_capture_frame = None
+        self._last_detection = None
         self._last_box = None
         self._locate_executor = None
         self._preload_models = False
@@ -3069,6 +3070,7 @@ class LiveTextHookSession:
             capture_stack, self._capture_stack = self._capture_stack, None
             self._capture = None
             self._last_capture_frame = None
+            self._last_detection = None
         if capture_stack is not None:
             with suppress(Exception):
                 capture_stack.close()
@@ -3121,13 +3123,13 @@ class LiveTextHookSession:
                     return None, None
                 with self._condition:
                     previous_frame = self._last_capture_frame
-                current = capture.grab(region)
-                frame = current
+                frame = capture.grab(region)
                 deadline = monotonic() + _CAPTURE_POLL_TIMEOUT_SECONDS
                 polls = 0
-                while not self._stop.is_set() and polls < _MAX_CAPTURE_POLLS and (
-                    frame is None or (previous_frame is not None and np.array_equal(frame, previous_frame))
-                ):
+                # Only reuse the snapshot after the final poll. An initially
+                # identical frame may be followed by new text during the wait.
+                same = frame is not None and previous_frame is not None and np.array_equal(frame, previous_frame)
+                while not self._stop.is_set() and polls < _MAX_CAPTURE_POLLS and (frame is None or same):
                     remaining = deadline - monotonic()
                     if remaining <= 0 or self._stop.wait(min(_CAPTURE_POLL_STEP_SECONDS, remaining)):
                         break
@@ -3135,17 +3137,25 @@ class LiveTextHookSession:
                     current = capture.grab(region)
                     if current is not None:
                         frame = current
-                        if previous_frame is None or not np.array_equal(frame, previous_frame):
-                            break
+                        same = previous_frame is not None and np.array_equal(frame, previous_frame)
                 if (frame is None and not self._stop.is_set() and previous_frame is not None
                         and getattr(previous_frame, "shape", None) is not None
                         and previous_frame.shape[:2] == (region[3], region[2])):
                     return previous_frame, region
                 if frame is None or self._stop.is_set():
                     return None, None
+                if same:
+                    return previous_frame, region
+                snapshot = frame.copy()
+                if isinstance(snapshot, np.ndarray):
+                    snapshot.setflags(write=False)
                 with self._condition:
-                    self._last_capture_frame = frame.copy() if hasattr(frame, "copy") else frame
-                return frame, region
+                    # OCR discovery can also advance the capture while we wait.
+                    if (not self._closed and capture is self._capture
+                            and previous_frame is self._last_capture_frame):
+                        self._last_capture_frame = snapshot
+                        self._last_detection = None
+                return snapshot, region
             except (OSError, RuntimeError, TypeError, ValueError, Win32Error) as error:
                 if not self._stop.is_set():
                     _LOG.warning("Text hook window capture failed: %s", error)
@@ -3159,16 +3169,39 @@ class LiveTextHookSession:
             detector = self._ensure_detector()
             if detector is None:
                 return None
-            boxes = detector.detect_text(image, size=self._detector_size)
+            size = self._detector_size
+            scope_fn = getattr(detector, "ocr_worker_scope", None)
+            with self._condition:
+                revision = self._revision
+                # Only the independent full snapshot can match by identity.
+                # Cropped legacy inputs always take the normal detector path.
+                eligible = image is self._last_capture_frame and callable(scope_fn)
+                cached = self._last_detection if eligible else None
+            if cached is not None:
+                worker, model, rows = cached
+                if model == size and worker is scope_fn():
+                    with self._condition:
+                        if (not self._closed and revision == self._revision
+                                and cached is self._last_detection and detector is self._detector):
+                            return list(rows)
+            boxes = detector.detect_text(image, size=size)
+            worker = scope_fn() if eligible else None
             with self._condition:
                 self._detector_errors = 0
                 self._detector_retry_at = 0.0
+                if (eligible and not self._closed and revision == self._revision
+                        and image is self._last_capture_frame and detector is self._detector):
+                    self._last_detection = (
+                        (worker, size, tuple(boxes))
+                        if worker is not None and isinstance(boxes, (list, tuple)) else None
+                    )
             return boxes if isinstance(boxes, (list, tuple)) else []
         except (OSError, RuntimeError, ValueError, Win32Error) as error:
             with self._condition:
                 if self._closed:
                     return None
                 failed_detector, self._detector = self._detector, None
+                self._last_detection = None
                 self._detector_errors += 1
                 if self._detector_errors >= _MAX_DETECTOR_ERRORS:
                     self._detector_factory = None
@@ -3587,6 +3620,7 @@ class LiveTextHookSession:
         self._invoke_cancel(*inflight)
 
     def _clear_subtitle(self):
+        self._last_detection = None
         self._anchor_batch = None
         self._widgets.reset()
         self._revision += 1
@@ -3600,6 +3634,7 @@ class LiveTextHookSession:
         self._result = self._pending = None
 
     def _clear_slot0_and_context_locked(self):
+        self._last_detection = None
         self._anchor_batch = None
         self._revision += 1
         if self._dialogue is not None:
@@ -3636,6 +3671,7 @@ class LiveTextHookSession:
                 return
             self._closed = True
             self._anchor_batch = None
+            self._last_capture_frame = self._last_detection = None
             self._stop.set()
             inflight = self._capture_inflight(self._inflight_models)
             self._inflight_models = None

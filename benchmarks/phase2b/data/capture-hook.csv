@@ -1,0 +1,7 @@
+flow,mode,matched,calls_each,retries_each,partials_base,partials_trial
+pivot,single,12,12,0,0,0
+pivot,burst,12,12,0,0,0
+pivot,dual,12,12,0,0,0
+direct,single,12,12,0,12,12
+direct,burst,12,24,0,12,12
+direct,dual,12,24,0,12,12
