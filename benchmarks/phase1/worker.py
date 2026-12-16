@@ -13,7 +13,8 @@ from core.ocr import live_ocr_onnx as ocr
 from core.translation import live_translator
 import candidates
 
-if os.environ["PHASE1_VARIANT"] == "trial":
+stage = os.environ.get("PHASE1_STAGE")
+if not stage and os.environ["PHASE1_VARIANT"] == "trial":
     ocr._quad, ocr._confidence = candidates.quad, candidates.confidence
 
 stats = {}

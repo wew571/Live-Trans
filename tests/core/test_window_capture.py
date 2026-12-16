@@ -10,6 +10,36 @@ from core import window_capture
 from core.window_capture import _WindowFrames
 
 
+@pytest.mark.parametrize("backend", ["opencv", "missing", "error"])
+def test_capture_bgr_owns_pixels_for_desktop_and_window(monkeypatch, backend):
+    from core import capture_pixels
+    from core.live.live_translation import _MssCapture
+
+    if backend == "missing":
+        monkeypatch.setattr(capture_pixels, "_opencv", lambda: None)
+    elif backend == "error":
+        def fail(*args):
+            raise ValueError("unsupported layout")
+        broken = SimpleNamespace(cvtColor=fail, COLOR_BGRA2BGR=1, error=ValueError)
+        monkeypatch.setattr(capture_pixels, "_opencv", lambda: broken)
+    else:
+        cv = pytest.importorskip("cv2")
+        threads = cv.getNumThreads()
+    pixels = np.random.default_rng(57).integers(256, size=(123, 931, 4), dtype=np.uint8)
+    for crop in (pixels, pixels[:, 4:924], pixels[::-1, ::2], pixels[:1, :1], pixels[:0]):
+        desktop = _MssCapture(SimpleNamespace(grab=lambda _: crop))
+        result = desktop.grab((0, 0, crop.shape[1], crop.shape[0]))
+        np.testing.assert_array_equal(result, crop[:, :, :3], strict=True)
+        assert result.flags.c_contiguous and not np.shares_memory(result, pixels)
+    frames = _WindowFrames()
+    frames.on_frame_arrived(SimpleNamespace(frame_buffer=pixels), None)
+    result = frames.grab((0, 0, 931, 123), crop_box=(3, 1, 919, 121))
+    np.testing.assert_array_equal(result, pixels[1:121, 3:919, :3], strict=True)
+    assert not np.shares_memory(result, pixels)
+    if backend == "opencv":
+        assert cv.getNumThreads() == threads
+
+
 def test_window_capture_discards_old_sizes_and_copies_latest_bgr():
     frames = _WindowFrames()
     region = (10, 20, 4, 3)

@@ -9,10 +9,11 @@ from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
 
-import numpy as np
 import win32con
 import win32gui
 import win32process
+
+from core.capture_pixels import capture_bgr
 
 
 _EXTENDED_FRAME_BOUNDS = 9
@@ -149,8 +150,8 @@ class _WindowFrames:
             # The native frame owns a mapped texture. Return independent BGR pixels.
             if crop_box is not None:
                 left, top, right, bottom = crop_box
-                return np.ascontiguousarray(frame[top:bottom, left:right, :3])
-            return np.ascontiguousarray(frame[:, :, :3])
+                return capture_bgr(frame[top:bottom, left:right])
+            return capture_bgr(frame)
         # Frames from the previous size can arrive during a resize.
         if not self._received_frame and monotonic() - self._started_at > _FRAME_TIMEOUT_SECONDS:
             raise RuntimeError("No matching frames from the selected window. Try windowed or borderless mode.")

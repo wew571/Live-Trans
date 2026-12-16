@@ -16,6 +16,7 @@ from typing import Callable, Protocol
 import numpy as np
 from numpy.typing import NDArray
 
+from core.capture_pixels import capture_bgr
 from core.game.live_game_dictionary import GameDictionary, normalize_name
 from core.game.live_game_script import GameScript
 from core.settings.ocr_settings import normalize_qwen_temperature
@@ -146,7 +147,7 @@ class _MssCapture:
     def grab(self, region: Region) -> Frame:
         left, top, width, height = region
         pixels = self._desktop.grab(dict(left=left, top=top, width=width, height=height))
-        return np.ascontiguousarray(np.asarray(pixels)[:, :, :3])
+        return capture_bgr(np.asarray(pixels))
 
 
 @contextmanager

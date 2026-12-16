@@ -69,11 +69,11 @@ def replay(rounds, name_tag, cpu_only=False, sizes=(1280, 1920)):
         w.writerows(summaries)
 
 
-def kernels():
-    with (OUT/"kernels.csv").open("w", newline="", encoding="utf8") as f:
+def kernels(prefix="kernels"):
+    with (OUT/f"{prefix}.csv").open("w", newline="", encoding="utf8") as f:
         w = csv.writer(f)
         w.writerow(["opencv", "case", "n", "base_p50", "base_p95", "trial_p50", "trial_p95", "trial_first_ms"])
-        for path in sorted(OUT.glob("kernels-*.json")):
+        for path in sorted(OUT.glob(f"{prefix}-*.json")):
             data = json.loads(path.read_text("utf8"))
             for key, pairs in data["pairs"].items():
                 a, b = zip(*pairs)
@@ -82,6 +82,14 @@ def kernels():
 
 
 if __name__ == "__main__":
+    if "--stage" in sys.argv:
+        stage = sys.argv[sys.argv.index("--stage")+1]
+        if stage not in ("p0", "p2", "p4"):
+            raise SystemExit("Expected --stage p0, p2 or p4")
+        if stage == "p0":
+            replay([11, 12], stage)
+        kernels(stage)
+        sys.exit()
     replay([1, 2], "default")
     if "--single" in sys.argv:
         replay([3, 4], "single")

@@ -38,11 +38,12 @@ def paired(base, trial, n=30):
     return rows
 
 
-def capture(results, threads):
+def capture(results, threads, convert=c.convert):
     rng = np.random.default_rng(42)
     for h, w in [(240, 1280), (720, 1280), (1080, 1920), (1440, 2560), (2160, 3840)]:
         image = rng.integers(0, 256, (h+2, w+4, 4), dtype=np.uint8)[1:-1, 2:-2]
         for frame in [image, image[::-1, ::2], image[:, :, :3], image[:0]]:
+            np.testing.assert_array_equal(c.baseline(frame), convert(frame), strict=True)
             for backend in [None, cv2]:
                 answer = c.convert(frame, backend)
                 np.testing.assert_array_equal(c.baseline(frame), answer, strict=True)
@@ -51,11 +52,11 @@ def capture(results, threads):
                     assert not np.shares_memory(answer, frame)
         for t in threads:
             cv2.setNumThreads(t)
-            results[f"capture/{w}x{h}/t{t}"] = paired(lambda: c.baseline(image), lambda: c.convert(image))
+            results[f"capture/{w}x{h}/t{t}"] = paired(lambda: c.baseline(image), lambda: convert(image))
         if h == 1080:
             boxes = [image[y:y+180, 35:1315] for y in (60, 400, 830)]
             results["capture/3crops"] = paired(lambda: list(map(c.baseline, boxes)),
-                                               lambda: list(map(c.convert, boxes)))
+                                               lambda: list(map(convert, boxes)))
 
 
 def terms(n, shared):
@@ -202,16 +203,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--installed", action="store_true")
     parser.add_argument("--gameplay", action="store_true")
+    parser.add_argument("--stage", choices=["p0"])
     args = parser.parse_args()
     OUT.mkdir(exist_ok=True, parents=True)
     results, costs = {}, {}
     info = dict(opencv=cv2.__version__, numpy=np.__version__, ort=ocr.ort.__version__)
-    capture(results, [1, ocr._cpu_threads()])
-    info["polygons"] = polygons(results)
-    info["dictionary_checks_hits"] = check_index()
-    dictionary(results, costs)
+    if args.stage == "p0":
+        from core.capture_pixels import capture_bgr
+        capture(results, [1, cv2.getNumThreads()], capture_bgr)
+    else:
+        capture(results, [1, ocr._cpu_threads()])
+        info["polygons"] = polygons(results)
+        info["dictionary_checks_hits"] = check_index()
+        dictionary(results, costs)
     if args.gameplay:
         info["game_boxes"] = gameplay(results)
     print(info)
     payload = dict(info=info, first_lookup=costs, pairs=results)
-    (OUT/f"kernels-{cv2.__version__}.json").write_text(json.dumps(payload), encoding="utf8")
+    prefix = args.stage or "kernels"
+    (OUT/f"{prefix}-{cv2.__version__}.json").write_text(json.dumps(payload), encoding="utf8")

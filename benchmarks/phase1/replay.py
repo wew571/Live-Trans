@@ -102,7 +102,12 @@ def run(label, flow, size):
                            qwen_temperature=0.0, qwen_context=3000,
                            qwen_speculative="eagle3_v3", history_turns=0)
     client = Client(ocr_settings=settings)
-    screen = client.screen = Screen(candidates.baseline if variant == "base" else candidates.convert)
+    convert = candidates.baseline if variant == "base" else candidates.convert
+    stage = os.environ.get("PHASE1_STAGE")
+    if stage and (variant == "trial" or stage != "p0"):
+        from core.capture_pixels import capture_bgr
+        convert = capture_bgr
+    screen = client.screen = Screen(convert)
     event = Event()
     session = LiveTranslationSession(lambda: client, capture_factory=lambda: contextlib.nullcontext(screen),
                                      capture_fps=60, group_dialogue=True, history_turns=0, on_update=event.set)
