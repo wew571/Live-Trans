@@ -2,7 +2,7 @@
 
 Live Trans là ứng dụng Windows nhận dạng chữ tiếng Nhật hoặc tiếng Anh trên màn hình và hiển thị bản dịch tiếng Việt ngay tại vị trí chữ gốc. Bạn có thể dùng khi đọc manga, chơi game hoặc xem nội dung có phụ đề.
 
-![Giao diện chính của Live Trans](example/image.png)
+![Giao diện chính của Live Trans](images/main-ui.png)
 
 ## Tính năng
 
@@ -197,9 +197,22 @@ App và Setup không cần PyTorch. PP-OCRv6 luôn dùng ONNX Runtime, kể cả
 
 ## Ảnh minh họa
 
-Phụ đề tiếng Việt hiển thị trên lời thoại tiếng Nhật trong game.
+Phụ đề tiếng Việt phủ trực tiếp trên lời thoại tiếng Nhật, tiếng Anh và thanh HUD theo dõi hệ thống trong game.
 
-<img src="example/img1.png" alt="Bản dịch tiếng Việt phủ trên hộp thoại trong game" width="48%"> <img src="example/img2.png" alt="Bản dịch tiếng Việt hiển thị ở cuối cửa sổ game" width="48%">
+<p>
+  <img src="images/demo-jp-visual-novel.png" alt="Dịch lời thoại visual novel tiếng Nhật kèm HUD hiệu năng" width="48%">
+  <img src="images/demo-en-stardew-valley.png" alt="Dịch hội thoại tiếng Anh trong Stardew Valley kèm HUD hiệu năng" width="48%">
+</p>
+<p>
+  <img src="images/demo-indie-game.png" alt="Phụ đề tiếng Việt phủ trực tiếp trên lời thoại trong game indie" width="48%">
+  <img src="images/demo-umamusume.png" alt="Bản dịch tiếng Việt hiển thị trên hộp thoại tiếng Nhật trong game" width="48%">
+</p>
+
+### Biểu đồ hiệu năng
+
+Theo dõi CPU, GPU, VRAM, RAM, tốc độ (`token/s`) và độ trễ của từng lượt dịch theo thời gian thực.
+
+![Cửa sổ biểu đồ hiệu năng của Live Trans](images/performance-charts.png)
 
 ## Xử lý lỗi thường gặp
 
