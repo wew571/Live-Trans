@@ -6065,3 +6065,55 @@ def test_detection_cache_does_not_freeze_selection_or_share_mutable_results(capt
     assert second.boxes == first.boxes[::-1]
     assert detector.detect_text.call_count == rec.recognize_boxes.call_count == 1
     assert not obj._cache and not obj._history
+
+
+def test_anchor_matcher_preserves_direction_and_bounds():
+    matcher = live_text_hook._AnchorMatcher()
+    texts = ("", "！", "12", "13", "No.", "I cannot go", "I can go", "行きます",
+             "行きません", "行き\nます", "A\ud800", "ABCD", "ABCD12345", "a" * 513)
+    for a in texts:
+        for b in texts:
+            assert matcher.score(a, b) == live_text_hook._anchor_text_similarity(a, b)
+    assert matcher.score("?", "?") == 0
+    assert matcher.score("Hello!", "hello") == 1
+    assert matcher.score("ABCD", "ABCD12345") != matcher.score("ABCD12345", "ABCD")
+    before = matcher._score.cache_info()
+    matcher.score("z" * 513, "12")
+    assert matcher._score.cache_info() == before
+    for i in range(300):
+        matcher.score(str(i), "13")
+    assert matcher._score.cache_info().currsize == 256
+    assert matcher._normalize.cache_info().currsize == 128
+
+
+@pytest.mark.parametrize("reset", ["clear", "clear_context", "_reset_capture", "close"])
+def test_anchor_matcher_detached_on_reset(anchor_session, reset):
+    obj, rec, _, _, _ = anchor_session
+    obj._should_locate = lambda: True
+    frame = np.zeros((540, 960, 3), np.uint8)
+    obj._grab_dialogue_frame = lambda: (frame, (0, 0, 960, 540))
+    obj._run_detector = lambda _: [((100, 100, 760, 160), .99)]
+    obj._locate_subtitles(("No",))
+    old = obj._anchor_matcher
+    hits = old._score.cache_info().hits
+    obj._locate_subtitles(("No",))
+    assert old._score.cache_info().hits > hits
+    getattr(obj, reset)()
+    old.score("late", "result")
+    assert obj._anchor_matcher is None
+    if reset != "close":
+        obj._locate_subtitles(("Yes",))
+        assert obj._anchor_matcher is not old
+
+
+def test_widget_redraw_fast_path_keeps_explicit_ids_and_wraps():
+    def turn(key, text, turn_id=""):
+        source = SimpleNamespace(stream="story", object_id=key)
+        return live_text_hook.HookTurn(text, turn_id=turn_id, sources=(source,))
+
+    redraw = live_text_hook.is_widget_redraw
+    assert redraw(turn("a", "Yes", "1"), turn("b", "Yes", "1"))
+    assert not redraw(turn("a", "Yes"), turn("b", "Yes"), same_burst=True)
+    assert redraw(turn("a", "行き\nます"), turn("b", "行きます"), same_burst=True)
+    assert not redraw(turn("a", "行き\nます"), turn("b", "行きます"))
+    assert not redraw(turn("a", "12 tickets"), turn("b", "13 tickets"), same_burst=True)

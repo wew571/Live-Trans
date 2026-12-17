@@ -115,6 +115,8 @@ def _wrap_equivalent(a, b):
 
 def is_widget_redraw(prior, new, *, same_burst=False):
     """Require the same turn ID, or a wrap-only redraw within one bounded burst."""
+    if not new.turn_id and (not same_burst or ("\n" not in prior.text and "\n" not in new.text)):
+        return False
     if not prior.sources or not new.sources or prior.role not in ("unknown", "dialogue", "narration"):
         return False
     old, current = prior.sources[0], new.sources[0]

@@ -1,0 +1,4 @@
+flow,mode,metric,n,calls,retries,base50,base95,trial50,trial95,base_sum,trial_sum
+pivot,single,total,80,80,0,148.3138,179.0433,146.8694,173.1844,12037.58,11980.61
+direct,burst,total,80,160,0,311.3467,359.8267,310.8193,356.5086,25240.53,25380.96
+direct,burst,first,80,160,0,178.3949,219.4668,177.751,210.4455,14032.59,14094.29

@@ -11,6 +11,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+from functools import lru_cache, partial
 from itertools import groupby
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -518,11 +519,13 @@ def _normalize_anchor_text(text: str) -> str:
     return "".join(ch.lower() for ch in strip_lone_surrogates(text) if ch.isalnum())
 
 
-def _anchor_text_similarity(source_text: str, block_text: str) -> float:
-    norm_src = _normalize_anchor_text(source_text)
-    norm_ocr = _normalize_anchor_text(block_text)
+def _anchor_text_similarity(source_text: str, block_text: str, *, normalize=_normalize_anchor_text) -> float:
+    norm_src = normalize(source_text)
+    norm_ocr = normalize(block_text)
     if not norm_src or not norm_ocr:
         return 0.0
+    if norm_src == norm_ocr:
+        return 1.0
     seq_ratio = SequenceMatcher(None, norm_src, norm_ocr).ratio()
     prefix_score = 0.0
     if len(norm_ocr) >= 4 and len(norm_src) > len(norm_ocr):
@@ -536,6 +539,22 @@ def _anchor_text_similarity(source_text: str, block_text: str) -> float:
     elif len(norm_src) >= 6 and len(norm_ocr) > len(norm_src) and norm_src in norm_ocr:
         prefix_score = 0.55 + 0.40 * min(1.0, len(norm_src) / len(norm_ocr))
     return max(seq_ratio, prefix_score)
+
+
+class _AnchorMatcher:
+    """Session-local scores only. Never use visual similarity for translation reuse."""
+
+    def __init__(self):
+        self._normalize = lru_cache(maxsize=128)(_normalize_anchor_text)
+        self._score = lru_cache(maxsize=256)(
+            partial(_anchor_text_similarity, normalize=self._normalize)
+        )
+
+    def score(self, source: str, block: str) -> float:
+        # The prefix rule is directional. Keep both raw strings in order.
+        if len(source) > 512 or len(block) > 512:
+            return _anchor_text_similarity(source, block)
+        return self._score(source, block)
 
 
 def _build_combined_subtitle(
@@ -626,6 +645,7 @@ class LiveTextHookSession:
         self._detector_retry_at = 0.0
         self._anchor_rec = None
         self._anchor_batch: _AnchorBatch | None = None
+        self._anchor_matcher: _AnchorMatcher | None = None
         self._capture_generation = 0
         self._anchor_rec_errors = 0
         self._anchor_rec_retry_at = 0.0
@@ -3065,6 +3085,7 @@ class LiveTextHookSession:
 
     def _reset_capture(self):
         with self._condition:
+            self._anchor_matcher = None
             self._capture_generation += 1
             self._anchor_batch = None
             capture_stack, self._capture_stack = self._capture_stack, None
@@ -3289,6 +3310,10 @@ class LiveTextHookSession:
                 or monotonic() < self._detector_retry_at
             ):
                 return empty
+            # A late locate may finish against its old matcher after a clear.
+            if self._anchor_matcher is None:
+                self._anchor_matcher = _AnchorMatcher()
+            match_anchor = self._anchor_matcher.score
             use_legacy_atri = (
                 self._dialogue is not None
                 and not self._has_secondary_active_locked()
@@ -3427,9 +3452,9 @@ class LiveTextHookSession:
                 if target_count >= 2 and len(cand.rows) >= 2:
                     qualifying_by_row: list[set[int]] = [set() for _ in row_texts]
                     for t_idx, src_text in enumerate(target_texts):
-                        merged_sim = _anchor_text_similarity(src_text, blk_text)
+                        merged_sim = match_anchor(src_text, blk_text)
                         for r_idx, r_text in enumerate(row_texts):
-                            row_sim = _anchor_text_similarity(src_text, r_text)
+                            row_sim = match_anchor(src_text, r_text)
                             if row_sim >= _ANCHOR_MIN_SIMILARITY and row_sim > merged_sim + 0.04:
                                 qualifying_by_row[r_idx].add(t_idx)
                     non_empty_rows = [s for s in qualifying_by_row if s]
@@ -3449,7 +3474,7 @@ class LiveTextHookSession:
             scored_pairs: list[tuple[float, int, int]] = []
             for item_idx, src_text in enumerate(target_texts):
                 for block_idx, blk_text in enumerate(block_texts):
-                    sim = _anchor_text_similarity(src_text, blk_text)
+                    sim = match_anchor(src_text, blk_text)
                     if sim >= _ANCHOR_MIN_SIMILARITY:
                         scored_pairs.append((sim, item_idx, block_idx))
 
@@ -3620,6 +3645,7 @@ class LiveTextHookSession:
         self._invoke_cancel(*inflight)
 
     def _clear_subtitle(self):
+        self._anchor_matcher = None
         self._last_detection = None
         self._anchor_batch = None
         self._widgets.reset()
@@ -3634,6 +3660,7 @@ class LiveTextHookSession:
         self._result = self._pending = None
 
     def _clear_slot0_and_context_locked(self):
+        self._anchor_matcher = None
         self._last_detection = None
         self._anchor_batch = None
         self._revision += 1
@@ -3670,6 +3697,7 @@ class LiveTextHookSession:
             if self._closed:
                 return
             self._closed = True
+            self._anchor_matcher = None
             self._anchor_batch = None
             self._last_capture_frame = self._last_detection = None
             self._stop.set()
