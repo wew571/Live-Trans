@@ -10,6 +10,7 @@ __pycache__/
 /core/ocr/live_ocr_gate_v1.dll
 /core/translation/qwen_bridge_v3.dll
 /core/translation/qwen_bridge_v4.dll
+/core/translation/qwen_bridge_v5.dll
 
 # Local Graphify tools and generated output
 /Graphify/

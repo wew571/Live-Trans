@@ -1,10 +1,10 @@
 # Thử C++ EAGLE 3 trong Live Trans
 
-Bản chạy từ mã nguồn trên Windows x64 tự chọn C++ khi có `core/translation/qwen_bridge_v4.dll` và cấu hình tương thích. Mở app bằng `py -3.12 main.py`. Sau một lượt dịch văn bản, rê chuột lên thanh token. Nhãn **C++ EAGLE 3** cho biết worker dùng DLL và model nháp, **C++** là DLL không có model nháp, **HTTP** là llama-server.
+Bản chạy trên Windows x64 tự chọn C++ khi có `core/translation/qwen_bridge_v5.dll` và cấu hình tương thích. Mở app bằng `py -3.12 main.py` hoặc bản cài đặt. Sau một lượt dịch văn bản, rê chuột lên thanh token. Nhãn **C++ EAGLE 3** cho biết worker dùng DLL và model nháp, **C++** là DLL không có model nháp, **HTTP** là llama-server.
 
-- Dùng Qwen3.5 4B Q4_K_M hoặc UD-Q5_K_XL với EAGLE 3 v1, v2 hoặc v3. Q5 còn chạy được khi tắt model nháp. Chọn Vulkan hoặc Auto chọn Vulkan, context tối đa 3000, tắt Thinking và Vision. Cần runtime b13024 đã cài và đủ VRAM theo phép kiểm tra NVIDIA của app. Hỗ trợ văn bản OCR và Text Hook qua cùng worker. Tên nhân vật dùng greedy. Lời thoại dùng nhiệt độ trong cài đặt.
-- Khi thiếu DLL, sai ABI, khởi tạo lỗi hoặc cấu hình khác, app tiếp tục dùng llama-server. Nếu tiến trình C++ lỗi trước khi trả chữ, worker thử lại qua HTTP. Khi đã phát một phần, bỏ kết quả dở và dùng HTTP ở lượt kế. Tác vụ hủy không tự dịch lại.
-- Tiến trình riêng sở hữu cả model chính và model nháp. Worker gắn tiến trình vào Windows Job Object để thu hồi tài nguyên khi worker bị kết thúc. Lịch sử chỉ tận dụng trạng thái nếu dãy token cũ khớp chính xác phần đầu của prompt mới. Mọi bản dịch vẫn qua khâu kiểm tra đầu ra và quản lý lịch sử hiện có của Qwen.
+- Dùng Qwen3.5 4B Q4_K_M hoặc UD-Q5_K_XL với EAGLE 3 v1, v2, v3 hoặc tắt model nháp. Chọn Vulkan hoặc Auto chọn Vulkan, context tối đa 3000, tắt Thinking và Vision. Cần runtime b13024 đã cài và đủ VRAM theo phép kiểm tra NVIDIA của app. Hỗ trợ văn bản OCR và Text Hook qua cùng worker. Tên nhân vật dùng greedy. Lời thoại dùng nhiệt độ trong cài đặt.
+- Khi thiếu DLL, sai ABI, khởi tạo lỗi hoặc cấu hình khác, app tiếp tục dùng llama-server. Nếu tiến trình C++ lỗi trước khi trả chữ, worker thử lại qua HTTP. Khi đã phát một phần, bỏ kết quả dở và dùng HTTP ở lượt kế. Tác vụ hủy ngắt trực tiếp cả prefill và decode qua `abort_callback` và không tự dịch lại.
+- Tiến trình con riêng (`qwen_native_host.py`, chạy qua `subprocess.Popen -E -s -u` với `CREATE_NO_WINDOW`) sở hữu cả model chính và model nháp. Worker gắn tiến trình vào Windows Job Object để thu hồi tài nguyên khi worker bị kết thúc. Lịch sử chỉ tận dụng trạng thái nếu dãy token cũ khớp chính xác phần đầu của prompt mới. Mọi bản dịch vẫn qua khâu kiểm tra đầu ra và quản lý lịch sử hiện có của Qwen.
 - Muốn đối chứng, chạy hai dòng sau trong một cửa sổ PowerShell mới. Đóng cửa sổ này để bỏ biến môi trường. Không cần sửa cấu hình đã lưu.
 
 ```powershell
@@ -14,7 +14,7 @@ py -3.12 main.py
 
 ## Build và kiểm tra
 
-Chạy từ thư mục gốc với VS 2022 Build Tools x64, Python 3.12 và runtime Vulkan đã cài trong models. Script lấy header llama.cpp b13024 và tạo thư viện import từ DLL của runtime. Bản thử cục bộ chưa đi kèm bộ cài phát hành.
+Chạy từ thư mục gốc với VS 2022 Build Tools x64 (tự tìm qua `vswhere`) và Python 3.12. Script tự cache và kiểm SHA-256 header llama.cpp b13024 cùng danh sách export cố định trong `llama_b13024.def` (không cần cài sẵn thư mục `models` lúc build) và được gọi tự động trong `installer/build.ps1`.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File native/qwen/build.ps1

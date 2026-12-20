@@ -1,9 +1,10 @@
 // Single session per helper process. Build against b13024 headers and DLLs.
 #include "llama.h"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <vector>
-#include <algorithm>
 #include "eagle.hpp"
 
 struct Session {
@@ -11,6 +12,7 @@ struct Session {
     llama_sampler * sampler = nullptr;
     int draft_limit = 0;
     llama_context * ctx = nullptr;
+    std::atomic<bool> aborted{false};
     std::vector<llama_token> prefix;
     std::vector<llama_token> continuation;
     std::vector<uint8_t> state;
@@ -25,9 +27,26 @@ struct Session {
     }
 };
 
+static bool session_abort_cb(void * data) {
+    return static_cast<Session *>(data)->aborted.load(std::memory_order_relaxed);
+}
+
+static int decode_chunks(Session * s, llama_token * ids, int n) {
+    const int step = std::max(1, static_cast<int>(llama_n_batch(s->ctx)));
+    while (n > 0) {
+        if (s->aborted.load(std::memory_order_acquire)) return 2;
+        const int take = std::min(n, step);
+        const int rc = llama_decode(s->ctx, llama_batch_get_one(ids, take));
+        if (rc != 0) return rc;
+        ids += take;
+        n -= take;
+    }
+    return 0;
+}
+
 #define API extern "C" __declspec(dllexport)
 
-API int qwen_bridge_abi() { return 4; }
+API int qwen_bridge_abi() { return 5; }
 
 struct Sampling {
     float temperature;
@@ -40,6 +59,7 @@ struct Sampling {
 API Session * start_session(const char * path, int threads, int context,
                             const char * draft, int draft_limit) try {
     if (draft ? (draft_limit < 1 || draft_limit > 2) : draft_limit != 0) return nullptr;
+    if (context <= 0) return nullptr;
     auto s = std::make_unique<Session>();
     llama_backend_init();
     auto mp = llama_model_default_params();
@@ -52,20 +72,54 @@ API Session * start_session(const char * path, int threads, int context,
     auto cp = llama_context_default_params();
     cp.n_ctx = context;
     cp.n_threads = cp.n_threads_batch = threads;
-    cp.n_batch = draft ? 512 : context;
-    cp.n_ubatch = 128;
+    cp.n_batch = std::min(512, context);
+    cp.n_ubatch = std::min(128, static_cast<int>(cp.n_batch));
     cp.n_rs_seq = draft_limit;
+    cp.abort_callback = session_abort_cb;
+    cp.abort_callback_data = s.get();
     s->ctx = llama_init_from_model(s->model, cp);
-    if (draft && s->ctx) {
+    if (!s->ctx) return nullptr;
+    if (draft) {
         s->eagle = std::make_unique<Eagle>();
-        s->eagle->init(s->ctx, draft, mp, cp);
+        s->eagle->init(s->ctx, draft, mp, cp, &s->aborted);
     }
-    return s->ctx ? s.release() : nullptr;
+    // Warm up Vulkan shaders during load instead of stalling the first turn.
+    if (context >= 8) {
+        const auto * vocab = llama_model_get_vocab(s->model);
+        llama_token tok = llama_vocab_bos(vocab);
+        if (tok == LLAMA_TOKEN_NULL) tok = llama_vocab_eos(vocab);
+        if (tok == LLAMA_TOKEN_NULL) tok = 0;
+        llama_token warm[2] = {tok, tok};
+        if (s->eagle) {
+            s->eagle->feed(warm, 2, 0);
+            llama_token probe[3] = {tok, tok, tok};
+            s->eagle->propose(probe, s->draft_limit, 2, s->sampler);
+            s->eagle->evaluate(probe, s->draft_limit + 1, 2, true);
+            llama_memory_clear(llama_get_memory(s->ctx), false);
+            llama_memory_clear(llama_get_memory(s->eagle->draft), false);
+            s->eagle->pending.clear();
+            llama_sampler_reset(s->sampler);
+        } else {
+            if (llama_decode(s->ctx, llama_batch_get_one(warm, 2)) == 0) {
+                llama_decode(s->ctx, llama_batch_get_one(&tok, 1));
+            }
+            llama_memory_clear(llama_get_memory(s->ctx), false);
+        }
+    }
+    return s.release();
 } catch (...) {
     return nullptr;
 }
 
 API void end_session(Session * s) { delete s; }
+
+API void abort_session(Session * s) {
+    if (s) s->aborted.store(true, std::memory_order_release);
+}
+
+API void clear_abort(Session * s) {
+    if (s) s->aborted.store(false, std::memory_order_release);
+}
 
 API int encode(Session * s, const char * text, int bytes, llama_token * ids, int capacity) {
     return llama_tokenize(llama_model_get_vocab(s->model), text, bytes, ids, capacity, true, true);
@@ -77,14 +131,14 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
                  int prefix, int * cached, int * proposed, int * accepted, const Sampling * params) try {
     using namespace std::chrono;
     auto ctx = s->ctx;
-    if (n <= 0 || limit <= 0 || n + limit > llama_n_ctx(ctx) ||
-        (!s->eagle && n > llama_n_batch(ctx))) return -1;
+    if (s->aborted.load(std::memory_order_acquire)) return 0;
+    if (n <= 0 || limit <= 0 || n + limit > static_cast<int>(llama_n_ctx(ctx))) return -1;
     auto e = s->eagle.get();
     // A completed turn leaves both models positioned immediately before EOG.
     // A shorter, edited or shifted history must restore the system checkpoint.
     auto prior = std::move(s->continuation);
     s->continuation.clear();
-    const bool extend = !prior.empty() && prior.size() < n &&
+    const bool extend = !prior.empty() && prior.size() < static_cast<size_t>(n) &&
         std::equal(prior.begin(), prior.end(), ids);
     if (!extend) {
         llama_memory_clear(llama_get_memory(ctx), false);
@@ -113,7 +167,8 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
     if (prefix <= 0 || prefix >= n) return -4;
     if (extend) {
         *cached = prefix = static_cast<int>(prior.size());
-    } else if (s->prefix.size() == prefix && std::equal(s->prefix.begin(), s->prefix.end(), ids)) {
+    } else if (s->prefix.size() == static_cast<size_t>(prefix) &&
+               std::equal(s->prefix.begin(), s->prefix.end(), ids)) {
         if (llama_state_seq_set_data(ctx, s->state.data(), s->state.size(), 0) != s->state.size()) return -5;
         if (e) e->checkpoint(true);
         *cached = prefix;
@@ -122,7 +177,11 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
         if (e) {
             e->feed(ids, prefix, 0);
             e->checkpoint(false);
-        } else if (llama_decode(ctx, llama_batch_get_one(ids, prefix))) return -6;
+        } else {
+            const int rc = decode_chunks(s, ids, prefix);
+            if (rc == 2 || s->aborted.load(std::memory_order_acquire)) return 0;
+            if (rc != 0) return -6;
+        }
         s->state.resize(llama_state_seq_get_size(ctx, 0));
         if (s->state.empty() ||
             llama_state_seq_get_data(ctx, s->state.data(), s->state.size(), 0) != s->state.size()) return -7;
@@ -130,13 +189,20 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
     }
     ids += prefix;
     n -= prefix;
-    if (e) e->feed(ids, n, prefix);
-    else if (llama_decode(ctx, llama_batch_get_one(ids, n))) return -2;
+    if (e) {
+        e->feed(ids, n, prefix);
+    } else {
+        const int rc = decode_chunks(s, ids, n);
+        if (rc == 2 || s->aborted.load(std::memory_order_acquire)) return 0;
+        if (rc != 0) return -2;
+    }
+    if (s->aborted.load(std::memory_order_acquire)) return 0;
     llama_token token = llama_sampler_sample(target, ctx, -1);
     *prefill_ms = duration<double, std::milli>(steady_clock::now()-begin).count();
     int pos = prefix+n, drafted = 0, matches = 0;
     llama_token batch[3];
     for (int i = 1; i <= limit; ++i) {
+        if (s->aborted.load(std::memory_order_acquire)) return 0;
         if (llama_vocab_is_eog(vocab, token)) {
             if (i > 1) s->continuation = std::move(turn);
             *stopped = 1;
@@ -148,8 +214,11 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
         if (!emit(buf, len)) return 0;
         turn.push_back(token);
         if (i == limit) break;
+        if (s->aborted.load(std::memory_order_acquire)) return 0;
         if (!e) {
-            if (llama_decode(ctx, llama_batch_get_one(&token, 1))) return -2;
+            const int rc = llama_decode(ctx, llama_batch_get_one(&token, 1));
+            if (rc == 2 || s->aborted.load(std::memory_order_acquire)) return 0;
+            if (rc != 0) return -2;
             token = llama_sampler_sample(target, ctx, -1);
             continue;
         }
@@ -175,6 +244,8 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
         pos += matches+1;
     }
     return limit;
+} catch (const Aborted &) {
+    return 0;
 } catch (...) {
     return -9;
 }

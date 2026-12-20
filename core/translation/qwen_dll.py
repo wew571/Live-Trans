@@ -11,6 +11,7 @@ from core.translation.live_qwen import (
     _EAGLE3_V1_DRAFT_N_MAX, _EAGLE3_V2_DRAFT_N_MAX, _EAGLE3_V3_DRAFT_N_MAX,
 )
 
+BRIDGE_ABI = 5
 DRAFT_LIMITS = {"none": 0, "eagle3_v1": _EAGLE3_V1_DRAFT_N_MAX,
                 "eagle3_v2": _EAGLE3_V2_DRAFT_N_MAX, "eagle3_v3": _EAGLE3_V3_DRAFT_N_MAX}
 
@@ -21,6 +22,26 @@ INTS = C.POINTER(C.c_int)
 class Sampling(C.Structure):
     _fields_ = [("temperature", C.c_float), ("top_k", C.c_int), ("top_p", C.c_float),
                 ("min_p", C.c_float), ("repeat", C.c_float)]
+
+
+def _native_path_bytes(path: Path) -> bytes:
+    """Return an OS-safe path for C APIs, preferring 8.3 short paths for non-ASCII Windows paths."""
+    text = str(path)
+    if os.name == "nt" and not text.isascii():
+        try:
+            kernel32 = C.WinDLL("kernel32", use_last_error=True)
+            get_short = kernel32.GetShortPathNameW
+            get_short.argtypes = [C.c_wchar_p, C.c_wchar_p, C.c_uint32]
+            get_short.restype = C.c_uint32
+            needed = get_short(text, None, 0)
+            if needed > 0:
+                buf = C.create_unicode_buffer(needed)
+                written = get_short(text, buf, needed)
+                if 0 < written < needed:
+                    text = buf.value
+        except (AttributeError, OSError):
+            pass
+    return text.encode("utf-8")
 
 
 def render_chat(messages):
@@ -38,7 +59,7 @@ def render_chat(messages):
 
 class Native(QwenTranslator):
     session = None
-    bridge = Path(__file__).with_name("qwen_bridge_v4.dll")
+    bridge = Path(__file__).with_name(f"qwen_bridge_v{BRIDGE_ABI}.dll")
 
     def _start(self):
         if self.session:
@@ -52,24 +73,38 @@ class Native(QwenTranslator):
         self.ggml = C.CDLL(str(runtime / "ggml.dll"))
         self.ggml.ggml_backend_load_all_from_path.argtypes = [C.c_char_p]
         self.ggml.ggml_backend_load_all_from_path.restype = None
-        self.ggml.ggml_backend_load_all_from_path(str(runtime).encode())
+        self.ggml.ggml_backend_load_all_from_path(_native_path_bytes(runtime))
         lib = self.lib = C.CDLL(str(self.bridge))
-        if lib.qwen_bridge_abi() != 4:
+        if lib.qwen_bridge_abi() != BRIDGE_ABI:
             raise RuntimeError("Incompatible Qwen bridge")
         lib.start_session.argtypes = [C.c_char_p, C.c_int, C.c_int, C.c_char_p, C.c_int]
         lib.start_session.restype = C.c_void_p
         lib.end_session.argtypes = [C.c_void_p]
         lib.end_session.restype = None
+        lib.abort_session.argtypes = [C.c_void_p]
+        lib.abort_session.restype = None
+        lib.clear_abort.argtypes = [C.c_void_p]
+        lib.clear_abort.restype = None
         lib.encode.argtypes = [C.c_void_p, C.c_char_p, C.c_int, INTS, C.c_int]
         lib.generate.argtypes = [C.c_void_p, INTS, C.c_int, C.c_int, EMIT, INTS,
                                  C.POINTER(C.c_double), C.c_int, INTS, INTS, INTS, C.POINTER(Sampling)]
         limit = DRAFT_LIMITS[self._speculative]
         draft = getattr(self, f"_{self._speculative}_path") if limit else None
-        self.session = lib.start_session(str(self._model_path).encode(), _llama_cpu_threads(),
-                                         self._context_size, str(draft).encode() if draft else None, limit)
+        self.session = lib.start_session(
+            _native_path_bytes(self._model_path), _llama_cpu_threads(), self._context_size,
+            _native_path_bytes(draft) if draft else None, limit,
+        )
         if not self.session:
             raise RuntimeError("Native model/context initialization failed")
         self.active_speculative = draft is not None
+
+    def abort(self):
+        if self.session:
+            self.lib.abort_session(self.session)
+
+    def clear_abort(self):
+        if self.session:
+            self.lib.clear_abort(self.session)
 
     def close(self):
         if self.session:

@@ -397,16 +397,15 @@ def _load_translation(request, resources):
     if "vision_fast" in params:
         options["vision_fast"] = settings.qwen_vision_fast
     translator_type = QwenTranslator
-    if (os.name == "nt" and os.environ.get("LIVE_QWEN_NATIVE") != "0"
-            and (settings.qwen_speculative in ("eagle3_v1", "eagle3_v2", "eagle3_v3")
-                 or (settings.qwen_quant == "UD-Q5_K_XL" and settings.qwen_speculative == "none"))
-            and not settings.qwen_vision
-            and not settings.qwen_thinking and settings.qwen_model == QWEN_4B
-            and settings.qwen_quant in ("Q4_K_M", "UD-Q5_K_XL")
-            and settings.qwen_backend in ("auto", "vulkan")
-            and Path(__file__).with_name("qwen_bridge_v4.dll").is_file()):
-        from core.translation.qwen_native import WorkerQwen
-        translator_type = WorkerQwen
+    if (
+        os.name == "nt"
+        and os.environ.get("LIVE_QWEN_NATIVE") != "0"
+        and getattr(QwenTranslator, "__module__", None) == "core.translation.live_qwen"
+    ):
+        from core.translation.qwen_native import WorkerQwen, supports_native_settings
+
+        if supports_native_settings(settings):
+            translator_type = WorkerQwen
     translator = translator_type(model_path, qwen_server_path(_ROOT), settings.qwen_context, **options)
     resources.callback(translator.close)
     return translator
