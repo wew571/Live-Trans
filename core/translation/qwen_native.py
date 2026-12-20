@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
@@ -12,22 +13,52 @@ import sys
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from core.settings.ocr_settings import QWEN_4B
+from core.settings.ocr_settings import QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, QWEN_BACKENDS
 from core.translation.live_models import read_packet, write_packet
 from core.translation.live_qwen import (
     QwenCancelledError, QwenContextLimitError, QwenOutputError, QwenTranslator,
-    _kill_with_worker, _nvidia_vram_mib, resolve_qwen_launch_plan,
+    _file_mib, _kill_with_worker, _nvidia_vram_mib, resolve_qwen_launch_plan,
 )
 from core.translation.qwen_assets import (
     qwen_asset, qwen_eagle3_v1_asset, qwen_eagle3_v2_asset, qwen_eagle3_v3_asset,
+    qwen_quant_options,
 )
-from core.translation.qwen_dll import DRAFT_LIMITS, Native
+from core.translation.qwen_dll import DRAFT_LIMITS, Native, estimate_native_vram_mib
 
 _LOG = logging.getLogger(__name__)
 _HOST_SCRIPT = Path(__file__).with_name("qwen_native_host.py").resolve()
 _ROOT = _HOST_SCRIPT.parents[2]
-_NATIVE_MAX_CONTEXT = 3000
-_NATIVE_QUANTS = ("Q4_K_M", "UD-Q5_K_XL")
+_NATIVE_VARIANTS = (QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B)
+
+
+@dataclass(frozen=True)
+class _NativePlan:
+    backend: str
+    server_path: Path
+    speculative: str
+    draft_path: Path | None
+    flash_attn: bool
+    kv_q8: bool
+
+
+def _matches_asset(path: Path | None, asset) -> bool:
+    return bool(
+        path and asset and path.name == asset.filename and path.is_file()
+        and path.stat().st_size == asset.size
+    )
+
+
+def _match_model_asset(path: Path | None) -> tuple[str, str] | None:
+    if path is None or not path.is_file():
+        return None
+    name = path.name
+    size = path.stat().st_size
+    for variant in _NATIVE_VARIANTS:
+        for quant in qwen_quant_options(variant):
+            asset = qwen_asset(variant, quant)
+            if asset and asset.filename == name and asset.size == size:
+                return variant, quant
+    return None
 
 
 def supports_native_settings(settings, *, bridge_path: Path | None = None) -> bool:
@@ -38,11 +69,10 @@ def supports_native_settings(settings, *, bridge_path: Path | None = None) -> bo
     return (
         not settings.qwen_vision
         and not settings.qwen_thinking
-        and settings.qwen_model == QWEN_4B
-        and settings.qwen_quant in _NATIVE_QUANTS
+        and settings.qwen_model in _NATIVE_VARIANTS
+        and settings.qwen_quant in qwen_quant_options(settings.qwen_model)
         and settings.qwen_speculative in DRAFT_LIMITS
-        and settings.qwen_backend in ("auto", "vulkan")
-        and settings.qwen_context <= _NATIVE_MAX_CONTEXT
+        and settings.qwen_backend in QWEN_BACKENDS
         and bridge.is_file()
     )
 
@@ -64,6 +94,7 @@ class WorkerQwen(QwenTranslator):
         self._active_request_id: int | None = None
         self._cancelled_sent_id: int | None = None
         self._next_request_id = 1
+        self._native_plan: _NativePlan | None = None
         self._http = False
         self._loaded = False
 
@@ -71,39 +102,72 @@ class WorkerQwen(QwenTranslator):
     def engine_name(self):
         if not self._loaded:
             return "http"
-        return "cpp-eagle3" if self._speculative != "none" else "cpp"
+        if self.active_backend == "cuda":
+            return "cpp-cuda-eagle3" if self.active_speculative else "cpp-cuda"
+        return "cpp-eagle3" if self.active_speculative else "cpp"
 
     @property
     def _draft(self):
         return getattr(self, f"_{self._speculative}_path", None)
 
-    def _eligible(self):
+    def _resolve_native_plan(self) -> _NativePlan | None:
         if (self._mmproj_path or self._thinking or self._speculative not in DRAFT_LIMITS
-                or self._backend not in ("auto", "vulkan") or self._context_size > _NATIVE_MAX_CONTEXT
-                or not self._server_path or not self._server_path.is_file()
-                or not Native.bridge.is_file()):
-            return False
-
-        def matches(path, asset):
-            return (path and asset and path.name == asset.filename and path.is_file()
-                    and path.stat().st_size == asset.size)
-
-        if not any(matches(self._model_path, qwen_asset("4b", quant)) for quant in _NATIVE_QUANTS):
-            return False
+                or self._backend not in QWEN_BACKENDS or not Native.bridge.is_file()):
+            return None
+        matched = _match_model_asset(self._model_path)
+        if matched is None:
+            return None
+        variant, _ = matched
         vram = _nvidia_vram_mib()
-        if not vram:
-            return False
-        if self._speculative == "none":
-            return vram[0] >= self._model_path.stat().st_size / 2**20 + 600
-        asset = {"eagle3_v1": qwen_eagle3_v1_asset, "eagle3_v2": qwen_eagle3_v2_asset,
-                 "eagle3_v3": qwen_eagle3_v3_asset}[self._speculative]("4b")
-        if not matches(self._draft, asset):
-            return False
         plan = resolve_qwen_launch_plan(
-            backend=self._backend, vulkan_server=self._server_path, cuda_server=self._cuda_server_path,
-            model_path=self._model_path, speculative=self._speculative,
-            vram_mib=vram, **{f"{self._speculative}_path": self._draft})
-        return plan.backend == "vulkan" and plan.eagle3_path == self._draft
+            backend=self._backend,
+            vulkan_server=self._server_path,
+            cuda_server=self._cuda_server_path,
+            model_path=self._model_path,
+            speculative=self._speculative,
+            vram_mib=vram,
+            eagle3_v1_path=self._eagle3_v1_path,
+            eagle3_v2_path=self._eagle3_v2_path,
+            eagle3_v3_path=self._eagle3_v3_path,
+        )
+        if plan.server_path is None or not plan.server_path.is_file() or plan.dflash_path is not None:
+            return None
+        if plan.backend == "cuda" and vram is None:
+            return None
+        effective_spec = "none"
+        draft: Path | None = None
+        if self._speculative != "none":
+            asset_fn = {
+                "eagle3_v1": qwen_eagle3_v1_asset,
+                "eagle3_v2": qwen_eagle3_v2_asset,
+                "eagle3_v3": qwen_eagle3_v3_asset,
+            }[self._speculative]
+            expected_draft = asset_fn(variant)
+            if expected_draft is not None:
+                if plan.eagle3_path is None or plan.eagle3_path != self._draft or not _matches_asset(self._draft, expected_draft):
+                    return None
+                effective_spec = self._speculative
+                draft = self._draft
+        # On NVIDIA GPUs, reject insufficient VRAM before spawning; on AMD/Intel Vulkan GPUs
+        # (where nvidia-smi is absent), qwen_dll.py checks exact VRAM via ggml_backend_dev_memory.
+        if vram is not None:
+            need_mib = estimate_native_vram_mib(
+                _file_mib(self._model_path), _file_mib(draft), self._context_size,
+                backend=plan.backend, kv_q8=plan.kv_q8,
+            )
+            if vram[0] < need_mib:
+                return None
+        return _NativePlan(
+            backend=plan.backend,
+            server_path=plan.server_path,
+            speculative=effective_spec,
+            draft_path=draft,
+            flash_attn=plan.backend == "cuda",
+            kv_q8=bool(plan.kv_q8 and plan.backend == "cuda"),
+        )
+
+    def _eligible(self) -> bool:
+        return self._resolve_native_plan() is not None
 
     def _write_host(self, message: dict) -> None:
         child = self._child
@@ -150,9 +214,13 @@ class WorkerQwen(QwenTranslator):
             return
         if not self._http:
             try:
-                if self._eligible():
+                plan = self._resolve_native_plan()
+                if plan is not None:
                     debug = bool(os.environ.get("LIVE_QWEN_NATIVE_DEBUG"))
                     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LLAMA_ARG_")}
+                    if plan.backend == "cuda":
+                        env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
+                    self._native_plan = plan
                     self._child = subprocess.Popen(
                         [sys.executable, "-E", "-s", "-u", str(_HOST_SCRIPT)],
                         stdin=subprocess.PIPE,
@@ -168,10 +236,13 @@ class WorkerQwen(QwenTranslator):
                     self._write_host({
                         "op": "init",
                         "model": str(self._model_path),
-                        "server": str(self._server_path),
+                        "server": str(plan.server_path),
                         "context": self._context_size,
-                        "speculative": self._speculative,
-                        "draft": str(self._draft) if self._draft else None,
+                        "backend": plan.backend,
+                        "speculative": plan.speculative,
+                        "draft": str(plan.draft_path) if plan.draft_path else None,
+                        "flash_attn": plan.flash_attn,
+                        "kv_q8": plan.kv_q8,
                     })
                     return
             except Exception as exc:
@@ -220,9 +291,10 @@ class WorkerQwen(QwenTranslator):
             try:
                 if self._receive(monotonic() + 90)[0] != "ready":
                     raise NativeFailure("DLL did not initialize")
+                plan = self._native_plan
                 self._loaded = True
-                self.active_speculative = self._draft is not None
-                self.active_backend = "vulkan"
+                self.active_speculative = (plan.draft_path is not None) if plan is not None else (self._draft is not None)
+                self.active_backend = plan.backend if plan is not None else "vulkan"
                 return
             except (OSError, EOFError, NativeFailure) as exc:
                 self._fallback(exc)
@@ -238,6 +310,7 @@ class WorkerQwen(QwenTranslator):
         reader, self._reader = self._reader, None
         job, self._native_job = self._native_job, None
         self._replies = None
+        self._native_plan = None
         self._loaded = False
         with self._write_lock:
             self._active_request_id = None

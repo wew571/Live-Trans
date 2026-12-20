@@ -1,5 +1,6 @@
 """Regression coverage for the optional Windows Qwen bridge, no GPU required."""
 import io
+import json
 import os
 from pathlib import Path
 from queue import Queue
@@ -11,12 +12,19 @@ from unittest.mock import Mock
 
 import pytest
 
-from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, QWEN_4B, QWEN_9B
+from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B
 from core.translation import qwen_native as native
 from core.translation import qwen_native_host as host
 from core.translation.live_models import read_packet, write_packet
 from core.translation.live_qwen import QwenCancelledError, QwenOutputError, QwenTranslator
-from core.translation.qwen_dll import BRIDGE_ABI, _native_path_bytes, render_chat
+from core.translation.qwen_dll import (
+    BRIDGE_ABI,
+    _ggml_gpu_vram_mib,
+    _native_path_bytes,
+    _verify_b13024_runtime,
+    estimate_native_vram_mib,
+    render_chat,
+)
 
 
 class _PacketSink:
@@ -103,6 +111,8 @@ def worker(tmp_path):
     q._child = child
     q._replies = Queue()
     q._loaded = True
+    q.active_backend = "vulkan"
+    q.active_speculative = True
     q._sent_packets = sink.packets
     yield q
     q.close()
@@ -212,10 +222,11 @@ def test_host_serve_aborts_inflight_prefill_and_recovers_on_next_turn(tmp_path):
     in_prefill = Event()
     aborted = Event()
     clear_calls = []
+    init_kwargs = {}
 
     class FakeNative:
         def __init__(self, *args, **kwargs):
-            pass
+            init_kwargs.update(kwargs)
 
         def _start(self):
             pass
@@ -243,9 +254,12 @@ def test_host_serve_aborts_inflight_prefill_and_recovers_on_next_turn(tmp_path):
     try:
         write_packet(in_pipe, {
             "op": "init", "model": str(tmp_path / "m"), "server": str(tmp_path / "s"),
-            "context": 2500, "speculative": "none", "draft": None,
+            "context": 4096, "backend": "cuda", "speculative": "none", "draft": None,
+            "flash_attn": True, "kv_q8": True,
         })
         assert read_packet(out_pipe)[0] == {"kind": "ready"}
+        assert init_kwargs["backend"] == "cuda"
+        assert init_kwargs["flash_attn"] is True and init_kwargs["kv_q8"] is True
 
         write_packet(in_pipe, {"op": "generate", "id": 1, "payload": {"tag": "prefill_block"}})
         assert in_prefill.wait(timeout=2.0)
@@ -309,7 +323,13 @@ def test_host_serve_skips_request_cancelled_before_start(tmp_path):
         server.join(timeout=2.0)
 
 
-def test_launch_uses_isolated_subprocess_with_no_window_flag(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend,expect_fa,expect_kv_q8,expect_disable_graphs", [
+    ("vulkan", False, False, False),
+    ("cuda", True, True, True),
+])
+def test_launch_uses_isolated_subprocess_and_backend_flags(
+    tmp_path, monkeypatch, backend, expect_fa, expect_kv_q8, expect_disable_graphs,
+):
     sink = _PacketSink()
     fake_proc = Mock()
     fake_proc.stdin = sink
@@ -320,10 +340,15 @@ def test_launch_uses_isolated_subprocess_with_no_window_flag(tmp_path, monkeypat
     popen = Mock(return_value=fake_proc)
     monkeypatch.setattr(native.subprocess, "Popen", popen)
     monkeypatch.setattr(native, "_kill_with_worker", lambda _: None)
-    monkeypatch.setattr(native.WorkerQwen, "_eligible", lambda self: True)
+    server_path = tmp_path / "llama-server.exe"
+    plan = native._NativePlan(
+        backend=backend, server_path=server_path, speculative="none",
+        draft_path=None, flash_attn=expect_fa, kv_q8=expect_kv_q8,
+    )
+    monkeypatch.setattr(native.WorkerQwen, "_resolve_native_plan", lambda self: plan)
 
-    q = native.WorkerQwen(tmp_path / "model.gguf", tmp_path / "llama-server.exe", 2500,
-                          backend="vulkan", speculative="none")
+    q = native.WorkerQwen(tmp_path / "model.gguf", server_path, 4096,
+                          backend=backend, speculative="none")
     try:
         q.launch()
         args = popen.call_args.args[0]
@@ -332,15 +357,19 @@ def test_launch_uses_isolated_subprocess_with_no_window_flag(tmp_path, monkeypat
         assert Path(args[4]).name == "qwen_native_host.py"
         assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
         assert kwargs["stderr"] == subprocess.DEVNULL
-        assert sink.packets[0]["op"] == "init"
-        assert sink.packets[0]["speculative"] == "none"
+        assert (kwargs["env"].get("GGML_CUDA_DISABLE_GRAPHS") == "1") is expect_disable_graphs
+        init = sink.packets[0]
+        assert init["op"] == "init"
+        assert init["backend"] == backend
+        assert init["flash_attn"] is expect_fa
+        assert init["kv_q8"] is expect_kv_q8
     finally:
         q.close()
 
 
 @pytest.mark.parametrize("options", [
-    {"thinking": True}, {"mmproj_path": Path("vision")}, {"backend": "cuda"},
-    {"speculative": "dflash"}, {"speculative": "eagle3_v2"}, {"speculative": "none"},
+    {"thinking": True}, {"mmproj_path": Path("vision")}, {"speculative": "dflash"},
+    {"speculative": "eagle3_v2"}, {"speculative": "none"},
 ])
 def test_unsupported_modes_or_missing_files_stay_on_http(options):
     q = native.WorkerQwen(Path("model"), Path("server"), 2500,
@@ -362,13 +391,13 @@ def test_native_selection_requires_exact_assets_and_headroom(tmp_path, monkeypat
         return path
 
     monkeypatch.setattr(native.Native, "bridge", file(f"qwen_bridge_v{BRIDGE_ABI}.dll"))
-    monkeypatch.setattr(native, "qwen_asset", lambda _, name: asset(name))
+    monkeypatch.setattr(native, "qwen_asset", lambda v, q: asset(f"{v}-{q}"))
     monkeypatch.setattr(native, "_nvidia_vram_mib", lambda: (4096, 6144))
     options = {}
     if limit:
-        monkeypatch.setattr(native, f"qwen_{spec}_asset", lambda _: asset(spec))
+        monkeypatch.setattr(native, f"qwen_{spec}_asset", lambda v: asset(spec) if v == "4b" else None)
         options[f"{spec}_path"] = file(spec)
-    q = native.WorkerQwen(file(quant), file("server"), 2500, backend="auto",
+    q = native.WorkerQwen(file(f"4b-{quant}"), file("server"), 2500, backend="auto",
                           speculative=spec, **options)
     assert native.DRAFT_LIMITS[spec] == limit
     assert q._eligible() is True
@@ -381,19 +410,145 @@ def test_native_selection_requires_exact_assets_and_headroom(tmp_path, monkeypat
     assert not q._eligible()
 
 
+def test_native_selection_supports_2b_9b_large_context_amd_intel_and_cuda(tmp_path, monkeypatch):
+    def asset(name):
+        return SimpleNamespace(filename=name, size=1)
+
+    def file(name):
+        path = tmp_path / name
+        path.write_bytes(b"x")
+        return path
+
+    monkeypatch.setattr(native.Native, "bridge", file(f"qwen_bridge_v{BRIDGE_ABI}.dll"))
+    monkeypatch.setattr(native, "qwen_asset", lambda v, q: asset(f"{v}-{q}"))
+    monkeypatch.setattr(native, "qwen_eagle3_v3_asset", lambda v: asset("e3") if v == "4b" else None)
+
+    vulkan_srv = file("vulkan-server")
+    cuda_srv = file("cuda-server")
+
+    # AMD/Intel GPU on Vulkan (nvidia-smi returns None): allowed into subprocess where ggml checks VRAM.
+    monkeypatch.setattr(native, "_nvidia_vram_mib", lambda: None)
+    q_amd = native.WorkerQwen(file("2b-Q4_K_M"), vulkan_srv, 8192, backend="vulkan", speculative="eagle3_v3")
+    plan_amd = q_amd._resolve_native_plan()
+    assert plan_amd is not None
+    assert plan_amd.backend == "vulkan" and plan_amd.speculative == "none" and plan_amd.draft_path is None
+    assert plan_amd.flash_attn is False and plan_amd.kv_q8 is False
+
+    # CUDA backend without NVIDIA GPU must stay on HTTP.
+    q_cuda_no_nv = native.WorkerQwen(file("2b-Q4_K_M"), vulkan_srv, 4096, backend="cuda",
+                                     cuda_server_path=cuda_srv, speculative="none")
+    assert q_cuda_no_nv._resolve_native_plan() is None
+
+    # CUDA backend with NVIDIA GPU enables flash_attn and kv_q8 when tight.
+    monkeypatch.setattr(native, "_nvidia_vram_mib", lambda: (1000, 6144))
+    q_cuda = native.WorkerQwen(file("9b-IQ4_XS"), vulkan_srv, 4096, backend="cuda",
+                               cuda_server_path=cuda_srv, speculative="none")
+    plan_cuda = q_cuda._resolve_native_plan()
+    assert plan_cuda is not None
+    assert plan_cuda.backend == "cuda" and plan_cuda.server_path == cuda_srv
+    assert plan_cuda.flash_attn is True and plan_cuda.kv_q8 is True
+
+    # Context scaling enforces larger headroom for high context on tight VRAM.
+    monkeypatch.setattr(native, "_nvidia_vram_mib", lambda: (700, 6144))
+    q_hi_ctx = native.WorkerQwen(file("4b-Q4_K_M"), vulkan_srv, 12000, backend="vulkan", speculative="none")
+    assert q_hi_ctx._resolve_native_plan() is None
+
+
+def test_engine_name_reports_vulkan_and_cuda_variants(tmp_path):
+    q = native.WorkerQwen(tmp_path / "m", tmp_path / "s", 2500)
+    assert q.engine_name == "http"
+    q._loaded = True
+    q.active_backend, q.active_speculative = "vulkan", False
+    assert q.engine_name == "cpp"
+    q.active_backend, q.active_speculative = "vulkan", True
+    assert q.engine_name == "cpp-eagle3"
+    q.active_backend, q.active_speculative = "cuda", False
+    assert q.engine_name == "cpp-cuda"
+    q.active_backend, q.active_speculative = "cuda", True
+    assert q.engine_name == "cpp-cuda-eagle3"
+
+
+def test_estimate_native_vram_mib_scales_with_model_context_and_backend():
+    base_4b = estimate_native_vram_mib(2614, 129, 2500, backend="vulkan")
+    assert base_4b == pytest.approx(2614 + 129 + 600)
+    hi_ctx = estimate_native_vram_mib(2614, 0, 8000, backend="vulkan")
+    assert hi_ctx == pytest.approx(2614 + 600 + 5 * 60)
+    cuda_fp16 = estimate_native_vram_mib(5400, 0, 8000, backend="cuda", kv_q8=False)
+    cuda_q8 = estimate_native_vram_mib(5400, 0, 8000, backend="cuda", kv_q8=True)
+    assert cuda_q8 < cuda_fp16
+
+
+def test_verify_b13024_runtime_for_cuda_manifest_and_tamper(tmp_path):
+    cuda_dir = tmp_path / "b13024-cuda"
+    cuda_dir.mkdir()
+    files = {"llama.dll": b"llama", "ggml-cuda.dll": b"cuda", "cudart64_12.dll": b"rt"}
+    for name, body in files.items():
+        (cuda_dir / name).write_bytes(body)
+    (cuda_dir / "installed.json").write_text(
+        json.dumps({name: len(body) for name, body in files.items()}), encoding="utf-8",
+    )
+    _verify_b13024_runtime(cuda_dir, "cuda")
+
+    (cuda_dir / "llama.dll").write_bytes(b"tampered-size")
+    with pytest.raises(RuntimeError, match="verification failed"):
+        _verify_b13024_runtime(cuda_dir, "cuda")
+
+    wrong_dir = tmp_path / "b12621-cuda"
+    wrong_dir.mkdir()
+    (wrong_dir / "llama.dll").write_bytes(b"llama")
+    with pytest.raises(RuntimeError, match="b13024 CUDA"):
+        _verify_b13024_runtime(wrong_dir, "cuda")
+
+
+def test_ggml_gpu_vram_mib_picks_largest_gpu_and_skips_cpu():
+    class FakeGgml:
+        def __init__(self, devices):
+            self._devices = devices
+            self.ggml_backend_dev_count = self._count
+            self.ggml_backend_dev_get = self._get
+            self.ggml_backend_dev_type = self._type
+            self.ggml_backend_dev_memory = self._memory
+
+        def _count(self):
+            return len(self._devices)
+
+        def _get(self, i):
+            return i + 1
+
+        def _type(self, dev):
+            return self._devices[dev - 1][0]
+
+        def _memory(self, dev, free_ptr, total_ptr):
+            _, free_mib, total_mib = self._devices[dev - 1]
+            free_ptr._obj.value = free_mib * 1024 * 1024
+            total_ptr._obj.value = total_mib * 1024 * 1024
+
+    # CPU (0), small iGPU (2), discrete GPU (1) -> selects discrete GPU.
+    ggml = FakeGgml([(0, 16000, 32000), (2, 1500, 2048), (1, 5100, 8192)])
+    assert _ggml_gpu_vram_mib(ggml) == (5100, 8192)
+    assert _ggml_gpu_vram_mib(FakeGgml([(0, 16000, 32000)])) is None
+
+
 def test_supports_native_settings_gate(tmp_path, monkeypatch):
     bridge = tmp_path / f"qwen_bridge_v{BRIDGE_ABI}.dll"
     bridge.write_bytes(b"dll")
     monkeypatch.delenv("LIVE_QWEN_NATIVE", raising=False)
+    for model, quant, backend, ctx in [
+        (QWEN_2B, "Q4_K_M", "auto", 2500),
+        (QWEN_4B, "Q4_K_M", "vulkan", 6000),
+        (QWEN_9B, "IQ4_XS", "cuda", 4096),
+        (QWEN_27B, "Q4_K_M", "auto", 8000),
+    ]:
+        s = OCRSettings(qwen_model=model, qwen_quant=quant, qwen_speculative="none",
+                        qwen_backend=backend, qwen_context=ctx, qwen_vision=False, qwen_thinking=False)
+        assert native.supports_native_settings(s, bridge_path=bridge) is (os.name == "nt")
+
     base = OCRSettings(qwen_model=QWEN_4B, qwen_quant="Q4_K_M", qwen_speculative="none",
                        qwen_backend="auto", qwen_context=2500, qwen_vision=False, qwen_thinking=False)
-    assert native.supports_native_settings(base, bridge_path=bridge) is (os.name == "nt")
     assert native.supports_native_settings(base, bridge_path=tmp_path / "missing.dll") is False
-    assert native.supports_native_settings(OCRSettings(qwen_model=QWEN_9B), bridge_path=bridge) is False
     assert native.supports_native_settings(OCRSettings(flow=FLOW_DIRECT, qwen_vision=True), bridge_path=bridge) is False
     assert native.supports_native_settings(OCRSettings(qwen_thinking=True), bridge_path=bridge) is False
-    assert native.supports_native_settings(OCRSettings(qwen_context=4096), bridge_path=bridge) is False
-    assert native.supports_native_settings(OCRSettings(qwen_backend="cuda"), bridge_path=bridge) is False
+    assert native.supports_native_settings(OCRSettings(qwen_speculative="dflash"), bridge_path=bridge) is False
     monkeypatch.setenv("LIVE_QWEN_NATIVE", "0")
     assert native.supports_native_settings(base, bridge_path=bridge) is False
 

@@ -67,11 +67,11 @@ $llamaLib = Join-Path $out 'llama.lib'
 if ($LASTEXITCODE -ne 0) { throw 'Import library generation failed.' }
 
 $bridgeSrc = Join-Path $PSScriptRoot 'bridge.cpp'
-$bridgeObj = Join-Path $out 'bridge_v5.obj'
-$bridgeDll = Join-Path $out 'bridge_v5.dll'
-$bridgeLib = Join-Path $out 'bridge_v5.lib'
+$bridgeObj = Join-Path $out 'bridge_v6.obj'
+$bridgeDll = Join-Path $out 'bridge_v6.dll'
+$bridgeLib = Join-Path $out 'bridge_v6.lib'
 & cl.exe /nologo /O2 /MT /LD /EHsc /std:c++17 "/I$headerCache" "/I$PSScriptRoot" $bridgeSrc $llamaLib "/Fo$bridgeObj" "/Fe$bridgeDll" /link "/IMPLIB:$bridgeLib"
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }
 
-$destination = Join-Path $repo 'core/translation/qwen_bridge_v5.dll'
+$destination = Join-Path $repo 'core/translation/qwen_bridge_v6.dll'
 Copy-Item -LiteralPath $bridgeDll -Destination $destination -Force

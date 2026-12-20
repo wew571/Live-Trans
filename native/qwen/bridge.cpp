@@ -46,7 +46,7 @@ static int decode_chunks(Session * s, llama_token * ids, int n) {
 
 #define API extern "C" __declspec(dllexport)
 
-API int qwen_bridge_abi() { return 5; }
+API int qwen_bridge_abi() { return 6; }
 
 struct Sampling {
     float temperature;
@@ -57,7 +57,8 @@ struct Sampling {
 };
 
 API Session * start_session(const char * path, int threads, int context,
-                            const char * draft, int draft_limit) try {
+                            const char * draft, int draft_limit,
+                            int flash_attn, int kv_q8) try {
     if (draft ? (draft_limit < 1 || draft_limit > 2) : draft_limit != 0) return nullptr;
     if (context <= 0) return nullptr;
     auto s = std::make_unique<Session>();
@@ -75,6 +76,11 @@ API Session * start_session(const char * path, int threads, int context,
     cp.n_batch = std::min(512, context);
     cp.n_ubatch = std::min(128, static_cast<int>(cp.n_batch));
     cp.n_rs_seq = draft_limit;
+    if (flash_attn) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (kv_q8) {
+        cp.type_k = GGML_TYPE_Q8_0;
+        cp.type_v = GGML_TYPE_Q8_0;
+    }
     cp.abort_callback = session_abort_cb;
     cp.abort_callback_data = s.get();
     s->ctx = llama_init_from_model(s->model, cp);

@@ -40,12 +40,15 @@ def serve(input_stream, output_stream, *, native_cls=Native) -> None:
             raise ValueError("Expected init packet")
         spec = init["speculative"]
         draft = Path(init["draft"]) if init.get("draft") else None
+        backend = init.get("backend", "vulkan")
         translator = native_cls(
             Path(init["model"]),
             Path(init["server"]),
             int(init["context"]),
-            backend="vulkan",
+            backend=backend,
             speculative=spec,
+            flash_attn=bool(init.get("flash_attn", False)),
+            kv_q8=bool(init.get("kv_q8", False)),
             **({f"{spec}_path": draft} if draft is not None else {}),
         )
         translator._start()

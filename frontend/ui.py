@@ -1691,7 +1691,13 @@ class ControlPanel(ctk.CTk):
     def _refresh_token_tooltip(self):
         session = self._hook_session or self._live_session
         engine = getattr(getattr(session, "_models", None), "last_qwen_engine", None)
-        suffix = {"cpp-eagle3": " · C++ EAGLE 3", "cpp": " · C++", "http": " · HTTP"}.get(engine, "")
+        suffix = {
+            "cpp-eagle3": " · C++ EAGLE 3",
+            "cpp": " · C++",
+            "cpp-cuda-eagle3": " · C++ CUDA EAGLE 3",
+            "cpp-cuda": " · C++ CUDA",
+            "http": " · HTTP",
+        }.get(engine, "")
         self.token_tooltip.configure(text=f"{self._token_count}/{self._active_qwen_context} token{suffix}")
 
     def _show_token_tooltip(self, _event=None):

@@ -11,6 +11,7 @@ __pycache__/
 /core/translation/qwen_bridge_v3.dll
 /core/translation/qwen_bridge_v4.dll
 /core/translation/qwen_bridge_v5.dll
+/core/translation/qwen_bridge_v6.dll
 
 # Local Graphify tools and generated output
 /Graphify/
