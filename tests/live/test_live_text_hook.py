@@ -6117,3 +6117,178 @@ def test_widget_redraw_fast_path_keeps_explicit_ids_and_wraps():
     assert redraw(turn("a", "行き\nます"), turn("b", "行きます"), same_burst=True)
     assert not redraw(turn("a", "行き\nます"), turn("b", "行きます"))
     assert not redraw(turn("a", "12 tickets"), turn("b", "13 tickets"), same_burst=True)
+
+
+def test_hook_widgets_evicts_inactive_lru_past_capacity_without_dropping_new_dialogue_or_active_subtitles(
+    monkeypatch, tmp_path,
+):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models)
+    emit_ui = _widget_sender(send, "hud")
+    emit_story = _widget_sender(send, "story")
+    name_box = (424, 793, 692, 849)
+    dialogue_box = (690, 911, 1202, 1012)
+    choice_box = (520, 480, 1400, 540)
+    visible_screen = {
+        "Cheval Grand": name_box,
+        "I'm fine. Just forget about it.\n...Bye.": dialogue_box,
+        "Keep training together": choice_box,
+    }
+
+    def locate_targets(targets):
+        boxes = tuple(visible_screen.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        return live_text_hook._LocateOutcome((1920, 1080), boxes, recognized, True, True)
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.02)
+    try:
+        # Register initial story widgets, then flood >4096 non-cleared widgets across UI/backlog.
+        emit_story("w_name", 1, "Satono Crown")
+        emit_story("w_main", 1, "...I bombed it.")
+        first = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert set(_sources(first)) == {"Satono Crown", "...I bombed it."}
+
+        for idx in range(4200):
+            send(
+                "hud",
+                f"HUD {idx}",
+                source={"object_id": f"hud_{idx}", "seq": 1, "generation": 1, "op": "update"},
+                auto_select=False,
+            )
+
+        # Now brand-new story widgets (>4096 total entries, including a newly instantiated visible choice widget
+        # and newly instantiated hidden backlog widgets) fire alongside persistent w_name and w_main.
+        emit_story("log_prev_name", 1, "Satono Crown")
+        emit_story("log_prev_body", 1, "...I bombed it.")
+        emit_story("w_name", 2, "Cheval Grand")
+        emit_story("w_main", 2, "I'm fine. Just forget about it.\n...Bye.")
+        emit_story("w_choice_new", 1, "Keep training together")
+
+        published = _wait_for(
+            lambda: (sub := session.poll()) and not sub.layout_only and "Cheval Grand" in _sources(sub) and sub
+        )
+        assert set(_sources(published)) == {
+            "Cheval Grand",
+            "I'm fine. Just forget about it.\n...Bye.",
+            "Keep training together",
+        }
+        assert all(it.box is not None for it in (published, *published.extra))
+        assert session.hook_diagnostics()["counts"].get("ignored_widget", 0) == 0
+        assert len(session._widgets._entries) == 4096
+        _ = emit_ui
+    finally:
+        session.close()
+
+
+def test_separate_hidden_backlog_widget_batch_does_not_stack_fallback_above_located_survivors(
+    monkeypatch, tmp_path,
+):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models)
+    emit = _widget_sender(send)
+    name_box = (424, 793, 692, 849)
+    dialogue_box = (690, 911, 1202, 1012)
+    visible_screen = {
+        "Cheval Grand": name_box,
+        "I'm fine. Just forget about it.\n...Bye.": dialogue_box,
+    }
+    relocate_done = Event()
+
+    def locate_targets(targets):
+        boxes = tuple(visible_screen.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        if "Satono Crown" in targets and len(targets) == 4:
+            relocate_done.set()
+        return live_text_hook._LocateOutcome((1920, 1080), boxes, recognized, True, True)
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.02)
+    try:
+        # Batch 1: visible Turn 2 nameplate + dialogue locate on screen.
+        emit("w_name", 1, "Cheval Grand")
+        emit("w_main", 1, "I'm fine. Just forget about it.\n...Bye.")
+        turn2 = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert set(_sources(turn2)) == {"Cheval Grand", "I'm fine. Just forget about it.\n...Bye."}
+
+        # Batch 2 (>45ms later): hidden backlog prefab widgets update with Turn 1's lines.
+        emit("log_name", 1, "Satono Crown")
+        emit("log_body", 1, "...I bombed it.")
+        assert relocate_done.wait(3)
+        _wait_for(lambda: not session._slots[0].pending_relocate_items)
+
+        # Drain any published updates; no update may expose unlocated backlog items alongside located survivors.
+        while (sub := session.poll()) is not None:
+            assert set(_sources(sub)) <= {"Cheval Grand", "I'm fine. Just forget about it.\n...Bye."}
+            assert all(it.box is not None for it in (sub, *sub.extra))
+        assert {it.source for it in session._slots[0].active_items} == {
+            "Cheval Grand",
+            "I'm fine. Just forget about it.\n...Bye.",
+        }
+    finally:
+        session.close()
+
+
+def test_multiline_typewriter_missing_short_trailing_line_schedules_relocate_to_cover_full_box(
+    monkeypatch, tmp_path,
+):
+    from concurrent.futures import Future
+
+    models = Mock(last_token_count=1)
+    models.translate.side_effect = lambda texts: [f"Vi: {t}" for t in texts]
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models)
+    emit = _widget_sender(send)
+    source = "I'm fine. Just forget about it.\n...Bye."
+    line1_only_box = (690, 911, 1202, 975)
+    full_two_line_box = (690, 911, 1202, 1012)
+    calls = [0]
+
+    def locate_targets(targets):
+        calls[0] += 1
+        if calls[0] == 1:
+            # 23 of 26 alnum chars (88.5% >= 0.72): line 1 typed, short line 2 "...Bye." not yet drawn.
+            return live_text_hook._LocateOutcome(
+                (1920, 1080), (line1_only_box,), ("I'm fine. Just forget about it.",), True, True,
+            )
+        return live_text_hook._LocateOutcome(
+            (1920, 1080), (full_two_line_box,), ("I'm fine. Just forget about it. ...Bye.",), True, True,
+        )
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.02)
+    try:
+        emit("w_main", 1, source)
+        initial = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert initial.box == line1_only_box
+        refined = _wait_for(session.poll)
+        assert refined.box == full_two_line_box
+        assert models.translate.call_count == 1
+    finally:
+        session.close()

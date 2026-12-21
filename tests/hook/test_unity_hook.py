@@ -1220,3 +1220,206 @@ sys.stdout.flush()
             child.terminate()
             child.wait(timeout=3.0)
 
+
+def test_unity_widget_ids_evict_inactive_lru_without_dropping_source_or_emitting_clear() -> None:
+    """Exceeding widgetIds capacity without set_text('') clears must still assign source IDs via LRU eviction."""
+    runtime_src = RUNTIME_JS.read_text(encoding="utf-8")
+    unity_src = UNITY_JS.read_text(encoding="utf-8")
+
+    child_script = """
+import sys
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+sys.stdin.readline()
+sys.stdout.write("DONE\\n")
+sys.stdout.flush()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    session = None
+    cm_script = None
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        assert child.stdout.readline().strip() == "READY"
+
+        errors: list[Any] = []
+        events: list[dict[str, Any]] = []
+        clears: list[dict[str, Any]] = []
+        lock = threading.Lock()
+
+        def on_message(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send":
+                payload = message.get("payload")
+                if isinstance(payload, dict):
+                    if payload.get("type") == "text_event":
+                        with lock:
+                            events.append(payload)
+                    elif payload.get("type") == "widget_clear":
+                        with lock:
+                            clears.append(payload)
+            elif message.get("type") == "error":
+                with lock:
+                    errors.append(message)
+
+        session = frida.attach(child.pid)
+        harness_js = r"""
+(function () {
+  const cm = new CModule(`
+    #include <stdint.h>
+    #include <string.h>
+
+    #define NOP16() __asm__ __volatile__( \
+      "nop; nop; nop; nop; nop; nop; nop; nop;" \
+      "nop; nop; nop; nop; nop; nop; nop; nop;" \
+    )
+
+    void ui_text_set_text(void *self, void *str) {
+      NOP16();
+      NOP16();
+      (void)self;
+      (void)str;
+    }
+
+    void invoke_story_ui(void *self, void *str) {
+      ui_text_set_text(self, str);
+    }
+
+    void *cm_root_domain(void) { return (void *)(uintptr_t)0x9001; }
+    void *cm_thread_attach(void *d) { return d; }
+
+    void *cm_domain_asm_open(void *d, const char *name) {
+      (void)d;
+      if (name && strcmp(name, "UnityEngine.UI") == 0) return (void *)(uintptr_t)0x9101;
+      return 0;
+    }
+
+    void *cm_asm_get_image(void *a) {
+      return a == (void *)(uintptr_t)0x9101 ? (void *)(uintptr_t)0x9201 : 0;
+    }
+
+    void *cm_class_from_name(void *img, const char *ns, const char *cls) {
+      if (img == (void *)(uintptr_t)0x9201 && ns && cls
+          && strcmp(ns, "UnityEngine.UI") == 0 && strcmp(cls, "Text") == 0) {
+        return (void *)(uintptr_t)0x9301;
+      }
+      return 0;
+    }
+
+    void *cm_method_from_name(void *k, const char *m, int argc) {
+      if (k == (void *)(uintptr_t)0x9301 && m && argc == 1 && strcmp(m, "set_text") == 0) {
+        return (void *)(uintptr_t)0x9401;
+      }
+      return 0;
+    }
+
+    void *cm_compile_method(void *method) {
+      return method == (void *)(uintptr_t)0x9401 ? (void *)&ui_text_set_text : 0;
+    }
+
+    const char *cm_pmip(void *ip) {
+      uintptr_t addr = (uintptr_t)ip;
+      uintptr_t s0 = (uintptr_t)&invoke_story_ui;
+      if (addr >= s0 && addr < s0 + 64) {
+        return "Story.DialogBox:SetText";
+      }
+      return 0;
+    }
+  `);
+
+  globalThis.__MGL_KEEP_CM_LRU = cm;
+  globalThis.__MGL_UNITY_TEST_CONFIG = {
+    coalesceMs: 10,
+    monoExports: {
+      mono_get_root_domain: cm.cm_root_domain,
+      mono_thread_attach: cm.cm_thread_attach,
+      mono_domain_assembly_open: cm.cm_domain_asm_open,
+      mono_assembly_get_image: cm.cm_asm_get_image,
+      mono_class_from_name: cm.cm_class_from_name,
+      mono_class_get_method_from_name: cm.cm_method_from_name,
+      mono_compile_method: cm.cm_compile_method,
+      mono_pmip: cm.cm_pmip,
+    },
+  };
+
+  const callStory = new NativeFunction(cm.invoke_story_ui, "void", ["pointer", "pointer"]);
+  const pSize = Process.pointerSize;
+  const sharedBuf = Memory.alloc(pSize * 2 + 4 + 32);
+  globalThis.__MGL_KEEP_SHARED_STR = sharedBuf;
+  const text = "Line";
+  sharedBuf.add(pSize * 2).writeS32(text.length);
+  sharedBuf.add(pSize * 2 + 4).writeUtf16String(text);
+
+  globalThis.__mglBurstWidgets = function (startIdx, count) {
+    for (let i = 0; i < count; i++) {
+      const widgetPtr = ptr(0x810000 + (startIdx + i) * 16);
+      callStory(widgetPtr, sharedBuf);
+    }
+    return true;
+  };
+})();
+"""
+        cm_bundle = (
+            harness_js
+            + "\n"
+            + runtime_src
+            + "\n"
+            + unity_src
+            + "\nrpc.exports.burstWidgets = function (s, c) { return globalThis.__mglBurstWidgets(s, c); };\n"
+        )
+        cm_script = session.create_script(cm_bundle)
+        cm_script.on("message", on_message)
+        cm_script.load()
+
+        total = 4120
+        chunk = 515
+        for offset in range(0, total, chunk):
+            assert cm_script.exports_sync.burst_widgets(offset, chunk) is True
+            assert _wait_for_count(events, lock, offset + chunk, timeout=5.0)
+
+        with lock:
+            assert errors == [], f"Frida script errors: {errors}"
+            assert clears == [], f"Capacity eviction must never emit widget_clear: {clears}"
+            assert len(events) == total
+            missing_source = [idx for idx, ev in enumerate(events) if not isinstance(ev.get("source"), dict)]
+            assert missing_source == [], (
+                f"Widgets past capacity lost source metadata (first at {missing_source[0]}): "
+                f"{len(missing_source)}/{total} missing"
+            )
+            tail_sources = [ev["source"] for ev in events[-10:]]
+            assert all(
+                s.get("op") == "update" and s.get("generation") == 1 and s.get("seq") == 1 and s.get("object_id")
+                for s in tail_sources
+            )
+
+        cm_script.exports_sync.dispose()
+        cm_script.unload()
+        cm_script = None
+        session.detach()
+        session = None
+
+        child.stdin.write("EXIT\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "DONE"
+        assert child.wait(timeout=3.0) == 0
+    finally:
+        if cm_script is not None:
+            try:
+                cm_script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3.0)
+
+

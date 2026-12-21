@@ -35,6 +35,9 @@ def widget_meta(event):
     return meta
 
 
+_MAX_ENTRIES = 4096
+
+
 class HookWidgets:
     """One registry per helper connection. Keep clear tombstones to reject late redraws."""
 
@@ -49,7 +52,7 @@ class HookWidgets:
                 return False
         return True
 
-    def accept(self, stream, event, meta):
+    def accept(self, stream, event, meta, *, protected=(), preferred_streams=()):
         key = stream, meta["object_id"]
         generation, seq = meta["generation"], meta["seq"]
         previous = self._entries.get(key)
@@ -66,10 +69,17 @@ class HookWidgets:
                     return None
         if clear and not previous:
             # Never create a selectable stream or evict a live object for an unknown clear.
-            if len(self._entries) >= 2048:
+            if len(self._entries) >= _MAX_ENTRIES:
                 return None
-        if not previous and len(self._entries) >= 2048:
+        if not previous and len(self._entries) >= _MAX_ENTRIES:
             expired = next((k for k, v in self._entries.items() if v.event is None), None)
+            if expired is None and preferred_streams:
+                expired = next(
+                    (k for k in self._entries if k[0] not in preferred_streams and k not in protected),
+                    None,
+                )
+            if expired is None:
+                expired = next((k for k in self._entries if k not in protected), None)
             if expired is None:
                 return None
             del self._entries[expired]

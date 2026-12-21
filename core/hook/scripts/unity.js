@@ -28,6 +28,7 @@
   const SAME_STREAM_EMIT_GAP_MS = 16;
   const WIDGET_REPEAT_SUPPRESS_MS = 2500;
   const MAX_CACHE_ENTRIES = 1024;
+  const MAX_WIDGET_IDS = 4096;
   const MAX_ASSEMBLIES = 4096;
   const MAX_STRING_CHARS = 4096;
   const MIN_VALID_USER_PTR = ptr("0x10000");
@@ -143,15 +144,30 @@
     let widget = widgetIds.get(key);
     if (!widget) {
       if (op === "clear") return null;
-      if (widgetIds.size >= MAX_CACHE_ENTRIES) {
-        // Capacity pressure is not evidence that a visible widget disappeared.
+      if (widgetIds.size >= MAX_WIDGET_IDS) {
+        // Capacity pressure is not evidence that a visible widget disappeared:
+        // never emit clear on eviction, and prefer cleared or non-pending LRU entries.
+        let evicted = false;
         for (const [oldKey, old] of widgetIds) {
           if (old.cleared) {
             widgetIds.delete(oldKey);
+            evicted = true;
             break;
           }
         }
-        if (widgetIds.size >= MAX_CACHE_ENTRIES) return null;
+        if (!evicted) {
+          for (const oldKey of widgetIds.keys()) {
+            if (!pendingByWidget.has(oldKey)) {
+              widgetIds.delete(oldKey);
+              evicted = true;
+              break;
+            }
+          }
+        }
+        if (!evicted) {
+          const oldestKey = widgetIds.keys().next().value;
+          if (oldestKey !== undefined) widgetIds.delete(oldestKey);
+        }
       }
       widget = { id: String(++nextWidgetId), generation: 1, seq: 0, cleared: false };
     }

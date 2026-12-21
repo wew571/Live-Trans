@@ -520,6 +520,31 @@ def _normalize_anchor_text(text: str) -> str:
     return "".join(ch.lower() for ch in strip_lone_surrogates(text) if ch.isalnum())
 
 
+def _is_partial_typewriter_ocr(source: str, matched_ocr: str) -> bool:
+    norm_src = _normalize_anchor_text(source)
+    norm_ocr = _normalize_anchor_text(matched_ocr)
+    if not norm_src or not norm_ocr:
+        return False
+    if len(norm_ocr) < _TYPEWRITER_PARTIAL_OCR_RATIO * len(norm_src):
+        return True
+    if len(norm_ocr) < len(norm_src):
+        if len(norm_src) - len(norm_ocr) >= 2 and (
+            norm_src.startswith(norm_ocr)
+            or SequenceMatcher(None, norm_src[:len(norm_ocr)], norm_ocr).ratio() >= 0.88
+        ):
+            tail = norm_src[len(norm_ocr):]
+            if not norm_ocr.endswith(tail):
+                return True
+        lines = [ln for ln in source.splitlines() if _normalize_anchor_text(ln)]
+        if len(lines) >= 2:
+            last_norm = _normalize_anchor_text(lines[-1])
+            if last_norm and not norm_ocr.endswith(last_norm):
+                head_norm = "".join(_normalize_anchor_text(ln) for ln in lines[:-1])
+                if head_norm and SequenceMatcher(None, head_norm, norm_ocr).ratio() >= 0.82:
+                    return True
+    return False
+
+
 def _anchor_text_similarity(source_text: str, block_text: str, *, normalize=_normalize_anchor_text) -> float:
     norm_src = normalize(source_text)
     norm_ocr = normalize(block_text)
@@ -879,6 +904,31 @@ class LiveTextHookSession:
     def hook_diagnostics(self):
         return self._trace.snapshot()
 
+    def _protected_widget_keys_locked(self) -> set[tuple[str, str]]:
+        keys: set[tuple[str, str]] = set()
+        for slot in self._slots:
+            for item in slot.active_items:
+                for src in item.sources:
+                    keys.add((src.stream, src.object_id))
+            for item in slot.pending_relocate_items:
+                for src in item.sources:
+                    keys.add((src.stream, src.object_id))
+            for turn in slot.pending_items:
+                for src in turn.sources:
+                    keys.add((src.stream, src.object_id))
+            if slot.last_single is not None:
+                for src in slot.last_single.sources:
+                    keys.add((src.stream, src.object_id))
+            if slot.shadow_active_hit is not None:
+                for src in slot.shadow_active_hit[0].sources:
+                    keys.add((src.stream, src.object_id))
+            for src in slot.assembler.live_sources():
+                keys.add((src.stream, src.object_id))
+        for task in self._inflight_tasks:
+            for src in task.turn.sources:
+                keys.add((src.stream, src.object_id))
+        return keys
+
     def _read_event(self, event):
         if self._closed:
             return False
@@ -890,7 +940,17 @@ class LiveTextHookSession:
         self._trace.record("received", stream)
         source = event.get("source")
         if source:
-            version = self._widgets.accept(stream, event, source)
+            preferred = {
+                s for s in (self._selected_stream, self._selected_secondary_stream, self._selected_speaker_stream)
+                if isinstance(s, str) and s
+            }
+            version = self._widgets.accept(
+                stream,
+                event,
+                source,
+                protected=self._protected_widget_keys_locked(),
+                preferred_streams=preferred,
+            )
             if version is None:
                 self._trace.record("ignored_widget", stream)
                 return False
@@ -2095,8 +2155,7 @@ class LiveTextHookSession:
                 occupied.add(box)
         if reset_group:
             slot.active_items.extend(confirmed)
-            return
-        if candidates:
+        elif candidates:
             verified_ids = {id(item) for item in candidates}
             slot.active_items = [*(it for it in slot.active_items if id(it) not in verified_ids), *confirmed]
         live_widgets = {
@@ -2108,18 +2167,21 @@ class LiveTextHookSession:
         if live_widgets:
             slot.display_widgets = live_widgets
 
-    @staticmethod
-    def _split_unlocated_siblings(slot, next_slot, outcome):
+    def _split_unlocated_siblings(self, slot, next_slot, outcome):
         slot.pending_relocate_items.clear()
+        survivors = [it for it in slot.active_items if it.sources and self._widgets.current(it.sources)]
+        combined = [*survivors, *next_slot]
         if (
             outcome is not None
             and outcome.frame_captured
             and outcome.rec_used
-            and len(next_slot) >= 2
-            and any(it.box is not None for it in next_slot)
-            and any(it.box is None and it.sources for it in next_slot)
+            and len(combined) >= 2
+            and any(it.box is not None for it in combined)
+            and any(it.box is None and it.sources for it in combined)
         ):
-            slot.pending_relocate_items = [it for it in next_slot if it.box is None and it.sources]
+            slot.pending_relocate_items = [it for it in combined if it.box is None and it.sources]
+            if survivors:
+                slot.active_items = [it for it in survivors if it.box is not None]
             return [it for it in next_slot if it.box is not None or not it.sources]
         return next_slot
 
@@ -2215,7 +2277,10 @@ class LiveTextHookSession:
                         or not any(cand_box is not None for _, cand_box in raw_slot)
                     ):
                         return items, False
-                    kept = [it for it, cand_box in raw_slot if cand_box is not None or it.box is None]
+                    kept = [
+                        it for it, cand_box in raw_slot
+                        if cand_box is not None or (it.box is None and not it.sources)
+                    ]
                     if len(kept) != len(raw_slot) and kept:
                         live_widgets = {
                             (source.stream, source.object_id)
@@ -2441,6 +2506,8 @@ class LiveTextHookSession:
                     slot0_len = len(tasks_0) if dirty_0 else len(retained_0)
                     slot_tasks_by_index = (tasks_0, tasks_1)
                     slot_offsets = (0, slot0_len)
+                    prior_by_index = (prior_0, prior_1)
+                    prior_offsets = (len(base_targets), len(base_targets) + len(prior_0))
                     last_partial_key = None
 
                     def _ready_locate_outcome():
@@ -2467,10 +2534,11 @@ class LiveTextHookSession:
 
                         part_outcome = _ready_locate_outcome()
                         slot_tasks = slot_tasks_by_index[current_task.slot_index]
+                        slot_priors = prior_by_index[current_task.slot_index]
                         # Hold multi-widget partials until OCR locate finishes so
                         # hidden offscreen siblings cannot flash at the fallback box.
                         if (
-                            len(slot_tasks) >= 2
+                            (len(slot_tasks) >= 2 or bool(slot_priors))
                             and current_task.turn.sources
                             and locate_future is not None
                             and part_outcome is None
@@ -2517,12 +2585,22 @@ class LiveTextHookSession:
                                     partial_items.extend(slot.active_items)
                                     continue
                                 offset = slot_offsets[slot_idx]
+                                priors_for_slot = prior_by_index[slot_idx]
+                                prior_offset = prior_offsets[slot_idx]
                                 slot_has_located = (
                                     can_split_hidden
-                                    and len(tasks_for_slot) >= 2
-                                    and any(
-                                        (offset + i) < len(loc_boxes) and loc_boxes[offset + i] is not None
-                                        for i in range(len(tasks_for_slot))
+                                    and (len(tasks_for_slot) + len(priors_for_slot)) >= 2
+                                    and (
+                                        any(
+                                            (offset + i) < len(loc_boxes) and loc_boxes[offset + i] is not None
+                                            for i in range(len(tasks_for_slot))
+                                        )
+                                        or any(
+                                            (prior_offset + i) < len(loc_boxes)
+                                            and loc_boxes[prior_offset + i] is not None
+                                            for i in range(len(priors_for_slot))
+                                        )
+                                        or any(it.box is not None for it in slot.active_items if it.sources)
                                     )
                                 )
                                 slot_new_items: list[_ActiveSlotItem] = []
@@ -2555,8 +2633,12 @@ class LiveTextHookSession:
                                     )
                                 if slot_new_items:
                                     has_new_item = True
+                                surviving_partials = [
+                                    it for it in slot.active_items
+                                    if it.sources and (not slot_has_located or it.box is not None)
+                                ]
                                 partial_items.extend(sorted(
-                                    [*(it for it in slot.active_items if it.sources), *slot_new_items],
+                                    [*surviving_partials, *slot_new_items],
                                     key=self._widget_order,
                                 ))
 
@@ -2987,10 +3069,10 @@ class LiveTextHookSession:
                                         matched_ocr=ocr_t,
                                     )
                                 )
-                            next_slot0 = self._split_unlocated_siblings(self._slots[0], next_slot0, outcome)
                             self._reconcile_slot_survivors(
                                 self._slots[0], prior_0, reset_0, outcome, len(base_targets), next_slot0,
                             )
+                            next_slot0 = self._split_unlocated_siblings(self._slots[0], next_slot0, outcome)
                             self._finish_slot_tasks(self._slots[0], tasks_0, next_slot0, now_pc)
                         else:
                             updated_ret0: list[_ActiveSlotItem] = []
@@ -3042,10 +3124,10 @@ class LiveTextHookSession:
                                             matched_ocr=ocr_t,
                                         )
                                     )
-                                next_slot1 = self._split_unlocated_siblings(self._slots[1], next_slot1, outcome)
                                 self._reconcile_slot_survivors(
                                     self._slots[1], prior_1, reset_1, outcome, len(base_targets) + len(prior_0), next_slot1,
                                 )
+                                next_slot1 = self._split_unlocated_siblings(self._slots[1], next_slot1, outcome)
                                 self._finish_slot_tasks(self._slots[1], tasks_1, next_slot1, now_pc)
                             else:
                                 updated_ret1: list[_ActiveSlotItem] = []
@@ -3103,12 +3185,7 @@ class LiveTextHookSession:
                                 ):
                                     needs_relocate = True
                                 for it in combined_active:
-                                    norm_src = _normalize_anchor_text(it.source)
-                                    norm_ocr = _normalize_anchor_text(it.matched_ocr)
-                                    if it.box is None or (
-                                        norm_src
-                                        and 0 < len(norm_ocr) < _TYPEWRITER_PARTIAL_OCR_RATIO * len(norm_src)
-                                    ):
+                                    if it.box is None or _is_partial_typewriter_ocr(it.source, it.matched_ocr):
                                         needs_relocate = True
                                         break
                                 if (

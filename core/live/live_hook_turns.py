@@ -51,6 +51,12 @@ class HookTurnAssembler:
         self._parts = {k: p for k, p in self._parts.items() if current(p.sources)}
         self._names = {k: v for k, v in self._names.items() if current(v[2])}
 
+    def live_sources(self):
+        for part in self._parts.values():
+            yield from part.sources
+        for _started, _name, sources in self._names.values():
+            yield from sources
+
     def discard(self, key):
         if isinstance(key, str):
             self._parts.pop(key, None)
