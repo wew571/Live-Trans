@@ -359,7 +359,10 @@ class WorkerQwen(QwenTranslator):
                 with self._write_lock:
                     self._active_request_id = req_id
                     self._cancelled_sent_id = None
-                self._write_host({"op": "generate", "id": req_id, "payload": payload})
+                packet = {"op": "generate", "id": req_id, "payload": payload}
+                if getattr(self, "_active_ephemeral_kv", False):
+                    packet["ephemeral"] = True
+                self._write_host(packet)
                 deadline = monotonic() + timeout
                 while True:
                     kind, data = self._receive(deadline, active_cancel, req_id)

@@ -16,6 +16,8 @@ struct Session {
     std::vector<llama_token> prefix;
     std::vector<llama_token> continuation;
     std::vector<uint8_t> state;
+    std::vector<llama_token> branch_tokens;
+    std::vector<uint8_t> branch_state;
     std::unique_ptr<Eagle> eagle;
 
     ~Session() {
@@ -46,7 +48,33 @@ static int decode_chunks(Session * s, llama_token * ids, int n) {
 
 #define API extern "C" __declspec(dllexport)
 
-API int qwen_bridge_abi() { return 6; }
+API int qwen_bridge_abi() { return 7; }
+
+static void clear_branch(Session * s) {
+    s->branch_tokens.clear();
+    s->branch_state.clear();
+    if (s->eagle) s->eagle->branch_ckpt.clear();
+}
+
+static void save_branch(Session * s, const std::vector<llama_token> & tokens) {
+    s->branch_state.resize(llama_state_seq_get_size(s->ctx, 0));
+    if (s->branch_state.empty() ||
+        llama_state_seq_get_data(s->ctx, s->branch_state.data(), s->branch_state.size(), 0) != s->branch_state.size()) {
+        clear_branch(s);
+        return;
+    }
+    if (s->eagle) s->eagle->save_state(s->eagle->branch_ckpt);
+    s->branch_tokens = tokens;
+}
+
+static bool restore_branch(Session * s) {
+    if (s->branch_state.empty() ||
+        llama_state_seq_set_data(s->ctx, s->branch_state.data(), s->branch_state.size(), 0) != s->branch_state.size()) {
+        return false;
+    }
+    if (s->eagle) s->eagle->load_state(s->eagle->branch_ckpt);
+    return true;
+}
 
 struct Sampling {
     float temperature;
@@ -134,18 +162,28 @@ API int encode(Session * s, const char * text, int bytes, llama_token * ids, int
 // Positive result counts tokens including EOG. Zero means cancelled.
 API int generate(Session * s, llama_token * ids, int n, int limit,
                  int (*emit)(const char *, int), int * stopped, double * prefill_ms,
-                 int prefix, int * cached, int * proposed, int * accepted, const Sampling * params) try {
+                 int prefix, int * cached, int * proposed, int * accepted,
+                 const Sampling * params, int ephemeral) try {
     using namespace std::chrono;
     auto ctx = s->ctx;
     if (s->aborted.load(std::memory_order_acquire)) return 0;
     if (n <= 0 || limit <= 0 || n + limit > static_cast<int>(llama_n_ctx(ctx))) return -1;
     auto e = s->eagle.get();
-    // A completed turn leaves both models positioned immediately before EOG.
-    // A shorter, edited or shifted history must restore the system checkpoint.
+    // A completed dialogue turn leaves both models positioned immediately before EOG.
+    // Ephemeral turns (e.g. speaker nameplates or choice menus) snapshot any active
+    // dialogue continuation before modifying memory so the next dialogue turn resumes without re-prefill.
     auto prior = std::move(s->continuation);
     s->continuation.clear();
     const bool extend = !prior.empty() && prior.size() < static_cast<size_t>(n) &&
         std::equal(prior.begin(), prior.end(), ids);
+    const bool use_branch = !extend && !s->branch_tokens.empty() &&
+        s->branch_tokens.size() < static_cast<size_t>(n) &&
+        std::equal(s->branch_tokens.begin(), s->branch_tokens.end(), ids);
+    if (ephemeral && !prior.empty() && s->branch_tokens.empty()) {
+        save_branch(s, prior);
+    } else if (!ephemeral && !use_branch) {
+        clear_branch(s);
+    }
     if (!extend) {
         llama_memory_clear(llama_get_memory(ctx), false);
         if (e) llama_memory_clear(llama_get_memory(e->draft), false);
@@ -173,16 +211,24 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
     if (prefix <= 0 || prefix >= n) return -4;
     if (extend) {
         *cached = prefix = static_cast<int>(prior.size());
+    } else if (use_branch) {
+        if (!restore_branch(s)) {
+            clear_branch(s);
+            return -5;
+        }
+        *cached = prefix = static_cast<int>(s->branch_tokens.size());
+        if (!ephemeral) clear_branch(s);
     } else if (s->prefix.size() == static_cast<size_t>(prefix) &&
                std::equal(s->prefix.begin(), s->prefix.end(), ids)) {
         if (llama_state_seq_set_data(ctx, s->state.data(), s->state.size(), 0) != s->state.size()) return -5;
-        if (e) e->checkpoint(true);
+        if (e) e->load_state(e->sys_ckpt);
         *cached = prefix;
     } else {
         s->prefix.clear();
+        clear_branch(s);
         if (e) {
             e->feed(ids, prefix, 0);
-            e->checkpoint(false);
+            e->save_state(e->sys_ckpt);
         } else {
             const int rc = decode_chunks(s, ids, prefix);
             if (rc == 2 || s->aborted.load(std::memory_order_acquire)) return 0;
@@ -210,7 +256,7 @@ API int generate(Session * s, llama_token * ids, int n, int limit,
     for (int i = 1; i <= limit; ++i) {
         if (s->aborted.load(std::memory_order_acquire)) return 0;
         if (llama_vocab_is_eog(vocab, token)) {
-            if (i > 1) s->continuation = std::move(turn);
+            if (i > 1 && !ephemeral) s->continuation = std::move(turn);
             *stopped = 1;
             return i;
         }

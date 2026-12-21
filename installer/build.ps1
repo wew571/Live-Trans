@@ -61,7 +61,7 @@ try {
     if ($native -contains 'native/qwen') {
         $qwenBuild = Join-Path $stage 'qwen-native-build'
         & (Join-Path $source 'native/qwen/build.ps1') -CacheDirectory $cache.FullName -BuildDirectory $qwenBuild
-        $qwenDll = Join-Path $source 'core/translation/qwen_bridge_v6.dll'
+        $qwenDll = Join-Path $source 'core/translation/qwen_bridge_v7.dll'
         & $python -I -c 'import struct, sys; from pathlib import Path; d = Path(sys.argv[1]).read_bytes(); pe = struct.unpack_from("<I", d, 0x3C)[0]; assert d[pe:pe+4] == b"PE\x00\x00"; assert all(sym in d for sym in (b"qwen_bridge_abi", b"start_session", b"abort_session", b"clear_abort", b"llama.dll"))' $qwenDll
         if ($LASTEXITCODE -ne 0) { throw 'Qwen native bridge DLL check failed.' }
     }

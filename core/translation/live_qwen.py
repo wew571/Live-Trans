@@ -41,6 +41,12 @@ from core.settings.ocr_settings import (
     normalize_qwen_temperature,
 )
 from core.settings.qwen_rules import parse_crop_rule
+from core.translation.choice_batch import (
+    can_batch_choices,
+    format_choice_batch_prompt,
+    parse_choice_batch_final,
+    parse_choice_batch_stream,
+)
 from core.translation.quality import assess_translation
 
 _LOG = logging.getLogger(__name__)
@@ -614,6 +620,7 @@ class QwenTranslator:
         self.last_token_count: int | None = None
         self.last_timings: dict[str, object] | None = None
         self.gpu_layers_offloaded: tuple[int, int] | None = None
+        self._active_ephemeral_kv: bool = False
         self.report_phase = None
 
     @property
@@ -772,6 +779,7 @@ class QwenTranslator:
             lambda messages: self._translate(
                 text, messages, max_tokens=max_tokens, temperature=call_temp,
                 on_delta=on_delta, cancel_event=cancel_event,
+                ephemeral_kv=(role != "dialogue"),
             ),
         )
         if cancel_event is not None and cancel_event.is_set():
@@ -929,9 +937,119 @@ class QwenTranslator:
         self._record_token_count(response)
         return source, translation
 
+    def translate_batch_contextual(
+        self, texts: list[str], *, role: str = "dialogue", rules: str = "", speaker: str = "", history=(),
+        glossary: tuple[tuple[str, str], ...] = (), on_delta=None, cancel_event=None,
+    ) -> list[str]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise QwenCancelledError("Qwen translation cancelled.")
+        self.last_token_count = None
+        outputs = [""] * len(texts)
+        norm_fn = globals().get("normalize_source") or (lambda s: s.strip())
+        turn_fn = globals().get("text_turn")
+        def _fmt_turn(body: str, *, sp: str = "", rl: str = "dialogue", gl=()) -> str:
+            if callable(turn_fn):
+                return turn_fn(body, speaker=sp, role=rl, glossary=gl)
+            base = (
+                f"Vùng tên người nói. Chỉ trả về tên.\nTên OCR:\n{body}"
+                if rl == "speaker"
+                else (f"Người nói: {sp}\nLời thoại OCR:\n{body}" if sp else f"Lời thoại OCR:\n{body}")
+            )
+            if rl == "dialogue" and gl:
+                return f"Thuật ngữ bắt buộc (gốc → dịch):\n{json.dumps(gl, ensure_ascii=False)}\n\n{base}"
+            return base
+
+        active = [(idx, norm_fn(text)) for idx, text in enumerate(texts) if _SOURCE_SCRIPT.search(text)]
+        if not active:
+            return outputs
+
+        def _translate_individually() -> list[str]:
+            total_tokens = 0
+            has_tokens = False
+            for orig_idx, norm_text in active:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise QwenCancelledError("Qwen translation cancelled.")
+                item_delta = (lambda partial, i=orig_idx: on_delta(i, partial)) if on_delta is not None else None
+                outputs[orig_idx] = self.translate_contextual(
+                    norm_text, role=role, rules=rules, speaker=speaker, history=history,
+                    glossary=glossary, on_delta=item_delta, cancel_event=cancel_event,
+                )
+                if type(self.last_token_count) is int:
+                    total_tokens += self.last_token_count
+                    has_tokens = True
+            if has_tokens:
+                self.last_token_count = total_tokens
+            return outputs
+
+        batch_sources = [norm_text for _, norm_text in active]
+        if role != "dialogue" or not can_batch_choices(batch_sources):
+            return _translate_individually()
+
+        self._prepare_translation()
+        system = (
+            self._system_prompt
+            + "\nKhi vùng hiện tại là nhãn người nói, chỉ chuẩn hóa tên riêng, giữ nguyên tên Latin "
+              "chính thức nếu biết. Các lượt trước chỉ cung cấp ngữ cảnh. "
+              "Quy tắc của vùng hiện tại được ưu tiên nếu khác quy tắc dịch chung."
+        )
+        current = _fmt_turn(
+            format_choice_batch_prompt(batch_sources), sp=speaker, rl="dialogue", gl=glossary,
+        )
+        current = self._with_crop_rules(current, self._deduplicate_crop_rules(rules))
+        used_history = self._effective_history(system, history, role="dialogue")
+        prefix = [{"role": "system", "content": system}]
+        for old_speaker, source, translation in used_history:
+            old_content = _fmt_turn(source, sp=old_speaker)
+            prefix.extend((
+                {"role": "user", "content": old_content},
+                {"role": "assistant", "content": translation},
+            ))
+        max_tokens = min(640, max(160, sum(len(src) for src in batch_sources) * 3 + 48))
+        emitted_by_pos: dict[int, str] = {}
+
+        def _handle_batch_delta(raw_partial: str) -> None:
+            if on_delta is None:
+                return
+            for pos, item_partial in parse_choice_batch_stream(raw_partial, len(batch_sources)).items():
+                if emitted_by_pos.get(pos) != item_partial:
+                    emitted_by_pos[pos] = item_partial
+                    on_delta(active[pos][0], item_partial)
+
+        try:
+            response = self._with_recent_history(
+                prefix,
+                current,
+                lambda messages: self._complete(
+                    messages,
+                    max_tokens,
+                    temperature=self._temperature,
+                    on_delta=_handle_batch_delta if on_delta is not None else None,
+                    cancel_event=cancel_event,
+                    ephemeral_kv=True,
+                ),
+            )
+            content, finish = self._final_answer(response)
+            self._record_token_count(response)
+            parsed = parse_choice_batch_final(content, batch_sources) if finish != "length" else None
+        except QwenCancelledError:
+            raise
+        except (QwenOutputError, ValueError, TypeError, KeyError, IndexError):
+            parsed = None
+
+        if parsed is None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise QwenCancelledError("Qwen translation cancelled.")
+            _LOG.debug("Choice batch output did not match %d items; falling back to per-item calls.", len(batch_sources))
+            return _translate_individually()
+
+        for (orig_idx, _), item_out in zip(active, parsed, strict=True):
+            outputs[orig_idx] = item_out
+        return outputs
+
     def _translate(
         self, text: str, messages=None, *, max_tokens: int | None = None,
         temperature: float | None = None, on_delta=None, cancel_event=None,
+        ephemeral_kv: bool = False,
     ) -> str:
         try:
             response = self._complete(
@@ -942,6 +1060,7 @@ class QwenTranslator:
                 min(512, max(132, len(text) * 2)) if max_tokens is None else max_tokens,
                 temperature=temperature,
                 on_delta=on_delta, cancel_event=cancel_event,
+                ephemeral_kv=ephemeral_kv,
             )
             content, finish = self._final_answer(response)
         except (QwenCancelledError, QwenOutputError):
@@ -996,6 +1115,7 @@ class QwenTranslator:
     def _complete(
         self, messages, max_tokens, *, response_format=None, temperature: float | None = None,
         on_delta=None, on_source=None, cancel_event=None, vision: bool = False,
+        ephemeral_kv: bool = False,
     ):
         streaming = on_delta is not None or on_source is not None or cancel_event is not None
         effective_temp = self._temperature if temperature is None else temperature
@@ -1010,12 +1130,17 @@ class QwenTranslator:
             payload.update({"top_k": 20, "top_p": 0.82, "min_p": 0.08, "repeat_penalty": 1.05})
         if response_format is not None:
             payload["response_format"] = response_format
-        if not streaming:
-            return self._request("/v1/chat/completions", payload)
-        payload["stream_options"] = {"include_usage": True}
-        return self._complete_stream(
-            payload, on_delta=on_delta, on_source=on_source, cancel_event=cancel_event, vision=vision,
-        )
+        prev_ephemeral = getattr(self, "_active_ephemeral_kv", False)
+        self._active_ephemeral_kv = bool(ephemeral_kv)
+        try:
+            if not streaming:
+                return self._request("/v1/chat/completions", payload)
+            payload["stream_options"] = {"include_usage": True}
+            return self._complete_stream(
+                payload, on_delta=on_delta, on_source=on_source, cancel_event=cancel_event, vision=vision,
+            )
+        finally:
+            self._active_ephemeral_kv = prev_ephemeral
 
     def _complete_stream(
         self, payload, *, on_delta=None, on_source=None, cancel_event=None, vision: bool = False,

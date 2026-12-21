@@ -12,7 +12,7 @@ from core.translation.live_qwen import (
     _EAGLE3_V1_DRAFT_N_MAX, _EAGLE3_V2_DRAFT_N_MAX, _EAGLE3_V3_DRAFT_N_MAX,
 )
 
-BRIDGE_ABI = 6
+BRIDGE_ABI = 7
 VULKAN_LLAMA_SHA256 = "573583a4efdd7c247123536a96f481e6652786243662066a912c6e5344b4b26c"
 _CUDA_REQUIRED_MANIFEST_FILES = ("llama.dll", "ggml-cuda.dll", "cudart64_12.dll")
 DRAFT_LIMITS = {"none": 0, "eagle3_v1": _EAGLE3_V1_DRAFT_N_MAX,
@@ -190,7 +190,7 @@ class Native(QwenTranslator):
         lib.clear_abort.restype = None
         lib.encode.argtypes = [C.c_void_p, C.c_char_p, C.c_int, INTS, C.c_int]
         lib.generate.argtypes = [C.c_void_p, INTS, C.c_int, C.c_int, EMIT, INTS,
-                                 C.POINTER(C.c_double), C.c_int, INTS, INTS, INTS, C.POINTER(Sampling)]
+                                 C.POINTER(C.c_double), C.c_int, INTS, INTS, INTS, C.POINTER(Sampling), C.c_int]
         self.session = lib.start_session(
             _native_path_bytes(self._model_path), _llama_cpu_threads(), self._context_size,
             _native_path_bytes(draft) if draft else None, limit,
@@ -232,7 +232,7 @@ class Native(QwenTranslator):
             self.prefix = prefix
         return self.encode(prompt)
 
-    def _request_stream(self, endpoint, payload, *, cancel_event, on_chunk):
+    def _request_stream(self, endpoint, payload, *, cancel_event, on_chunk, ephemeral: bool = False):
         self.sent = perf_counter() * 1000
         self.payload = payload
         if self._thinking or "response_format" in payload:
@@ -263,7 +263,8 @@ class Native(QwenTranslator):
         buf = (C.c_int * len(ids))(*ids)
         begin = perf_counter()
         count = self.lib.generate(self.session, buf, len(ids), payload["max_tokens"], emit,
-                                  stopped, prefill, self.prefix_n, cached, proposed, accepted, params)
+                                  stopped, prefill, self.prefix_n, cached, proposed, accepted, params,
+                                  int(bool(ephemeral)))
         elapsed = (perf_counter() - begin) * 1000
         if errors:
             raise errors[0]

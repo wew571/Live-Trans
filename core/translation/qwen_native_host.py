@@ -75,8 +75,9 @@ def serve(input_stream, output_stream, *, native_cls=Native) -> None:
                     if op == "generate":
                         rid = req.get("id")
                         payload = req.get("payload")
+                        ephemeral = bool(req.get("ephemeral", False))
                         if type(rid) is int and isinstance(payload, dict):
-                            work_queue.put(("generate", rid, payload))
+                            work_queue.put(("generate", rid, (payload, ephemeral)))
                             continue
                     work_queue.put(("error", None, "Unexpected native host command"))
                     return
@@ -94,12 +95,13 @@ def serve(input_stream, output_stream, *, native_cls=Native) -> None:
         reader.start()
 
         while True:
-            kind, rid, payload = work_queue.get()
+            kind, rid, item = work_queue.get()
             if kind == "shutdown":
                 break
             if kind == "error":
-                send({"kind": "error", "data": str(payload)})
+                send({"kind": "error", "data": str(item)})
                 break
+            payload, ephemeral = item
             with state_lock:
                 if rid in cancelled_ids:
                     cancelled_ids.discard(rid)
@@ -110,11 +112,13 @@ def serve(input_stream, output_stream, *, native_cls=Native) -> None:
                 active_cancel = cancel_event
                 translator.clear_abort()
             try:
+                extra_kwargs = {"ephemeral": True} if ephemeral else {}
                 translator._request_stream(
                     "/v1/chat/completions",
                     payload,
                     cancel_event=cancel_event,
                     on_chunk=lambda chunk, req_id=rid: send({"kind": "chunk", "id": req_id, "data": chunk}),
+                    **extra_kwargs,
                 )
             except QwenCancelledError:
                 send({"kind": "cancelled", "id": rid})

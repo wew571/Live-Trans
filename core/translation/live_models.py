@@ -115,6 +115,7 @@ class LiveModelClient:
     """
 
     supports_streaming = True
+    supports_contextual_batch = True
 
     def __init__(self, *, request_timeout: float = 180.0, ocr_settings: OCRSettings = OCRSettings()):
         self._request_timeout = request_timeout
@@ -326,6 +327,15 @@ class LiveModelClient:
             context["glossary"] = glossary
         return self._translate([text], context, on_partial=on_partial)[0]
 
+    def translate_contextual_batch(
+        self, texts: list[str], *, role: str = "dialogue", rules: str = "", speaker: str = "", history=(),
+        glossary: tuple[tuple[str, str], ...] = (), on_partial=None,
+    ) -> list[str]:
+        context = {"role": role, "rules": rules, "speaker": speaker, "history": history}
+        if glossary:
+            context["glossary"] = glossary
+        return self._translate(texts, context, on_partial=on_partial)
+
     def translate_image(
         self, frame: np.ndarray, *, role: str, rules: str, speaker: str, history,
         on_partial=None, on_vision_source=None,
@@ -389,7 +399,14 @@ class LiveModelClient:
             if context is not None:
                 metadata["context"] = context
                 if on_partial is not None:
-                    partial_handler = lambda *args: on_partial(args[-1])
+                    if len(texts) == 1:
+                        partial_handler = lambda *args: on_partial(args[-1])
+                    else:
+                        def partial_handler(*args):
+                            idx, partial_text = (args[0], args[1]) if len(args) == 2 else (0, args[0])
+                            if not (0 <= idx < len(texts)):
+                                self._invalid_response("invalid partial translation index")
+                            on_partial(idx, partial_text)
             elif on_partial is not None:
                 def partial_handler(*args):
                     idx, partial_text = (args[0], args[1]) if len(args) == 2 else (0, args[0])

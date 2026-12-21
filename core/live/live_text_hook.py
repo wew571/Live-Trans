@@ -38,6 +38,7 @@ from core.hook.auto_hook_store import (
     save_hook_config,
     stream_config_path,
 )
+from core.translation.choice_batch import can_batch_choices
 from core.translation.live_models import (
     _validate_recognition_boxes,
     LiveRequestCancelled,
@@ -2675,92 +2676,149 @@ class LiveTextHookSession:
                         else:
                             with self._track_inflight(models, revision, uncached_tasks):
                                 if self._contextual:
-                                    batch_cache: dict[object, str] = {}
                                     can_stream = getattr(models, "supports_streaming", False) is True
-                                    for task_idx, task in enumerate(uncached_tasks):
-                                        with self._condition:
-                                            if revision != self._revision or not self._task_current(task):
-                                                continue
-                                        if task.cache_key in batch_cache:
-                                            task.translated = batch_cache[task.cache_key]
-                                            task.cache_hit = True
-                                            continue
-                                        stripped_src = _strip_leading_ellipsis(task.turn.text)
-                                        has_after_ellipsis = (
-                                            stripped_src != task.turn.text
-                                            and sum(ch.isalnum() for ch in stripped_src) >= 2
+                                    first_task = uncached_tasks[0]
+                                    batched_done = False
+                                    if (
+                                        getattr(models, "supports_contextual_batch", False) is True
+                                        and callable(getattr(models, "translate_contextual_batch", None))
+                                        and len({t.cache_key for t in uncached_tasks}) == len(uncached_tasks)
+                                        and all(
+                                            t.turn.speaker == first_task.turn.speaker
+                                            and t.history == first_task.history
+                                            and _strip_leading_ellipsis(t.turn.text) == t.turn.text
+                                            for t in uncached_tasks
                                         )
-                                        call_kwargs = (
+                                        and can_batch_choices([t.turn.text for t in uncached_tasks])
+                                    ):
+                                        partial_cbs = (
+                                            [
+                                                bind_partial(t, retry=False, has_after_ellipsis=False)
+                                                for t in uncached_tasks
+                                            ]
+                                            if can_stream
+                                            else None
+                                        )
+                                        batch_kwargs = (
                                             _supported_kwargs(
-                                                models.translate_contextual,
-                                                on_partial=bind_partial(
-                                                    task,
-                                                    retry=False,
-                                                    has_after_ellipsis=has_after_ellipsis,
+                                                models.translate_contextual_batch,
+                                                on_partial=lambda idx, txt: (
+                                                    partial_cbs[idx](txt)
+                                                    if 0 <= idx < len(partial_cbs)
+                                                    else None
                                                 ),
                                             )
-                                            if can_stream
+                                            if partial_cbs is not None
                                             else {}
                                         )
                                         try:
                                             self._trace.record("model_call")
-                                            out_text = models.translate_contextual(
-                                                task.turn.text,
+                                            batch_outs = models.translate_contextual_batch(
+                                                [t.turn.text for t in uncached_tasks],
                                                 role="dialogue",
                                                 rules=rules,
-                                                speaker=task.turn.speaker,
-                                                history=task.history,
-                                                **call_kwargs,
+                                                speaker=first_task.turn.speaker,
+                                                history=first_task.history,
+                                                **batch_kwargs,
                                             )
-                                            if (
-                                                has_after_ellipsis
-                                                and isinstance(out_text, str)
-                                                and not _has_alnum_content(out_text)
-                                                and self._can_retry(revision, task)
-                                            ):
-                                                with self._condition:
-                                                    task.retrying = True
-                                                retry_kwargs = (
-                                                    _supported_kwargs(
-                                                        models.translate_contextual,
-                                                        on_partial=bind_partial(
-                                                            task,
-                                                            retry=True,
-                                                            has_after_ellipsis=has_after_ellipsis,
-                                                        ),
-                                                    )
-                                                    if can_stream
-                                                    else {}
+                                            if len(batch_outs) == len(uncached_tasks):
+                                                for task, out_text in zip(uncached_tasks, batch_outs, strict=True):
+                                                    task.translated = out_text
+                                                token_count += getattr(models, "last_token_count", 0)
+                                                if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
+                                                    self.tokens_per_second = tps
+                                                if (lat := getattr(models, "last_latency_ms", None)) is not None:
+                                                    self.latency_ms = lat
+                                                batched_done = True
+                                        except RecoverableLiveModelError:
+                                            self._trace.record("recoverable_item")
+
+                                    if not batched_done:
+                                        batch_cache: dict[object, str] = {}
+                                        for task_idx, task in enumerate(uncached_tasks):
+                                            with self._condition:
+                                                if revision != self._revision or not self._task_current(task):
+                                                    continue
+                                            if task.cache_key in batch_cache:
+                                                task.translated = batch_cache[task.cache_key]
+                                                task.cache_hit = True
+                                                continue
+                                            stripped_src = _strip_leading_ellipsis(task.turn.text)
+                                            has_after_ellipsis = (
+                                                stripped_src != task.turn.text
+                                                and sum(ch.isalnum() for ch in stripped_src) >= 2
+                                            )
+                                            call_kwargs = (
+                                                _supported_kwargs(
+                                                    models.translate_contextual,
+                                                    on_partial=bind_partial(
+                                                        task,
+                                                        retry=False,
+                                                        has_after_ellipsis=has_after_ellipsis,
+                                                    ),
                                                 )
-                                                self._trace.record("retry")
-                                                retried = models.translate_contextual(
-                                                    stripped_src,
+                                                if can_stream
+                                                else {}
+                                            )
+                                            try:
+                                                self._trace.record("model_call")
+                                                out_text = models.translate_contextual(
+                                                    task.turn.text,
                                                     role="dialogue",
                                                     rules=rules,
                                                     speaker=task.turn.speaker,
                                                     history=task.history,
-                                                    **retry_kwargs,
+                                                    **call_kwargs,
                                                 )
-                                                if _has_alnum_content(retried):
-                                                    out_text = _prepend_ellipsis_to_translation(retried)
-                                        except RecoverableLiveModelError:
-                                            # Contextual calls are independent even in a shared visual batch.
-                                            self._trace.record("recoverable_item")
-                                            continue
-                                        task.translated = out_text
-                                        if (
-                                            isinstance(out_text, str)
-                                            and out_text.strip()
-                                            and assess_translation(task.turn.text, out_text).accepted
-                                        ):
-                                            batch_cache[task.cache_key] = out_text
-                                            if can_stream and task_idx + 1 < len(uncached_tasks):
-                                                publish_partial(task, out_text)
-                                        token_count += getattr(models, "last_token_count", 0)
-                                        if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
-                                            self.tokens_per_second = tps
-                                        if (lat := getattr(models, "last_latency_ms", None)) is not None:
-                                            self.latency_ms = lat
+                                                if (
+                                                    has_after_ellipsis
+                                                    and isinstance(out_text, str)
+                                                    and not _has_alnum_content(out_text)
+                                                    and self._can_retry(revision, task)
+                                                ):
+                                                    with self._condition:
+                                                        task.retrying = True
+                                                    retry_kwargs = (
+                                                        _supported_kwargs(
+                                                            models.translate_contextual,
+                                                            on_partial=bind_partial(
+                                                                task,
+                                                                retry=True,
+                                                                has_after_ellipsis=has_after_ellipsis,
+                                                            ),
+                                                        )
+                                                        if can_stream
+                                                        else {}
+                                                    )
+                                                    self._trace.record("retry")
+                                                    retried = models.translate_contextual(
+                                                        stripped_src,
+                                                        role="dialogue",
+                                                        rules=rules,
+                                                        speaker=task.turn.speaker,
+                                                        history=task.history,
+                                                        **retry_kwargs,
+                                                    )
+                                                    if _has_alnum_content(retried):
+                                                        out_text = _prepend_ellipsis_to_translation(retried)
+                                            except RecoverableLiveModelError:
+                                                # Contextual calls are independent even in a shared visual batch.
+                                                self._trace.record("recoverable_item")
+                                                continue
+                                            task.translated = out_text
+                                            if (
+                                                isinstance(out_text, str)
+                                                and out_text.strip()
+                                                and assess_translation(task.turn.text, out_text).accepted
+                                            ):
+                                                batch_cache[task.cache_key] = out_text
+                                                if can_stream and task_idx + 1 < len(uncached_tasks):
+                                                    publish_partial(task, out_text)
+                                            token_count += getattr(models, "last_token_count", 0)
+                                            if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
+                                                self.tokens_per_second = tps
+                                            if (lat := getattr(models, "last_latency_ms", None)) is not None:
+                                                self.latency_ms = lat
                                 else:
                                     self._trace.record("model_call")
                                     batch_outputs = models.translate([task.turn.text for task in uncached_tasks])

@@ -4,6 +4,16 @@
 
 struct Aborted {};
 
+struct EagleCheckpoint {
+    std::vector<uint8_t> snapshot;
+    std::vector<float> saved;
+
+    void clear() {
+        snapshot.clear();
+        saved.clear();
+    }
+};
+
 struct Eagle {
     llama_context * target = nullptr;
     llama_model * model = nullptr;
@@ -13,8 +23,8 @@ struct Eagle {
     const int32_t * layers = nullptr;
     const std::atomic<bool> * abort_flag = nullptr;
     int width = 0, hidden = 0, depth = 0;
-    std::vector<float> pending, saved;
-    std::vector<uint8_t> snapshot;
+    std::vector<float> pending;
+    EagleCheckpoint sys_ckpt, branch_ckpt;
 
     ~Eagle() {
         if (db) llama_batch_ext_free(db);
@@ -121,17 +131,17 @@ struct Eagle {
         }
     }
 
-    void checkpoint(bool restore) {
-        if (restore) {
-            check(!snapshot.empty() && llama_state_seq_set_data(draft, snapshot.data(), snapshot.size(), 0)
-                  == snapshot.size());
-            pending = saved;
-        } else {
-            snapshot.resize(llama_state_seq_get_size(draft, 0));
-            check(!snapshot.empty() && llama_state_seq_get_data(draft, snapshot.data(), snapshot.size(), 0)
-                  == snapshot.size());
-            saved = pending;
-        }
+    void save_state(EagleCheckpoint & ckpt) {
+        ckpt.snapshot.resize(llama_state_seq_get_size(draft, 0));
+        check(!ckpt.snapshot.empty() &&
+              llama_state_seq_get_data(draft, ckpt.snapshot.data(), ckpt.snapshot.size(), 0) == ckpt.snapshot.size());
+        ckpt.saved = pending;
+    }
+
+    void load_state(const EagleCheckpoint & ckpt) {
+        check(!ckpt.snapshot.empty() &&
+              llama_state_seq_set_data(draft, ckpt.snapshot.data(), ckpt.snapshot.size(), 0) == ckpt.snapshot.size());
+        pending = ckpt.saved;
     }
 
     void propose(llama_token * ids, int n, int pos, llama_sampler * greedy) {

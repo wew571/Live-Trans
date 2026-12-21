@@ -774,24 +774,43 @@ def _serve(input_stream, output_stream, resources):
                     context = request.get("context")
                     t_start = perf_counter()
                     if context is not None and direct:
-                        if len(texts) != 1:
-                            raise ValueError("Contextual translation expects one input")
+                        if not texts:
+                            raise ValueError("Contextual translation expects at least one input")
                         ctx_kwargs = _translation_context(context, allow_glossary=True)
                         streaming = request.get("stream") is True
-                        result = [run_qwen_call(
-                            request_id,
-                            translator,
-                            streaming=streaming,
-                            call=lambda cancel_event, emit_partial, _emit_source: translator.translate_contextual(
-                                texts[0],
-                                **ctx_kwargs,
-                                **_supported_kwargs(
-                                    translator.translate_contextual,
-                                    **({"on_delta": emit_partial} if streaming else {}),
-                                    cancel_event=cancel_event,
+                        if len(texts) == 1:
+                            result = [run_qwen_call(
+                                request_id,
+                                translator,
+                                streaming=streaming,
+                                call=lambda cancel_event, emit_partial, _emit_source: translator.translate_contextual(
+                                    texts[0],
+                                    **ctx_kwargs,
+                                    **_supported_kwargs(
+                                        translator.translate_contextual,
+                                        **({"on_delta": emit_partial} if streaming else {}),
+                                        cancel_event=cancel_event,
+                                    ),
                                 ),
-                            ),
-                        )]
+                            )]
+                        elif callable(getattr(translator, "translate_batch_contextual", None)):
+                            result = run_qwen_call(
+                                request_id,
+                                translator,
+                                streaming=streaming,
+                                call=lambda cancel_event, emit_partial, _emit_source: translator.translate_batch_contextual(
+                                    texts,
+                                    **ctx_kwargs,
+                                    **_supported_kwargs(
+                                        translator.translate_batch_contextual,
+                                        **({"on_delta": lambda idx, partial: emit_partial(partial, index=idx)}
+                                           if streaming else {}),
+                                        cancel_event=cancel_event,
+                                    ),
+                                ),
+                            )
+                        else:
+                            raise ValueError("Contextual translation expects one input")
                     elif direct:
                         streaming = request.get("stream") is True
                         result = run_qwen_call(
