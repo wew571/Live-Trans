@@ -52,7 +52,7 @@ class HookWidgets:
                 return False
         return True
 
-    def accept(self, stream, event, meta, *, protected=(), preferred_streams=()):
+    def accept(self, stream, event, meta, *, protected=(), preferred_streams=(), active_keys=None):
         key = stream, meta["object_id"]
         generation, seq = meta["generation"], meta["seq"]
         previous = self._entries.get(key)
@@ -65,7 +65,11 @@ class HookWidgets:
                 if seq <= previous.last_seq or previous.event is None:
                     return None
                 previous.last_seq = seq
-                if not clear and all(previous.event.get(k) == event.get(k) for k in ("text", "speaker", "turn")):
+                if (
+                    not clear
+                    and (active_keys is None or key in active_keys)
+                    and all(previous.event.get(k) == event.get(k) for k in ("text", "speaker", "turn"))
+                ):
                     return None
         if clear and not previous:
             # Never create a selectable stream or evict a live object for an unknown clear.
@@ -93,6 +97,13 @@ class HookWidgets:
     def forget_stream(self, stream):
         for key in [key for key in self._entries if key[0] == stream]:
             del self._entries[key]
+
+    def reset_stream(self, stream):
+        # Clear cached snapshots for one stream while keeping sequence watermarks
+        # and clear tombstones intact, without affecting sibling streams.
+        for key, entry in self._entries.items():
+            if key[0] == stream and entry.event is not None:
+                entry.event = {}
 
     def reset(self):
         # Keep sequence watermarks across context changes. A redraw with a newer

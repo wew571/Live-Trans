@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 from collections import OrderedDict, deque
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, wait as wait_futures
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
@@ -103,6 +103,7 @@ _WIDGET_REDRAW_WINDOW_SECONDS = 2.0
 _CROSS_SLOT_DEDUP_SECONDS = 1.50
 _STALE_SLOT_AGE_SECONDS = 0.15
 _TYPEWRITER_RELOCATE_DELAY_SECONDS = 0.26
+_LOCATE_PRIORITY_WAIT_SECONDS = 0.12
 _TYPEWRITER_PARTIAL_OCR_RATIO = 0.72
 _ANCHOR_MIN_DET_SCORE = 0.45
 _ANCHOR_MIN_SIMILARITY = 0.42
@@ -450,6 +451,7 @@ class _SlotState:
     pending_items: list[HookTurn] = field(default_factory=list)
     active_items: list[_ActiveSlotItem] = field(default_factory=list)
     pending_relocate_items: list[_ActiveSlotItem] = field(default_factory=list)
+    relocated_sources: set[tuple[WidgetVersion, ...]] = field(default_factory=set)
     last_single: HookTurn | None = None
     shadow_active_hit: tuple[HookTurn, float] | None = None
     dirty: bool = False
@@ -466,6 +468,7 @@ class _SlotState:
         self.pending_items.clear()
         self.active_items.clear()
         self.pending_relocate_items.clear()
+        self.relocated_sources.clear()
         self.last_single = None
         self.shadow_active_hit = None
         self.dirty = False
@@ -488,6 +491,7 @@ class _PendingTranslateTask:
     record_history: bool = False
     retrying: bool = False
     redraw_of: _ActiveSlotItem | None = None
+    deferred_unlocated: bool = False
 
 
 @dataclass(frozen=True)
@@ -666,6 +670,7 @@ class LiveTextHookSession:
         self._models = None
         self._inflight_models = None
         self._inflight_tasks = ()
+        self._inflight_active_task: _PendingTranslateTask | None = None
         self._detector = None
         self._detector_errors = 0
         self._detector_retry_at = 0.0
@@ -858,9 +863,11 @@ class LiveTextHookSession:
             return not self._closed and revision == self._revision and self._task_current(task)
 
     def _cancel_obsolete_batch(self):
-        return bool(self._inflight_tasks) and not any(
-            self._task_current(task) for task in self._inflight_tasks
-        )
+        if not self._inflight_tasks:
+            return False
+        if self._inflight_active_task is not None and not self._task_current(self._inflight_active_task):
+            return True
+        return not any(self._task_current(task) for task in self._inflight_tasks)
 
     def _retire_widget_sources(self):
         current = self._widgets.current
@@ -904,7 +911,7 @@ class LiveTextHookSession:
     def hook_diagnostics(self):
         return self._trace.snapshot()
 
-    def _protected_widget_keys_locked(self) -> set[tuple[str, str]]:
+    def _active_widget_keys_locked(self) -> set[tuple[str, str]]:
         keys: set[tuple[str, str]] = set()
         for slot in self._slots:
             for item in slot.active_items:
@@ -916,17 +923,22 @@ class LiveTextHookSession:
             for turn in slot.pending_items:
                 for src in turn.sources:
                     keys.add((src.stream, src.object_id))
+            for src in slot.assembler.live_sources():
+                keys.add((src.stream, src.object_id))
+        for task in self._inflight_tasks:
+            for src in task.turn.sources:
+                keys.add((src.stream, src.object_id))
+        return keys
+
+    def _protected_widget_keys_locked(self) -> set[tuple[str, str]]:
+        keys = self._active_widget_keys_locked()
+        for slot in self._slots:
             if slot.last_single is not None:
                 for src in slot.last_single.sources:
                     keys.add((src.stream, src.object_id))
             if slot.shadow_active_hit is not None:
                 for src in slot.shadow_active_hit[0].sources:
                     keys.add((src.stream, src.object_id))
-            for src in slot.assembler.live_sources():
-                keys.add((src.stream, src.object_id))
-        for task in self._inflight_tasks:
-            for src in task.turn.sources:
-                keys.add((src.stream, src.object_id))
         return keys
 
     def _read_event(self, event):
@@ -950,6 +962,7 @@ class LiveTextHookSession:
                 source,
                 protected=self._protected_widget_keys_locked(),
                 preferred_streams=preferred,
+                active_keys=self._active_widget_keys_locked(),
             )
             if version is None:
                 self._trace.record("ignored_widget", stream)
@@ -1450,8 +1463,11 @@ class LiveTextHookSession:
     def _deactivate_secondary_slot_locked(self):
         slot0, slot1 = self._slots
         had_slot1 = bool(slot1.active_items or slot1.pending_items or slot1.dirty)
+        prev_secondary = self._selected_secondary_stream
         self._selected_secondary_stream = None
         slot1.clear()
+        if prev_secondary:
+            self._widgets.reset_stream(prev_secondary)
         if slot0.dirty or slot0.pending_items:
             slot0.dirty = True
             slot0.gathering = False
@@ -1484,8 +1500,11 @@ class LiveTextHookSession:
                     or self._slots[0].active_items
                     or self._slots[0].pending_items
                 ):
+                    prev_stream = self._selected_stream
                     self._selected_stream = None
                     self._clear_slot0_and_context_locked()
+                    if prev_stream:
+                        self._widgets.reset_stream(prev_stream)
                     self._condition.notify_all()
                     inflight = self._capture_inflight(self._inflight_models)
             else:
@@ -1521,8 +1540,12 @@ class LiveTextHookSession:
                     self._paired_speaker_text = ""
                     self._paired_speaker_at = 0.0
                 if next_primary != self._selected_stream or speaker_collided or secondary_collided:
+                    prev_stream = self._selected_stream
                     self._selected_stream = next_primary
                     self._clear_slot0_and_context_locked()
+                    if prev_stream and prev_stream != next_primary:
+                        self._widgets.reset_stream(prev_stream)
+                    self._widgets.reset_stream(next_primary)
                     self._queue_event(self._stream_events[next_primary])
                     inflight = self._capture_inflight(self._inflight_models)
         self._invoke_cancel(*inflight)
@@ -1566,8 +1589,12 @@ class LiveTextHookSession:
                     self._paired_speaker_at = 0.0
                 if self._dual_streams:
                     if next_secondary != self._selected_secondary_stream or speaker_collided:
+                        prev_secondary = self._selected_secondary_stream
                         self._selected_secondary_stream = next_secondary
                         self._slots[1].clear()
+                        if prev_secondary and prev_secondary != next_secondary:
+                            self._widgets.reset_stream(prev_secondary)
+                        self._widgets.reset_stream(next_secondary)
                         queued = False
                         if speaker_collided:
                             self._clear_slot0_and_context_locked()
@@ -1859,6 +1886,20 @@ class LiveTextHookSession:
                 if self._inflight_models is models:
                     self._inflight_models = None
                     self._inflight_tasks = ()
+                    self._inflight_active_task = None
+
+    @contextmanager
+    def _track_active_task(self, revision: int, task: _PendingTranslateTask):
+        with self._condition:
+            if self._closed or revision != self._revision or not self._task_current(task):
+                raise LiveRequestCancelled("Active text hook task superseded before model call")
+            self._inflight_active_task = task
+        try:
+            yield
+        finally:
+            with self._condition:
+                if self._inflight_active_task is task:
+                    self._inflight_active_task = None
 
     def _requeue_for_script_change_locked(self):
         if self._contextual and self._history and self._published_revision == self._revision:
@@ -2118,9 +2159,6 @@ class LiveTextHookSession:
             slot.active_items = [item for item in slot.active_items if id(item) not in redraws]
             self._refresh_widget_layout()
         if widget_ids <= slot.display_widgets or choice_groups & slot.display_choice_groups:
-            slot.display_widgets.update(widget_ids)
-            if choice_groups:
-                slot.display_choice_groups = choice_groups
             verify = tuple(
                 it for it in slot.active_items
                 if it.sources and self._widgets.current(it.sources)
@@ -2129,16 +2167,29 @@ class LiveTextHookSession:
             return verify, False
 
         # A new group in the same slot supersedes older fallback subtitles.
-        # Previously placed items can survive only with fresh OCR confirmation.
-        slot.display_widgets = widget_ids
-        slot.display_choice_groups = choice_groups
+        # Keep located candidates visible (and leave display_widgets intact until
+        # commit) so an offscreen backlog widget or aborted batch cannot flash
+        # the overlay blank or corrupt display_widgets.
         candidates = tuple(it for it in slot.active_items if it.sources and it.box is not None and it.matched_ocr)
-        if slot.active_items:
-            slot.active_items = []
+        candidate_ids = {id(it) for it in candidates}
+        kept = [it for it in slot.active_items if id(it) in candidate_ids]
+        if len(kept) != len(slot.active_items):
+            slot.active_items = kept
             self._refresh_widget_layout()
         return candidates, True
 
+    @staticmethod
+    def _ocr_confirms_item(item: _ActiveSlotItem, box: Box | None, ocr_text: str, *, reset_group: bool) -> bool:
+        if box is None:
+            return False
+        if reset_group or item.matched_ocr:
+            return bool(ocr_text) and " ".join(ocr_text.split()) == " ".join(item.matched_ocr.split())
+        return bool(ocr_text)
+
     def _reconcile_slot_survivors(self, slot, candidates, reset_group, outcome, offset, completed):
+        candidate_ids = {id(item) for item in candidates}
+        if reset_group and candidate_ids:
+            slot.active_items = [it for it in slot.active_items if id(it) not in candidate_ids]
         if outcome is None or not outcome.frame_captured or not outcome.rec_used or not outcome.size:
             return
         occupied = {item.box for item in completed if item.box is not None}
@@ -2146,18 +2197,17 @@ class LiveTextHookSession:
         for idx, item in enumerate(candidates, offset):
             box = outcome.boxes[idx] if idx < len(outcome.boxes) else None
             text = outcome.ocr_texts[idx] if idx < len(outcome.ocr_texts) else ""
-            if reset_group or item.matched_ocr:
-                same_reading = bool(text) and " ".join(text.split()) == " ".join(item.matched_ocr.split())
-            else:
-                same_reading = bool(text)
-            if box and same_reading and box not in occupied and self._widgets.current(item.sources):
+            if (
+                self._ocr_confirms_item(item, box, text, reset_group=reset_group)
+                and box not in occupied
+                and self._widgets.current(item.sources)
+            ):
                 confirmed.append(replace(item, size=outcome.size, box=box, matched_ocr=text))
                 occupied.add(box)
         if reset_group:
             slot.active_items.extend(confirmed)
         elif candidates:
-            verified_ids = {id(item) for item in candidates}
-            slot.active_items = [*(it for it in slot.active_items if id(it) not in verified_ids), *confirmed]
+            slot.active_items = [*(it for it in slot.active_items if id(it) not in candidate_ids), *confirmed]
         live_widgets = {
             (source.stream, source.object_id)
             for item in (*slot.active_items, *completed)
@@ -2167,7 +2217,7 @@ class LiveTextHookSession:
         if live_widgets:
             slot.display_widgets = live_widgets
 
-    def _split_unlocated_siblings(self, slot, next_slot, outcome):
+    def _split_unlocated_siblings(self, slot, next_slot, outcome, *, deferred=()):
         slot.pending_relocate_items.clear()
         survivors = [it for it in slot.active_items if it.sources and self._widgets.current(it.sources)]
         combined = [*survivors, *next_slot]
@@ -2175,11 +2225,14 @@ class LiveTextHookSession:
             outcome is not None
             and outcome.frame_captured
             and outcome.rec_used
-            and len(combined) >= 2
+            and (len(combined) + len(deferred)) >= 2
             and any(it.box is not None for it in combined)
-            and any(it.box is None and it.sources for it in combined)
+            and (bool(deferred) or any(it.box is None and it.sources for it in combined))
         ):
-            slot.pending_relocate_items = [it for it in combined if it.box is None and it.sources]
+            slot.pending_relocate_items = [
+                *[it for it in combined if it.box is None and it.sources],
+                *deferred,
+            ]
             if survivors:
                 slot.active_items = [it for it in survivors if it.box is not None]
             return [it for it in next_slot if it.box is not None or not it.sources]
@@ -2197,6 +2250,28 @@ class LiveTextHookSession:
                 self._previous_speaker = ""
         survivors = [it for it in slot.active_items if it.sources and self._widgets.current(it.sources)]
         slot.active_items = sorted([*survivors, *completed], key=self._widget_order)
+        live_widgets = {
+            (source.stream, source.object_id)
+            for item in slot.active_items
+            for source in item.sources
+            if self._widgets.current(item.sources)
+        }
+        pending_widget_ids = {
+            (source.stream, source.object_id)
+            for turn in slot.pending_items
+            for source in turn.sources
+        }
+        for task in tasks:
+            if task.deferred_unlocated:
+                continue
+            for source in task.turn.sources:
+                key = (source.stream, source.object_id)
+                if key in pending_widget_ids:
+                    live_widgets.add(key)
+        slot.display_widgets = live_widgets
+        slot.display_choice_groups = {
+            item.turn_id for item in slot.active_items if item.role == "choice" and item.turn_id
+        }
         slot.updated_at_pc = now
 
     def _schedule_relocate_timer(self, revision: int) -> None:
@@ -2305,6 +2380,7 @@ class LiveTextHookSession:
                 def _promote_pending(pending_items, active_list, slot):
                     nonlocal idx
                     promoted: list[_ActiveSlotItem] = []
+                    requeue_turns: list[HookTurn] = []
                     occupied = {it.box for it in active_list if it.box is not None}
                     for it in pending_items:
                         cand_box = refined.boxes[idx] if idx < len(refined.boxes) else None
@@ -2316,11 +2392,31 @@ class LiveTextHookSession:
                             and cand_box not in occupied
                             and self._widgets.current(it.sources)
                         ):
-                            promoted.append(
-                                replace(it, size=refined.size, box=cand_box, matched_ocr=cand_ocr),
-                            )
+                            if it.translation.strip():
+                                promoted.append(
+                                    replace(it, size=refined.size, box=cand_box, matched_ocr=cand_ocr),
+                                )
+                            else:
+                                requeue_turns.append(it.as_turn())
                             occupied.add(cand_box)
                     slot.pending_relocate_items.clear()
+                    if requeue_turns:
+                        if len(slot.relocated_sources) > 256:
+                            slot.relocated_sources.clear()
+                        requeued = False
+                        for turn in requeue_turns:
+                            if turn.sources:
+                                slot.relocated_sources.add(turn.sources)
+                            if (
+                                turn not in slot.pending_items
+                                and not any(a.as_turn() == turn for a in active_list)
+                            ):
+                                slot.pending_items.append(turn)
+                                requeued = True
+                        if requeued:
+                            slot.dirty = True
+                            slot.gathering = False
+                            self._condition.notify_all()
                     if promoted:
                         merged = sorted([*active_list, *promoted], key=self._widget_order)
                         live_widgets = {
@@ -2486,20 +2582,26 @@ class LiveTextHookSession:
                     continue
 
                 cached_atri_size, cached_atri_box = None, None
-                token_count = 0
+                token_count: int | None = None
+                batch_latency_ms = 0.0
                 emitted_partial = False
                 uncached_tasks = [
                     task for task in new_tasks if not task.from_script and not task.cache_hit
                 ]
 
-                if uncached_tasks:
-                    if models is None:
-                        models = self._ensure_models()
-                        if models is None:
-                            if locate_future is not None:
-                                locate_future.cancel()
-                            return
+                def _record_call_metrics(src_models):
+                    nonlocal token_count, batch_latency_ms
+                    raw_tok = getattr(src_models, "last_token_count", None)
+                    if isinstance(raw_tok, int) and not isinstance(raw_tok, bool) and raw_tok >= 0:
+                        token_count = raw_tok if token_count is None else max(token_count, raw_tok)
+                    if (tps := getattr(src_models, "last_tokens_per_second", None)) is not None:
+                        self.tokens_per_second = tps
+                    lat = getattr(src_models, "last_latency_ms", None)
+                    if isinstance(lat, (int, float)) and not isinstance(lat, bool) and lat >= 0:
+                        batch_latency_ms += float(lat)
+                        self.latency_ms = batch_latency_ms
 
+                if uncached_tasks:
                     perf_on = live_perf.is_enabled()
                     t_translate_start = perf_counter() if perf_on else 0.0
                     t_first_partial = 0.0
@@ -2507,7 +2609,13 @@ class LiveTextHookSession:
                     slot_tasks_by_index = (tasks_0, tasks_1)
                     slot_offsets = (0, slot0_len)
                     prior_by_index = (prior_0, prior_1)
+                    reset_by_index = (reset_0, reset_1)
                     prior_offsets = (len(base_targets), len(base_targets) + len(prior_0))
+                    task_index_map = {
+                        id(task): slot_offsets[slot_idx] + rel_idx
+                        for slot_idx, tasks_for_slot in enumerate(slot_tasks_by_index)
+                        for rel_idx, task in enumerate(tasks_for_slot)
+                    }
                     last_partial_key = None
 
                     def _ready_locate_outcome():
@@ -2519,6 +2627,103 @@ class LiveTextHookSession:
                             )
                         except (CancelledError, OSError, RuntimeError, ValueError, Win32Error):
                             return None
+
+                    def _slot_has_confirmed_visible_locked(slot_idx: int, part_outcome: _LocateOutcome | None) -> bool:
+                        if part_outcome is None or not part_outcome.frame_captured or not part_outcome.rec_used:
+                            return False
+                        tasks_for_slot = slot_tasks_by_index[slot_idx]
+                        priors_for_slot = prior_by_index[slot_idx]
+                        if (len(tasks_for_slot) + len(priors_for_slot)) < 2:
+                            return False
+                        slot = self._slots[slot_idx]
+                        offset = slot_offsets[slot_idx]
+                        prior_offset = prior_offsets[slot_idx]
+                        slot_reset = reset_by_index[slot_idx]
+                        loc_boxes = part_outcome.boxes
+                        loc_ocrs = part_outcome.ocr_texts
+                        if any(
+                            (offset + i) < len(loc_boxes)
+                            and loc_boxes[offset + i] is not None
+                            and self._task_current(t)
+                            for i, t in enumerate(tasks_for_slot)
+                        ):
+                            return True
+                        if any(
+                            self._ocr_confirms_item(
+                                p_it,
+                                loc_boxes[prior_offset + i] if (prior_offset + i) < len(loc_boxes) else None,
+                                loc_ocrs[prior_offset + i] if (prior_offset + i) < len(loc_ocrs) else "",
+                                reset_group=slot_reset,
+                            )
+                            and self._widgets.current(p_it.sources)
+                            for i, p_it in enumerate(priors_for_slot)
+                        ):
+                            return True
+                        if not slot_reset:
+                            prior_ids = {id(p_it) for p_it in priors_for_slot}
+                            if any(
+                                it.sources
+                                and it.box is not None
+                                and id(it) not in prior_ids
+                                and self._widgets.current(it.sources)
+                                for it in slot.active_items
+                            ):
+                                return True
+                        return False
+
+                    def _is_confirmed_hidden(task: _PendingTranslateTask, part_outcome: _LocateOutcome | None) -> bool:
+                        if (
+                            not task.turn.sources
+                            or part_outcome is None
+                            or not part_outcome.frame_captured
+                            or not part_outcome.rec_used
+                        ):
+                            return False
+                        abs_idx = task_index_map[id(task)]
+                        box = part_outcome.boxes[abs_idx] if abs_idx < len(part_outcome.boxes) else None
+                        if box is not None:
+                            return False
+                        with self._condition:
+                            return _slot_has_confirmed_visible_locked(task.slot_index, part_outcome)
+
+                    if (
+                        locate_future is not None
+                        and not locate_future.done()
+                        and _LOCATE_PRIORITY_WAIT_SECONDS > 0.0
+                        and any(t.turn.sources for t in uncached_tasks)
+                        and (len(new_tasks) >= 2 or bool(prior_0) or bool(prior_1))
+                    ):
+                        wait_futures((locate_future,), timeout=_LOCATE_PRIORITY_WAIT_SECONDS)
+
+                    initial_outcome = _ready_locate_outcome()
+                    active_uncached: list[_PendingTranslateTask] = []
+                    for task in uncached_tasks:
+                        if _is_confirmed_hidden(task, initial_outcome):
+                            task.deferred_unlocated = True
+                            continue
+                        active_uncached.append(task)
+                    if initial_outcome is not None and len(active_uncached) >= 2:
+                        active_uncached.sort(
+                            key=lambda t: (
+                                0
+                                if (
+                                    (abs_i := task_index_map[id(t)]) < len(initial_outcome.boxes)
+                                    and initial_outcome.boxes[abs_i] is not None
+                                )
+                                else 1
+                            )
+                        )
+
+                else:
+                    active_uncached = []
+
+                if active_uncached:
+                    if models is None:
+                        models = self._ensure_models()
+                        if models is None:
+                            if locate_future is not None:
+                                locate_future.cancel()
+                            return
 
                     def publish_partial(
                         current_task: _PendingTranslateTask,
@@ -2547,6 +2752,7 @@ class LiveTextHookSession:
 
                         loc_size = part_outcome.size if part_outcome is not None else None
                         loc_boxes = part_outcome.boxes if part_outcome is not None else ()
+                        loc_ocrs = part_outcome.ocr_texts if part_outcome is not None else ()
                         can_split_hidden = (
                             part_outcome is not None
                             and part_outcome.frame_captured
@@ -2587,25 +2793,11 @@ class LiveTextHookSession:
                                 offset = slot_offsets[slot_idx]
                                 priors_for_slot = prior_by_index[slot_idx]
                                 prior_offset = prior_offsets[slot_idx]
-                                slot_has_located = (
-                                    can_split_hidden
-                                    and (len(tasks_for_slot) + len(priors_for_slot)) >= 2
-                                    and (
-                                        any(
-                                            (offset + i) < len(loc_boxes) and loc_boxes[offset + i] is not None
-                                            for i in range(len(tasks_for_slot))
-                                        )
-                                        or any(
-                                            (prior_offset + i) < len(loc_boxes)
-                                            and loc_boxes[prior_offset + i] is not None
-                                            for i in range(len(priors_for_slot))
-                                        )
-                                        or any(it.box is not None for it in slot.active_items if it.sources)
-                                    )
-                                )
+                                slot_reset = reset_by_index[slot_idx]
+                                slot_has_located = _slot_has_confirmed_visible_locked(slot_idx, part_outcome)
                                 slot_new_items: list[_ActiveSlotItem] = []
                                 for rel_idx, item_task in enumerate(tasks_for_slot):
-                                    if not self._task_current(item_task):
+                                    if item_task.deferred_unlocated or not self._task_current(item_task):
                                         continue
                                     tr = partial_text if item_task is current_task else (item_task.translated or "")
                                     if not isinstance(tr, str) or not tr.strip():
@@ -2633,10 +2825,30 @@ class LiveTextHookSession:
                                     )
                                 if slot_new_items:
                                     has_new_item = True
-                                surviving_partials = [
-                                    it for it in slot.active_items
-                                    if it.sources and (not slot_has_located or it.box is not None)
-                                ]
+                                occupied_boxes = {it.box for it in slot_new_items if it.box is not None}
+                                if slot_reset:
+                                    surviving_partials = []
+                                    if can_split_hidden:
+                                        prior_idx_by_id = {id(p_it): p_i for p_i, p_it in enumerate(priors_for_slot)}
+                                        for it in slot.active_items:
+                                            if not it.sources or not self._widgets.current(it.sources):
+                                                continue
+                                            p_i = prior_idx_by_id.get(id(it))
+                                            if p_i is None:
+                                                continue
+                                            p_abs = prior_offset + p_i
+                                            p_box = loc_boxes[p_abs] if p_abs < len(loc_boxes) else None
+                                            p_ocr = loc_ocrs[p_abs] if p_abs < len(loc_ocrs) else ""
+                                            if (
+                                                self._ocr_confirms_item(it, p_box, p_ocr, reset_group=True)
+                                                and p_box not in occupied_boxes
+                                            ):
+                                                surviving_partials.append(replace(it, size=loc_size, box=p_box))
+                                else:
+                                    surviving_partials = [
+                                        it for it in slot.active_items
+                                        if it.sources and (not slot_has_located or it.box is not None)
+                                    ]
                                 partial_items.extend(sorted(
                                     [*surviving_partials, *slot_new_items],
                                     key=self._widget_order,
@@ -2679,8 +2891,8 @@ class LiveTextHookSession:
                         return emit
 
                     try:
-                        if len(new_tasks) == 1:
-                            single_task = uncached_tasks[0]
+                        if len(new_tasks) == 1 and len(active_uncached) == 1:
+                            single_task = active_uncached[0]
                             text = single_task.turn.text
                             speaker = single_task.turn.speaker
                             history = single_task.history
@@ -2690,7 +2902,7 @@ class LiveTextHookSession:
                                 and sum(ch.isalnum() for ch in stripped_ellipsis_source) >= 2
                             )
 
-                            with self._track_inflight(models, revision, uncached_tasks):
+                            with self._track_inflight(models, revision, active_uncached):
                                 if self._contextual:
                                     call_kwargs = {}
                                     if getattr(models, "supports_streaming", False) is True:
@@ -2703,10 +2915,12 @@ class LiveTextHookSession:
                                             ),
                                         )
                                     self._trace.record("model_call")
-                                    out_text = models.translate_contextual(
-                                        text, role="dialogue", rules=rules, speaker=speaker, history=history,
-                                        **call_kwargs,
-                                    )
+                                    with self._track_active_task(revision, single_task):
+                                        out_text = models.translate_contextual(
+                                            text, role="dialogue", rules=rules, speaker=speaker, history=history,
+                                            **call_kwargs,
+                                        )
+                                    _record_call_metrics(models)
                                     if (
                                         has_substantive_after_ellipsis
                                         and isinstance(out_text, str)
@@ -2726,19 +2940,22 @@ class LiveTextHookSession:
                                                 ),
                                             )
                                         self._trace.record("retry")
-                                        retried = models.translate_contextual(
-                                            stripped_ellipsis_source,
-                                            role="dialogue",
-                                            rules=rules,
-                                            speaker=speaker,
-                                            history=history,
-                                            **retry_kwargs,
-                                        )
+                                        with self._track_active_task(revision, single_task):
+                                            retried = models.translate_contextual(
+                                                stripped_ellipsis_source,
+                                                role="dialogue",
+                                                rules=rules,
+                                                speaker=speaker,
+                                                history=history,
+                                                **retry_kwargs,
+                                            )
+                                        _record_call_metrics(models)
                                         if _has_alnum_content(retried):
                                             out_text = _prepend_ellipsis_to_translation(retried)
                                 else:
                                     self._trace.record("model_call")
                                     out_text = models.translate([text])[0]
+                                    _record_call_metrics(models)
                                     if (
                                         has_substantive_after_ellipsis
                                         and isinstance(out_text, str)
@@ -2747,36 +2964,47 @@ class LiveTextHookSession:
                                     ):
                                         self._trace.record("retry")
                                         retried = models.translate([stripped_ellipsis_source])[0]
+                                        _record_call_metrics(models)
                                         if _has_alnum_content(retried):
                                             out_text = _prepend_ellipsis_to_translation(retried)
                                 single_task.translated = out_text
-                            token_count = getattr(models, "last_token_count", 0)
-                            if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
-                                self.tokens_per_second = tps
-                            if (lat := getattr(models, "last_latency_ms", None)) is not None:
-                                self.latency_ms = lat
                         else:
-                            with self._track_inflight(models, revision, uncached_tasks):
+                            with self._track_inflight(models, revision, active_uncached):
                                 if self._contextual:
                                     can_stream = getattr(models, "supports_streaming", False) is True
-                                    first_task = uncached_tasks[0]
+                                    first_task = active_uncached[0]
                                     batched_done = False
+                                    all_active_located_or_choice = (
+                                        all(t.turn.role == "choice" for t in active_uncached)
+                                        or locate_future is None
+                                        or (
+                                            initial_outcome is not None
+                                            and initial_outcome.frame_captured
+                                            and all(
+                                                (abs_i := task_index_map[id(t)]) < len(initial_outcome.boxes)
+                                                and initial_outcome.boxes[abs_i] is not None
+                                                for t in active_uncached
+                                            )
+                                        )
+                                    )
                                     if (
                                         getattr(models, "supports_contextual_batch", False) is True
                                         and callable(getattr(models, "translate_contextual_batch", None))
-                                        and len({t.cache_key for t in uncached_tasks}) == len(uncached_tasks)
+                                        and len(active_uncached) >= 2
+                                        and all_active_located_or_choice
+                                        and len({t.cache_key for t in active_uncached}) == len(active_uncached)
                                         and all(
                                             t.turn.speaker == first_task.turn.speaker
                                             and t.history == first_task.history
                                             and _strip_leading_ellipsis(t.turn.text) == t.turn.text
-                                            for t in uncached_tasks
+                                            for t in active_uncached
                                         )
-                                        and can_batch_choices([t.turn.text for t in uncached_tasks])
+                                        and can_batch_choices([t.turn.text for t in active_uncached])
                                     ):
                                         partial_cbs = (
                                             [
                                                 bind_partial(t, retry=False, has_after_ellipsis=False)
-                                                for t in uncached_tasks
+                                                for t in active_uncached
                                             ]
                                             if can_stream
                                             else None
@@ -2796,31 +3024,30 @@ class LiveTextHookSession:
                                         try:
                                             self._trace.record("model_call")
                                             batch_outs = models.translate_contextual_batch(
-                                                [t.turn.text for t in uncached_tasks],
+                                                [t.turn.text for t in active_uncached],
                                                 role="dialogue",
                                                 rules=rules,
                                                 speaker=first_task.turn.speaker,
                                                 history=first_task.history,
                                                 **batch_kwargs,
                                             )
-                                            if len(batch_outs) == len(uncached_tasks):
-                                                for task, out_text in zip(uncached_tasks, batch_outs, strict=True):
+                                            if len(batch_outs) == len(active_uncached):
+                                                for task, out_text in zip(active_uncached, batch_outs, strict=True):
                                                     task.translated = out_text
-                                                token_count += getattr(models, "last_token_count", 0)
-                                                if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
-                                                    self.tokens_per_second = tps
-                                                if (lat := getattr(models, "last_latency_ms", None)) is not None:
-                                                    self.latency_ms = lat
+                                                _record_call_metrics(models)
                                                 batched_done = True
                                         except RecoverableLiveModelError:
                                             self._trace.record("recoverable_item")
 
                                     if not batched_done:
                                         batch_cache: dict[object, str] = {}
-                                        for task_idx, task in enumerate(uncached_tasks):
+                                        for task_idx, task in enumerate(active_uncached):
                                             with self._condition:
                                                 if revision != self._revision or not self._task_current(task):
                                                     continue
+                                            if _is_confirmed_hidden(task, _ready_locate_outcome()):
+                                                task.deferred_unlocated = True
+                                                continue
                                             if task.cache_key in batch_cache:
                                                 task.translated = batch_cache[task.cache_key]
                                                 task.cache_hit = True
@@ -2844,14 +3071,16 @@ class LiveTextHookSession:
                                             )
                                             try:
                                                 self._trace.record("model_call")
-                                                out_text = models.translate_contextual(
-                                                    task.turn.text,
-                                                    role="dialogue",
-                                                    rules=rules,
-                                                    speaker=task.turn.speaker,
-                                                    history=task.history,
-                                                    **call_kwargs,
-                                                )
+                                                with self._track_active_task(revision, task):
+                                                    out_text = models.translate_contextual(
+                                                        task.turn.text,
+                                                        role="dialogue",
+                                                        rules=rules,
+                                                        speaker=task.turn.speaker,
+                                                        history=task.history,
+                                                        **call_kwargs,
+                                                    )
+                                                _record_call_metrics(models)
                                                 if (
                                                     has_after_ellipsis
                                                     and isinstance(out_text, str)
@@ -2873,14 +3102,16 @@ class LiveTextHookSession:
                                                         else {}
                                                     )
                                                     self._trace.record("retry")
-                                                    retried = models.translate_contextual(
-                                                        stripped_src,
-                                                        role="dialogue",
-                                                        rules=rules,
-                                                        speaker=task.turn.speaker,
-                                                        history=task.history,
-                                                        **retry_kwargs,
-                                                    )
+                                                    with self._track_active_task(revision, task):
+                                                        retried = models.translate_contextual(
+                                                            stripped_src,
+                                                            role="dialogue",
+                                                            rules=rules,
+                                                            speaker=task.turn.speaker,
+                                                            history=task.history,
+                                                            **retry_kwargs,
+                                                        )
+                                                    _record_call_metrics(models)
                                                     if _has_alnum_content(retried):
                                                         out_text = _prepend_ellipsis_to_translation(retried)
                                             except RecoverableLiveModelError:
@@ -2894,24 +3125,15 @@ class LiveTextHookSession:
                                                 and assess_translation(task.turn.text, out_text).accepted
                                             ):
                                                 batch_cache[task.cache_key] = out_text
-                                                if can_stream and task_idx + 1 < len(uncached_tasks):
+                                                if can_stream and task_idx + 1 < len(active_uncached):
                                                     publish_partial(task, out_text)
-                                            token_count += getattr(models, "last_token_count", 0)
-                                            if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
-                                                self.tokens_per_second = tps
-                                            if (lat := getattr(models, "last_latency_ms", None)) is not None:
-                                                self.latency_ms = lat
                                 else:
                                     self._trace.record("model_call")
-                                    batch_outputs = models.translate([task.turn.text for task in uncached_tasks])
-                                    if len(batch_outputs) != len(uncached_tasks):
+                                    batch_outputs = models.translate([task.turn.text for task in active_uncached])
+                                    if len(batch_outputs) != len(active_uncached):
                                         raise RecoverableLiveModelError("Mismatched Text Hook batch length")
-                                    token_count = getattr(models, "last_token_count", 0)
-                                    if (tps := getattr(models, "last_tokens_per_second", None)) is not None:
-                                        self.tokens_per_second = tps
-                                    if (lat := getattr(models, "last_latency_ms", None)) is not None:
-                                        self.latency_ms = lat
-                                    for task, out_text in zip(uncached_tasks, batch_outputs):
+                                    _record_call_metrics(models)
+                                    for task, out_text in zip(active_uncached, batch_outputs):
                                         stripped_src = _strip_leading_ellipsis(task.turn.text)
                                         has_after_ellipsis = (
                                             stripped_src != task.turn.text
@@ -2925,6 +3147,7 @@ class LiveTextHookSession:
                                         ):
                                             self._trace.record("retry")
                                             retried = models.translate([stripped_src])[0]
+                                            _record_call_metrics(models)
                                             if _has_alnum_content(retried):
                                                 out_text = _prepend_ellipsis_to_translation(retried)
                                         task.translated = out_text
@@ -2969,13 +3192,13 @@ class LiveTextHookSession:
                         live_perf.record(
                             "text_hook_translate",
                             contextual=self._contextual,
-                            chars_in=sum(len(t.turn.text) for t in uncached_tasks),
-                            chars_out=sum(len(t.translated or "") for t in uncached_tasks),
+                            chars_in=sum(len(t.turn.text) for t in active_uncached),
+                            chars_out=sum(len(t.translated or "") for t in active_uncached),
                             ttft_ms=round((t_first_partial - t_translate_start) * 1000, 2) if t_first_partial else None,
                             total_ms=round((t_end - t_translate_start) * 1000, 2),
-                            tokens=token_count,
+                            tokens=token_count or 0,
                         )
-                elif is_single_atri_cache_hit:
+                elif not uncached_tasks and is_single_atri_cache_hit:
                     cached_atri_size, cached_atri_box = self._cached_dialogue_box()
 
                 with self._condition:
@@ -3025,10 +3248,14 @@ class LiveTextHookSession:
                             self._trace.record("stale_batch")
                             continue
                         now_pc = perf_counter()
+                        visible_tasks_0 = [t for t in tasks_0 if not t.deferred_unlocated]
                         for task in new_tasks:
+                            if task.deferred_unlocated:
+                                task.translated = ""
+                                continue
                             current = self._task_current(task)
                             decision = _decide_hook_result(
-                                task, current=current, single_context=self._contextual and len(tasks_0) == 1,
+                                task, current=current, single_context=self._contextual and len(visible_tasks_0) == 1,
                             )
                             if not decision.publish:
                                 self._trace.record("invalid_result" if current else "stale_result")
@@ -3046,12 +3273,37 @@ class LiveTextHookSession:
 
                         if dirty_0:
                             next_slot0: list[_ActiveSlotItem] = []
+                            deferred_slot0: list[_ActiveSlotItem] = []
                             for idx, task in enumerate(tasks_0):
+                                b = loc_boxes[idx] if idx < len(loc_boxes) else None
+                                ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
+                                if task.deferred_unlocated:
+                                    if (
+                                        self._task_current(task)
+                                        and task.turn.sources
+                                        and task.turn.sources not in self._slots[0].relocated_sources
+                                    ):
+                                        deferred_slot0.append(
+                                            _ActiveSlotItem(
+                                                source=task.turn.text,
+                                                completeness=task.turn.completeness,
+                                                speaker_evidence=task.turn.speaker_evidence,
+                                                cache_key=task.cache_key,
+                                                sources=task.turn.sources,
+                                                role=task.turn.role,
+                                                turn_id=task.turn.turn_id,
+                                                speaker=task.turn.speaker,
+                                                translation="",
+                                                canon_key=canonical_live_key(task.turn.text),
+                                                size=loc_size,
+                                                box=None,
+                                                matched_ocr="",
+                                            )
+                                        )
+                                    continue
                                 tr = task.translated or ""
                                 if not tr.strip():
                                     continue
-                                b = loc_boxes[idx] if idx < len(loc_boxes) else None
-                                ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
                                 next_slot0.append(
                                     _ActiveSlotItem(
                                         source=task.turn.text,
@@ -3072,7 +3324,9 @@ class LiveTextHookSession:
                             self._reconcile_slot_survivors(
                                 self._slots[0], prior_0, reset_0, outcome, len(base_targets), next_slot0,
                             )
-                            next_slot0 = self._split_unlocated_siblings(self._slots[0], next_slot0, outcome)
+                            next_slot0 = self._split_unlocated_siblings(
+                                self._slots[0], next_slot0, outcome, deferred=deferred_slot0,
+                            )
                             self._finish_slot_tasks(self._slots[0], tasks_0, next_slot0, now_pc)
                         else:
                             updated_ret0: list[_ActiveSlotItem] = []
@@ -3100,13 +3354,38 @@ class LiveTextHookSession:
                         if self._dual_streams:
                             if dirty_1:
                                 next_slot1: list[_ActiveSlotItem] = []
+                                deferred_slot1: list[_ActiveSlotItem] = []
                                 for rel_idx, task in enumerate(tasks_1):
-                                    tr = task.translated or ""
-                                    if not tr.strip():
-                                        continue
                                     idx = slot0_len + rel_idx
                                     b = loc_boxes[idx] if idx < len(loc_boxes) else None
                                     ocr_t = loc_ocrs[idx] if idx < len(loc_ocrs) else ""
+                                    if task.deferred_unlocated:
+                                        if (
+                                            self._task_current(task)
+                                            and task.turn.sources
+                                            and task.turn.sources not in self._slots[1].relocated_sources
+                                        ):
+                                            deferred_slot1.append(
+                                                _ActiveSlotItem(
+                                                    source=task.turn.text,
+                                                    completeness=task.turn.completeness,
+                                                    speaker_evidence=task.turn.speaker_evidence,
+                                                    cache_key=task.cache_key,
+                                                    sources=task.turn.sources,
+                                                    role=task.turn.role,
+                                                    turn_id=task.turn.turn_id,
+                                                    speaker="",
+                                                    translation="",
+                                                    canon_key=canonical_live_key(task.turn.text),
+                                                    size=loc_size,
+                                                    box=None,
+                                                    matched_ocr="",
+                                                )
+                                            )
+                                        continue
+                                    tr = task.translated or ""
+                                    if not tr.strip():
+                                        continue
                                     next_slot1.append(
                                         _ActiveSlotItem(
                                             source=task.turn.text,
@@ -3127,7 +3406,9 @@ class LiveTextHookSession:
                                 self._reconcile_slot_survivors(
                                     self._slots[1], prior_1, reset_1, outcome, len(base_targets) + len(prior_0), next_slot1,
                                 )
-                                next_slot1 = self._split_unlocated_siblings(self._slots[1], next_slot1, outcome)
+                                next_slot1 = self._split_unlocated_siblings(
+                                    self._slots[1], next_slot1, outcome, deferred=deferred_slot1,
+                                )
                                 self._finish_slot_tasks(self._slots[1], tasks_1, next_slot1, now_pc)
                             else:
                                 updated_ret1: list[_ActiveSlotItem] = []
@@ -3153,8 +3434,8 @@ class LiveTextHookSession:
                                         self._slots[1].shadow_active_hit = None
                                 self._slots[1].active_items = [it for it in updated_ret1 if self._widgets.current(it.sources)]
 
-                        if tasks_0 and tasks_0[0].record_history:
-                            t0 = tasks_0[0]
+                        if visible_tasks_0 and visible_tasks_0[0].record_history:
+                            t0 = visible_tasks_0[0]
                             entry = (t0.turn.speaker, t0.turn.text, t0.translated)
                             previous_source = t0.redraw_of.source if t0.redraw_of else t0.turn.text
                             if self._history and self._history[-1][:2] == (t0.turn.speaker, previous_source):
@@ -3211,7 +3492,8 @@ class LiveTextHookSession:
                         elif emitted_partial or self._result is not None:
                             self._result = None
                             self._layout_revision += 1
-                        self.token_count = token_count
+                        if token_count is not None:
+                            self.token_count = token_count
 
                 if needs_relocate:
                     self._schedule_relocate_timer(revision)
@@ -3813,6 +4095,7 @@ class LiveTextHookSession:
         self._cache.clear()
         self._history.clear()
         self._published_revision = None
+        self.token_count = 0
 
     def clear_context(self):
         inflight = (None, None)
@@ -3826,6 +4109,7 @@ class LiveTextHookSession:
         self._cache.clear()
         self._history.clear()
         self._published_revision = None
+        self.token_count = 0
 
     def close(self):
         with self._condition:

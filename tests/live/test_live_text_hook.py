@@ -5650,20 +5650,15 @@ def test_multi_widget_burst_streams_located_dialogue_without_flashing_hidden_sib
         assert partial.translation == "Đang dịch lời thoại"
         assert partial.box == dialogue_box
 
-        # Release main dialogue: its finished text publishes immediately while hidden2 runs,
-        # and hidden2 never flashes.
+        # Release main dialogue: its finished text publishes immediately and hidden2
+        # is confirmed offscreen by OCR and skipped without invoking the model.
         release_main.set()
-        assert hidden2_started.wait(3)
-        mid = _wait_for(lambda: (sub := session.poll()) and sub.is_partial and sub)
-        assert _sources(mid) == ["Main dialogue line."]
-        assert mid.translation == "Lời thoại chính hoàn chỉnh."
-        assert mid.box == dialogue_box
-
-        release_hidden2.set()
         final = _wait_for(lambda: (sub := session.poll()) and not sub.is_partial and not sub.layout_only and sub)
         assert _sources(final) == ["Main dialogue line."]
         assert final.translation == "Lời thoại chính hoàn chỉnh."
         assert final.box == dialogue_box
+        assert not hidden2_started.is_set()
+        assert any(it.source == "Hidden backlog." for it in session._slots[0].pending_relocate_items)
     finally:
         release_hidden1.set()
         release_main.set()
@@ -6290,5 +6285,526 @@ def test_multiline_typewriter_missing_short_trailing_line_schedules_relocate_to_
         refined = _wait_for(session.poll)
         assert refined.box == full_two_line_box
         assert models.translate.call_count == 1
+    finally:
+        session.close()
+
+
+def test_reused_widget_hidden_without_clear_reaccepts_same_text_when_inactive(monkeypatch, tmp_path):
+    models = Mock(last_token_count=100)
+    models.translate_contextual.side_effect = lambda text, **_: f"Vi: {text}"
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models, contextual=True)
+    emit_main = _widget_sender(send, "main")
+    emit_other = _widget_sender(send, "other")
+    story_line = "History is but a collection of countless memories."
+    enhance_line = "I got all the equipment ready! I can start training at any time."
+    try:
+        # 1st visit Story -> 1st visit Enhance (game hides Story via SetActive(false), no op="clear").
+        emit_main("w_story", 1, story_line)
+        first = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert first.source == story_line
+
+        emit_main("w_enhance", 1, enhance_line)
+        second = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert second.source == enhance_line
+        assert models.translate_contextual.call_count == 2
+
+        # 2nd visit Story: same widget ID, same text, newer seq -> must NOT be dropped as ignored_widget!
+        emit_main("w_story", 2, story_line)
+        revisit_story = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert revisit_story.source == story_line
+        assert revisit_story.translation == f"Vi: {story_line}"
+        assert session.streams()[0].preview == story_line
+
+        # 2nd visit Enhance: same widget ID, same text -> must also re-display!
+        emit_main("w_enhance", 2, enhance_line)
+        revisit_enhance = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert revisit_enhance.source == enhance_line
+        assert session.streams()[0].preview == enhance_line
+
+        # Identical redraw of the CURRENTLY active widget is still suppressed.
+        ignored_before = session.hook_diagnostics()["counts"].get("ignored_widget", 0)
+        emit_main("w_enhance", 3, enhance_line)
+        _wait_for(lambda: session.hook_diagnostics()["counts"].get("ignored_widget", 0) == ignored_before + 1)
+        assert session.poll() is None
+
+        # Switching away to another stream and back clears stale widget text memory on stream switch.
+        emit_other("o1", 1, "Other stream line.")
+        _wait_for(lambda: len(session.streams()) == 2)
+        session.select_stream("other")
+        assert _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub).source == "Other stream line."
+        session.select_stream("main")
+        assert _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub).source == enhance_line
+        emit_main("w_story", 3, story_line)
+        after_switch = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert after_switch.source == story_line
+    finally:
+        session.close()
+
+
+def test_multi_widget_token_count_does_not_sum_and_cache_hit_preserves_token_count(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    class MetricsModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 0
+            self.last_tokens_per_second = 0.0
+            self.last_latency_ms = 0.0
+            self.calls = []
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self.calls.append(text)
+            self.last_token_count = 850
+            self.last_tokens_per_second = 48.0
+            self.last_latency_ms = 600.0
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    models = MetricsModels()
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    boxes_map = {
+        "Choice 1": (100, 200, 400, 250),
+        "Choice 2": (100, 300, 400, 350),
+        "Choice 3": (100, 400, 400, 450),
+    }
+
+    def submit_locate():
+        targets = session._active_locate_targets
+        future = Future()
+        boxes = tuple(boxes_map.get(t) for t in targets)
+        recs = tuple(t if b else "" for t, b in zip(targets, boxes))
+        future.set_result(live_text_hook._LocateOutcome((1000, 900), boxes, recs, True, True))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    try:
+        emit("w1", 1, "Choice 1")
+        emit("w2", 1, "Choice 2")
+        emit("w3", 1, "Choice 3")
+        published = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert set(_sources(published)) == {"Choice 1", "Choice 2", "Choice 3"}
+        # Token count must reflect context occupancy (~850), NOT 3 * 850 = 2550 (100% red bar)!
+        assert session.token_count == 850
+        # Batch latency must reflect total model execution time across the 3 visible calls (1800ms), not 600ms.
+        assert session.latency_ms == pytest.approx(1800.0)
+
+        # Cache-hit turn must preserve existing token_count (must NOT reset to 0%).
+        boxes_map.pop("Choice 2")
+        boxes_map.pop("Choice 3")
+        emit("w4", 1, "Choice 1")
+        cached = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and not sub.is_partial and sub)
+        assert _sources(cached) == ["Choice 1"]
+        assert len(models.calls) == 3
+        assert session.token_count == 850
+
+        # Explicit clear_context resets token_count to 0.
+        session.clear_context()
+        assert session.token_count == 0
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("contextual", [True, False])
+def test_hidden_offscreen_widgets_skip_model_and_separate_hidden_batch_never_flashes_blank(
+    monkeypatch, tmp_path, contextual,
+):
+    from concurrent.futures import Future
+
+    called_texts = []
+    models = Mock(last_token_count=700, last_tokens_per_second=45.0, last_latency_ms=500.0)
+    models.supports_streaming = contextual
+    models.supports_contextual_batch = contextual
+
+    def fake_contextual(text, *, role, rules, speaker, history, on_partial=None):
+        called_texts.append(text)
+        if on_partial:
+            on_partial(f"Vi: {text}")
+        return f"Vi: {text}"
+
+    def fake_translate(texts):
+        called_texts.extend(texts)
+        return [f"Vi: {t}" for t in texts]
+
+    models.translate_contextual.side_effect = fake_contextual
+    models.translate_contextual_batch.side_effect = AssertionError("must not batch hidden siblings")
+    models.translate.side_effect = fake_translate
+
+    session, send = _frida_game_session(
+        monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models, contextual=contextual,
+    )
+    emit = _widget_sender(send)
+    dialogue_box = (160, 760, 900, 860)
+    visible_screen = {"Visible dialogue line.": dialogue_box}
+    observed_blank = []
+    orig_refresh = session._refresh_widget_layout
+
+    def spy_refresh():
+        orig_refresh()
+        if session._result is None:
+            observed_blank.append(True)
+
+    def locate_targets(targets):
+        boxes = tuple(visible_screen.get(t) for t in targets)
+        recs = tuple(t if b else "" for t, b in zip(targets, boxes))
+        return live_text_hook._LocateOutcome((1920, 1080), boxes, recs, True, True)
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(session, "_refresh_widget_layout", spy_refresh)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.02)
+    try:
+        # Burst 1: 4 hidden backlog widgets arrive ahead of the 1 visible dialogue widget.
+        emit("log1", 1, "Hidden backlog 1.")
+        emit("log2", 1, "Hidden backlog 2.")
+        emit("log3", 1, "Hidden backlog 3.")
+        emit("log4", 1, "Hidden backlog 4.")
+        emit("main", 1, "Visible dialogue line.")
+
+        first = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and not sub.is_partial and sub)
+        assert _sources(first) == ["Visible dialogue line."]
+        assert first.box == dialogue_box
+        assert called_texts == ["Visible dialogue line."]
+        assert session.token_count == 700
+
+        # Wait for relocate to flush Burst 1's hidden siblings.
+        _wait_for(lambda: not session._slots[0].pending_relocate_items)
+        observed_blank.clear()
+
+        # Burst 2: separate hidden backlog widgets arrive while Visible dialogue line. stays on screen.
+        emit("log5", 1, "Late hidden backlog 5.")
+        emit("log6", 1, "Late hidden backlog 6.")
+        _wait_for(lambda: not session._slots[0].pending_items and not session._slots[0].dirty)
+        _wait_for(lambda: not session._slots[0].pending_relocate_items)
+
+        # Hidden widgets must NOT invoke the model AND must NOT flash the visible overlay blank.
+        assert called_texts == ["Visible dialogue line."]
+        assert not observed_blank
+        assert [it.source for it in session._slots[0].active_items] == ["Visible dialogue line."]
+        assert session._slots[0].active_items[0].box == dialogue_box
+    finally:
+        session.close()
+
+
+def test_active_dialogue_update_cancels_inflight_model_even_when_sibling_stays_current(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    started = Event()
+    cancelled = Event()
+
+    class CancellableModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 400
+            self.last_tokens_per_second = 50.0
+            self.last_latency_ms = 300.0
+            self._req_id = 0
+            self._cancelled_ids = set()
+            self.calls = []
+
+        @property
+        def current_request_id(self):
+            return self._req_id
+
+        def cancel(self, request_id=None):
+            self._cancelled_ids.add(request_id)
+            cancelled.set()
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self._req_id += 1
+            my_id = self._req_id
+            self.calls.append(text)
+            if text == "Old dialogue line.":
+                started.set()
+                assert cancelled.wait(3), "in-flight dialogue was not cancelled when widget updated"
+                raise live_text_hook.LiveRequestCancelled("cancelled by update")
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    models = CancellableModels()
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Umamusume.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    name_box = (120, 680, 360, 720)
+    dialogue_box = (160, 760, 900, 860)
+    visible_screen = {
+        "Old dialogue line.": dialogue_box,
+        "Speaker A": name_box,
+    }
+
+    def submit_locate():
+        targets = session._active_locate_targets
+        future = Future()
+        boxes = tuple(visible_screen.get(t) for t in targets)
+        recs = tuple(t if b else "" for t, b in zip(targets, boxes))
+        future.set_result(live_text_hook._LocateOutcome((1000, 900), boxes, recs, True, True))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    try:
+        # Burst with 2 current widgets: main dialogue + sibling nameplate (sibling never gets op="clear").
+        emit("main", 1, "Old dialogue line.")
+        emit("name", 1, "Speaker A")
+        assert started.wait(3)
+
+        # User advances dialogue: w_main updates while w_name remains current.
+        visible_screen.pop("Old dialogue line.", None)
+        visible_screen["Brand new dialogue line."] = dialogue_box
+        emit("main", 2, "Brand new dialogue line.")
+
+        assert cancelled.wait(3)
+        published = _wait_for(
+            lambda: (sub := session.poll()) and not sub.layout_only and "Brand new dialogue line." in _sources(sub) and sub
+        )
+        assert "Old dialogue line." not in _sources(published)
+        assert all(src != "Old dialogue line." for _, src, _ in session._history)
+    finally:
+        cancelled.set()
+        session.close()
+
+
+def test_deferred_hidden_choice_fading_in_at_relocate_translates_and_promotes_contextual(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    called = []
+    models = Mock(last_token_count=300, last_tokens_per_second=50.0, last_latency_ms=200.0)
+    models.supports_streaming = True
+    models.supports_contextual_batch = False
+
+    def fake_contextual(text, *, role, rules, speaker, history, on_partial=None):
+        called.append(text)
+        return f"Vi: {text}"
+
+    models.translate_contextual.side_effect = fake_contextual
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    box1 = (240, 300, 640, 340)
+    box2 = (240, 370, 640, 410)
+    box3 = (240, 440, 640, 480)
+    pass_count = [0]
+
+    def locate_targets(targets):
+        pass_count[0] += 1
+        if pass_count[0] == 1:
+            visible = {"Choice A": box1}
+        else:
+            visible = {"Choice A": box1, "Choice B": box2, "Choice C": box3}
+        boxes = tuple(visible.get(text) for text in targets)
+        recognized = tuple(text if box else "" for text, box in zip(targets, boxes))
+        return live_text_hook._LocateOutcome((1000, 900), boxes, recognized, True, True)
+
+    def submit_locate():
+        future = Future()
+        future.set_result(locate_targets(session._active_locate_targets))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    monkeypatch.setattr(session, "_locate_subtitles", locate_targets)
+    monkeypatch.setattr(live_text_hook, "_TYPEWRITER_RELOCATE_DELAY_SECONDS", 0.02)
+    try:
+        emit("c1", 1, "Choice A")
+        emit("c2", 1, "Choice B")
+        emit("c3", 1, "Choice C")
+        first = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and not sub.is_partial and sub)
+        assert _sources(first) == ["Choice A"]
+        assert first.translation == "Vi: Choice A"
+        assert first.box == box1
+        # Only visible Choice A was translated in Pass 1!
+        assert called == ["Choice A"]
+
+        # At 260ms relocate, Choice B and Choice C fade in -> they must be translated and promoted!
+        promoted = _wait_for(
+            lambda: (sub := session.poll()) and not sub.layout_only and not sub.is_partial and len(_sources(sub)) == 3 and sub
+        )
+        assert _sources(promoted) == ["Choice A", "Choice B", "Choice C"]
+        assert [it.translation for it in (promoted, *promoted.extra)] == [
+            "Vi: Choice A",
+            "Vi: Choice B",
+            "Vi: Choice C",
+        ]
+        assert [it.box for it in (promoted, *promoted.extra)] == [box1, box2, box3]
+    finally:
+        session.close()
+
+
+def test_hook_widgets_unit_active_keys_and_reset_stream_preserve_tombstones():
+    from core.live.live_hook_widgets import HookWidgets
+
+    widgets = HookWidgets()
+    meta1 = {"object_id": "w1", "generation": 1, "seq": 1, "op": "update"}
+    meta2 = {"object_id": "w1", "generation": 1, "seq": 2, "op": "update"}
+    meta3 = {"object_id": "w1", "generation": 1, "seq": 3, "op": "update"}
+    meta_clear = {"object_id": "w2", "generation": 1, "seq": 2, "op": "clear"}
+    meta_after_clear = {"object_id": "w2", "generation": 1, "seq": 3, "op": "update"}
+
+    v1 = widgets.accept("main", {"text": "Hello"}, meta1)
+    assert v1 is not None
+    # Backward-compatible default (active_keys=None): identical redraw is suppressed.
+    assert widgets.accept("main", {"text": "Hello"}, meta2) is None
+    # With active_keys containing key: identical redraw is still suppressed.
+    assert widgets.accept("main", {"text": "Hello"}, meta3, active_keys={("main", "w1")}) is None
+    # With active_keys NOT containing key (widget hidden/inactive): same text is accepted with newer seq!
+    v4 = widgets.accept(
+        "main", {"text": "Hello"}, {"object_id": "w1", "generation": 1, "seq": 4, "op": "update"},
+        active_keys=set(),
+    )
+    assert v4 is not None and v4.seq == 4
+
+    # Clear tombstone on w2 + sibling stream w9 must survive reset_stream("main").
+    assert widgets.accept("main", {"text": "Bye"}, {"object_id": "w2", "generation": 1, "seq": 1, "op": "update"})
+    assert widgets.accept("main", {}, meta_clear) is not None
+    assert widgets.accept("other", {"text": "Keep"}, {"object_id": "w9", "generation": 1, "seq": 1, "op": "update"})
+    widgets.reset_stream("main")
+    # Tombstone on w2 in generation 1 still rejects late redraws in generation 1.
+    assert widgets.accept("main", {"text": "Bye"}, meta_after_clear) is None
+    # Sibling stream "other" is unaffected by reset_stream("main").
+    assert widgets.accept(
+        "other", {"text": "Keep"}, {"object_id": "w9", "generation": 1, "seq": 2, "op": "update"},
+    ) is None
+    # Main stream w1 accepts identical text even with active_keys=None after reset_stream("main").
+    v5 = widgets.accept("main", {"text": "Hello"}, {"object_id": "w1", "generation": 1, "seq": 5, "op": "update"})
+    assert v5 is not None and v5.seq == 5
+
+
+def test_cancelled_new_group_batch_preserves_display_widgets_and_replaces_old_box_on_retry(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    started = Event()
+    cancelled = Event()
+    old_box = (10, 10, 200, 50)
+    new_box = (40, 400, 740, 520)
+    ocr_enabled = [True]
+
+    class CancelOnFirstNewModels:
+        supports_streaming = True
+
+        def __init__(self):
+            self.last_token_count = 200
+            self.last_tokens_per_second = 40.0
+            self.last_latency_ms = 100.0
+            self._req = 0
+
+        @property
+        def current_request_id(self):
+            return self._req
+
+        def cancel(self, request_id=None):
+            cancelled.set()
+
+        def translate_contextual(self, text, *, role, rules, speaker, history, on_partial=None):
+            self._req += 1
+            if text == "New draft":
+                started.set()
+                assert cancelled.wait(3)
+                raise live_text_hook.LiveRequestCancelled("aborted draft")
+            return f"Vi: {text}"
+
+        def close(self):
+            pass
+
+    models = CancelOnFirstNewModels()
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    emit = _widget_sender(send)
+
+    def submit_locate():
+        targets = session._active_locate_targets
+        future = Future()
+        if not ocr_enabled[0]:
+            future.set_result(live_text_hook._LocateOutcome(None, (None,) * len(targets), ("",) * len(targets), False, False))
+            return future
+        visible = {"Old screen": old_box, "New draft": new_box, "New final": new_box}
+        boxes = tuple(visible.get(t) for t in targets)
+        recs = tuple(t if b else "" for t, b in zip(targets, boxes))
+        future.set_result(live_text_hook._LocateOutcome((800, 600), boxes, recs, True, True))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    try:
+        emit("w_old", 1, "Old screen")
+        first = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert first.source == "Old screen" and first.box == old_box
+
+        # New widget group starts, then gets cancelled before commit.
+        emit("w_new", 1, "New draft")
+        assert started.wait(3)
+        # Now OCR fails on retry; display_widgets must NOT have been prematurely overwritten to {w_new}
+        # so w_old is still cleanly superseded instead of sticking around!
+        ocr_enabled[0] = False
+        emit("w_new", 2, "New final")
+        assert cancelled.wait(3)
+        final = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and sub)
+        assert _sources(final) == ["New final"]
+        assert [it.source for it in session._slots[0].active_items] == ["New final"]
+    finally:
+        cancelled.set()
+        session.close()
+
+
+def test_visible_choice_batch_still_uses_contextual_batch_without_hidden_siblings(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    batch_calls = []
+
+    class BatchChoiceModels:
+        supports_streaming = True
+        supports_contextual_batch = True
+
+        def __init__(self):
+            self.last_token_count = 420
+            self.last_tokens_per_second = 52.0
+            self.last_latency_ms = 310.0
+
+        def translate_contextual_batch(self, texts, *, role, rules, speaker, history, on_partial=None):
+            batch_calls.append(list(texts))
+            return [f"Vi: {t}" for t in texts]
+
+        def translate_contextual(self, *args, **kwargs):
+            raise AssertionError("visible choice pair should use translate_contextual_batch")
+
+        def close(self):
+            pass
+
+    models = BatchChoiceModels()
+    session, send = _frida_game_session(monkeypatch, tmp_path, tmp_path / "Novel.exe", models, contextual=True)
+    emit = _widget_sender(send)
+    boxes_map = {
+        "Go left": (200, 300, 500, 340),
+        "Go right": (200, 380, 500, 420),
+    }
+
+    def submit_locate():
+        targets = session._active_locate_targets
+        future = Future()
+        boxes = tuple(boxes_map.get(t) for t in targets)
+        recs = tuple(t if b else "" for t, b in zip(targets, boxes))
+        future.set_result(live_text_hook._LocateOutcome((1000, 900), boxes, recs, True, True))
+        return future
+
+    monkeypatch.setattr(session, "_should_locate", lambda: True)
+    monkeypatch.setattr(session, "_submit_locate", submit_locate)
+    try:
+        emit("hidden", 1, "Offscreen label")
+        emit("c1", 1, "Go left")
+        emit("c2", 1, "Go right")
+        published = _wait_for(lambda: (sub := session.poll()) and not sub.layout_only and not sub.is_partial and sub)
+        assert _sources(published) == ["Go left", "Go right"]
+        assert batch_calls == [["Go left", "Go right"]]
+        assert session.token_count == 420
+        assert session.latency_ms == pytest.approx(310.0)
     finally:
         session.close()
