@@ -1,5 +1,5 @@
 # Setup installs the selected dependencies into models/live-runtime.
-onnxruntime==1.26.0
+onnxruntime-directml==1.24.4
 ctranslate2==4.8.5
 # CTranslate2 GPU inference uses CUDA 12 cuBLAS.
 nvidia-cublas-cu12==12.9.2.10

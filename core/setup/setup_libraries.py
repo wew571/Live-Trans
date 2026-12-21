@@ -29,6 +29,7 @@ from core.setup.setup_types import DownloadInterrupted, InstallationItem, Instal
 _PIN = re.compile(r"([\w.-]+)(\[[\w,-]+\])?==([\w.+-]+)")
 _OPENCV = "opencv-contrib-python"
 _OTHER_OPENCV = ("opencv-python", "opencv-python-headless", "opencv-contrib-python-headless")
+_ONNXRUNTIME_VARIANTS = ("onnxruntime", "onnxruntime-directml", "onnxruntime-gpu", "onnxruntime-openvino")
 _CT2_CUDA = "nvidia-cublas-cu12"
 _OPTIONAL_MAIN = {"pywebview"}
 _NETWORK_FAILURE = re.compile(
@@ -216,6 +217,12 @@ def _pinned(pin: _Pin, paths=None) -> bool:
         if any(_distribution(name, [directory]) for name in _OTHER_OPENCV):
             return False
         if not _provides("cv2", distribution, paths):
+            return False
+    elif pin.name in _ONNXRUNTIME_VARIANTS:
+        directory = str(distribution.locate_file(""))
+        if any(_distribution(name, [directory]) for name in _ONNXRUNTIME_VARIANTS if name != pin.name):
+            return False
+        if not _provides("onnxruntime", distribution, paths):
             return False
     return _has_payload(distribution)
 
@@ -413,6 +420,8 @@ def _merge_live_wheels(runtime, staging, work):
     }
     if _OPENCV in updated_names:
         updated_names.update(_OTHER_OPENCV)
+    if updated_names & set(_ONNXRUNTIME_VARIANTS):
+        updated_names.update(_ONNXRUNTIME_VARIANTS)
     for directory in installed_wheels:
         wheel = metadata.PathDistribution(directory)
         name = wheel.metadata.get("Name")

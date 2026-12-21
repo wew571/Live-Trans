@@ -336,7 +336,7 @@ def test_setup_manifests_exclude_legacy_dependencies_for_old_settings(tmp_path, 
     excluded = {"torch", "torchvision", "transformers", "paddleocr", "paddlex", "paddlepaddle"}
     packages = {resource.item.key.split(":", 1)[1] for resource in catalog.resources if resource.section == "libraries"}
     assert packages.isdisjoint(excluded)
-    assert {"onnxruntime", "ctranslate2", "nvidia-cublas-cu12"} <= packages
+    assert {"onnxruntime-directml", "ctranslate2", "nvidia-cublas-cu12"} <= packages
     for items in (catalog.required, catalog.quick_items):
         assert "live:nvidia-cublas-cu12" not in {item.key for item in items}
 
@@ -520,4 +520,31 @@ def test_main_distribution_check_ignores_external_user_site_packages(tmp_path, m
         assert setup._distribution("pywebview") is None
         live_paths = setup._compute_live_paths(tmp_path / "repo", tmp_path / "repo" / "models" / "live-runtime")
         assert str(user_site) not in live_paths
+
+
+def test_merge_live_wheels_replaces_conflicting_onnxruntime_variant(tmp_path):
+    from core.setup import setup_libraries as setup
+
+    runtime = tmp_path / "live-runtime"
+    staging = tmp_path / "staging"
+    work = tmp_path / "work"
+    runtime.mkdir()
+    staging.mkdir()
+    work.mkdir()
+
+    _wheel(runtime, "onnxruntime", "1.26.0", "onnxruntime")
+    stale_only = runtime / "onnxruntime" / "legacy_cpu_only.py"
+    stale_only.write_text("LEGACY = True\n", encoding="utf-8")
+    rec_path = runtime / "onnxruntime-1.26.0.dist-info" / "RECORD"
+    rec_path.write_text(rec_path.read_text(encoding="utf-8") + "onnxruntime/legacy_cpu_only.py,,\n", encoding="utf-8")
+
+    _wheel(staging, "onnxruntime-directml", "1.24.4", "onnxruntime")
+    merged = setup._merge_live_wheels(runtime, staging, work)
+
+    assert not (merged / "onnxruntime-1.26.0.dist-info").exists()
+    assert not (merged / "onnxruntime" / "legacy_cpu_only.py").exists()
+    assert (merged / "onnxruntime_directml-1.24.4.dist-info").is_dir()
+    assert setup._pinned(setup._Pin("onnxruntime-directml", "1.24.4"), [str(merged)])
+    assert not setup._pinned(setup._Pin("onnxruntime", "1.26.0"), [str(merged)])
+
 

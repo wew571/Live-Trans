@@ -77,9 +77,25 @@ def _cpu_threads() -> int:
     return max(2, min(4, (os.cpu_count() or 4) // 2))
 
 
-def _select_ocr_providers() -> list[str]:
+def _auto_allow_dml(directory: Path, config: dict | None = None) -> bool:
+    """Enable DirectML by default only on heavy (Medium) models where GPU beats CPU."""
+    global_cfg = config.get("Global") if isinstance(config, dict) else None
+    model_name = str(global_cfg.get("model_name") or "").casefold() if isinstance(global_cfg, dict) else ""
+    path_hint = f"{directory.parent.name}/{directory.name}".casefold()
+    if "medium" in model_name or "_medium_" in path_hint or path_hint.endswith("/medium"):
+        return True
+    if any(tag in model_name for tag in ("_tiny", "_small")) or any(
+        tag in path_hint for tag in ("_tiny_", "_small_", "/tiny", "/small")
+    ):
+        return False
+    return True
+
+
+def _select_ocr_providers(role: str | None = None, *, allow_dml: bool = True) -> list[str]:
     """Choose the fastest available ONNX Runtime Execution Provider with CPU fallback."""
-    forced = os.getenv("MANGALENS_OCR_EP", "").strip().casefold()
+    role_env = f"MANGALENS_OCR_{role.upper()}_EP" if role in ("det", "rec") else ""
+    forced = (os.getenv(role_env, "").strip() if role_env else "") or os.getenv("MANGALENS_OCR_EP", "").strip()
+    forced = forced.casefold()
     if forced == "cpu":
         return ["CPUExecutionProvider"]
     get_available = getattr(ort, "get_available_providers", None)
@@ -89,6 +105,8 @@ def _select_ocr_providers() -> list[str]:
     if forced == "openvino" and "OpenVINOExecutionProvider" in available:
         return ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
     for ep in _PREFERRED_HARDWARE_EPS:
+        if ep == "DmlExecutionProvider" and not allow_dml:
+            continue
         if ep in available:
             return [ep, "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
@@ -127,8 +145,8 @@ def _make_session_options(*, directml: bool = False):
     return options
 
 
-def _session(directory, providers=None):
-    chosen = list(providers) if providers is not None else _select_ocr_providers()
+def _session(directory, providers=None, *, role: str | None = None, allow_dml: bool = True):
+    chosen = list(providers) if providers is not None else _select_ocr_providers(role, allow_dml=allow_dml)
     is_dml = bool(chosen) and chosen[0] == "DmlExecutionProvider"
     model_file = str(directory / "inference.onnx")
     if chosen and chosen[0] != "CPUExecutionProvider":
@@ -148,6 +166,9 @@ def _session(directory, providers=None):
         sess_options=_make_session_options(directml=False),
         providers=["CPUExecutionProvider"],
     )
+
+
+_DEFAULT_SESSION = _session
 
 
 def _model_config(directory):
@@ -202,11 +223,20 @@ def _text_polygons(scores, width, height, *, threshold, box_threshold, expansion
 class OnnxTextDetector:
     def __init__(self, directory: Path):
         cv2.setNumThreads(_cpu_threads())
-        params = _model_config(directory)["PostProcess"]
+        config = _model_config(directory)
+        params = config["PostProcess"]
         self.options = dict(threshold=params["thresh"], box_threshold=params["box_thresh"],
                             expansion=params["unclip_ratio"], max_candidates=params["max_candidates"])
-        self.session = _session(directory)
+        if _session is _DEFAULT_SESSION:
+            self.session = _session(directory, role="det", allow_dml=_auto_allow_dml(directory, config))
+        else:
+            self.session = _session(directory)
         self.input = self.session.get_inputs()[0].name
+        if _is_dml_session(self.session) and callable(getattr(self.session, "run", None)):
+            try:
+                self.session.run(None, {self.input: np.zeros((1, 3, 256, 320), dtype=np.float32)})
+            except Exception:
+                pass
 
     def predict(self, image, *, limit_side_len=960, limit_type="max"):
         if limit_type != "max":
@@ -264,25 +294,47 @@ def _crop(image, box):
     return np.rot90(result) if height >= 1.5 * width else result
 
 
-def _decode_ctc_with_score(scores: np.ndarray, symbols) -> tuple[str, float]:
-    indices = scores.argmax(axis=-1)
-    if len(indices) == 0:
+def _decode_ctc_with_score(
+    scores: np.ndarray, symbols, indices: np.ndarray | None = None,
+) -> tuple[str, float]:
+    if indices is None:
+        indices = scores.argmax(axis=-1)
+    n = len(indices)
+    if n == 0:
         return "", 0.0
-    distinct = np.r_[True, indices[1:] != indices[:-1]] & (indices != 0)
-    if not distinct.any():
+    distinct = np.empty(n, dtype=bool)
+    distinct[0] = indices[0] != 0
+    if n > 1:
+        np.not_equal(indices[1:], indices[:-1], out=distinct[1:])
+        distinct[1:] &= indices[1:] != 0
+    time_steps = np.flatnonzero(distinct)
+    if len(time_steps) == 0:
         return "", 0.0
-    selected_indices = indices[distinct]
-    text = "".join(symbols[index] for index in selected_indices)
-    selected_rows = scores[distinct]
-    if np.isnan(selected_rows).any() or np.isposinf(selected_rows).any():
+    selected_indices = indices[time_steps]
+    text = "".join(symbols[index] for index in selected_indices.tolist())
+    peaks = scores[time_steps, selected_indices]
+    max_val = float(peaks.max())
+    if np.isnan(max_val) or np.isposinf(max_val):
         return text, 0.0
-    if selected_rows.max() > 1.001 or selected_rows.min() < -0.001:
+    min_val = float(peaks.min())
+    for t in time_steps.tolist():
+        rmin = float(scores[t].min())
+        if np.isnan(rmin):
+            return text, 0.0
+        if rmin < min_val:
+            min_val = rmin
+    if np.isposinf(min_val):
+        return text, 0.0
+    if max_val > 1.001 or min_val < -0.001:
+        selected_rows = scores[time_steps]
+        if np.isnan(selected_rows).any() or np.isposinf(selected_rows).any():
+            return text, 0.0
         shifted = selected_rows - selected_rows.max(axis=-1, keepdims=True)
         exp = np.exp(shifted)
         probs = exp / exp.sum(axis=-1, keepdims=True)
         score = float(probs[np.arange(len(probs)), selected_indices].mean())
     else:
-        score = float(selected_rows[np.arange(len(selected_rows)), selected_indices].mean())
+        score = float(peaks.mean())
     if not np.isfinite(score):
         return text, 0.0
     return text, score
@@ -329,7 +381,11 @@ def _run_recognizer_batch_with_scores(
         resized = cv2.resize(image, (width, 48))
         batch[index, :, :, :width] = cv2.LUT(resized, _REC_LUT).transpose(2, 0, 1)
     output = recognizer.run(None, {input_name: batch})[0]
-    return [_decode_ctc_with_score(scores, symbols) for scores in output]
+    batch_indices = output.argmax(axis=-1)
+    return [
+        _decode_ctc_with_score(scores, symbols, row_indices)
+        for scores, row_indices in zip(output, batch_indices, strict=True)
+    ]
 
 
 def _run_recognizer_batch(recognizer, input_name: str, symbols, images, widths=None) -> list[str]:
@@ -368,9 +424,17 @@ class OnnxTextRecognizer:
     def __init__(self, recognition: Path):
         config = _model_config(recognition)
         self.symbols = ("", *config["PostProcess"]["character_dict"], " ")
-        self.recognizer = _session(recognition)
+        if _session is _DEFAULT_SESSION:
+            self.recognizer = _session(recognition, role="rec", allow_dml=_auto_allow_dml(recognition, config))
+        else:
+            self.recognizer = _session(recognition)
         self.input = self.recognizer.get_inputs()[0].name
         self._fixed_buckets = _is_dml_session(self.recognizer)
+        if self._fixed_buckets and callable(getattr(self.recognizer, "run", None)):
+            try:
+                self.recognizer.run(None, {self.input: np.zeros((1, 3, 48, _REC_MIN_WIDTH), dtype=np.float32)})
+            except Exception:
+                pass
 
     def _recognize_batch_with_scores(self, images, widths=None) -> list[tuple[str, float]]:
         return _run_recognizer_batch_with_scores(

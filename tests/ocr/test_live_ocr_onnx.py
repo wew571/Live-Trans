@@ -511,6 +511,7 @@ def test_onnx_session_disables_intra_op_spinning_and_merges_short_boxes(monkeypa
         return SimpleNamespace(path=path)
 
     monkeypatch.setattr(live_ocr_onnx.ort, "SessionOptions", FakeSessionOptions)
+    monkeypatch.setattr(live_ocr_onnx.ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
     monkeypatch.setattr(live_ocr_onnx.ort, "InferenceSession", fake_inference_session)
     live_ocr_onnx._session(tmp_path)
     assert len(recorded_opts) == 1
@@ -572,6 +573,72 @@ def test_onnx_hardware_ep_selection_fallback_and_dml_fixed_buckets(monkeypatch, 
     assert live_ocr_onnx._snap_dml_width(512) == 640
     assert live_ocr_onnx._snap_dml_width(704) == 960
     assert live_ocr_onnx._snap_dml_width(3200) == 3200
+
+    # Role-specific EP environment overrides allow independent Detector vs Recognizer tuning.
+    monkeypatch.setenv("MANGALENS_OCR_DET_EP", "dml")
+    monkeypatch.setenv("MANGALENS_OCR_REC_EP", "cpu")
+    assert live_ocr_onnx._select_ocr_providers("det") == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    assert live_ocr_onnx._select_ocr_providers("rec") == ["CPUExecutionProvider"]
+    assert live_ocr_onnx._select_ocr_providers("det", allow_dml=False) == [
+        "DmlExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    monkeypatch.delenv("MANGALENS_OCR_DET_EP", raising=False)
+    monkeypatch.delenv("MANGALENS_OCR_REC_EP", raising=False)
+    monkeypatch.delenv("MANGALENS_OCR_EP", raising=False)
+
+    # Size-aware auto DirectML policy: Tiny/Small stay on CPU by default; Medium auto-enables DirectML.
+    assert live_ocr_onnx._select_ocr_providers("det", allow_dml=False) == ["CPUExecutionProvider"]
+    assert live_ocr_onnx._select_ocr_providers("det", allow_dml=True) == [
+        "DmlExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    sha_dir = tmp_path / "snapshots" / "28fe5895c24fd108c19eb3e8479f4ab385fbfc62"
+    assert live_ocr_onnx._auto_allow_dml(sha_dir, {"Global": {"model_name": "PP-OCRv6_tiny_det"}}) is False
+    assert live_ocr_onnx._auto_allow_dml(sha_dir, {"Global": {"model_name": "PP-OCRv6_small_rec"}}) is False
+    assert live_ocr_onnx._auto_allow_dml(sha_dir, {"Global": {"model_name": "PP-OCRv6_medium_det"}}) is True
+    assert live_ocr_onnx._auto_allow_dml(tmp_path / "PP-OCRv6_small_det_onnx", {}) is False
+    assert live_ocr_onnx._auto_allow_dml(tmp_path / "PP-OCRv6_medium_rec_onnx", {}) is True
+
+    created_sessions = []
+    warmups = []
+
+    def fake_session_ok(path, *, sess_options, providers):
+        created_sessions.append((Path(path).parent.name, list(providers)))
+        return SimpleNamespace(
+            get_inputs=lambda: [SimpleNamespace(name="x")],
+            get_providers=lambda: list(providers),
+            run=lambda _out, feed: (warmups.append(tuple(feed["x"].shape)), [np.zeros((1, 1, 8, 8), dtype=np.float32)])[1],
+        )
+
+    monkeypatch.setattr(live_ocr_onnx.ort, "InferenceSession", fake_session_ok)
+    small_det = tmp_path / "PP-OCRv6_small_det_onnx"
+    med_det = tmp_path / "PP-OCRv6_medium_det_onnx"
+    med_rec = tmp_path / "PP-OCRv6_medium_rec_onnx"
+    for folder, name in (
+        (small_det, "PP-OCRv6_small_det"),
+        (med_det, "PP-OCRv6_medium_det"),
+        (med_rec, "PP-OCRv6_medium_rec"),
+    ):
+        folder.mkdir()
+        (folder / "inference.yml").write_text(
+            f"Global:\n  model_name: {name}\nPostProcess:\n  thresh: 0.3\n  box_thresh: 0.6\n"
+            "  unclip_ratio: 1.5\n  max_candidates: 1000\n  character_dict: ['A']\n",
+            encoding="utf-8",
+        )
+
+    det_s = live_ocr_onnx.OnnxTextDetector(small_det)
+    det_m = live_ocr_onnx.OnnxTextDetector(med_det)
+    rec_m = live_ocr_onnx.OnnxTextRecognizer(med_rec)
+    assert det_s.session.get_providers() == ["CPUExecutionProvider"]
+    assert det_m.session.get_providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    assert rec_m._fixed_buckets is True
+    assert created_sessions == [
+        ("PP-OCRv6_small_det_onnx", ["CPUExecutionProvider"]),
+        ("PP-OCRv6_medium_det_onnx", ["DmlExecutionProvider", "CPUExecutionProvider"]),
+        ("PP-OCRv6_medium_rec_onnx", ["DmlExecutionProvider", "CPUExecutionProvider"]),
+    ]
+    assert warmups == [(1, 3, 256, 320), (1, 3, 48, 320)]
 
 
 @pytest.mark.parametrize("angle", [0, 30, 45, 90, -45])
