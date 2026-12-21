@@ -196,13 +196,9 @@ def set_capture_exclusion(window, enabled=True):
 
 def _premultiply_bgra(image: Image.Image) -> np.ndarray:
     rgba_image = image if image.mode == "RGBA" else image.convert("RGBA")
-    rgba = np.asarray(rgba_image, dtype=np.uint8)
-    height, width = rgba.shape[:2]
-    alpha = rgba[:, :, 3:4].astype(np.uint16)
-    bgra = np.empty((height, width, 4), dtype=np.uint8)
-    bgra[:, :, :3] = (rgba[:, :, 2::-1].astype(np.uint16) * alpha + 127) // 255
-    bgra[:, :, 3] = rgba[:, :, 3]
-    return bgra
+    width, height = rgba_image.size
+    raw = bytearray(rgba_image.convert("RGBa").tobytes("raw", "BGRa"))
+    return np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 4))
 
 
 def _premultiply_crop_bgra(image: Image.Image, dirty: tuple[int, int, int, int]) -> np.ndarray:

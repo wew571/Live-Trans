@@ -21,6 +21,7 @@ from core.game.live_game_script import GameScript, list_game_scripts, path_game_
 from core.live.live_text_processing import canonical_live_key
 from core.live.live_translation import LiveUpdate, TranslatedLine, WindowCrop, _supported_kwargs
 from core.live.system_monitor import SystemMonitor, SystemSnapshot
+from core.live.win_timer import HighResTimerLease
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, INTERFACE_MINIMAL, TEXT_HOOK_DET_SIZE,
 )
@@ -62,6 +63,8 @@ _INFERENCE_STATUS = {
     "translating": "status_live_translating",
 }
 _MODEL_STARTUP_PHASES = {"starting", "loading_ocr", "loading_qwen", "loading_translator"}
+_IDLE_UI_POLL_MS = 16
+_ACTIVE_UI_POLL_MS = 4
 
 # Từ điển hỗ trợ đa ngôn ngữ
 LANG_TEXTS = {
@@ -622,7 +625,9 @@ class ControlPanel(ctk.CTk):
             _LOG.warning("Could not register live translation hotkey: %s", error)
             self._translation_hotkey = None
         self._live_wakeup_pending = False
-        self._poll_id = self.after(16, self._poll_activity)
+        self._flushed_live_in_tick = False
+        self._timer_lease = HighResTimerLease()
+        self._poll_id = self.after(_IDLE_UI_POLL_MS, self._poll_activity)
         self._system_poll_id = self.after(50, self._poll_system_metrics)
         if "btn_system_overlay" in self.__dict__:
             self.toggle_system_overlay()
@@ -1265,21 +1270,38 @@ class ControlPanel(ctk.CTk):
         self._live_wakeup_pending = True
         self.post_ui(self._flush_live_update)
 
+    def _has_active_live_work(self) -> bool:
+        return not self._closing and (
+            getattr(self, "_live_region", None) is not None
+            or getattr(self, "_once_region", None) is not None
+            or getattr(self, "_once_request_id", None) is not None
+            or getattr(self, "_hook_session", None) is not None
+        )
+
     def _flush_live_update(self):
         self._live_wakeup_pending = False
         if not self._closing:
+            self._flushed_live_in_tick = True
             self._poll_live()
 
     def _poll_activity(self):
-        self._poll_id = self.after(16, self._poll_activity)
+        active = self._has_active_live_work()
+        lease = getattr(self, "_timer_lease", None)
+        if lease is not None:
+            lease.set_active(active)
+        self._poll_id = self.after(_ACTIVE_UI_POLL_MS if active else _IDLE_UI_POLL_MS, self._poll_activity)
+        self._flushed_live_in_tick = False
         while not self._closing:
             try:
                 action = self._ui_actions.get_nowait()
             except queue.Empty:
                 break
             action()
-        if not self._closing:
+        if not self._closing and not self._flushed_live_in_tick:
             self._poll_live()
+        active_after = self._has_active_live_work()
+        if lease is not None and active_after != active:
+            lease.set_active(active_after)
 
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=0, minsize=196)
@@ -3472,6 +3494,9 @@ class ControlPanel(ctk.CTk):
         self._close_live_session()
         if self._live_overlay is not None:
             self._live_overlay.close()
+        lease = getattr(self, "_timer_lease", None)
+        if lease is not None:
+            lease.release()
         for window in (self._settings_window, self._dictionary_window, self._script_window,
                        self._speaker_boxes_window, self._speaker_editor, self._performance_window):
             if window is not None and window.winfo_exists():

@@ -77,12 +77,14 @@ from core.settings.ocr_settings import (
     OCRSettings, normalize_qwen_temperature, ocr_model_key,
 )
 from core.translation.qwen_assets import DEFAULT_QWEN_QUANT
+from core.live.win_timer import HighResTimerLease
 from core.setup.setup_models import resolve_model
 
 _STREAM_MIN_INTERVAL = 0.032
 _FILE_TYPE_PIPE = 3
 _ERROR_BROKEN_PIPE = 109
 _ERROR_PIPE_NOT_CONNECTED = 233
+_HOT_POLL_SECONDS = 0.015
 
 if os.name == "nt":
     import msvcrt
@@ -107,18 +109,24 @@ if os.name == "nt":
         wintypes.LPVOID,
     ]
     _KERNEL32.ReadFile.restype = wintypes.BOOL
+    _KERNEL32.SwitchToThread.argtypes = []
+    _KERNEL32.SwitchToThread.restype = wintypes.BOOL
 else:
     _KERNEL32 = None
 
 
 class _WindowsPipeStream:
-    """Wait via PeekNamedPipe before reading so blocked reads never lock CRT/kernel handles."""
+    """Wait via PeekNamedPipe so UCRT/kernel stdio handles never deadlock during DLL/process init."""
 
     def __init__(self, handle: int, stop_event: Event):
         self._handle = wintypes.HANDLE(handle)
         self._stop_event = stop_event
         self._buffer = bytearray()
         self._chunk = ctypes.create_string_buffer(65536)
+        self._last_active = perf_counter()
+
+    def cancel(self) -> None:
+        self._stop_event.set()
 
     def read(self, size: int = -1) -> bytes:
         if size == 0:
@@ -141,6 +149,7 @@ class _WindowsPipeStream:
     def _read_available(self, max_bytes: int) -> bytes:
         avail = wintypes.DWORD()
         read_count = wintypes.DWORD()
+        spins = 0
         while not self._stop_event.is_set():
             if not _KERNEL32.PeekNamedPipe(self._handle, None, 0, None, ctypes.byref(avail), None):
                 err = ctypes.get_last_error()
@@ -154,8 +163,14 @@ class _WindowsPipeStream:
                     if err in (_ERROR_BROKEN_PIPE, _ERROR_PIPE_NOT_CONNECTED):
                         return b""
                     raise OSError(err, ctypes.FormatError(err))
+                self._last_active = perf_counter()
                 return self._chunk.raw[:read_count.value]
-            sleep(0.002)
+            # Stay responsive right after recent IPC activity, then sleep 1 ms (under HighResTimerLease).
+            if spins < 32 and (perf_counter() - self._last_active) < _HOT_POLL_SECONDS:
+                spins += 1
+                _KERNEL32.SwitchToThread()
+            else:
+                sleep(0.001)
         return b""
 
 
@@ -412,8 +427,13 @@ def _load_translation(request, resources):
 
 
 def serve(input_stream, output_stream):
-    with ExitStack() as resources:
-        _serve(input_stream, output_stream, resources)
+    timer_lease = HighResTimerLease()
+    timer_lease.acquire()
+    try:
+        with ExitStack() as resources:
+            _serve(input_stream, output_stream, resources)
+    finally:
+        timer_lease.release()
 
 
 def _translation_context(context, *, allow_glossary=False):
@@ -845,7 +865,10 @@ def _serve(input_stream, output_stream, resources):
                             cancelled_ids.remove(request_id)
     finally:
         stop_reader.set()
-        reader_thread.join(timeout=0.1)
+        cancel_pipe = getattr(pipe_input, "cancel", None)
+        if callable(cancel_pipe):
+            cancel_pipe()
+        reader_thread.join(timeout=0.2)
         preview_pool.shutdown(wait=True, cancel_futures=True)
 
 
