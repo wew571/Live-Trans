@@ -11,7 +11,7 @@ Live Trans là ứng dụng Windows nhận dạng chữ tiếng Nhật hoặc ti
 - **Text Hook (Frida)** — đọc trực tiếp lời thoại từ game Windows x86/x64 hỗ trợ nhiều engine phổ biến mà không cần OCR.
 - **Phụ đề phủ trên màn hình** — xem bản dịch tại vị trí chữ gốc và đối chiếu với văn bản đã nhận dạng trong cửa sổ ứng dụng.
 - **Theo dõi hệ thống & HUD Overlay** — xem trực tiếp **CPU, GPU, VRAM, RAM, tốc độ (`t/s`)** và **độ trễ (`ms` / `s`)** trên thanh bên hoặc thanh HUD nổi gọn trên game (tự ghép 2 tầng cùng thanh shortcut khi thu nhỏ app).
-- **Xử lý trên máy** — ảnh chụp và văn bản được xử lý bằng mô hình cục bộ, hỗ trợ tăng tốc giải mã Qwen 4B (**DFlash**, **Live EAGLE 3 v1 / v2**) và bộ chạy **CUDA 12** tùy chọn cho GPU NVIDIA. Sau khi cài đủ thư viện và mô hình, bạn có thể dịch ngoại tuyến.
+- **Xử lý trên máy** — ảnh chụp và văn bản được xử lý bằng mô hình cục bộ, hỗ trợ tăng tốc giải mã Qwen 4B (**DFlash**, **Live EAGLE 3 v1 / v2 / v3**) và bộ chạy **CUDA 12** tùy chọn cho GPU NVIDIA. Sau khi cài đủ thư viện và mô hình, bạn có thể dịch ngoại tuyến.
 
 ## Cài đặt và chạy trên Windows
 
@@ -116,6 +116,16 @@ Với **High** trở lên, các vùng dùng chung một phiên Qwen. Để Crop 
 
 Ngữ cảnh mặc định giữ hai lượt thoại gần nhất, gồm tên người nói, câu gốc và bản dịch. Trong **Cài đặt**, bạn có thể tăng lên tối đa 50 lượt hoặc tắt lịch sử. Dùng **Xóa ngữ cảnh** trên màn chính khi bắt đầu đoạn hội thoại mới.
 
+### Chất lượng bản dịch và cache
+
+OCR, Text Hook và Vision dùng chung chính sách kiểm tra kết quả và cache phù hợp với khả năng từng luồng; các bộ dịch CT2/pivot cũng được chuẩn hóa đầu vào và kiểm tra kết quả. Cache giữ các khác biệt mang nghĩa như ranh giới từ tiếng Anh, dấu nháy trong `can't`, số và dấu ngoặc độc thoại. Chống nhiễu OCR không còn dựa riêng vào phần trăm giống nhau: chỉ giữ một nhóm hẹp lỗi dấu kana khi các dòng chồng cùng vị trí. Đây vẫn là heuristic, không phải phép kiểm tra tương đương ngữ nghĩa.
+
+Cache hội thoại tính cả lịch sử được cung cấp, người nói, quy tắc và thuật ngữ. Câu đang hiển thị ổn định vẫn được giữ; câu xuất hiện lại sau khi ngữ cảnh đổi có thể cần dịch lại. Vision Fast không dùng cache theo câu gốc vì không trả về văn bản gốc.
+
+Kết quả rỗng, lộ thẻ suy luận, lặp bất thường hoặc xác định bị cắt do hết token không được lưu như bản dịch hoàn chỉnh. CT2 và NLLB Custom loại riêng phần tử chưa hoàn chỉnh, giữ đúng thứ tự batch. Sai lệch số hoặc thuật ngữ chỉ là dấu hiệu nghi vấn, không tự động thay nội dung hay gọi thêm LLM. **Kịch bản** vẫn ưu tiên bản dịch đã lưu; các bộ lọc này không thay thế việc kiểm tra ý nghĩa bởi người đọc.
+
+Để chạy phép đo cục bộ có thể lặp lại, dùng `py -3.12 scripts/benchmark_translation_quality.py --engine qwen --model 4b` hoặc `--engine pivot`. Script dùng cấu hình đo riêng, không ghi lại cài đặt ứng dụng; xuất JSON gồm câu gốc, bản dịch, thời gian, hai lượt làm nóng cho mỗi lần lặp và p95 theo nearest rank. Đây là thời gian engine, không phải độ trễ từ game đến overlay; JSON có thể chứa nội dung riêng tư nếu thay tập câu mẫu.
+
 ### Dùng từ điển game để giữ đúng tên nhân vật
 
 Live Trans tự tra từ điển sau OCR. Nếu cả dòng khớp một tên đã lưu, app hiện thẳng cách viết đó. Nếu tên nằm trong câu, Qwen nhận câu gốc và cách viết đã lưu để dịch cả câu.
@@ -134,7 +144,7 @@ Live Trans tự tra từ điển sau OCR. Nếu cả dòng khớp một tên đ�
 
 Qwen dùng các lượt thoại trước khi **Lượt thoại trong ngữ cảnh** lớn hơn 0. Đặt về **0** để dịch từng câu mà vẫn dùng từ điển.
 
-Nếu muốn chỉ rõ ai đang nói, chọn vùng dịch trước rồi mở **Cài đặt → Nâng cao → Ô tên người nói**. Bấm **Đánh dấu ô tên** cạnh crop cần chỉnh rồi khoanh riêng ô tên. Nếu tên có vùng riêng, có thể gán cho vùng đó một quy tắc có dòng đầu là `Vai trò: Tên người nói`.
+Nếu trong crop có đúng một dòng tên khớp từ điển, nằm ngay phía trên và cùng cột với lời thoại, Qwen nhận tên đó làm ngữ cảnh người nói. Khi có nhiều tên hoặc vị trí không rõ ràng, app không tự chọn một người nói. Nếu muốn chỉ rõ ai đang nói, chọn vùng dịch trước rồi mở **Cài đặt → Nâng cao → Ô tên người nói**. Bấm **Đánh dấu ô tên** cạnh crop cần chỉnh rồi khoanh riêng ô tên. Nếu tên có vùng riêng, có thể gán cho vùng đó một quy tắc có dòng đầu là `Vai trò: Tên người nói`.
 
 Để sửa cách viết, đổi phần bên phải dấu `=` rồi bấm **Lưu từ điển**. Để bỏ một tên, xóa dòng đó rồi lưu lại. **Xóa từ điển** sẽ xóa toàn bộ từ điển đang chọn sau khi bạn xác nhận.
 
@@ -187,9 +197,9 @@ Mục **Giao diện** có hai chế độ. **Tối giản** là mặc định v�
 
 Chế độ **Nâng cao** dùng **pywebview** và **Microsoft Edge WebView2 Runtime**. Xem tình trạng của cả hai trong mục **Thư viện** của **Quản lý mô hình**. Nếu máy thiếu WebView2 Runtime, có thể cài từ [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/#download-section). Giao diện dùng các file đi kèm app và chạy offline. Nếu WebView2 chưa sẵn sàng, app mở cửa sổ Cài đặt trực tiếp.
 
-### OCR bằng ONNX Runtime CPU
+### OCR bằng ONNX Runtime
 
-Live Trans mặc định chạy PP-OCRv6 bằng ONNX Runtime trên CPU. Trong **Cài đặt Live Trans → Nâng cao**, chọn **Tiny**, **Small** hoặc **Medium** riêng cho **Dò vùng chữ (det)** và **Đọc nội dung (rec)**. **Tiny Rec** thiếu hiragana và katakana. Với chữ Nhật, chọn **Small Rec** hoặc **Medium Rec**. Bạn có thể kết hợp **Tiny Det + Small Rec**. Nếu muốn dùng **Tiny Rec**, cài model này trong **Quản lý mô hình → Mô hình → OCR bổ sung**.
+Live Trans chạy PP-OCRv6 bằng ONNX Runtime (`onnxruntime-directml`): mặc định chạy **Tiny** và **Small** trên CPU, còn **Medium** tự dùng GPU DirectML (tự lùi về CPU nếu thiết bị không hỗ trợ). Trong **Cài đặt Live Trans → Nâng cao**, chọn **Tiny**, **Small** hoặc **Medium** riêng cho **Dò vùng chữ (det)** và **Đọc nội dung (rec)**. **Tiny Rec** thiếu hiragana và katakana. Với chữ Nhật, chọn **Small Rec** hoặc **Medium Rec**. Bạn có thể kết hợp **Tiny Det + Small Rec**. Nếu muốn dùng **Tiny Rec**, cài model này trong **Quản lý mô hình → Mô hình → OCR bổ sung**.
 
 Ở các mức **High, Ultra, Extreme và Ultimate**, khi tắt Vision, app nạp cặp Det/Rec đã chọn trong lúc Qwen khởi động. Khi bật Vision, app dùng **Tiny Det** để tìm vùng chữ (kèm **Small Rec** nếu bật **Bật kịch bản** để khớp kịch bản trước) rồi gọi Qwen đọc ảnh.
 
@@ -227,10 +237,10 @@ Theo dõi CPU, GPU, VRAM, RAM, tốc độ (`token/s`) và độ trễ của t�
 1. **PP-OCRv6** phát hiện vùng chữ và đọc nội dung trong ảnh. Mặc định dùng Small cho cả hai bước. [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)
 2. **Mitsua ElanMT** hoặc **NLLB-200 Distilled 600M** dịch tiếng Nhật sang tiếng Anh. NLLB là lựa chọn bổ sung, tải khoảng 1,26 GB bản CTranslate2 float16 và không cần PyTorch. Meta phát hành NLLB theo giấy phép **CC BY-NC 4.0** cho mục đích nghiên cứu. [Mitsua ElanMT](https://huggingface.co/Mitsua/elan-mt-bt-ja-en) · [NLLB-200 Distilled 600M](https://huggingface.co/facebook/nllb-200-distilled-600M)
 3. **VinAI Translate v2** dịch sang tiếng Việt từ văn bản tiếng Anh gốc hoặc từ kết quả Nhật → Anh của model đã chọn. Trọng số model được phát hành theo giấy phép **AGPL-3.0**. [VinAI Translate v2 trên Hugging Face](https://huggingface.co/vinai/vinai-translate-en2vi-v2)
-4. **Qwen** chạy cục bộ qua llama.cpp (Vulkan hoặc CUDA 12 tùy chọn). Các tệp GGUF nằm trong `model/`. Bản mặc định `Q4_K_M` khoảng 1,31 GB cho 2B, 3,03 GB cho 4B, 5,68 GB cho 9B và 19,4 GB cho 27B. Với bản 4B, có thể tải thêm mô hình tăng tốc tùy chọn **DFlash** hoặc **Live EAGLE 3 v1 / v2**. [2B của SoAIHQ](https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF) · [4B của ggml-org](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [9B của Unsloth](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [27B của ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) · [Live EAGLE 3 (4B)](https://huggingface.co/wew571/Qwen3.5-4B-Eagle3-Live-Trans)
+4. **Qwen** chạy cục bộ qua llama.cpp (Vulkan hoặc CUDA 12 tùy chọn). Các tệp GGUF nằm trong `model/`. Bản mặc định `Q4_K_M` khoảng 1,31 GB cho 2B, 3,03 GB cho 4B, 5,68 GB cho 9B và 19,4 GB cho 27B. Với bản 4B, có thể tải thêm mô hình tăng tốc tùy chọn **DFlash** hoặc **Live EAGLE 3 v1 / v2 / v3**. [2B của SoAIHQ](https://huggingface.co/SoAIHQ/Qwen3.5-2B-GGUF) · [4B của ggml-org](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [9B của Unsloth](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [27B của ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) · [Live EAGLE 3 (4B)](https://huggingface.co/wew571/Qwen3.5-4B-Eagle3-Live-Trans)
 5. **NLLB Custom ONNX** dùng bản INT8 chạy trên CPU qua ONNX Runtime, tải khoảng 1,9 GB. Model card ghi chỉ dùng cho nghiên cứu. [NLLB Custom ONNX trên Hugging Face](https://huggingface.co/belumind/nllb-trilingual-en-vi-ja-onnx)
 
-Chữ nhỏ, phông cách điệu hoặc nền phức tạp có thể làm OCR đọc sai và ảnh hưởng đến bản dịch. Văn bản chỉ có chữ Hán có thể được nhận nhầm là tiếng Nhật. Tốc độ phụ thuộc vào phần cứng và vùng quét. OCR mặc định dùng CPU, còn Qwen dùng Vulkan.
+Chữ nhỏ, phông cách điệu hoặc nền phức tạp có thể làm OCR đọc sai và ảnh hưởng đến bản dịch. Văn bản chỉ có chữ Hán có thể được nhận nhầm là tiếng Nhật. Tốc độ phụ thuộc vào phần cứng và vùng quét. OCR chạy bằng ONNX Runtime (CPU cho Tiny/Small, tự bật GPU DirectML cho Medium), còn Qwen mặc định dùng Vulkan (hoặc CUDA 12 tùy chọn).
 
 ## Cấu hình tùy chọn
 

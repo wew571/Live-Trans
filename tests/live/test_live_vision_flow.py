@@ -775,7 +775,7 @@ def test_vision_ellipsis_jitter_deduplicates_history_and_reuses_contextual_cache
     finally:
         direct_session.close()
 
-    # Streaming Vision aborts mid-stream on contextual_cache hit via on_vision_source without emitting partials.
+    # Streaming Vision must retranslate a revisit when the conversation changed.
     from core.translation.live_models import LiveRequestCancelled
 
     class Capture:
@@ -809,6 +809,7 @@ def test_vision_ellipsis_jitter_deduplicates_history_and_reuses_contextual_cache
                 10: "愛する故郷の素晴らしさを、わかってくれた….。",
                 20: "次の目的地へ向かおう。",
                 30: "愛する故郷の素晴らしさを、わかってくれた……….。",
+                40: "愛する故郷の素晴らしさを、わかってくれた……。",
             }
             src = sources[value]
             if on_vision_source is not None:
@@ -835,7 +836,8 @@ def test_vision_ellipsis_jitter_deduplicates_history_and_reuses_contextual_cache
         for val, expected_prefix, expected_completed, expected_cancels in (
             (10, "Vision#1:", 1, 0),
             (20, "Vision#2:", 2, 0),
-            (30, "Vision#1:", 2, 1),
+            (30, "Vision#3:", 3, 0),
+            (40, "Vision#3:", 3, 1),
         ):
             capture.frame = np.full((30, 80, 3), val, dtype=np.uint8)
             req = live_session.request_once((0, 0, 80, 30))
@@ -851,7 +853,7 @@ def test_vision_ellipsis_jitter_deduplicates_history_and_reuses_contextual_cache
                 time.sleep(0.005)
             else:
                 pytest.fail(f"Missing Vision update for frame {val}")
-            if val == 30:
+            if val == 40:
                 assert not any(u.is_partial for u in seen)
             assert stream_model.completed_generations == expected_completed
             assert stream_model.cancel_calls == expected_cancels
@@ -915,4 +917,3 @@ def test_vision_stroke_signature_uses_constituent_member_boxes(monkeypatch):
         assert created_sigs[0].recall(mutated) == 1.0
     finally:
         session.close()
-

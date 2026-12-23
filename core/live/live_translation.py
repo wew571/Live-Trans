@@ -27,6 +27,7 @@ from core.translation.live_models import (
     cancel_inflight_request,
     capture_inflight_request,
 )
+from core.translation.quality import assess_translation, contextual_cache_key
 from core.live import live_perf
 from core.ocr.live_ocr_gate import CropOcrGate, TextStrokeSignature
 from core.live.live_text_processing import (
@@ -125,6 +126,8 @@ class TranslatedLine:
     box_policy: str = "cover_box"
     _confirmed_name: bool = field(default=False, repr=False, compare=False)
     _glossary: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
+    _speaker: str | None = field(default=None, repr=False, compare=False)
+    _rules: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -508,6 +511,8 @@ class LiveTranslationSession:
         try:
             yield
             with self._state:
+                if analysis is not None and not self._analysis_is_current(analysis):
+                    raise LiveRequestCancelled("Stale live inference result discarded")
                 preview = None if self._inflight_cancelled else self._pending_preview()
             if preview is not None and not preview.future.done():
                 # Never block capture or the pipe reader while confirming a changed frame.
@@ -522,6 +527,13 @@ class LiveTranslationSession:
                     self._inflight_cancelled = False
         if superseded or stale:
             raise LiveRequestCancelled("Dialogue changed during translation")
+
+    @contextmanager
+    def _commit_result(self, analysis):
+        with self._state:
+            if analysis is not None and not self._analysis_is_current(analysis):
+                raise LiveRequestCancelled("Stale live inference result discarded")
+            yield
 
     def start(self, region: Region, *, reset_context=True) -> None:
         if region[2] <= 0 or region[3] <= 0:
@@ -1735,6 +1747,19 @@ class LiveTranslationSession:
             )
             detected = [(box, text) for box, text, _ in grouped]
             member_boxes = [[m_box for m_box, _ in members] for _, _, members in grouped]
+            if dictionary is not None and not has_dedicated_speaker and not speaker:
+                names = [(box, dictionary.speaker(text)) for box, text in detected
+                         if dictionary.speaker(text) is not None]
+                if len(names) == 1:
+                    (nx1, ny1, nx2, ny2), name = names[0]
+                    dialogues = [box for box, text in detected if dictionary.speaker(text) is None]
+                    # A confirmed standalone nameplate above the same dialogue column.
+                    if dialogues and all(
+                        0 <= box[1] - ny2 <= 3 * max(1, ny2 - ny1)
+                        and min(nx2, box[2]) - max(nx1, box[0]) >= .5 * min(nx2 - nx1, box[2] - box[0])
+                        for box in dialogues
+                    ):
+                        speaker = name
         else:
             detected.sort(key=lambda item: (item[0][1], item[0][0]))
         dialogue_partial = (
@@ -1789,6 +1814,8 @@ class LiveTranslationSession:
         eligible_previous = [
             line for line in previous
             if not line._confirmed_name
+            and line._speaker in (None, speaker) and line._rules in (None, rules)
+            and assess_translation(line.source, line.translation).accepted
             and (dictionary is None or role != "dialogue"
                  or dictionary.dialogue(line.source, include_speaker_names=True) == line._glossary)
         ]
@@ -1817,6 +1844,7 @@ class LiveTranslationSession:
                 if dictionary is not None and (is_speaker or allow_inline_speaker)
                 else None
             )
+            is_name = (dictionary is not None and is_speaker) or confirmed is not None
             script_hit = None
             if script is not None:
                 script_hit = script.lookup(source)
@@ -1895,8 +1923,17 @@ class LiveTranslationSession:
                         translation = read_cached_translation(self._speaker_cache, speaker_cache_key)
                     elif speaker_cache_key in self._speaker_cache:
                         self._speaker_cache.move_to_end(speaker_cache_key)
+            cache_draft_index = (
+                self._continuing_turn(history, crop_index, box, speaker, text, recent)
+                if role == "dialogue" and recent else None
+            )
             ctx_key = (
-                (role, speaker, rules, canon_key, glossary)
+                contextual_cache_key(
+                    role, speaker, rules, source, glossary, tuple(
+                        turn.context for index, turn in enumerate(history)
+                        if index != cache_draft_index
+                    ),
+                )
                 if (
                     not is_speaker
                     and self._group_dialogue
@@ -1995,6 +2032,8 @@ class LiveTranslationSession:
                             history=tuple(turn.context for index, turn in enumerate(history) if index != draft_index),
                             **options, **call_kwargs,
                         )
+                    if not assess_translation(source, translation, glossary=glossary).accepted:
+                        continue
                     if perf_on:
                         live_perf.record(
                             "translate_contextual",
@@ -2006,14 +2045,12 @@ class LiveTranslationSession:
                             total_ms=round((perf_counter() - t_tr0) * 1000, 2),
                             tokens=getattr(models, "last_token_count", None),
                         )
-                    if ctx_key is not None and translation.strip():
-                        remember_translation(
-                            contextual_cache, ctx_key, translation, max_size=_CONTEXTUAL_CACHE_SIZE,
-                        )
-                    if speaker_cache_key is not None and translation.strip():
-                        with self._state:
-                            if not self._analysis_is_current(analysis):
-                                return (), None
+                    with self._commit_result(analysis):
+                        if ctx_key is not None and translation.strip():
+                            remember_translation(
+                                contextual_cache, ctx_key, translation, max_size=_CONTEXTUAL_CACHE_SIZE,
+                            )
+                        if speaker_cache_key is not None and translation.strip():
                             self._speaker_cache[speaker_cache_key] = translation
                             if len(self._speaker_cache) > _SPEAKER_CACHE_SIZE:
                                 self._speaker_cache.popitem(last=False)
@@ -2024,15 +2061,17 @@ class LiveTranslationSession:
                     translation = text
                 if history.maxlen and translation.strip() and role == "dialogue":
                     turn = _DialogueTurn(crop_index, box, perf_counter(), (speaker, text, translation))
-                    if draft_index is None:
-                        if not self._same_as_last_turn(history, turn):
-                            history.append(turn)
-                    else:
-                        history[draft_index] = turn
+                    with self._commit_result(analysis):
+                        if draft_index is None:
+                            if not self._same_as_last_turn(history, turn):
+                                history.append(turn)
+                        else:
+                            history[draft_index] = turn
             if translation.strip():
                 lines.append(TranslatedLine(
                     box, matched_source, translation, role="speaker" if is_name else "dialogue",
                     _confirmed_name=confirmed is not None, _glossary=glossary,
+                    _speaker=speaker, _rules=rules,
                 ))
         return tuple(lines), token_count
 
@@ -2157,7 +2196,9 @@ class LiveTranslationSession:
                         canon_src = canonical_live_key(src) or self._normalize(src, True) or src.strip()
                         if canon_src and (len(canon_src) >= 6 or history.maxlen == 0):
                             cached_hit = read_cached_translation(
-                                contextual_cache, (role, speaker, rules, canon_src, ()),
+                                contextual_cache, contextual_cache_key(
+                                    role, speaker, rules, src, (), tuple(turn.context for turn in history),
+                                ),
                             )
                             if cached_hit is not None:
                                 cache_override = (src, cached_hit)
@@ -2203,6 +2244,8 @@ class LiveTranslationSession:
                 if hit is not None:
                     translation = hit
                     matched_script = True
+            if not matched_script and not assess_translation(source, translation).accepted:
+                continue
             if (
                 not matched_script
                 and contextual_cache is not None
@@ -2212,14 +2255,17 @@ class LiveTranslationSession:
             ):
                 canon = canonical_live_key(source) or self._normalize(source, True) or source.strip()
                 if canon and (len(canon) >= 6 or history.maxlen == 0):
-                    ctx_key = (role, speaker, rules, canon, ())
+                    ctx_key = contextual_cache_key(
+                        role, speaker, rules, source, (), tuple(turn.context for turn in history),
+                    )
                     cached = read_cached_translation(contextual_cache, ctx_key)
                     if cached is not None:
                         translation = cached
                     elif translation.strip():
-                        remember_translation(
-                            contextual_cache, ctx_key, translation, max_size=_CONTEXTUAL_CACHE_SIZE,
-                        )
+                        with self._commit_result(analysis):
+                            remember_translation(
+                                contextual_cache, ctx_key, translation, max_size=_CONTEXTUAL_CACHE_SIZE,
+                            )
             if not source.strip() or not translation.strip():
                 continue
             if role == "dialogue":
@@ -2227,10 +2273,11 @@ class LiveTranslationSession:
                 canon = canonical_live_key(source) or text
                 turn = _DialogueTurn(crop_index, out_box, perf_counter(), (speaker, text, translation))
                 draft_index = self._continuing_turn(history, crop_index, out_box, speaker, text, recent)
-                if draft_index is not None:
-                    history[draft_index] = turn
-                elif canon not in recent and text not in recent and not self._same_as_last_turn(history, turn):
-                    history.append(turn)
+                with self._commit_result(analysis):
+                    if draft_index is not None:
+                        history[draft_index] = turn
+                    elif canon not in recent and text not in recent and not self._same_as_last_turn(history, turn):
+                        history.append(turn)
             lines.append(TranslatedLine(out_box, source, translation, compact_background=fallback))
         return tuple(lines), tokens
 
@@ -2299,6 +2346,7 @@ class LiveTranslationSession:
                 game_script=script,
                 on_partial=emit_combined if publish_partial is not None else None,
                 track_inflight=track,
+                commit_result=lambda: self._commit_result(analysis),
             )
             combined = tuple(sorted((*script_lines, *translated_lines), key=lambda line: (line.box[1], line.box[0])))
             return combined, token_count
@@ -2309,6 +2357,7 @@ class LiveTranslationSession:
             game_script=script,
             on_partial=publish_partial,
             track_inflight=track,
+            commit_result=lambda: self._commit_result(analysis),
         )
 
     @staticmethod
@@ -2321,6 +2370,7 @@ class LiveTranslationSession:
         game_script: GameScript | None = None,
         on_partial: Callable[[tuple[TranslatedLine, ...], int | None], None] | None = None,
         track_inflight: Callable[[], AbstractContextManager[None]] | None = None,
+        commit_result: Callable[[], AbstractContextManager[None]] | None = None,
     ):
         script = game_script if (game_script is not None and game_script.entries) else None
         entries: list[tuple[Box, str, str | None, str | None]] = []
@@ -2380,9 +2430,13 @@ class LiveTranslationSession:
             with inflight_ctx:
                 results = models.translate(missing_texts, **call_kwargs)
             token_count = getattr(models, 'last_token_count', None)
-            for cache_key, translation in zip(missing_keys, results, strict=True):
-                translations[cache_key] = translation
-                remember_translation(cache, cache_key, translation)
+            with commit_result() if commit_result is not None else nullcontext():
+                for cache_key, translation in zip(missing_keys, results, strict=True):
+                    if assess_translation(missing[cache_key], translation).accepted:
+                        translations[cache_key] = translation
+                        remember_translation(cache, cache_key, translation)
+                    else:
+                        translations[cache_key] = ""
 
         lines = tuple(
             TranslatedLine(box, source, fixed if fixed is not None else translations[key])

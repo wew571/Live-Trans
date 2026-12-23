@@ -1087,7 +1087,7 @@ def test_typewriter_prefix_extension_is_not_treated_as_ocr_noise():
     ) is False
 
 
-def test_contextual_ocr_skips_retranslation_and_streaming_across_ellipsis_jitter_and_multi_turn_revisit():
+def test_contextual_ocr_reuses_jitter_but_retranslates_after_context_changes():
     class JitterStreamingModels(Models):
         supports_streaming = True
 
@@ -1182,22 +1182,21 @@ def test_contextual_ocr_skips_retranslation_and_streaming_across_ellipsis_jitter
         assert second.lines[0].translation.startswith("Bản dịch #2:")
         assert len(models.context_calls) == 2
         assert len(models.context_calls[1][1]) == 1
-        partials_after_second = len(seen_partials)
 
-        # Revisiting line A hits contextual_cache without calling translate_contextual or streaming partials.
+        # Revisiting A in a different conversation must not reuse its old-context translation.
         screen.show(np.full_like(screen.frame, revisit_a[0]))
         revisited = wait_final_source(revisit_a[1])
-        assert revisited.lines[0].translation == first_translation
-        assert len(models.context_calls) == 2
-        assert len(seen_partials) == partials_after_second
+        assert revisited.lines[0].translation.startswith("Bản dịch #3:")
+        assert len(models.context_calls) == 3
+        assert models.partial_emissions == ["Đang dịch #1", "Đang dịch #2", "Đang dịch #3"]
 
         # clear_context() clears contextual_cache so a post-clear replay translates fresh with empty history.
         session.clear_context()
         screen.show(np.full_like(screen.frame, post_clear_a[0]))
         replayed = wait_final_source(post_clear_a[1])
-        assert replayed.lines[0].translation.startswith("Bản dịch #3:")
-        assert len(models.context_calls) == 3
-        assert models.context_calls[2][1] == ()
+        assert replayed.lines[0].translation.startswith("Bản dịch #4:")
+        assert len(models.context_calls) == 4
+        assert models.context_calls[3][1] == ()
     finally:
         session.close()
 
@@ -1520,7 +1519,7 @@ def test_canonical_live_key_preserves_numeric_signs_decimals_and_fractions():
     assert canonical_live_key("だって――") == canonical_live_key("だって") == "だって"
     assert canonical_live_key("あ\u2212い") == "あい"
     assert canonical_live_key("あ\u2044い") == "あい"
-    assert canonical_live_key("a-b+c/d.e") == "abcde"
+    assert canonical_live_key("a-b+c/d.e") == "a-b+c/d.e"
     assert canonical_live_key("10.") == "10"
     assert canonical_live_key(".5") == "5"
     assert canonical_live_key("10-") == "10"
@@ -1666,7 +1665,7 @@ def test_live_text_processing_strips_lone_surrogates_and_preserves_valid_unicode
     assert canonical_live_key("\ud800\udc00\udfff") == ""
 
     key = canonical_live_key("Hello\ud83d, World\udc00!")
-    assert key == "helloworld!"
+    assert key == "hello,world!"
     key.encode("utf-8")
 
 
@@ -1775,5 +1774,3 @@ def test_ocr_and_vision_translation_paths_strip_lone_surrogates_from_source():
         rec_lines[0].source.encode("utf-8")
     finally:
         rec_session.close()
-
-

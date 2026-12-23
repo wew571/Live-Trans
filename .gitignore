@@ -24,3 +24,13 @@ nul
 /.archify/
 
 AGENTS.md
+/model_lab/
+
+# Local benchmark scratch and release helper files
+/bench_models/
+/bench_results/
+/bench_*.py
+/gen_release_notes.py
+/publish_release.py
+/release_notes_v*.md
+

@@ -100,16 +100,16 @@ def test_automatic_names_and_glossary_without_speaker_crop(history):
     try:
         update = wait_result(session, request=session.request_once(REGION))
         assert [(line.source, line.translation, line.role) for line in update.lines] == [
-            ("アリス", "Alice", "dialogue"), ("アリス、待って！", "? · アリス、待って！", "dialogue"),
+            ("アリス", "Alice", "speaker"), ("アリス、待って！", "Alice · アリス、待って！", "dialogue"),
         ]
         assert scene.calls == [
-            ("dialogue", "アリス、待って！", "", (), (("アリス", "Alice"),)),
+            ("dialogue", "アリス、待って！", "Alice", (), (("アリス", "Alice"),)),
         ]
         scene.values = (40, 0)
         wait_result(session, "アリス、行こう！", session.request_once(REGION))
         role, source, speaker, turns, glossary = scene.calls[-1]
         assert (role, source, speaker, glossary) == ("dialogue", "アリス、行こう！", "", (("アリス", "Alice"),))
-        expected_history = (("", "アリス、待って！", "? · アリス、待って！"),) if history else ()
+        expected_history = (("Alice", "アリス、待って！", "Alice · アリス、待って！"),) if history else ()
         assert turns == expected_history
     finally:
         session.close()
@@ -127,6 +127,41 @@ def test_automatic_names_keep_same_row_fragments_together():
         assert scene.calls == [
             ("dialogue", "アリス\u3000待って！", "", (), (("アリス", "Alice"),)),
         ]
+    finally:
+        session.close()
+
+
+def test_single_inline_dictionary_name_supplies_speaker_without_entering_history():
+    scene = Scene()
+    scene.detections[20] = [
+        ((2, 2, 25, 11), "アリス"),
+        ((2, 13, 60, 22), "待ってください！"),
+    ]
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("アリス", "Alice"),))
+    session = new_session(scene, dictionary, crops=(), history=2)
+    try:
+        update = wait_result(session, request=session.request_once(REGION))
+        assert scene.calls == [("dialogue", "待ってください！", "Alice", (), ())]
+        assert update.lines[0].role == "speaker"
+        assert update.lines[1].translation == "Alice · 待ってください！"
+    finally:
+        session.close()
+
+
+def test_multiple_inline_nameplates_do_not_guess_one_speaker():
+    scene = Scene()
+    scene.detections[20] = [
+        ((2, 2, 25, 11), "アリス"),
+        ((2, 13, 25, 22), "ボブ"),
+        ((2, 24, 60, 33), "待ってください！"),
+    ]
+    dictionary = GameDictionary()
+    dictionary.replace((GameTerm("アリス", "Alice"), GameTerm("ボブ", "Bob")))
+    session = new_session(scene, dictionary, crops=(), history=2)
+    try:
+        wait_result(session, request=session.request_once(REGION))
+        assert scene.calls[-1][2] == ""
     finally:
         session.close()
 
@@ -548,14 +583,14 @@ def test_fuzzy_dictionary_resolves_ocr_typo_without_speaker_crop():
     try:
         update = wait_result(session, request=session.request_once(REGION))
         assert [(line.source, line.translation, line.role) for line in update.lines] == [
-            ("デアリノングタクト", "Daring Tact", "dialogue"),
-            ("デアリノングタクト、待って！", "? · デアリノングタクト、待って！", "dialogue"),
+            ("デアリノングタクト", "Daring Tact", "speaker"),
+            ("デアリノングタクト、待って！", "Daring Tact · デアリノングタクト、待って！", "dialogue"),
         ]
         assert scene.calls == [
             (
                 "dialogue",
                 "デアリノングタクト、待って！",
-                "",
+                "Daring Tact",
                 (),
                 (("デアリノングタクト", "Daring Tact"),),
             ),
@@ -616,4 +651,3 @@ def test_dedicated_speaker_source_does_not_skip_qwen_when_dialogue_equals_confir
         ]
     finally:
         session.close()
-

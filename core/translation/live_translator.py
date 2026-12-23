@@ -15,7 +15,7 @@ from core.translation.live_ct2_assets import CT2_ASSETS, require_ct2_checkpoint
 from core.translation.live_ct2_tokenizers import load_nllb_onnx_tokenizer, load_portable_tokenizer as _load_portable_tokenizer
 from core.settings.ocr_settings import DEFAULT_JA_MODEL, JA_MODEL_KEYS
 from core.setup.setup_models import NLLB_CUSTOM_MODEL_KEY, NLLB_ONNX_FILES, resolve_model
-from core.translation.quality import assess_translation
+from core.translation.quality import assess_translation, normalize_source
 
 _ROOT = Path(__file__).resolve().parents[2]
 _BATCH_SIZE = 32
@@ -283,7 +283,7 @@ def load_translator(ja_model=DEFAULT_JA_MODEL, *, direct_japanese=False):
         english = {}
         japanese = {}
         for index, text in enumerate(texts):
-            text = normalize("NFKC", " ".join(text.split()))
+            text = normalize("NFKC", normalize_source(text, preserve_line_breaks=False))
             if _JAPANESE_SCRIPT.search(text):
                 japanese[index] = text
             elif _LATIN_SCRIPT.search(text):

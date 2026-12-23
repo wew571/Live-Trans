@@ -75,7 +75,7 @@ def test_qwen_uses_only_the_base_prompt_when_no_rule_is_selected(monkeypatch):
     prompt = request.call_args.args[1]["messages"][0]["content"]
     assert prompt.splitlines() == [
         "Dịch lời thoại tiếng Nhật hoặc tiếng Anh sang phụ đề tiếng Việt tự nhiên, sát ý.",
-        "Đầu vào là tên người nói và các dòng OCR thuộc một lượt thoại. Đọc các dòng như một đoạn liên tục.",
+        "Đầu vào là tên người nói nếu biết và các dòng văn bản thuộc một lượt thoại. Đọc các dòng như một đoạn liên tục.",
         "Chỉ trả về bản dịch của lời thoại, bỏ nhãn tên người nói. Giữ sắc thái, ngập ngừng và dấu ngoặc độc thoại nếu có.",
         "Không tự thêm chủ ngữ, sự kiện hay lời giải thích khi bản gốc mơ hồ.",
     ]
@@ -159,7 +159,7 @@ def test_contextual_dialogue_preserves_ocr_text_and_supplied_spelling(monkeypatc
     ) == "Buena Vista…!"
     current = request.call_args.args[1]["messages"][-1]["content"]
     assert '"ブエナビスタ", "Buena Vista"' in current
-    assert current.endswith("Lời thoại OCR:\nブエナビスタ……！")
+    assert current.endswith("Lời thoại:\nブエナビスタ……！")
 
 
 def test_contextual_qwen_retries_context_overflow_without_the_oldest_turn(monkeypatch):
@@ -2284,4 +2284,3 @@ def test_qwen_vision_fast_mode_skips_source_schema_and_streams_translation(monke
     assert deltas == ["Chào", "Chào buổi sáng."]
     assert sent_payloads[0]["response_format"]["schema"]["required"] == ["status", "translation"]
     assert "source" not in sent_payloads[0]["response_format"]["schema"]["properties"]
-

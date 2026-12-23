@@ -47,7 +47,8 @@ from core.translation.choice_batch import (
     parse_choice_batch_final,
     parse_choice_batch_stream,
 )
-from core.translation.quality import assess_translation
+from core.translation.quality import TranslationOutputError, assess_translation, normalize_source
+from core.translation.prompts import TEXT_SYSTEM_PROMPT, text_turn
 
 _LOG = logging.getLogger(__name__)
 
@@ -140,12 +141,7 @@ _VISION_FAST_RESPONSE = {"type": "json_object", "schema": {
     "additionalProperties": False,
 }}
 _VISION_FAST_SOURCE_PLACEHOLDER = "[Ảnh]"
-_TRANSLATE_PROMPT = "Dịch lời thoại tiếng Nhật hoặc tiếng Anh sang phụ đề tiếng Việt tự nhiên, sát ý."
-_TRANSLATE_STYLE = """Giữ sắc thái, ngập ngừng và dấu ngoặc độc thoại nếu có.
-Không tự thêm chủ ngữ, sự kiện hay lời giải thích khi bản gốc mơ hồ."""
-_SYSTEM_PROMPT = f"""{_TRANSLATE_PROMPT}
-Đầu vào là tên người nói và các dòng OCR thuộc một lượt thoại. Đọc các dòng như một đoạn liên tục.
-Chỉ trả về bản dịch của lời thoại, bỏ nhãn tên người nói. {_TRANSLATE_STYLE}"""
+_SYSTEM_PROMPT = TEXT_SYSTEM_PROMPT
 _VISION_PROMPT = """Transcribe only the Japanese or English text visible in the last image.
 Set status to readable only when you can clearly see actual text, uncertain for ambiguous marks, or no_text for no text.
 For readable text, source is the verbatim text and translation is in Vietnamese (tiếng Việt).
@@ -168,7 +164,7 @@ class QwenContextLimitError(RuntimeError):
     """The prompt and reserved output exceed the configured context."""
 
 
-class QwenOutputError(RuntimeError):
+class QwenOutputError(TranslationOutputError):
     """The model returned malformed or incomplete output for one request."""
 
 
@@ -724,7 +720,7 @@ class QwenTranslator:
             raise QwenCancelledError("Qwen translation cancelled.")
         self.last_token_count = None
         translations = [""] * len(texts)
-        inputs = [(index, text.strip()) for index, text in enumerate(texts) if _SOURCE_SCRIPT.search(text)]
+        inputs = [(index, normalize_source(text)) for index, text in enumerate(texts) if _SOURCE_SCRIPT.search(text)]
         if inputs:
             self._prepare_translation()
         for index, text in inputs:
@@ -740,6 +736,7 @@ class QwenTranslator:
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise QwenCancelledError("Qwen translation cancelled.")
+        text = normalize_source(text)
         self.last_token_count = None
         if not _SOURCE_SCRIPT.search(text):
             return ""
@@ -750,24 +747,13 @@ class QwenTranslator:
               "chính thức nếu biết. Các lượt trước chỉ cung cấp ngữ cảnh. "
               "Quy tắc của vùng hiện tại được ưu tiên nếu khác quy tắc dịch chung."
         )
-        current = (
-            f"Vùng tên người nói. Chỉ trả về tên.\nTên OCR:\n{text}"
-            if role == "speaker"
-            else (f"Người nói: {speaker}\nLời thoại OCR:\n{text}" if speaker else f"Lời thoại OCR:\n{text}")
-        )
-        if role == "dialogue" and glossary:
-            current = (
-                "Thuật ngữ bắt buộc (gốc → dịch):\n"
-                f"{json.dumps(glossary, ensure_ascii=False)}\n\n{current}"
-            )
+        current = text_turn(text, speaker=speaker, role=role, glossary=glossary)
         current = self._with_crop_rules(current, self._deduplicate_crop_rules(rules))
-        used_history = self._effective_history(system, history, role=role)
+        norm_history = tuple((old_speaker, normalize_source(source), translation) for old_speaker, source, translation in history)
+        used_history = self._effective_history(system, norm_history, role=role)
         prefix = [{"role": "system", "content": system}]
         for old_speaker, source, translation in used_history:
-            old_content = (
-                f"Người nói: {old_speaker}\nLời thoại OCR:\n{source}"
-                if old_speaker else f"Lời thoại OCR:\n{source}"
-            )
+            old_content = text_turn(source, speaker=old_speaker)
             prefix.extend((
                 {"role": "user", "content": old_content},
                 {"role": "assistant", "content": translation},
@@ -850,6 +836,8 @@ class QwenTranslator:
                 on_delta=on_delta, on_source=on_source, cancel_event=cancel_event,
             ),
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise QwenCancelledError("Qwen translation cancelled.")
         norm = normalize_live_text(source, True) if source else ""
         self._update_kv_state(
             system, prefix, used_history, role=role, speaker=speaker,
@@ -928,6 +916,8 @@ class QwenTranslator:
                     source = translation = ""
                 elif result["status"] != "readable" or not source or not translation:
                     raise ValueError("Incomplete Vision result")
+            if translation and not assess_translation(source, translation).accepted:
+                raise QwenOutputError("Invalid Vision translation")
         except (QwenCancelledError, QwenOutputError):
             raise
         except (OSError, http.client.HTTPException) as error:
@@ -996,7 +986,8 @@ class QwenTranslator:
             format_choice_batch_prompt(batch_sources), sp=speaker, rl="dialogue", gl=glossary,
         )
         current = self._with_crop_rules(current, self._deduplicate_crop_rules(rules))
-        used_history = self._effective_history(system, history, role="dialogue")
+        norm_history = tuple((old_speaker, norm_fn(source), translation) for old_speaker, source, translation in history)
+        used_history = self._effective_history(system, norm_history, role="dialogue")
         prefix = [{"role": "system", "content": system}]
         for old_speaker, source, translation in used_history:
             old_content = _fmt_turn(source, sp=old_speaker)
@@ -1055,7 +1046,7 @@ class QwenTranslator:
             response = self._complete(
                 messages if messages is not None else [
                     {"role": "system", "content": self._system_prompt},
-                    {"role": "user", "content": f"Người nói: (không rõ)\nLời thoại OCR:\n{text}"},
+                    {"role": "user", "content": text_turn(text)},
                 ],
                 min(512, max(132, len(text) * 2)) if max_tokens is None else max_tokens,
                 temperature=temperature,
