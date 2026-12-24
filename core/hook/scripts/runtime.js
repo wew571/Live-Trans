@@ -490,6 +490,7 @@
       (finalHex !== null ? "H:" + finalHex : "") +
       "|S:" +
       (state.speaker || "") +
+      (state.speakerHex ? "|SH:" + state.speakerHex : "") +
       (state.turn ? "|T:" + JSON.stringify(state.turn) : "");
     const now = Date.now();
     const prev = lastEmittedByStream.get(stream);
@@ -507,6 +508,7 @@
       hook: hookName,
       label: state.label || hookName + " (" + state.stream + ")",
       speaker: state.speaker || "",
+      ...(state.speakerHex ? { speakerHex: state.speakerHex } : {}),
       text: finalText,
       rawHex: finalHex,
       encoding: state.encoding || "utf-8",
@@ -821,6 +823,7 @@
           hook: opts.hook || "Hook",
           label: opts.label || "",
           speaker: opts.speaker || "",
+          speakerHex: typeof opts.speakerHex === "string" ? opts.speakerHex.toLowerCase() : "",
           hasText: hasText,
           textBuf: hasText ? chunkText : "",
           hasHex: hasHex,
@@ -840,6 +843,9 @@
         }
         if (opts.speaker) {
           state.speaker = opts.speaker;
+        }
+        if (typeof opts.speakerHex === "string" && opts.speakerHex.length > 0) {
+          state.speakerHex = opts.speakerHex.toLowerCase();
         }
         if (opts.encoding) {
           state.encoding = opts.encoding;

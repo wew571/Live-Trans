@@ -69,6 +69,9 @@ _NSCRIPTER_LIGATURES = str.maketrans(
     }
 )
 
+_SOFTPAL_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_SOFTPAL_TAG_RE = re.compile(r"<(?:(?:bkcolor|color|size)\s*=[^<>]*|/?(?:b|i|u))?>", re.IGNORECASE)
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -380,6 +383,11 @@ def _strip_nscripter_tags(text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
+def _strip_softpal_tags(text: str) -> str:
+    out = _SOFTPAL_BR_RE.sub("\n", text)
+    return _SOFTPAL_TAG_RE.sub("", out)
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -397,6 +405,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _RGSS_CODE_RE.sub("", text)
     if eid == "nscripter":
         return _strip_nscripter_tags(text)
+    if eid == "softpal":
+        return _strip_softpal_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
@@ -616,6 +626,7 @@ def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHo
     if not stream:
         return None
 
+    encoding = str(payload.get("encoding") or "auto")
     raw_text_field = payload.get("text")
     if isinstance(raw_text_field, str) and (raw_text_field or not payload.get("rawHex")):
         raw_text = _sanitize_decoded(raw_text_field)
@@ -627,13 +638,19 @@ def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHo
             raw_bytes = bytes.fromhex(raw_hex)
         except ValueError:
             return None
-        encoding = str(payload.get("encoding") or "auto")
         raw_text = decode_payload(raw_bytes, encoding)
 
     stripped_text = strip_engine_tags(raw_text, engine_id)
     deduped_text = deduplicate_repeated_text(stripped_text)
 
     raw_speaker = str(payload.get("speaker") or "")
+    if not raw_speaker.strip():
+        raw_speaker_hex = payload.get("speakerHex")
+        if isinstance(raw_speaker_hex, str) and raw_speaker_hex.strip():
+            try:
+                raw_speaker = decode_payload(bytes.fromhex(raw_speaker_hex), encoding)
+            except ValueError:
+                raw_speaker = ""
     cleaned_speaker_input = strip_engine_tags(_sanitize_decoded(raw_speaker), engine_id)
     speaker, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
 

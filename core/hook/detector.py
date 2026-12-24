@@ -20,6 +20,7 @@ __all__ = [
     "detect_engine",
     "find_chromium_renderer_pids",
     "has_pe_cli_header",
+    "has_pe_export",
     "has_win32_text_or_dynamic_imports",
     "resolve_nscripter_coff_symbols",
     "resolve_pe_coff_symbols",
@@ -31,6 +32,7 @@ EngineId = Literal[
     "artemis",
     "rgss",
     "nscripter",
+    "softpal",
     "unity",
     "dotnet",
     "webview",
@@ -117,6 +119,13 @@ _NSCRIPTER_PROFILE = EngineProfile(
     "nscripter",
     "NScripter / ONScripter",
     ("nscripter.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_SOFTPAL_PROFILE = EngineProfile(
+    "softpal",
+    "Softpal / Pal",
+    ("softpal.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -776,6 +785,161 @@ def resolve_pe_coff_symbols(
     return resolved
 
 
+def has_pe_export(pe_path: Path, export_names: frozenset[bytes] | set[bytes]) -> bool:
+    """Return True if a PE32/PE32+ image exports any symbol name in export_names."""
+    if not export_names:
+        return False
+    path = Path(pe_path)
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            dos = _read_exact(fh, 0, 0x40)
+            if dos is None or dos[:2] != b"MZ":
+                return False
+            (pe_off,) = struct.unpack_from("<I", dos, 0x3C)
+            nt_head = _read_exact(fh, pe_off, 24)
+            if nt_head is None or nt_head[:4] != b"PE\x00\x00":
+                return False
+
+            _, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", nt_head, 4)
+            if num_sections == 0 or num_sections > 1024 or opt_size < 104:
+                return False
+
+            opt_off = pe_off + 24
+            opt = _read_exact(fh, opt_off, opt_size)
+            if opt is None:
+                return False
+
+            (magic,) = struct.unpack_from("<H", opt, 0)
+            if magic == 0x010B:
+                rva_count_off = 92
+                export_dir_off = 96
+            elif magic == 0x020B:
+                rva_count_off = 108
+                export_dir_off = 112
+            else:
+                return False
+
+            if opt_size < export_dir_off + 8:
+                return False
+            (num_rva_and_sizes,) = struct.unpack_from("<I", opt, rva_count_off)
+            if num_rva_and_sizes < 1:
+                return False
+
+            export_rva, export_size = struct.unpack_from("<II", opt, export_dir_off)
+            if export_rva == 0 or export_size < 40:
+                return False
+
+            sec_table = _read_exact(fh, opt_off + opt_size, num_sections * 40)
+            if sec_table is None:
+                return False
+
+            sections: list[tuple[int, int, int, int]] = []
+            for idx in range(num_sections):
+                virtual_size, virtual_address, raw_size, raw_ptr = struct.unpack_from(
+                    "<IIII", sec_table, idx * 40 + 8
+                )
+                span = max(virtual_size, raw_size)
+                if span > 0:
+                    sections.append((virtual_address, span, raw_size, raw_ptr))
+
+            exp_off = _rva_to_offset(sections, export_rva)
+            if exp_off is None:
+                return False
+            exp_hdr = _read_exact(fh, exp_off, 40)
+            if exp_hdr is None:
+                return False
+            _, _, _, _, _, _, _, num_names, _, ent_rva, _ = struct.unpack_from(
+                "<IIHHIIIIIII", exp_hdr, 0
+            )
+            if num_names <= 0 or num_names > 65536 or ent_rva == 0:
+                return False
+            ent_off = _rva_to_offset(sections, ent_rva)
+            if ent_off is None:
+                return False
+            ent_bytes = _read_exact(fh, ent_off, num_names * 4)
+            if ent_bytes is None:
+                return False
+
+            for idx in range(num_names):
+                (name_rva,) = struct.unpack_from("<I", ent_bytes, idx * 4)
+                name_off = _rva_to_offset(sections, name_rva)
+                if name_off is None:
+                    continue
+                sym = _read_cstring(fh, name_off)
+                if sym in export_names:
+                    return True
+    except (OSError, struct.error, ValueError):
+        return False
+    return False
+
+
+_SOFTPAL_PAL_EXPORTS = frozenset(
+    {
+        b"PalFontDrawText",
+        b"PalSpriteCreateText",
+        b"PalSpriteCreateTextEx",
+    }
+)
+
+
+def _find_case_insensitive_file(directory: Path, lower_name: str) -> Path | None:
+    for entry in _iter_entries(directory):
+        try:
+            if entry.is_file() and entry.name.lower() == lower_name:
+                return entry
+        except OSError:
+            continue
+    return None
+
+
+def _has_softpal_pac_magic(roots: list[Path]) -> bool:
+    checked = 0
+    for root in roots:
+        for entry in _iter_entries(root):
+            try:
+                if not entry.is_file() or not entry.name.lower().endswith(".pac"):
+                    continue
+                with entry.open("rb") as fh:
+                    if fh.read(4) == b"PAC ":
+                        return True
+                checked += 1
+                if checked >= 8:
+                    return False
+            except OSError:
+                continue
+    return False
+
+
+def _is_softpal(roots: list[Path]) -> bool:
+    pal_dll: Path | None = None
+    for root in roots:
+        dll_dir = root / "dll"
+        if dll_dir.is_dir():
+            pal_dll = _find_case_insensitive_file(dll_dir, "pal.dll")
+            if pal_dll is not None:
+                break
+        pal_dll = _find_case_insensitive_file(root, "pal.dll")
+        if pal_dll is not None:
+            break
+
+    if pal_dll is None:
+        return False
+
+    if has_pe_export(pal_dll, _SOFTPAL_PAL_EXPORTS):
+        return True
+    if _has_softpal_pac_magic(roots):
+        return True
+    for root in roots:
+        if (
+            _find_case_insensitive_file(root, "script.src") is not None
+            or _find_case_insensitive_file(root, "text.dat") is not None
+        ):
+            return True
+    return False
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1075,6 +1239,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _KIRIKIRI_PROFILE
     if _is_nscripter(roots, exe_path):
         return _NSCRIPTER_PROFILE
+    if _is_softpal(roots):
+        return _SOFTPAL_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):
