@@ -47,6 +47,28 @@ _KIRIKIRI_TAG_RE = re.compile(
 
 _RGSS_CODE_RE = re.compile(r"\\(?:[cis]\[\d+\]|[.|!^><$])", re.IGNORECASE)
 
+_NSCRIPTER_WAIT_OR_SPEED_RE = re.compile(r"!(?:sd|[sdw]\d+)", re.IGNORECASE)
+_NSCRIPTER_COLOR_TAG_RE = re.compile(
+    r"(?<![A-Za-z0-9])#[0-9a-fA-F]{6}(?![0-9a-fA-F](?:[0-9a-fA-F]|$|\s))"
+)
+_NSCRIPTER_RUBY_RE = re.compile(r"\(([^()\r\n/]{1,24})/([\u3040-\u30ff]{1,24})\)")
+_PONSCRIPTER_STYLE_RE = re.compile(
+    r"~(?:[ibudr]|=0|[+-]?\d+|%\d+|#[0-9a-fA-F]{6}|[xy][+-]?\d+)(?:\s+(?:[ibudr]|=0|[+-]?\d+|%\d+|#[0-9a-fA-F]{6}|[xy][+-]?\d+))*~",
+    re.IGNORECASE,
+)
+_NSCRIPTER_TRAILING_CTRL_RE = re.compile(r"(?:[\\@_]+|\^@\^)$")
+_NSCRIPTER_LIGATURES = str.maketrans(
+    {
+        "\ufb00": "ff",
+        "\ufb01": "fi",
+        "\ufb02": "fl",
+        "\ufb03": "ffi",
+        "\ufb04": "ffl",
+        "\ufb05": "st",
+        "\ufb06": "st",
+    }
+)
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -342,6 +364,22 @@ def _strip_godot_tags(text: str) -> str:
     return out.replace(_GODOT_LB_SENTINEL, "[").replace(_GODOT_RB_SENTINEL, "]")
 
 
+def _strip_nscripter_tags(text: str) -> str:
+    out = text.translate(_NSCRIPTER_LIGATURES)
+    out = _PONSCRIPTER_STYLE_RE.sub("", out)
+    out = _NSCRIPTER_WAIT_OR_SPEED_RE.sub("", out)
+    out = _NSCRIPTER_COLOR_TAG_RE.sub("", out)
+    out = _NSCRIPTER_RUBY_RE.sub(r"\1", out)
+    cleaned_lines: list[str] = []
+    for line in out.splitlines():
+        stripped = line.rstrip()
+        if stripped.startswith("^") and len(stripped) > 1:
+            stripped = stripped[1:]
+        stripped = _NSCRIPTER_TRAILING_CTRL_RE.sub("", stripped)
+        cleaned_lines.append(stripped)
+    return "\n".join(cleaned_lines)
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -357,6 +395,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _KIRIKIRI_TAG_RE.sub("", converted)
     if eid in ("rgss", "rgss1", "rgss2", "rgss3"):
         return _RGSS_CODE_RE.sub("", text)
+    if eid == "nscripter":
+        return _strip_nscripter_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):

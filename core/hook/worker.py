@@ -556,6 +556,15 @@ def run_worker(
             script.on("message", on_message)
             script.load()
 
+            # 2.5. Optional engine-specific COFF symbol resolution (read-only PE inspection)
+            if profile.engine_id == "nscripter":
+                apply_syms_fn = getattr(script.exports_sync, "apply_engine_symbols", None)
+                if callable(apply_syms_fn):
+                    with suppress(Exception):
+                        coff_syms = detector.resolve_nscripter_coff_symbols(exe_path)
+                        if coff_syms:
+                            apply_syms_fn(coff_syms)
+
             # 3. Startup replay of saved auto-hooks (0 ms persistent native hooking)
             auto_hooks_armed = False
             saved_cfg = load_game_hook_config(root_path, exe_path)

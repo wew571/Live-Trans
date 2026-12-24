@@ -21,6 +21,8 @@ __all__ = [
     "find_chromium_renderer_pids",
     "has_pe_cli_header",
     "has_win32_text_or_dynamic_imports",
+    "resolve_nscripter_coff_symbols",
+    "resolve_pe_coff_symbols",
 ]
 
 EngineId = Literal[
@@ -28,6 +30,7 @@ EngineId = Literal[
     "kirikiri",
     "artemis",
     "rgss",
+    "nscripter",
     "unity",
     "dotnet",
     "webview",
@@ -109,6 +112,13 @@ _RGSS_PROFILE = EngineProfile(
 )
 _KIRIKIRI_PROFILE = EngineProfile(
     "kirikiri", "Kirikiri", ("kirikiri.js", "win32_gdi.js", "auto_discover.js"), None, False
+)
+_NSCRIPTER_PROFILE = EngineProfile(
+    "nscripter",
+    "NScripter / ONScripter",
+    ("nscripter.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
 )
 _DOTNET_PROFILE = EngineProfile(
     "dotnet",
@@ -644,6 +654,142 @@ def _is_kirikiri(roots: list[Path]) -> bool:
     return False
 
 
+_NSCRIPTER_EXACT_SCRIPTS = frozenset({"nscript.dat", "nscript.___", "0.utf"})
+_NSCRIPTER_CFG_MARKERS = frozenset({"ons.cfg", "pns.cfg"})
+
+
+def _is_nscripter(roots: list[Path], exe_path: Path) -> bool:
+    exe_lower = exe_path.name.lower()
+    exe_has_brand = any(tok in exe_lower for tok in ("onscripter", "ponscripter", "nscr"))
+    for root in roots:
+        names: set[str] = set()
+        for entry in _iter_entries(root):
+            try:
+                if entry.is_file():
+                    names.add(entry.name.lower())
+            except OSError:
+                continue
+        if not names:
+            continue
+        if names & _NSCRIPTER_EXACT_SCRIPTS:
+            return True
+        if any(n.endswith((".nsa", ".sar")) for n in names):
+            return True
+        has_plain_script = "0.txt" in names or "00.txt" in names
+        has_cfg = bool(names & _NSCRIPTER_CFG_MARKERS)
+        if has_cfg and (has_plain_script or "default.ttf" in names or any(n.startswith("sdl") and n.endswith(".dll") for n in names)):
+            return True
+        if has_plain_script and (
+            exe_has_brand
+            or ("default.ttf" in names and any(n.startswith("sdl") and n.endswith(".dll") for n in names))
+            or any(
+                n.endswith((".exe", ".dll")) and any(tok in n for tok in ("onscripter", "ponscripter", "nscr"))
+                for n in names
+            )
+        ):
+            return True
+    return False
+
+
+def resolve_pe_coff_symbols(
+    pe_path: Path,
+    matchers: dict[str, Callable[[str], bool]],
+) -> dict[str, int]:
+    """Read standard PE/COFF `.text` symbol RVAs from disk (used for unstripped MinGW binaries)."""
+    path = Path(pe_path)
+    resolved: dict[str, int] = {}
+    if not matchers:
+        return resolved
+    try:
+        if not path.is_file():
+            return resolved
+        with path.open("rb") as fh:
+            dos = _read_exact(fh, 0, 0x40)
+            if dos is None or dos[:2] != b"MZ":
+                return resolved
+            (pe_off,) = struct.unpack_from("<I", dos, 0x3C)
+            nt_head = _read_exact(fh, pe_off, 24)
+            if nt_head is None or nt_head[:4] != b"PE\x00\x00":
+                return resolved
+            _, num_sections, _, ptr_sym, num_sym, opt_size, _ = struct.unpack_from(
+                "<HHIIIHH", nt_head, 4
+            )
+            if ptr_sym == 0 or num_sym == 0 or num_sym > 500_000 or num_sections == 0 or num_sections > 256:
+                return resolved
+
+            sec_table = _read_exact(fh, pe_off + 24 + opt_size, num_sections * 40)
+            if sec_table is None:
+                return resolved
+            sec_vaddrs: list[int] = []
+            for idx in range(num_sections):
+                (_, vaddr, _, _) = struct.unpack_from("<IIII", sec_table, idx * 40 + 8)
+                sec_vaddrs.append(int(vaddr))
+
+            sym_bytes_len = num_sym * 18
+            sym_data = _read_exact(fh, ptr_sym, sym_bytes_len)
+            if sym_data is None:
+                return resolved
+
+            strtab_off = ptr_sym + sym_bytes_len
+            strtab_hdr = _read_exact(fh, strtab_off, 4)
+            if strtab_hdr is None:
+                return resolved
+            (strtab_len,) = struct.unpack("<I", strtab_hdr)
+            if strtab_len < 4 or strtab_len > 32 * 1024 * 1024:
+                return resolved
+            strtab = _read_exact(fh, strtab_off, strtab_len)
+            if strtab is None:
+                return resolved
+
+            remaining = dict(matchers)
+            idx = 0
+            while idx < num_sym and remaining:
+                rec_off = idx * 18
+                raw_name = sym_data[rec_off : rec_off + 8]
+                val, sec_num, _, storage_class, num_aux = struct.unpack_from(
+                    "<IhHBB", sym_data, rec_off + 8
+                )
+                idx += 1 + num_aux
+                if sec_num <= 0 or sec_num > len(sec_vaddrs) or storage_class not in (2, 3):
+                    continue
+                z, str_off = struct.unpack("<II", raw_name)
+                if z == 0:
+                    if str_off < 4 or str_off >= strtab_len:
+                        continue
+                    end = strtab.find(b"\x00", str_off)
+                    if end == -1:
+                        continue
+                    sym_name = strtab[str_off:end].decode("ascii", errors="ignore")
+                else:
+                    sym_name = raw_name.rstrip(b"\x00").decode("ascii", errors="ignore")
+                if not sym_name:
+                    continue
+                rva = sec_vaddrs[sec_num - 1] + int(val)
+                if rva <= 0:
+                    continue
+                for role in list(remaining):
+                    if remaining[role](sym_name):
+                        resolved[role] = rva
+                        del remaining[role]
+    except (OSError, struct.error, ValueError):
+        return resolved
+    return resolved
+
+
+def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
+    """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
+    matchers: dict[str, Callable[[str], bool]] = {
+        "ponscripter_draw_char": lambda s: "PonscripterLabel" in s and "8drawChar" in s and not s.startswith("."),
+        "ponscripter_draw_glyph": lambda s: "PonscripterLabel" in s and "9drawGlyph" in s and not s.startswith("."),
+        "ponscripter_draw_string": lambda s: "PonscripterLabel" in s and "10drawString" in s and not s.startswith("."),
+        "onscripter_draw_char": lambda s: "ONScripter" in s and "8drawChar" in s and not s.startswith("."),
+        "onscripter_draw_glyph": lambda s: "ONScripter" in s and "9drawGlyph" in s and not s.startswith("."),
+        "ttf_glyph_metrics": lambda s: s in ("_TTF_GlyphMetrics", "TTF_GlyphMetrics"),
+        "ft_load_char": lambda s: s in ("_FT_Load_Char", "FT_Load_Char"),
+    }
+    return resolve_pe_coff_symbols(pe_path, matchers)
+
+
 def _is_godot_dotnet(game_dir: Path) -> bool:
     if (
         (game_dir / "coreclr.dll").is_file()
@@ -927,6 +1073,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _RGSS_PROFILE
     if _is_kirikiri(roots):
         return _KIRIKIRI_PROFILE
+    if _is_nscripter(roots, exe_path):
+        return _NSCRIPTER_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):

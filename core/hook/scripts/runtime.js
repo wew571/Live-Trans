@@ -988,5 +988,10 @@
         ? HookRuntime.installDotnetHooks(descriptors)
         : 0;
     },
+    applyEngineSymbols(symbols) {
+      return typeof HookRuntime.applyEngineSymbols === "function"
+        ? HookRuntime.applyEngineSymbols(symbols)
+        : 0;
+    },
   };
 })();
