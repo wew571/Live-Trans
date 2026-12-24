@@ -242,6 +242,9 @@ def test_all_engine_scripts_use_only_frida17_compatible_apis() -> None:
     for js_path in ENGINE_SCRIPT_PATHS:
         assert js_path.is_file(), f"Missing engine adapter script: {js_path}"
 
+    all_js_paths = sorted(SCRIPTS_DIR.glob("*.js"))
+    assert len(all_js_paths) >= len(ENGINE_SCRIPT_PATHS)
+
     forbidden_patterns = [
         ("Module.findExportByName(non-null, ...)", re.compile(r"\bModule\.findExportByName\s*\(\s*(?!null\b)")),
         ("Module.getExportByName(...)", re.compile(r"\bModule\.getExportByName\s*\(")),
@@ -251,7 +254,7 @@ def test_all_engine_scripts_use_only_frida17_compatible_apis() -> None:
         ("Memory.write*(...)", re.compile(r"\bMemory\.write\w*\s*\(")),
     ]
 
-    for js_path in ENGINE_SCRIPT_PATHS:
+    for js_path in all_js_paths:
         raw = js_path.read_text(encoding="utf-8")
         assert raw.strip(), f"Empty script: {js_path}"
         cleaned = _strip_js_comments(raw)

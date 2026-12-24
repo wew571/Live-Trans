@@ -42,6 +42,7 @@
   const pendingByStream = new Map();
   const lastEmittedByStream = new Map();
   const claimedThreads = new Map();
+  const claimedAddresses = new Set();
   const cleanupCallbacks = [];
   const keepAliveRefs = [];
 
@@ -584,6 +585,20 @@
       return true;
     },
 
+    claimAddress(addr) {
+      if (!addr || addr.isNull()) {
+        return;
+      }
+      claimedAddresses.add(addr.toString());
+    },
+
+    isAddressClaimed(addr) {
+      if (!addr || addr.isNull()) {
+        return false;
+      }
+      return claimedAddresses.has(addr.toString());
+    },
+
     findModule(name) {
       if (!name || typeof name !== "string") {
         return null;
@@ -909,6 +924,7 @@
       pendingByStream.clear();
       lastEmittedByStream.clear();
       claimedThreads.clear();
+      claimedAddresses.clear();
 
       try {
         Interceptor.detachAll();

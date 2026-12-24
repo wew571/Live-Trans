@@ -288,7 +288,7 @@ def _event_speaker(event) -> str:
 
 
 def _is_fallback_stream_id(stream_id: str | None) -> bool:
-    return isinstance(stream_id, str) and stream_id.startswith(("krkr:glyph|", "gdi:"))
+    return isinstance(stream_id, str) and stream_id.startswith(("krkr:glyph|", "gdi:", "font:"))
 
 
 def _has_alnum_content(value: str) -> bool:

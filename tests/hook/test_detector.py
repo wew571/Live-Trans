@@ -587,6 +587,25 @@ def test_pe_import_probe_handles_pe32_dynamic_thunks_sibling_dlls_and_malformed_
     )
     assert has_win32_text_or_dynamic_imports(pe32_freetype) is True
 
+    pe32_libfreetype = tmp_path / "pe32_libft.exe"
+    pe32_libfreetype.write_bytes(
+        _build_pe_bytes(pe32_plus=False, imports=[("libfreetype-6.dll", ["FT_Load_Char"])])
+    )
+    assert has_win32_text_or_dynamic_imports(pe32_libfreetype) is True
+
+    pe32_sdl_ttf = tmp_path / "pe32_sdl_ttf.exe"
+    pe32_sdl_ttf.write_bytes(
+        _build_pe_bytes(pe32_plus=False, imports=[("SDL2_ttf.dll", ["TTF_RenderUTF8_Blended"])])
+    )
+    assert has_win32_text_or_dynamic_imports(pe32_sdl_ttf) is True
+    assert detect_engine(pe32_sdl_ttf) == EngineProfile(
+        "unknown_gdi",
+        "Win32 GDI Fallback",
+        ("win32_gdi.js", "auto_discover.js"),
+        None,
+        False,
+    )
+
     kernel_no_dyn = tmp_path / "kernel_sleep_only.exe"
     kernel_no_dyn.write_bytes(
         _build_pe_bytes(pe32_plus=True, imports=[("KERNEL32.dll", [1, "Sleep", "ExitProcess"])])

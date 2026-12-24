@@ -86,6 +86,12 @@ def test_stream_config_paths_match_normcase_sha256_keying(tmp_path: Path) -> Non
         "auto:Game.exe+0x4020|r8+sso16|utf-16-le",
         "auto:Game32.exe+0x1234|ecx+sso8|cp932",
         "auto:Game32.exe+0x1234|stack0+sso16|utf-16-le",
+        "auto:DelphiVN.exe+0x4a10|eax|cp932",
+        "auto:DelphiVN.exe+0x4a10|eax+0x4|utf-16-le",
+        "auto:DelphiVN.exe+0x4a10|eax+0xc|cp932",
+        "auto:DelphiVN.exe+0x4a10|eax+off0x10|utf-8",
+        "auto:DelphiVN.exe+0x4a10|eax+sso8|cp932",
+        "auto:DelphiVN.exe+0x4a10|eax+sso16|utf-16-le",
     ],
 )
 def test_is_valid_auto_hook_spec_accepts_valid_specs(spec: str) -> None:

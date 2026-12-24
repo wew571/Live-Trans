@@ -15,6 +15,7 @@ import frida
 import pytest
 
 from core.hook.auto_hook_store import is_valid_auto_hook_spec
+from core.hook.dotnet_probe import find_csc_compiler
 from core.hook.text_cleaner import clean_hook_event
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -726,11 +727,13 @@ sys.stdout.flush()
         script2 = None
         session.detach()
         session = None
+        # Allow frida-agent-32.dll async FreeLibraryAndExitThread to finish before WoW64 process exit.
+        time.sleep(0.4)
 
         child.stdin.write("EXIT\n")
         child.stdin.flush()
         assert child.stdout.readline().strip() == "BYE"
-        assert child.wait(timeout=3.0) == 0
+        assert child.wait(timeout=15.0) == 0
     finally:
         if script2 is not None:
             try:
@@ -906,11 +909,13 @@ sys.stdout.flush()
         script = None
         session.detach()
         session = None
+        # Allow frida-agent-32.dll async FreeLibraryAndExitThread to finish before WoW64 process exit.
+        time.sleep(0.4)
 
         child.stdin.write("EXIT\n")
         child.stdin.flush()
         assert child.stdout.readline().strip() == "BYE"
-        assert child.wait(timeout=3.0) == 0
+        assert child.wait(timeout=15.0) == 0
     finally:
         if script is not None:
             try:
@@ -1138,11 +1143,13 @@ sys.stdout.flush()
         script = None
         session.detach()
         session = None
+        # Allow frida-agent-32.dll async FreeLibraryAndExitThread to finish before WoW64 process exit.
+        time.sleep(0.4)
 
         child.stdin.write("EXIT\n")
         child.stdin.flush()
         assert child.stdout.readline().strip() == "BYE"
-        assert child.wait(timeout=3.0) == 0
+        assert child.wait(timeout=15.0) == 0
     finally:
         if script is not None:
             try:
@@ -1325,11 +1332,13 @@ sys.stdout.flush()
         script = None
         session.detach()
         session = None
+        # Allow frida-agent-32.dll async FreeLibraryAndExitThread to finish before WoW64 process exit.
+        time.sleep(0.4)
 
         child.stdin.write("EXIT\n")
         child.stdin.flush()
         assert child.stdout.readline().strip() == "BYE"
-        assert child.wait(timeout=3.0) == 0
+        assert child.wait(timeout=15.0) == 0
     finally:
         if script is not None:
             try:
@@ -1631,7 +1640,7 @@ sys.stdout.flush()
         child.stdin.write("EXIT\n")
         child.stdin.flush()
         assert child.stdout.readline().strip() == "BYE"
-        assert child.wait(timeout=3.0) == 0
+        assert child.wait(timeout=15.0) == 0
     finally:
         if script is not None:
             try:
@@ -1860,7 +1869,7 @@ sys.stdout.flush()
         child.stdin.write("EXIT\n")
         child.stdin.flush()
         assert child.stdout.readline().strip() == "BYE"
-        assert child.wait(timeout=3.0) == 0
+        assert child.wait(timeout=15.0) == 0
     finally:
         if script is not None:
             try:
@@ -2030,7 +2039,372 @@ sys.stdout.flush()
         child.stdin.write("EXIT\n")
         child.stdin.flush()
         assert child.stdout.readline().strip() == "BYE"
-        assert child.wait(timeout=3.0) == 0
+        assert child.wait(timeout=15.0) == 0
+    finally:
+        if script is not None:
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3)
+
+
+def _build_pe32_delphi_eax_test_dll(dll_path: Path) -> Path:
+    """Build a valid PE32 (x86) DLL simulating Borland/Delphi `register` (`EAX`) calling convention."""
+    text_buf = bytearray(0x180)
+    for i in range(len(text_buf)):
+        text_buf[i] = 0xCC
+
+    dll_main = b"\xb8\x01\x00\x00\x00\xc2\x0c\x00"
+    text_buf[0x00 : 0x00 + len(dll_main)] = dll_main
+
+    # CallDelphiDirectA (RVA 0x1040, cdecl): takes holder ptr where [holder+0x40] = strPtr,
+    # loads EAX = [holder+0x40], calls DelphiDirectEax (RVA 0x1080). Because +0x40 is not a
+    # probed slot on CallDelphiDirectA, live discovery must promote DelphiDirectEax via `eax`.
+    call_dir_pre = b"\x55\x89\xe5\x8b\x45\x08\x8b\x40\x40"
+    rel_dir = 0x1080 - (0x1040 + len(call_dir_pre) + 5)
+    call_dir = call_dir_pre + b"\xe8" + struct.pack("<i", rel_dir) + b"\x5d\xc3"
+    text_buf[0x40 : 0x40 + len(call_dir)] = call_dir
+
+    delphi_dir = b"\x55\x89\xe5" + (b"\x90" * 16) + b"\x0f\xb6\x08\x31\xc0\x5d\xc3"
+    text_buf[0x80 : 0x80 + len(delphi_dir)] = delphi_dir
+
+    call_obj_pre = b"\x55\x89\xe5\x8b\x45\x08"
+    rel_obj = 0x1100 - (0x10C0 + len(call_obj_pre) + 5)
+    call_obj = call_obj_pre + b"\xe8" + struct.pack("<i", rel_obj) + b"\x5d\xc3"
+    text_buf[0xC0 : 0xC0 + len(call_obj)] = call_obj
+
+    delphi_obj = b"\x55\x89\xe5" + (b"\x90" * 16) + b"\x8b\x48\x04\x0f\xb6\x09\x31\xc0\x5d\xc3"
+    text_buf[0x100 : 0x100 + len(delphi_obj)] = delphi_obj
+
+    exports = sorted(
+        [
+            ("CallDelphiDirectA", 0x1040),
+            ("CallDelphiSelfObjA", 0x10C0),
+            ("DelphiDirectEax", 0x1080),
+            ("DelphiSelfObjEax", 0x1100),
+        ],
+        key=lambda kv: kv[0].encode("ascii"),
+    )
+
+    text_vsize = len(text_buf)
+    text_raw_size = _align_up(text_vsize, 0x200)
+    text_raw = bytes(text_buf).ljust(text_raw_size, b"\x00")
+    text_vspan = _align_up(text_vsize, 0x1000)
+
+    rdata_rva = 0x1000 + text_vspan
+    num_exports = len(exports)
+    eat_off = 40
+    ent_off = eat_off + num_exports * 4
+    eot_off = ent_off + num_exports * 4
+    strings_off = eot_off + _align_up(num_exports * 2, 4)
+
+    str_blob = bytearray()
+    dll_name_rva = rdata_rva + strings_off
+    str_blob.extend(dll_path.name.encode("ascii") + b"\x00")
+    name_rvas: list[int] = []
+    for sym_name, _ in exports:
+        name_rvas.append(rdata_rva + strings_off + len(str_blob))
+        str_blob.extend(sym_name.encode("ascii") + b"\x00")
+
+    export_dir = struct.pack(
+        "<IIHHIIIIIII",
+        0, 0, 0, 0,
+        dll_name_rva,
+        1,
+        num_exports,
+        num_exports,
+        rdata_rva + eat_off,
+        rdata_rva + ent_off,
+        rdata_rva + eot_off,
+    )
+    eat_bytes = b"".join(struct.pack("<I", rva) for _, rva in exports)
+    ent_bytes = b"".join(struct.pack("<I", rva) for rva in name_rvas)
+    eot_bytes = b"".join(struct.pack("<H", idx) for idx in range(num_exports)).ljust(
+        strings_off - eot_off, b"\x00"
+    )
+    rdata_payload = export_dir + eat_bytes + ent_bytes + eot_bytes + bytes(str_blob)
+    rdata_vsize = len(rdata_payload)
+    rdata_raw_size = _align_up(rdata_vsize, 0x200)
+    rdata_raw = rdata_payload.ljust(rdata_raw_size, b"\x00")
+    rdata_vspan = _align_up(rdata_vsize, 0x1000)
+
+    reloc_rva = rdata_rva + rdata_vspan
+    reloc_payload = struct.pack("<IIHH", 0x1000, 12, 0, 0)
+    reloc_raw = reloc_payload.ljust(0x200, b"\x00")
+    size_of_image = reloc_rva + 0x1000
+
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+
+    file_hdr = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 224, 0x2102)
+    opt_fixed = struct.pack(
+        "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+        0x010B, 14, 0,
+        text_raw_size, rdata_raw_size + 0x200, 0,
+        0x1000, 0x1000, rdata_rva,
+        0x10000000,
+        0x1000, 0x200,
+        6, 0, 0, 0, 6, 0,
+        0, size_of_image, 0x200, 0,
+        3, 0x0140,
+        0x100000, 0x1000, 0x100000, 0x1000,
+        0, 16,
+    )
+    data_dirs = bytearray(16 * 8)
+    struct.pack_into("<II", data_dirs, 0, rdata_rva, len(rdata_payload))
+    struct.pack_into("<II", data_dirs, 5 * 8, reloc_rva, len(reloc_payload))
+
+    def _sec(name: bytes, vsize: int, vaddr: int, rsize: int, rptr: int, chars: int) -> bytes:
+        return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00"), vsize, vaddr, rsize, rptr, 0, 0, 0, 0, chars)
+
+    text_ptr = 0x200
+    rdata_ptr = text_ptr + text_raw_size
+    reloc_ptr = rdata_ptr + rdata_raw_size
+    secs = (
+        _sec(b".text", text_vsize, 0x1000, text_raw_size, text_ptr, 0x60000020)
+        + _sec(b".rdata", rdata_vsize, rdata_rva, rdata_raw_size, rdata_ptr, 0x40000040)
+        + _sec(b".reloc", len(reloc_payload), reloc_rva, 0x200, reloc_ptr, 0x42000040)
+    )
+    headers = (bytes(dos) + b"PE\x00\x00" + file_hdr + opt_fixed + bytes(data_dirs) + secs).ljust(0x200, b"\x00")
+    dll_path.write_bytes(headers + text_raw + rdata_raw + reloc_raw)
+    return dll_path
+
+
+def test_auto_discover_ia32_delphi_eax_register_replay_and_probe(tmp_path: Path) -> None:
+    """Verify x86 Delphi `register` (`eax` & `eax+0x4`) replay and live PAGE_GUARD discovery on WoW64."""
+    csc = find_csc_compiler()
+    if csc is None:
+        pytest.skip("Windows csc.exe not available for x86 Delphi test target")
+
+    from core.hook.worker import encode_discovery_samples
+
+    dll_path = _build_pe32_delphi_eax_test_dll(tmp_path / "mock_delphi_ia32.dll")
+    seed_line = "これはデルファイのテスト文字列です。"
+    next_line = "次のセリフも正常に取得できました！"
+    obj_line = "オブジェクト経由のセリフも取得完了。"
+
+    seed_hex = seed_line.encode("cp932").hex()
+    next_hex = next_line.encode("cp932").hex()
+    obj_hex = obj_line.encode("cp932").hex()
+
+    cs_src = f"""
+using System;
+using System.Runtime.InteropServices;
+
+static class Program
+{{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr LoadLibraryW(string path);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    static extern IntPtr GetProcAddress(IntPtr hMod, string name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr VirtualAlloc(IntPtr addr, uint size, uint type, uint prot);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate void CallPtrDelegate(IntPtr ptr);
+
+    static byte[] FromHex(string hex)
+    {{
+        byte[] outBytes = new byte[hex.Length / 2 + 1];
+        for (int i = 0; i < hex.Length / 2; i++)
+            outBytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+        outBytes[outBytes.Length - 1] = 0;
+        return outBytes;
+    }}
+
+    static void Main()
+    {{
+        IntPtr hMod = LoadLibraryW(@"{dll_path}");
+        if (hMod == IntPtr.Zero) Environment.Exit(11);
+        var callDirect = (CallPtrDelegate)Marshal.GetDelegateForFunctionPointer(
+            GetProcAddress(hMod, "CallDelphiDirectA"), typeof(CallPtrDelegate));
+        var callObj = (CallPtrDelegate)Marshal.GetDelegateForFunctionPointer(
+            GetProcAddress(hMod, "CallDelphiSelfObjA"), typeof(CallPtrDelegate));
+
+        IntPtr page = VirtualAlloc(IntPtr.Zero, 0x2000, 0x3000, 0x04);
+        byte[] seedBytes = FromHex("{seed_hex}");
+        byte[] nextBytes = FromHex("{next_hex}");
+        byte[] objBytes = FromHex("{obj_hex}");
+
+        IntPtr seedPtr = IntPtr.Add(page, 0x100);
+        IntPtr nextPtr = IntPtr.Add(page, 0x300);
+        IntPtr objStrPtr = IntPtr.Add(page, 0x500);
+        IntPtr objStruct = IntPtr.Add(page, 0x1100);
+        IntPtr seedHolder = IntPtr.Add(page, 0x1200);
+        IntPtr nextHolder = IntPtr.Add(page, 0x1300);
+        Marshal.Copy(seedBytes, 0, seedPtr, seedBytes.Length);
+        Marshal.Copy(nextBytes, 0, nextPtr, nextBytes.Length);
+        Marshal.Copy(objBytes, 0, objStrPtr, objBytes.Length);
+        Marshal.WriteInt32(objStruct, 0, 0x12345678);
+        Marshal.WriteInt32(objStruct, 4, objStrPtr.ToInt32());
+        Marshal.WriteInt32(seedHolder, 0x40, seedPtr.ToInt32());
+        Marshal.WriteInt32(nextHolder, 0x40, nextPtr.ToInt32());
+
+        Console.WriteLine("READY|0x" + ((uint)page.ToInt32()).ToString("x"));
+        Console.Out.Flush();
+
+        string cmd;
+        while ((cmd = Console.ReadLine()) != null)
+        {{
+            if (cmd == "REPLAY")
+            {{
+                callDirect(nextHolder);
+                callObj(objStruct);
+                Console.WriteLine("REPLAY_DONE");
+                Console.Out.Flush();
+            }}
+            else if (cmd == "DISCOVER")
+            {{
+                callDirect(seedHolder);
+                Console.WriteLine("DISCOVER_STEP1");
+                Console.Out.Flush();
+            }}
+            else if (cmd == "CONFIRM")
+            {{
+                callDirect(nextHolder);
+                Console.WriteLine("DISCOVER_STEP2");
+                Console.Out.Flush();
+            }}
+            else if (cmd == "EXIT")
+            {{
+                callDirect(nextHolder);
+                Console.WriteLine("BYE");
+                Console.Out.Flush();
+                break;
+            }}
+        }}
+    }}
+}}
+"""
+    cs_path = tmp_path / "delphi_x86_host.cs"
+    exe_path = tmp_path / "delphi_x86_host.exe"
+    cs_path.write_text(cs_src, encoding="utf-8")
+    comp = subprocess.run(
+        [str(csc), "/nologo", "/optimize+", "/target:exe", "/platform:x86", f"/out:{exe_path}", str(cs_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert comp.returncode == 0, f"csc x86 compile failed: {comp.stdout}\n{comp.stderr}"
+
+    child = subprocess.Popen(
+        [str(exe_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    session = None
+    script = None
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        ready = child.stdout.readline().strip()
+        assert ready.startswith("READY|0x"), f"Unexpected host ready output: {ready!r}"
+        page_hex = ready.split("|", 1)[1]
+
+        cfg = {
+            "allowModuleNames": [dll_path.name],
+            "scanRanges": [{"base": page_hex, "size": 0x2000}],
+        }
+        bundle = (
+            f"globalThis.__MGL_AUTO_DISCOVER_TEST_CONFIG = {json.dumps(cfg)};\n"
+            + RUNTIME_JS.read_text(encoding="utf-8")
+            + "\n"
+            + AUTO_DISCOVER_JS.read_text(encoding="utf-8")
+        )
+        messages: list[dict[str, Any]] = []
+        errors: list[Any] = []
+        lock = threading.Lock()
+
+        def on_msg(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send" and isinstance(message.get("payload"), dict):
+                with lock:
+                    messages.append(message["payload"])
+            elif message.get("type") == "error":
+                with lock:
+                    errors.append(message)
+
+        session = frida.attach(child.pid)
+        script = session.create_script(bundle)
+        script.on("message", on_msg)
+        script.load()
+
+        spec_direct = f"auto:{dll_path.name}+0x1080|eax|cp932"
+        spec_obj = f"auto:{dll_path.name}+0x1100|eax+0x4|cp932"
+        assert is_valid_auto_hook_spec(spec_direct)
+        assert is_valid_auto_hook_spec(spec_obj)
+        applied = script.exports_sync.apply_auto_hooks([spec_direct, spec_obj])
+        assert applied == 2, f"Expected both Delphi eax specs to apply, got {applied}"
+
+        child.stdin.write("REPLAY\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "REPLAY_DONE"
+        assert _wait_for_predicate(
+            lambda: len([m for m in messages if m.get("type") == "text_event"]) >= 2,
+            timeout=3.0,
+        ), f"Expected 2 Delphi replay events, got {messages}, errors={errors}"
+        assert errors == []
+
+        replay_texts = set()
+        for m in messages:
+            if m.get("type") == "text_event":
+                cleaned = clean_hook_event(m, engine_id="unknown_native")
+                assert cleaned is not None
+                replay_texts.add(cleaned.text)
+        assert replay_texts == {next_line, obj_line}
+
+        script.exports_sync.dispose()
+        script.unload()
+        messages.clear()
+
+        script = session.create_script(bundle)
+        script.on("message", on_msg)
+        script.load()
+
+        res = script.exports_sync.discover_hooks(encode_discovery_samples([seed_line]), 5000)
+        assert res["ok"] is True
+
+        child.stdin.write("DISCOVER\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "DISCOVER_STEP1"
+        time.sleep(0.15)
+        child.stdin.write("CONFIRM\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "DISCOVER_STEP2"
+
+        assert _wait_for_predicate(
+            lambda: any(m.get("type") == "auto_hook_found" for m in messages),
+            timeout=3.0,
+        ), f"Expected Delphi eax auto_hook_found, got {messages}, errors={errors}"
+        assert errors == []
+        promoted = next(m["spec"] for m in messages if m.get("type") == "auto_hook_found")
+        assert is_valid_auto_hook_spec(promoted)
+        assert "|eax|cp932" in promoted.lower(), f"Expected eax|cp932 promotion, got {promoted}"
+
+        script.exports_sync.dispose()
+        script.unload()
+        script = None
+        session.detach()
+        session = None
+        # Allow frida-agent-32.dll async FreeLibraryAndExitThread to finish before WoW64 process exit.
+        time.sleep(0.4)
+
+        child.stdin.write("EXIT\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "BYE"
+        assert child.wait(timeout=15.0) == 0
     finally:
         if script is not None:
             try:

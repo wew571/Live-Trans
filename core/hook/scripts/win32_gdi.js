@@ -211,12 +211,74 @@
     "    return check_and_record(caller, hash, actual_len, 0);",
     "}",
     "",
+    "int should_emit_utf8(const uint8_t *buf, int byte_count, uintptr_t caller) {",
+    "    if (!buf || ((uintptr_t)buf < MIN_USER_ADDR) || byte_count == 0 || byte_count < -1) {",
+    "        return 0;",
+    "    }",
+    "    int limit = (byte_count < 0 || byte_count > MAX_SCAN_LEN) ? MAX_SCAN_LEN : byte_count;",
+    "    uint64_t hash = 14695981039346656037ULL;",
+    "    int actual_len = 0;",
+    "    int has_non_ws = 0;",
+    "",
+    "    for (int i = 0; i < limit; i++) {",
+    "        uint8_t b = buf[i];",
+    "        if (b == 0) {",
+    "            break;",
+    "        }",
+    "        if (!is_ws_a(b)) {",
+    "            has_non_ws = 1;",
+    "        }",
+    "        hash ^= (uint64_t)b;",
+    "        hash *= 1099511628211ULL;",
+    "        actual_len = i + 1;",
+    "    }",
+    "",
+    "    if (actual_len <= 0) {",
+    "        return 0;",
+    "    }",
+    "    int is_single_cp = 0;",
+    "    if (actual_len == 1 && buf[0] >= 0x20U && buf[0] != 0x7FU && buf[0] < 0x80U) {",
+    "        is_single_cp = 1;",
+    "    } else if (actual_len == 2 && (buf[0] & 0xE0U) == 0xC0U && (buf[1] & 0xC0U) == 0x80U) {",
+    "        is_single_cp = 1;",
+    "    } else if (actual_len == 3 && (buf[0] & 0xF0U) == 0xE0U && (buf[1] & 0xC0U) == 0x80U && (buf[2] & 0xC0U) == 0x80U) {",
+    "        is_single_cp = 1;",
+    "    } else if (actual_len == 4 && (buf[0] & 0xF8U) == 0xF0U && (buf[1] & 0xC0U) == 0x80U && (buf[2] & 0xC0U) == 0x80U && (buf[3] & 0xC0U) == 0x80U) {",
+    "        is_single_cp = 1;",
+    "    }",
+    "    if (is_single_cp) {",
+    "        return actual_len;",
+    "    }",
+    "    if (!has_non_ws) {",
+    "        return 0;",
+    "    }",
+    "    return check_and_record(caller, hash, actual_len, 0);",
+    "}",
+    "",
     "int should_emit_glyph(uint32_t uchar, uintptr_t caller) {",
     "    (void)caller;",
     "    if (uchar < 0x20U || uchar == 0x7FU || uchar > 0x10FFFFU || (uchar >= 0xD800U && uchar <= 0xDFFFU)) {",
     "        return 0;",
     "    }",
     "    return 1;",
+    "}",
+    "",
+    "int should_emit_glyph_a(uint32_t uchar, uintptr_t caller) {",
+    "    (void)caller;",
+    "    if (uchar <= 0xFFU) {",
+    "        if (uchar < 0x20U || uchar == 0x7FU) {",
+    "            return 0;",
+    "        }",
+    "        return 1;",
+    "    }",
+    "    if (uchar <= 0xFFFFU) {",
+    "        uint32_t lead = (uchar >> 8) & 0xFFU;",
+    "        uint32_t trail = uchar & 0xFFU;",
+    "        if (lead >= 0x81U && trail >= 0x40U && trail != 0x7FU) {",
+    "            return 2;",
+    "        }",
+    "    }",
+    "    return 0;",
     "}",
   ].join("\n");
 
@@ -234,16 +296,21 @@
   const initState = new NativeFunction(cm.init_state, "void", []);
   let shouldEmitW = new NativeFunction(cm.should_emit_w, "int", ["pointer", "int", "pointer"]);
   let shouldEmitA = new NativeFunction(cm.should_emit_a, "int", ["pointer", "int", "pointer"]);
+  let shouldEmitUtf8 = new NativeFunction(cm.should_emit_utf8, "int", ["pointer", "int", "pointer"]);
   let shouldEmitGlyph = new NativeFunction(cm.should_emit_glyph, "int", ["uint32", "pointer"]);
+  let shouldEmitGlyphA = new NativeFunction(cm.should_emit_glyph_a, "int", ["uint32", "pointer"]);
   RT.keepAlive(shouldEmitW);
   RT.keepAlive(shouldEmitA);
+  RT.keepAlive(shouldEmitUtf8);
   RT.keepAlive(shouldEmitGlyph);
+  RT.keepAlive(shouldEmitGlyphA);
 
   initState();
 
   let active = true;
   const threadGuards = new Map();
   const burstByStream = new Map();
+  const attachedTargets = new Set();
 
   RT.registerCleanup(function () {
     active = false;
@@ -255,9 +322,12 @@
     }
     burstByStream.clear();
     threadGuards.clear();
+    attachedTargets.clear();
     shouldEmitW = null;
     shouldEmitA = null;
+    shouldEmitUtf8 = null;
     shouldEmitGlyph = null;
+    shouldEmitGlyphA = null;
     const cmRef = cm;
     cm = null;
     stateMem = null;
@@ -379,7 +449,7 @@
         hook: b.hook,
         label: b.label,
         rawHex: payload,
-        encoding: "cp932",
+        encoding: b.encoding || "cp932",
         flushMs: GDI_FLUSH_MS - BURST_COALESCE_MS,
         autoSelect: false,
       });
@@ -389,17 +459,17 @@
         hook: b.hook,
         label: b.label,
         text: payload,
-        encoding: "utf-16le",
+        encoding: b.encoding || "utf-16le",
         flushMs: GDI_FLUSH_MS - BURST_COALESCE_MS,
         autoSelect: false,
       });
     }
   }
 
-  function pushSingleCharBurst(stream, hook, label, isAnsi, payload) {
+  function pushSingleCharBurst(stream, hook, label, isAnsi, payload, encoding) {
     const now = Date.now();
     let b = burstByStream.get(stream);
-    if (b && b.isAnsi !== isAnsi) {
+    if (b && (b.isAnsi !== isAnsi || (encoding && b.encoding !== encoding))) {
       flushBurst(stream, true);
       burstByStream.delete(stream);
       b = null;
@@ -410,6 +480,7 @@
         hook: hook,
         label: label,
         isAnsi: isAnsi,
+        encoding: encoding || (isAnsi ? "cp932" : "utf-16le"),
         framePayload: "",
         frameCount: 0,
         lastCallMs: -1,
@@ -467,7 +538,12 @@
     }
   }
 
-  function emitWide(apiName, context, returnAddr, strPtr, charCount) {
+  function byteToHex(val) {
+    const n = val & 0xff;
+    return (n < 16 ? "0" : "") + n.toString(16);
+  }
+
+  function emitWide(apiName, context, returnAddr, strPtr, charCount, streamPrefix, hookPrefix) {
     if (!active || !shouldEmitW || !strPtr || strPtr.isNull()) {
       return;
     }
@@ -484,12 +560,14 @@
     if (!text || text.length === 0) {
       return;
     }
+    const sPrefix = streamPrefix || "gdi:";
+    const hPrefix = hookPrefix || "GDI:";
     const tag = RT.callerTag(context, returnAddr);
-    const stream = "gdi:" + apiName + "|" + tag;
-    const hook = "GDI:" + apiName;
+    const stream = sPrefix + apiName + "|" + tag;
+    const hook = hPrefix + apiName;
     const label = apiName + " (" + tag + ")";
     if (resolvedLen === 1) {
-      pushSingleCharBurst(stream, hook, label, false, text);
+      pushSingleCharBurst(stream, hook, label, false, text, "utf-16le");
       return;
     }
     flushBurst(stream, true);
@@ -504,7 +582,7 @@
     });
   }
 
-  function emitAnsi(apiName, context, returnAddr, strPtr, byteCount) {
+  function emitAnsi(apiName, context, returnAddr, strPtr, byteCount, streamPrefix, hookPrefix, encoding) {
     if (!active || !shouldEmitA || !strPtr || strPtr.isNull()) {
       return;
     }
@@ -522,9 +600,12 @@
     if (!rawHex || rawHex.length === 0) {
       return;
     }
+    const sPrefix = streamPrefix || "gdi:";
+    const hPrefix = hookPrefix || "GDI:";
+    const enc = encoding || "cp932";
     const tag = RT.callerTag(context, returnAddr);
-    const stream = "gdi:" + apiName + "|" + tag;
-    const hook = "GDI:" + apiName;
+    const stream = sPrefix + apiName + "|" + tag;
+    const hook = hPrefix + apiName;
     const label = apiName + " (" + tag + ")";
     let isSingleChar = resolvedLen === 1;
     if (resolvedLen === 2) {
@@ -532,7 +613,7 @@
       isSingleChar = (b0 >= 0x81 && b0 <= 0x9f) || (b0 >= 0xe0 && b0 <= 0xfc);
     }
     if (isSingleChar) {
-      pushSingleCharBurst(stream, hook, label, true, rawHex);
+      pushSingleCharBurst(stream, hook, label, true, rawHex, enc);
       return;
     }
     flushBurst(stream, true);
@@ -541,13 +622,59 @@
       hook: hook,
       label: label,
       rawHex: rawHex,
-      encoding: "cp932",
+      encoding: enc,
       flushMs: GDI_FLUSH_MS,
       autoSelect: false,
     });
   }
 
-  function emitGlyph(apiName, context, returnAddr, uChar) {
+  function emitUtf8(apiName, context, returnAddr, strPtr, byteCount, streamPrefix, hookPrefix) {
+    if (!active || !shouldEmitUtf8 || !strPtr || strPtr.isNull()) {
+      return;
+    }
+    const resolvedLen = shouldEmitUtf8(strPtr, byteCount, returnAddr || ptr(0));
+    if (resolvedLen <= 0) {
+      return;
+    }
+    let text;
+    try {
+      text = strPtr.readUtf8String(resolvedLen);
+    } catch (_e) {
+      return;
+    }
+    if (!text || text.length === 0) {
+      return;
+    }
+    const sPrefix = streamPrefix || "font:";
+    const hPrefix = hookPrefix || "Font:";
+    const tag = RT.callerTag(context, returnAddr);
+    const stream = sPrefix + apiName + "|" + tag;
+    const hook = hPrefix + apiName;
+    const label = apiName + " (" + tag + ")";
+    const isSingleCodePoint =
+      text.length === 1 ||
+      (text.length === 2 &&
+        text.charCodeAt(0) >= 0xd800 &&
+        text.charCodeAt(0) <= 0xdbff &&
+        text.charCodeAt(1) >= 0xdc00 &&
+        text.charCodeAt(1) <= 0xdfff);
+    if (isSingleCodePoint) {
+      pushSingleCharBurst(stream, hook, label, false, text, "utf-8");
+      return;
+    }
+    flushBurst(stream, true);
+    RT.emit({
+      stream: stream,
+      hook: hook,
+      label: label,
+      text: text,
+      encoding: "utf-8",
+      flushMs: GDI_FLUSH_MS,
+      autoSelect: false,
+    });
+  }
+
+  function emitGlyph(apiName, context, returnAddr, uChar, streamPrefix, hookPrefix) {
     if (!active || !shouldEmitGlyph) {
       return;
     }
@@ -563,15 +690,45 @@
     if (!glyphText) {
       return;
     }
+    const sPrefix = streamPrefix || "gdi:";
+    const hPrefix = hookPrefix || "GDI:";
     const tag = RT.callerTag(context, returnAddr);
-    const stream = "gdi:" + apiName + "|" + tag;
-    const hook = "GDI:" + apiName;
+    const stream = sPrefix + apiName + "|" + tag;
+    const hook = hPrefix + apiName;
     const label = apiName + " (" + tag + ")";
-    pushSingleCharBurst(stream, hook, label, false, glyphText);
+    pushSingleCharBurst(stream, hook, label, false, glyphText, "utf-16le");
+  }
+
+  function emitGlyphAnsi(apiName, context, returnAddr, uChar, streamPrefix, hookPrefix) {
+    if (!active || !shouldEmitGlyphA) {
+      return;
+    }
+    const byteLen = shouldEmitGlyphA(uChar, returnAddr || ptr(0));
+    if (byteLen <= 0) {
+      return;
+    }
+    const rawHex =
+      byteLen === 2
+        ? byteToHex((uChar >>> 8) & 0xff) + byteToHex(uChar & 0xff)
+        : byteToHex(uChar & 0xff);
+    const sPrefix = streamPrefix || "gdi:";
+    const hPrefix = hookPrefix || "GDI:";
+    const tag = RT.callerTag(context, returnAddr);
+    const stream = sPrefix + apiName + "|" + tag;
+    const hook = hPrefix + apiName;
+    const label = apiName + " (" + tag + ")";
+    pushSingleCharBurst(stream, hook, label, true, rawHex, "cp932");
   }
 
   function attachTarget(target, handler) {
     if (!target || target.isNull()) {
+      return;
+    }
+    const key = target.toString();
+    if (attachedTargets.has(key)) {
+      return;
+    }
+    if (typeof RT.isAddressClaimed === "function" && RT.isAddressClaimed(target)) {
       return;
     }
     try {
@@ -596,6 +753,7 @@
           leaveTopLevelGdi(this);
         },
       });
+      attachedTargets.add(key);
     } catch (_e) {
       // Skip non-hookable stub exports gracefully.
     }
@@ -673,6 +831,28 @@
     }
   });
 
+  hookGdiExport("GetGlyphOutlineA", function (inv, args) {
+    const uChar = args[1].toUInt32() & 0xffff;
+    const fuFormat = args[2].toUInt32();
+    if ((fuFormat & GGO_GLYPH_INDEX) !== 0) {
+      return;
+    }
+    if ((fuFormat & GGO_FORMAT_MASK) === 0) {
+      return;
+    }
+    const isSpace = uChar === 0x20 || uChar === 0xa0 || uChar === 0x8140;
+    if (!isSpace) {
+      const cjBuffer = args[4].toUInt32();
+      const pvBuffer = args[5];
+      if (cjBuffer === 0 || !pvBuffer || pvBuffer.isNull()) {
+        return;
+      }
+    }
+    if (uChar >= 0x20) {
+      emitGlyphAnsi("GetGlyphOutlineA", inv.context, inv.returnAddress, uChar);
+    }
+  });
+
   // user32.dll DrawText family
   hookUser32Export("DrawTextW", function (inv, args) {
     const cchText = args[2].toInt32();
@@ -701,4 +881,128 @@
       emitAnsi("DrawTextExA", inv.context, inv.returnAddress, args[1], cchText);
     }
   });
+
+  // Shared FreeType & SDL_ttf fallback across loaded non-system modules (including static .exe exports).
+  const SDL_TTF_UTF8_APIS = [
+    "TTF_RenderUTF8_Solid",
+    "TTF_RenderUTF8_Shaded",
+    "TTF_RenderUTF8_Blended",
+    "TTF_RenderUTF8_Blended_Wrapped",
+    "TTF_RenderUTF8_LCD",
+    "TTF_RenderUTF8_LCD_Wrapped",
+  ];
+  const SDL_TTF_UNICODE_APIS = [
+    "TTF_RenderUNICODE_Solid",
+    "TTF_RenderUNICODE_Shaded",
+    "TTF_RenderUNICODE_Blended",
+    "TTF_RenderUNICODE_Blended_Wrapped",
+    "TTF_RenderUNICODE_LCD",
+    "TTF_RenderUNICODE_LCD_Wrapped",
+  ];
+  const SDL_TTF_TEXT_APIS = [
+    "TTF_RenderText_Solid",
+    "TTF_RenderText_Shaded",
+    "TTF_RenderText_Blended",
+    "TTF_RenderText_Blended_Wrapped",
+    "TTF_RenderText_LCD",
+    "TTF_RenderText_LCD_Wrapped",
+  ];
+  const SDL_TTF_GLYPH16_APIS = [
+    "TTF_RenderGlyph_Solid",
+    "TTF_RenderGlyph_Shaded",
+    "TTF_RenderGlyph_Blended",
+    "TTF_RenderGlyph_LCD",
+  ];
+  const SDL_TTF_GLYPH32_APIS = [
+    "TTF_RenderGlyph32_Solid",
+    "TTF_RenderGlyph32_Shaded",
+    "TTF_RenderGlyph32_Blended",
+    "TTF_RenderGlyph32_LCD",
+  ];
+
+  function attachFontExports() {
+    let loadedModules;
+    try {
+      loadedModules = Process.enumerateModules();
+    } catch (_e) {
+      return;
+    }
+    for (let i = 0; i < loadedModules.length; i++) {
+      const mod = loadedModules[i];
+      if (!mod || typeof mod.name !== "string") {
+        continue;
+      }
+      if (/frida/i.test(mod.name) || RT.isSystemModule(mod)) {
+        continue;
+      }
+
+      for (let k = 0; k < SDL_TTF_UTF8_APIS.length; k++) {
+        const apiName = SDL_TTF_UTF8_APIS[k];
+        const target = RT.findExport(mod.name, apiName);
+        if (target && !target.isNull()) {
+          attachTarget(target, function (inv, args) {
+            emitUtf8(apiName, inv.context, inv.returnAddress, args[1], -1, "font:", "Font:");
+          });
+        }
+      }
+
+      for (let k = 0; k < SDL_TTF_UNICODE_APIS.length; k++) {
+        const apiName = SDL_TTF_UNICODE_APIS[k];
+        const target = RT.findExport(mod.name, apiName);
+        if (target && !target.isNull()) {
+          attachTarget(target, function (inv, args) {
+            emitWide(apiName, inv.context, inv.returnAddress, args[1], -1, "font:", "Font:");
+          });
+        }
+      }
+
+      for (let k = 0; k < SDL_TTF_TEXT_APIS.length; k++) {
+        const apiName = SDL_TTF_TEXT_APIS[k];
+        const target = RT.findExport(mod.name, apiName);
+        if (target && !target.isNull()) {
+          attachTarget(target, function (inv, args) {
+            emitAnsi(apiName, inv.context, inv.returnAddress, args[1], -1, "font:", "Font:", "auto");
+          });
+        }
+      }
+
+      for (let k = 0; k < SDL_TTF_GLYPH16_APIS.length; k++) {
+        const apiName = SDL_TTF_GLYPH16_APIS[k];
+        const target = RT.findExport(mod.name, apiName);
+        if (target && !target.isNull()) {
+          attachTarget(target, function (inv, args) {
+            const uChar = args[1].toUInt32() & 0xffff;
+            if (uChar >= 0x20) {
+              emitGlyph(apiName, inv.context, inv.returnAddress, uChar, "font:", "Font:");
+            }
+          });
+        }
+      }
+
+      for (let k = 0; k < SDL_TTF_GLYPH32_APIS.length; k++) {
+        const apiName = SDL_TTF_GLYPH32_APIS[k];
+        const target = RT.findExport(mod.name, apiName);
+        if (target && !target.isNull()) {
+          attachTarget(target, function (inv, args) {
+            const uChar = args[1].toUInt32();
+            if (uChar >= 0x20) {
+              emitGlyph(apiName, inv.context, inv.returnAddress, uChar, "font:", "Font:");
+            }
+          });
+        }
+      }
+
+      const ftLoadChar = RT.findExport(mod.name, "FT_Load_Char");
+      if (ftLoadChar && !ftLoadChar.isNull()) {
+        attachTarget(ftLoadChar, function (inv, args) {
+          const uChar = args[1].toUInt32();
+          if (uChar >= 0x20) {
+            emitGlyph("FT_Load_Char", inv.context, inv.returnAddress, uChar, "font:", "Font:");
+          }
+        });
+      }
+    }
+  }
+
+  attachFontExports();
 })();

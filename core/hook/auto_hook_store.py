@@ -17,7 +17,7 @@ MAX_AUTO_HOOKS = 16
 
 _HEX_RVA_RE = re.compile(r"[0-9a-fA-F]{1,16}\Z")
 _ARG_SLOT_RE = re.compile(
-    r"(?:arg[0-7]|rcx|rdx|r8|r9|ecx|edx|stack[0-7])"
+    r"(?:arg[0-7]|rcx|rdx|r8|r9|eax|ecx|edx|stack[0-7])"
     r"(?:\+(?:deref|0x[0-9a-fA-F]{1,4}|off0x[0-9a-fA-F]{1,4}|sso8|sso16))?\Z"
 )
 _PE_FINGERPRINT_RE = re.compile(r"[0-9a-fA-F]{8}:[0-9a-fA-F]{8}\Z")

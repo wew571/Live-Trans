@@ -1093,16 +1093,27 @@
     if (!ftPtr || ftPtr.isNull()) {
       continue;
     }
+    if (typeof RT.claimAddress === "function") {
+      RT.claimAddress(ftPtr);
+    }
     attachUnique(ftPtr, {
       onEnter(args) {
         if (!active || RT._disposed) {
           return;
+        }
+        if (typeof RT.claimInvocation === "function") {
+          RT.claimInvocation(this);
         }
         try {
           const charCode = args[1].toUInt32();
           pushFtCodePoint(charCode);
         } catch (_e) {
           // Never allow FreeType hook errors to disrupt game thread.
+        }
+      },
+      onLeave(_retval) {
+        if (typeof RT.releaseInvocation === "function") {
+          RT.releaseInvocation(this);
         }
       },
     });

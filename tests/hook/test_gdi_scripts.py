@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -9,6 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import frida
+import pytest
+
+from core.hook.dotnet_probe import find_csc_compiler
+from core.hook.text_cleaner import clean_hook_event
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT_DIR / "core" / "hook" / "scripts"
@@ -302,7 +307,7 @@ sys.stdout.flush()
         child.stdin.write("AFTER_DETACH\n")
         child.stdin.flush()
         assert child.stdout.readline().strip() == "ALIVE_OK"
-        assert child.wait(timeout=3.0) == 0
+        assert child.wait(timeout=15.0) == 0
     finally:
         if script is not None:
             try:
@@ -749,6 +754,517 @@ gdi32.DeleteDC(hdc)
         assert ev1["text"] == "最初はその予定だったらしい。"
         assert ev2["text"] == "いいえ"
         assert ev3["text"] == "あたしは いいえ"
+
+        script.exports_sync.dispose()
+        script.unload()
+        script = None
+        session.detach()
+        session = None
+
+        child.stdin.write("EXIT\n")
+        child.stdin.flush()
+        assert child.wait(timeout=3.0) == 0
+    finally:
+        if script is not None:
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3.0)
+
+
+def _align_up_gdi(value: int, alignment: int) -> int:
+    rem = value % alignment
+    return value if rem == 0 else value + (alignment - rem)
+
+
+def _build_pe64_font_mock_dll(dll_path: Path) -> Path:
+    """Build a valid PE32+ (x64) DLL exporting mock FreeType & SDL_ttf functions."""
+    assert struct.calcsize("P") == 8
+    text_buf = bytearray(0x1C0)
+    for i in range(len(text_buf)):
+        text_buf[i] = 0xCC
+
+    dll_main = b"\xb8\x01\x00\x00\x00" + (b"\x90" * 16) + b"\xc3"
+    text_buf[0x00 : 0x00 + len(dll_main)] = dll_main
+
+    stub_ret = b"\x48\x83\xec\x28" + (b"\x90" * 16) + b"\x31\xc0\x48\x83\xc4\x28\xc3"
+    for off in (0x40, 0x80, 0xC0, 0x100):
+        text_buf[off : off + len(stub_ret)] = stub_ret
+
+    # TTF_RenderUTF8_Blended at +0x140 (RVA 0x1140) calls FT_Load_Char (RVA 0x1040) internally
+    utf8_prefix = (
+        b"\x48\x83\xec\x28"
+        + (b"\x90" * 12)
+        + b"\xba\x42\x30\x00\x00"
+        + b"\x45\x31\xc0"
+    )
+    call_rva = 0x1140 + len(utf8_prefix)
+    rel32 = 0x1040 - (call_rva + 5)
+    utf8_body = utf8_prefix + b"\xe8" + struct.pack("<i", rel32) + b"\x31\xc0\x48\x83\xc4\x28\xc3"
+    text_buf[0x140 : 0x140 + len(utf8_body)] = utf8_body
+
+    exports = sorted(
+        [
+            ("FT_Load_Char", 0x1040),
+            ("TTF_RenderGlyph_Blended", 0x1080),
+            ("TTF_RenderText_Solid", 0x10C0),
+            ("TTF_RenderUNICODE_Blended", 0x1100),
+            ("TTF_RenderUTF8_Blended", 0x1140),
+        ],
+        key=lambda kv: kv[0].encode("ascii"),
+    )
+
+    text_vsize = len(text_buf)
+    text_raw_size = _align_up_gdi(text_vsize, 0x200)
+    text_raw = bytes(text_buf).ljust(text_raw_size, b"\x00")
+    text_vspan = _align_up_gdi(text_vsize, 0x1000)
+
+    rdata_rva = 0x1000 + text_vspan
+    num_exports = len(exports)
+    eat_off = 40
+    ent_off = eat_off + num_exports * 4
+    eot_off = ent_off + num_exports * 4
+    strings_off = eot_off + _align_up_gdi(num_exports * 2, 4)
+
+    str_blob = bytearray()
+    dll_name_rva = rdata_rva + strings_off
+    str_blob.extend(dll_path.name.encode("ascii") + b"\x00")
+    name_rvas: list[int] = []
+    for sym_name, _ in exports:
+        name_rvas.append(rdata_rva + strings_off + len(str_blob))
+        str_blob.extend(sym_name.encode("ascii") + b"\x00")
+
+    export_dir = struct.pack(
+        "<IIHHIIIIIII",
+        0, 0, 0, 0,
+        dll_name_rva,
+        1,
+        num_exports,
+        num_exports,
+        rdata_rva + eat_off,
+        rdata_rva + ent_off,
+        rdata_rva + eot_off,
+    )
+    eat_bytes = b"".join(struct.pack("<I", rva) for _, rva in exports)
+    ent_bytes = b"".join(struct.pack("<I", rva) for rva in name_rvas)
+    eot_bytes = b"".join(struct.pack("<H", idx) for idx in range(num_exports)).ljust(
+        strings_off - eot_off, b"\x00"
+    )
+    rdata_payload = export_dir + eat_bytes + ent_bytes + eot_bytes + bytes(str_blob)
+    rdata_vsize = len(rdata_payload)
+    rdata_raw_size = _align_up_gdi(rdata_vsize, 0x200)
+    rdata_raw = rdata_payload.ljust(rdata_raw_size, b"\x00")
+    rdata_vspan = _align_up_gdi(rdata_vsize, 0x1000)
+
+    reloc_rva = rdata_rva + rdata_vspan
+    reloc_payload = struct.pack("<IIHH", 0x1000, 12, 0, 0)
+    reloc_raw = reloc_payload.ljust(0x200, b"\x00")
+    size_of_image = reloc_rva + 0x1000
+
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+
+    file_hdr = struct.pack("<HHIIIHH", 0x8664, 3, 0, 0, 0, 240, 0x2022)
+    opt_fixed = struct.pack(
+        "<HBBIIIIIQIIHHHHHHIIIIHHQQQQII",
+        0x020B, 14, 0,
+        text_raw_size, rdata_raw_size + 0x200, 0,
+        0x1000, 0x1000,
+        0x180000000,
+        0x1000, 0x200,
+        6, 0, 0, 0, 6, 0,
+        0, size_of_image, 0x200, 0,
+        3, 0x0160,
+        0x100000, 0x1000, 0x100000, 0x1000,
+        0, 16,
+    )
+    data_dirs = bytearray(16 * 8)
+    struct.pack_into("<II", data_dirs, 0, rdata_rva, len(rdata_payload))
+    struct.pack_into("<II", data_dirs, 5 * 8, reloc_rva, len(reloc_payload))
+
+    def _sec(name: bytes, vsize: int, vaddr: int, rsize: int, rptr: int, chars: int) -> bytes:
+        return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00"), vsize, vaddr, rsize, rptr, 0, 0, 0, 0, chars)
+
+    text_ptr = 0x200
+    rdata_ptr = text_ptr + text_raw_size
+    reloc_ptr = rdata_ptr + rdata_raw_size
+    secs = (
+        _sec(b".text", text_vsize, 0x1000, text_raw_size, text_ptr, 0x60000020)
+        + _sec(b".rdata", rdata_vsize, rdata_rva, rdata_raw_size, rdata_ptr, 0x40000040)
+        + _sec(b".reloc", len(reloc_payload), reloc_rva, 0x200, reloc_ptr, 0x42000040)
+    )
+    headers = (bytes(dos) + b"PE\x00\x00" + file_hdr + opt_fixed + bytes(data_dirs) + secs).ljust(0x200, b"\x00")
+    dll_path.write_bytes(headers + text_raw + rdata_raw + reloc_raw)
+    return dll_path
+
+
+def test_win32_gdi_getglyphoutline_a_cp932_3stage_dedup_and_ia32_wow64_target(tmp_path: Path) -> None:
+    """Verify GetGlyphOutlineA CP932 hooking, 3-stage probe suppression, and CModule on a real x86 process."""
+    csc = find_csc_compiler()
+    if csc is None:
+        pytest.skip("Windows csc.exe not available for x86 WoW64 test target")
+
+    cs_src = r"""
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+static class Program
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct FIXED { public ushort fract; public short value; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MAT2 { public FIXED eM11, eM12, eM21, eM22; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT { public int x, y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct GLYPHMETRICS
+    {
+        public uint gmBlackBoxX, gmBlackBoxY;
+        public POINT gmptGlyphOrigin;
+        public short gmCellIncX, gmCellIncY;
+    }
+
+    [DllImport("gdi32.dll")]
+    static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    static extern bool DeleteDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll", EntryPoint = "GetGlyphOutlineA")]
+    static extern uint GetGlyphOutlineA(
+        IntPtr hdc, uint uChar, uint fuFormat,
+        out GLYPHMETRICS lpgm, uint cjBuffer, IntPtr pvBuffer, ref MAT2 lpmat2);
+
+    static void Render3Stage(IntPtr hdc, uint code, IntPtr buf, ref MAT2 mat)
+    {
+        GLYPHMETRICS gm;
+        GetGlyphOutlineA(hdc, code, 0, out gm, 0, IntPtr.Zero, ref mat);
+        GetGlyphOutlineA(hdc, code, 6, out gm, 0, IntPtr.Zero, ref mat);
+        GetGlyphOutlineA(hdc, code, 6, out gm, 256, buf, ref mat);
+    }
+
+    static void Main()
+    {
+        IntPtr hdc = CreateCompatibleDC(IntPtr.Zero);
+        IntPtr buf = Marshal.AllocHGlobal(256);
+        MAT2 mat = new MAT2();
+        mat.eM11.value = 1;
+        mat.eM22.value = 1;
+
+        Console.WriteLine("READY");
+        Console.Out.Flush();
+        Console.ReadLine();
+
+        // 1. "月姫。" in CP932 big-endian uChar (0x8c8e, 0x9550, 0x8142) redrawn 8 frames @ 60FPS
+        uint[] line1 = new uint[] { 0x8c8e, 0x9550, 0x8142 };
+        for (int f = 0; f < 8; f++)
+        {
+            foreach (uint code in line1) Render3Stage(hdc, code, buf, ref mat);
+            Thread.Sleep(16);
+        }
+
+        Thread.Sleep(240);
+
+        // 2. "いいえ" (genuine double 'い' = 0x82a2, 0x82a2, 0x82a6)
+        uint[] line2 = new uint[] { 0x82a2, 0x82a2, 0x82a6 };
+        for (int f = 0; f < 6; f++)
+        {
+            foreach (uint code in line2) Render3Stage(hdc, code, buf, ref mat);
+            Thread.Sleep(16);
+        }
+
+        Thread.Sleep(240);
+
+        // 3. Typewriter (>7ms gap): "A　いいえ" (ASCII 0x41, CP932 full-width space 0x8140 stage-1 only, "いいえ")
+        uint[] line3 = new uint[] { 0x41, 0x8140, 0x82a2, 0x82a2, 0x82a6 };
+        foreach (uint code in line3)
+        {
+            if (code == 0x8140)
+            {
+                GLYPHMETRICS gm;
+                GetGlyphOutlineA(hdc, code, 0, out gm, 0, IntPtr.Zero, ref mat);
+                GetGlyphOutlineA(hdc, code, 6, out gm, 0, IntPtr.Zero, ref mat);
+            }
+            else
+            {
+                Render3Stage(hdc, code, buf, ref mat);
+            }
+            Thread.Sleep(22);
+        }
+
+        Console.WriteLine("BATCH_DONE");
+        Console.Out.Flush();
+        Console.ReadLine();
+
+        Render3Stage(hdc, 0x82a0, buf, ref mat);
+        Marshal.FreeHGlobal(buf);
+        DeleteDC(hdc);
+        Console.WriteLine("ALIVE_OK");
+        Console.Out.Flush();
+    }
+}
+"""
+    cs_path = tmp_path / "gdi_a_x86.cs"
+    exe_path = tmp_path / "gdi_a_x86.exe"
+    cs_path.write_text(cs_src, encoding="utf-8")
+    comp = subprocess.run(
+        [str(csc), "/nologo", "/optimize+", "/target:exe", "/platform:x86", f"/out:{exe_path}", str(cs_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert comp.returncode == 0, f"csc x86 compile failed: {comp.stdout}\n{comp.stderr}"
+
+    bundle_src = RUNTIME_JS.read_text(encoding="utf-8") + "\n" + WIN32_GDI_JS.read_text(encoding="utf-8")
+    child = subprocess.Popen(
+        [str(exe_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    session = None
+    script = None
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        assert child.stdout.readline().strip() == "READY"
+
+        events: list[dict[str, Any]] = []
+        errors: list[Any] = []
+        lock = threading.Lock()
+
+        def on_message(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send":
+                payload = message.get("payload")
+                if isinstance(payload, dict) and payload.get("type") == "text_event":
+                    with lock:
+                        events.append(payload)
+            elif message.get("type") == "error":
+                with lock:
+                    errors.append(message)
+
+        session = frida.attach(child.pid)
+        script = session.create_script(bundle_src)
+        script.on("message", on_message)
+        script.load()
+
+        child.stdin.write("GO\n")
+        child.stdin.flush()
+
+        assert child.stdout.readline().strip() == "BATCH_DONE"
+        assert _wait_for_count(events, lock, 3, timeout=3.0)
+        time.sleep(0.25)
+
+        with lock:
+            assert errors == [], f"Frida script errors on ia32 target: {errors}"
+            assert len(events) == 3, f"Expected 3 GetGlyphOutlineA events, got {events}"
+            captured = list(events)
+
+        cleaned_texts = []
+        for ev in captured:
+            assert ev["hook"] == "GDI:GetGlyphOutlineA"
+            assert re.match(r"^gdi:GetGlyphOutlineA\|.+\+0x[0-9a-f]+$", ev["stream"])
+            cleaned = clean_hook_event(ev, engine_id="unknown_gdi")
+            assert cleaned is not None
+            cleaned_texts.append(cleaned.text)
+
+        assert cleaned_texts == ["月姫。", "いいえ", "A\u3000いいえ"]
+
+        script.exports_sync.dispose()
+        script.unload()
+        script = None
+        session.detach()
+        session = None
+        # Allow frida-agent-32.dll async FreeLibraryAndExitThread to finish before WoW64 process exit.
+        time.sleep(0.4)
+
+        child.stdin.write("EXIT\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "ALIVE_OK"
+        assert child.wait(timeout=15.0) == 0
+    finally:
+        if script is not None:
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3.0)
+
+
+def test_win32_gdi_shared_freetype_and_sdl_ttf_hooks_and_claim_address(tmp_path: Path) -> None:
+    """Verify shared FreeType/SDL_ttf hooks, UTF-8 single-char coalescing, nested suppression, and claimAddress."""
+    dll_path = _build_pe64_font_mock_dll(tmp_path / "mock_font_libs.dll")
+    bundle_src = RUNTIME_JS.read_text(encoding="utf-8") + "\n" + WIN32_GDI_JS.read_text(encoding="utf-8")
+
+    child_script = f"""
+import ctypes
+import sys
+import time
+
+lib = ctypes.CDLL(r"{dll_path}")
+lib.FT_Load_Char.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32]
+lib.FT_Load_Char.restype = ctypes.c_int
+lib.TTF_RenderUTF8_Blended.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+lib.TTF_RenderUTF8_Blended.restype = ctypes.c_void_p
+lib.TTF_RenderUNICODE_Blended.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+lib.TTF_RenderUNICODE_Blended.restype = ctypes.c_void_p
+lib.TTF_RenderText_Solid.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+lib.TTF_RenderText_Solid.restype = ctypes.c_void_p
+lib.TTF_RenderGlyph_Blended.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint32]
+lib.TTF_RenderGlyph_Blended.restype = ctypes.c_void_p
+
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+sys.stdin.readline()
+
+# 1. 60FPS UTF-8 string (internally calls FT_Load_Char -> nested guard must suppress FT_Load_Char!)
+u8_line = "こんにちは世界！".encode("utf-8")
+for _ in range(8):
+    lib.TTF_RenderUTF8_Blended(0x1000, u8_line, 0xFFFFFFFF)
+    time.sleep(0.016)
+time.sleep(0.22)
+
+# 2. Single-char UTF-8 calls with genuine duplicate 'い' ("いいえ")
+for ch in ("い", "い", "え"):
+    lib.TTF_RenderUTF8_Blended(0x1000, ch.encode("utf-8"), 0xFFFFFFFF)
+time.sleep(0.22)
+
+# 3. UTF-16LE UNICODE string with 60FPS dedup
+for _ in range(5):
+    lib.TTF_RenderUNICODE_Blended(0x1000, "テスト文字列", 0xFFFFFFFF)
+    time.sleep(0.016)
+time.sleep(0.22)
+
+# 4. CP932 TTF_RenderText_Solid with 60FPS dedup
+sjis_line = "日本語テスト".encode("cp932")
+for _ in range(5):
+    lib.TTF_RenderText_Solid(0x1000, sjis_line, 0xFFFFFFFF)
+    time.sleep(0.016)
+time.sleep(0.22)
+
+# 5. Direct FT_Load_Char & TTF_RenderGlyph_Blended
+for ch in "月姫":
+    lib.FT_Load_Char(0x1000, ord(ch), 0)
+time.sleep(0.22)
+for ch in "水仙":
+    lib.TTF_RenderGlyph_Blended(0x1000, ord(ch), 0xFFFFFFFF)
+
+sys.stdout.write("PHASE1_DONE\\n")
+sys.stdout.flush()
+sys.stdin.readline()
+
+# Phase 2: direct FT_Load_Char while claimed via RT.claimAddress
+for ch in "抑制":
+    lib.FT_Load_Char(0x1000, ord(ch), 0)
+
+sys.stdout.write("PHASE2_DONE\\n")
+sys.stdout.flush()
+sys.stdin.readline()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    session = None
+    script = None
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        assert child.stdout.readline().strip() == "READY"
+
+        events: list[dict[str, Any]] = []
+        errors: list[Any] = []
+        lock = threading.Lock()
+
+        def on_message(message: dict[str, Any], _data: Any) -> None:
+            if message.get("type") == "send":
+                payload = message.get("payload")
+                if isinstance(payload, dict) and payload.get("type") == "text_event":
+                    with lock:
+                        events.append(payload)
+            elif message.get("type") == "error":
+                with lock:
+                    errors.append(message)
+
+        session = frida.attach(child.pid)
+        script = session.create_script(bundle_src)
+        script.on("message", on_message)
+        script.load()
+
+        child.stdin.write("GO\n")
+        child.stdin.flush()
+
+        assert child.stdout.readline().strip() == "PHASE1_DONE"
+        assert _wait_for_count(events, lock, 6, timeout=3.0)
+        time.sleep(0.25)
+
+        with lock:
+            assert errors == [], f"Frida script errors: {errors}"
+            phase1 = list(events)
+            events.clear()
+
+        by_hook: dict[str, list[str]] = {}
+        for ev in phase1:
+            assert ev["stream"].startswith("font:")
+            cleaned = clean_hook_event(ev, engine_id="unknown_gdi")
+            assert cleaned is not None
+            by_hook.setdefault(ev["hook"], []).append(cleaned.text)
+
+        assert by_hook.get("Font:TTF_RenderUTF8_Blended") == ["こんにちは世界！", "いいえ"]
+        assert by_hook.get("Font:TTF_RenderUNICODE_Blended") == ["テスト文字列"]
+        assert by_hook.get("Font:TTF_RenderText_Solid") == ["日本語テスト"]
+        assert by_hook.get("Font:FT_Load_Char") == ["月姫"]
+        assert by_hook.get("Font:TTF_RenderGlyph_Blended") == ["水仙"]
+
+        script.exports_sync.dispose()
+        script.unload()
+
+        claim_stub = (
+            '(function(){ const p = globalThis.HookRuntime.findExport("mock_font_libs.dll", "FT_Load_Char");'
+            ' if (p) globalThis.HookRuntime.claimAddress(p); })();\n'
+        )
+        claimed_bundle = (
+            RUNTIME_JS.read_text(encoding="utf-8")
+            + "\n"
+            + claim_stub
+            + WIN32_GDI_JS.read_text(encoding="utf-8")
+        )
+        script = session.create_script(claimed_bundle)
+        script.on("message", on_message)
+        script.load()
+
+        child.stdin.write("GO2\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "PHASE2_DONE"
+        time.sleep(0.25)
+
+        with lock:
+            assert errors == []
+            assert events == [], f"Expected claimed FT_Load_Char to produce 0 fallback events, got {events}"
 
         script.exports_sync.dispose()
         script.unload()

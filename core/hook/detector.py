@@ -64,6 +64,9 @@ _TEXT_IMPORT_DLLS = frozenset(
         "usp10.dll",
         "dwrite.dll",
         "gdiplus.dll",
+        "sdl_ttf.dll",
+        "sdl2_ttf.dll",
+        "sdl3_ttf.dll",
     }
 )
 
@@ -366,7 +369,9 @@ def has_win32_text_or_dynamic_imports(pe_path: Path) -> bool:
                 if not raw_name:
                     continue
                 dll_name = raw_name.decode("ascii", errors="ignore").lower()
-                if dll_name in _TEXT_IMPORT_DLLS or dll_name.startswith("freetype"):
+                if dll_name in _TEXT_IMPORT_DLLS or dll_name.startswith(
+                    ("freetype", "libfreetype", "sdl_ttf", "sdl2_ttf", "sdl3_ttf")
+                ):
                     return True
                 if dll_name in _DYNAMIC_LOADER_DLLS and _imports_dynamic_loader_api(
                     fh, sections, oft_rva, ft_rva, pe32_plus=pe32_plus

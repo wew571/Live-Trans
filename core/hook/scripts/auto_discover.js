@@ -85,26 +85,38 @@
   ];
 
   const IA32_PROBE_SLOTS = [
+    "eax",
     "ecx",
     "edx",
     "stack0",
     "stack1",
+    "eax+sso8",
     "ecx+sso8",
     "edx+sso8",
     "stack0+sso8",
     "stack1+sso8",
+    "eax+sso16",
     "ecx+sso16",
     "edx+sso16",
     "stack0+sso16",
     "stack1+sso16",
+    "eax+off0x10",
     "ecx+off0x10",
     "edx+off0x10",
     "stack0+off0x10",
     "stack1+off0x10",
+    "eax+off0x18",
     "ecx+off0x18",
     "edx+off0x18",
     "stack0+off0x18",
     "stack1+off0x18",
+    "eax+0x0",
+    "eax+0x4",
+    "eax+0x8",
+    "eax+0xc",
+    "eax+0x10",
+    "eax+0x14",
+    "eax+0x18",
     "ecx+0x0",
     "ecx+0x8",
     "edx+0x0",
@@ -1050,7 +1062,7 @@
     }
     const clean = slotSpec.trim().toLowerCase();
     const match =
-      /^(arg[0-7]|rcx|rdx|r8|r9|ecx|edx|stack[0-7])(?:\+(deref|0x[0-9a-f]{1,4}|off0x[0-9a-f]{1,4}|sso8|sso16))?$/.exec(
+      /^(arg[0-7]|rcx|rdx|r8|r9|eax|ecx|edx|stack[0-7])(?:\+(deref|0x[0-9a-f]{1,4}|off0x[0-9a-f]{1,4}|sso8|sso16))?$/.exec(
         clean
       );
     if (!match) {
@@ -1198,7 +1210,9 @@
           basePtr = context.rsp.add(0x28 + sIdx * 8).readPointer();
         }
       } else if (IS_IA32) {
-        if (b === "ecx") {
+        if (b === "eax") {
+          basePtr = context.eax;
+        } else if (b === "ecx") {
           basePtr = context.ecx;
         } else if (b === "edx") {
           basePtr = context.edx;
