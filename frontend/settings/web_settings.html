@@ -715,6 +715,504 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     bhCanvas.width = bhW * dpr; bhCanvas.height = BH_H * dpr;
     const bhG = bhCanvas.getContext('2d');
     bhG.scale(dpr, dpr);
+    let deepCosmosCanvas = null;
+    function makeDeepCosmos() {
+      const cw = 540, ch = 760;
+      const c = document.createElement('canvas');
+      c.width = cw * dpr; c.height = ch * dpr;
+      const cg = c.getContext('2d');
+      cg.scale(dpr, dpr);
+      cg.fillStyle = '#030008';
+      cg.fillRect(0, 0, cw, ch);
+      const clouds = [
+        [110, 140, 190, 120, '24, 7, 48', 0.62],
+        [410, 110, 210, 130, '18, 9, 44', 0.58],
+        [85, 430, 220, 160, '14, 18, 52', 0.52],
+        [420, 520, 230, 170, '32, 8, 58', 0.56],
+        [250, 290, 240, 150, '19, 6, 41', 0.45],
+      ];
+      for (const [cx, cy, rx, ry, col, a] of clouds) {
+        cg.save();
+        cg.translate(cx, cy);
+        cg.scale(rx, ry);
+        const rg = cg.createRadialGradient(0, 0, 0, 0, 0, 1);
+        rg.addColorStop(0, `rgba(${col},${a})`);
+        rg.addColorStop(0.55, `rgba(${col},${(a * 0.45).toFixed(2)})`);
+        rg.addColorStop(1, `rgba(${col},0)`);
+        cg.fillStyle = rg;
+        cg.beginPath();
+        cg.arc(0, 0, 1, 0, Math.PI * 2);
+        cg.fill();
+        cg.restore();
+      }
+      for (let i = 0; i < 130; i++) {
+        const sx = (i * 73.7) % cw, sy = (i * 139.3) % ch;
+        const sr = i % 9 === 0 ? 1.3 : 0.8;
+        const sa = 0.16 + (i % 7) * 0.06;
+        cg.fillStyle = i % 4 === 0 ? `rgba(255,228,175,${sa.toFixed(2)})` : `rgba(198,185,255,${sa.toFixed(2)})`;
+        cg.fillRect(sx, sy, sr, sr);
+      }
+      return c;
+    }
+
+    let cosmosW = Math.max(360, win.clientWidth || 482);
+    let cosmosH = Math.max(410, win.clientHeight || 720);
+    cosmosCanvas.width = cosmosW * dpr; cosmosCanvas.height = cosmosH * dpr;
+    const cosG = cosmosCanvas.getContext('2d');
+    cosG.scale(dpr, dpr);
+
+    const STARDUST_COUNT = 56, BODY_COUNT = 4, FRAG_POOL_COUNT = 96, WAVE_POOL_COUNT = 4, CURSOR_POOL_COUNT = 32;
+    const BODY_TYPES = ['ringed_gas', 'binary_system', 'red_dwarf', 'ice_giant'];
+    const BODY_LANES = [
+      { xMin: 24, xMax: 62, yMin: 175, yMax: 300 },
+      { xMin: -62, xMax: -24, yMin: 185, yMax: 320 },
+      { xMin: 24, xMax: 64, yMin: 455, yMax: 625 },
+      { xMin: -64, xMax: -24, yMin: 470, yMax: 640 },
+    ];
+    function spawnStardust(p, scatter = false) {
+      const side = Math.floor(rnd() * 4);
+      if (scatter) {
+        p.x = R(8, cosmosW - 8);
+        p.y = R(8, cosmosH - 8);
+      } else if (side === 0) { p.x = R(0, cosmosW); p.y = 2; }
+      else if (side === 1) { p.x = cosmosW - 2; p.y = R(0, cosmosH); }
+      else if (side === 2) { p.x = R(0, cosmosW); p.y = cosmosH - 2; }
+      else { p.x = 2; p.y = R(0, cosmosH); }
+      p.vx = R(-6, 6);
+      p.vy = R(-6, 6);
+      p.size = R(0.7, 1.5);
+      p.hue = rnd() < 0.38 ? '255,224,158' : rnd() < 0.72 ? '190,162,255' : '236,244,255';
+      return p;
+    }
+    const stardustPool = Array.from({ length: STARDUST_COUNT }, () => spawnStardust({ x: 0, y: 0, vx: 0, vy: 0, size: 1, hue: '236,244,255' }, true));
+    function placeCelestialBody(b, initial = false) {
+      const lane = BODY_LANES[b.idx % BODY_LANES.length];
+      const lx0 = lane.xMin < 0 ? cosmosW + lane.xMin : lane.xMin;
+      const lx1 = lane.xMax < 0 ? cosmosW + lane.xMax : lane.xMax;
+      b.x = (lx0 + lx1) * 0.5 + R(-8, 8);
+      b.y = clamp(R(lane.yMin, Math.min(cosmosH - 42, lane.yMax)), 155, Math.max(200, cosmosH - 42));
+      b.vx = R(-2.2, 2.2);
+      b.vy = R(-3.2, 3.2);
+      b.type = BODY_TYPES[b.idx % BODY_TYPES.length];
+      b.radius = b.type === 'ringed_gas' ? 8.5 : b.type === 'binary_system' ? 6.8 : 7.4;
+      b.hitR = 22;
+      b.phaseAngle = R(0, Math.PI * 2);
+      b.state = 'idle';
+      b.timer = 0;
+      b.moonShattered = false;
+      b.respawnMs = 0;
+      b.fadeIn = initial ? 1 : 0;
+      return b;
+    }
+    const bodiesPool = Array.from({ length: BODY_COUNT }, (_, idx) => placeCelestialBody({ idx }, true));
+    const fragmentsPool = Array.from({ length: FRAG_POOL_COUNT }, () => ({
+      active: false, bodyIdx: -1, x: 0, y: 0, prevX: 0, prevY: 0, vx: 0, vy: 0, age: 0, maxAge: 1400, size: 1.4, hue: '255,184,96',
+    }));
+    const localWavesPool = Array.from({ length: WAVE_POOL_COUNT }, () => ({
+      active: false, x: 0, y: 0, age: 0, dur: 420, maxR: 185,
+    }));
+    const cursorPool = Array.from({ length: CURSOR_POOL_COUNT }, () => ({
+      active: false, x: 0, y: 0, prevX: 0, prevY: 0, vx: 0, vy: 0, age: 0, size: 1.1, hue: '255,232,175',
+    }));
+    const cosmosCursor = { x: -999, y: -999, active: false, rangeDragging: false, nebulaDrift: 0 };
+
+    function isTypingInField() {
+      const el = document.activeElement;
+      if (!el || !el.tagName) return false;
+      if (el.tagName === 'TEXTAREA') return true;
+      if (el.tagName === 'INPUT') {
+        const tp = String(el.type || '').toLowerCase();
+        return tp !== 'checkbox' && tp !== 'radio' && tp !== 'range' && tp !== 'color' && tp !== 'button';
+      }
+      return false;
+    }
+    function canTriggerDestruction() {
+      return st.index === SINGULARITY && isAnimated() && singFx.phase === 'divine'
+        && !st.dragging && !cosmosCursor.rangeDragging && !isTypingInField();
+    }
+    function spawnLocalWave(x, y, maxR = 185) {
+      const slot = localWavesPool.find(w => !w.active) || localWavesPool[0];
+      Object.assign(slot, { active: true, x, y, age: 0, dur: 420, maxR });
+      for (const p of stardustPool) {
+        const dx = p.x - x, dy = p.y - y;
+        const d = Math.hypot(dx, dy);
+        if (d > 1 && d < maxR * 0.85) {
+          const push = (1 - d / (maxR * 0.85)) * 68;
+          p.vx += (dx / d) * push;
+          p.vy += (dy / d) * push;
+        }
+      }
+    }
+    function spawnFragments(bodyIdx, cx, cy, count, palette) {
+      let spawned = 0;
+      for (const f of fragmentsPool) {
+        if (f.active) continue;
+        const ang = (spawned / count) * Math.PI * 2 + R(-0.22, 0.22);
+        const spd = R(38, 112);
+        Object.assign(f, {
+          active: true, bodyIdx, x: cx, y: cy, prevX: cx, prevY: cy,
+          vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd,
+          age: 0, maxAge: R(1150, 1520), size: R(1.1, 2.2),
+          hue: palette[spawned % palette.length],
+        });
+        if (++spawned >= count) break;
+      }
+    }
+    function spawnCursorMote(cx, cy, bhX, bhY) {
+      const slot = cursorPool.find(m => !m.active);
+      if (!slot) return;
+      const dx = bhX - cx, dy = bhY - cy;
+      const dist = Math.max(12, Math.hypot(dx, dy));
+      const nx = dx / dist, ny = dy / dist;
+      const pullBoost = clamp(1.35 - dist / 240, 0.35, 1.35);
+      Object.assign(slot, {
+        active: true, x: cx + R(-3, 3), y: cy + R(-3, 3), prevX: cx, prevY: cy,
+        vx: (nx * 36 - ny * 26) * pullBoost + R(-8, 8),
+        vy: (ny * 36 + nx * 26) * pullBoost + R(-8, 8),
+        age: 0, size: R(0.9, 1.7),
+        hue: rnd() < 0.55 ? '255,226,162' : '188,148,255',
+      });
+    }
+    function updateCosmos(dt) {
+      const dtSec = dt / 1000;
+      const bhX = singFx.thumbWinX, bhY = singFx.thumbWinY;
+      cosmosCursor.nebulaDrift = (cosmosCursor.nebulaDrift + dtSec * 3.2) % 540;
+
+      // 1. Stardust gravitational inflow & spaghettification
+      for (const p of stardustPool) {
+        const dx = bhX - p.x, dy = bhY - p.y;
+        const r2 = dx * dx + dy * dy;
+        const r = Math.sqrt(r2);
+        if (r < 11) {
+          spawnStardust(p, false);
+          continue;
+        }
+        const nx = dx / r, ny = dy / r;
+        const grav = 16 + 42000 / (r2 + 520);
+        p.vx = p.vx * 0.965 + (nx * grav - ny * grav * 0.22) * dtSec * 3.4;
+        p.vy = p.vy * 0.965 + (ny * grav + nx * grav * 0.22) * dtSec * 3.4;
+        p.x += p.vx * dtSec;
+        p.y += p.vy * dtSec;
+        if (p.x < -30 || p.x > cosmosW + 30 || p.y < -30 || p.y > cosmosH + 30) spawnStardust(p, false);
+      }
+
+      // 2. Local shockwaves
+      for (const w of localWavesPool) {
+        if (!w.active) continue;
+        w.age += dt;
+        if (w.age >= w.dur) w.active = false;
+      }
+
+      // 3. Celestial bodies & 4-stage Touch of Destruction
+      for (const b of bodiesPool) {
+        b.phaseAngle = (b.phaseAngle + dtSec * 1.15) % (Math.PI * 2);
+        if (b.state === 'idle') {
+          b.fadeIn = Math.min(1, b.fadeIn + dtSec * 1.1);
+          b.x += b.vx * dtSec;
+          b.y += b.vy * dtSec;
+          const lane = BODY_LANES[b.idx % BODY_LANES.length];
+          const lx0 = lane.xMin < 0 ? cosmosW + lane.xMin : lane.xMin;
+          const lx1 = lane.xMax < 0 ? cosmosW + lane.xMax : lane.xMax;
+          if (b.x < lx0 || b.x > lx1) b.vx = -b.vx;
+          if (b.y < lane.yMin || b.y > Math.min(cosmosH - 36, lane.yMax)) b.vy = -b.vy;
+        } else if (b.state === 'crack') {
+          b.timer += dt;
+          if (b.timer >= 100) {
+            b.state = 'shatter';
+            b.moonShattered = false;
+            const pal = b.type === 'ice_giant'
+              ? ['145,215,255', '188,145,255', '255,236,185']
+              : ['255,156,72', '255,224,142', '196,125,255'];
+            spawnFragments(b.idx, b.x, b.y, b.type === 'binary_system' ? 16 : 26, pal);
+            spawnLocalWave(b.x, b.y, 185);
+          }
+        } else if (b.state === 'shatter') {
+          b.timer += dt;
+          if (b.type === 'binary_system' && !b.moonShattered && b.timer >= 190) {
+            b.moonShattered = true;
+            const mx = b.x + Math.cos(b.phaseAngle) * 14, my = b.y + Math.sin(b.phaseAngle) * 8;
+            spawnFragments(b.idx, mx, my, 12, ['255,205,118', '175,132,255', '255,120,66']);
+            spawnLocalWave(mx, my, 150);
+          }
+          if (b.timer >= 400) b.state = 'absorb';
+        } else if (b.state === 'absorb') {
+          b.timer += dt;
+          const remaining = fragmentsPool.some(f => f.active && f.bodyIdx === b.idx);
+          if (!remaining) {
+            b.state = 'cooldown';
+            b.respawnMs = 6400 + (b.idx % 3) * 700;
+          }
+        } else if (b.state === 'cooldown') {
+          b.respawnMs -= dt;
+          if (b.respawnMs <= 0) placeCelestialBody(b, false);
+        }
+      }
+
+      // 4. Meteor fragments curving & spaghettifying into Black Hole
+      for (const f of fragmentsPool) {
+        if (!f.active) continue;
+        f.age += dt;
+        f.prevX = f.x; f.prevY = f.y;
+        const dx = bhX - f.x, dy = bhY - f.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 13 || f.age >= f.maxAge) {
+          f.active = false;
+          singFx.flare = Math.min(1.4, singFx.flare + 0.055);
+          continue;
+        }
+        const nx = dx / dist, ny = dy / dist;
+        if (f.age < 150) {
+          f.vx *= 0.96;
+          f.vy *= 0.96;
+        } else {
+          const kPull = clamp((f.age - 150) / 850);
+          const pull = 160 + 980 * kPull * kPull + 55000 / (dist * dist + 240);
+          const swirl = (1 - kPull * 0.72) * 140;
+          f.vx = f.vx * 0.90 + (nx * pull - ny * swirl) * dtSec * 2.6;
+          f.vy = f.vy * 0.90 + (ny * pull + nx * swirl) * dtSec * 2.6;
+        }
+        f.x += f.vx * dtSec;
+        f.y += f.vy * dtSec;
+      }
+
+      // 5. Gravity Cursor trail particles spiraling into Black Hole
+      for (const m of cursorPool) {
+        if (!m.active) continue;
+        m.age += dt;
+        m.prevX = m.x; m.prevY = m.y;
+        const dx = bhX - m.x, dy = bhY - m.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 10 || m.age >= 920) {
+          m.active = false;
+          continue;
+        }
+        const nx = dx / dist, ny = dy / dist;
+        const pull = 190 + 48000 / (dist * dist + 220);
+        m.vx = m.vx * 0.91 + (nx * pull - ny * 85) * dtSec * 2.4;
+        m.vy = m.vy * 0.91 + (ny * pull + nx * 85) * dtSec * 2.4;
+        m.x += m.vx * dtSec;
+        m.y += m.vy * dtSec;
+      }
+    }
+
+    function renderCosmos() {
+      cosG.clearRect(0, 0, cosmosW, cosmosH);
+      const bg = (deepCosmosCanvas ??= makeDeepCosmos());
+      const ox = cosmosCursor.nebulaDrift;
+      cosG.drawImage(bg, -ox, 0, 540, 760);
+      cosG.drawImage(bg, 540 - ox, 0, 540, 760);
+
+      const bhX = singFx.thumbWinX, bhY = singFx.thumbWinY;
+
+      // Layer 2a: Local shockwaves
+      for (const w of localWavesPool) {
+        if (!w.active) continue;
+        const kw = clamp(w.age / w.dur);
+        const r = 8 + (w.maxR - 8) * easeOutCubic(kw);
+        cosG.strokeStyle = `rgba(225,196,255,${((1 - kw) * 0.36).toFixed(3)})`;
+        cosG.lineWidth = 1.4 * (1 - kw * 0.5);
+        cosG.beginPath();
+        cosG.arc(w.x, w.y, r, 0, Math.PI * 2);
+        cosG.stroke();
+      }
+
+      // Layer 2b: Floating edge celestial bodies
+      for (const b of bodiesPool) {
+        if (b.state !== 'idle' && b.state !== 'crack') continue;
+        const cracking = b.state === 'crack';
+        const ck = cracking ? clamp(b.timer / 100) : 0;
+        const jx = cracking ? Math.sin(b.timer * 1.9) * 1.6 : 0;
+        const jy = cracking ? Math.cos(b.timer * 2.3) * 1.6 : 0;
+        const cx = b.x + jx, cy = b.y + jy;
+        cosG.save();
+        cosG.globalAlpha = (cracking ? 0.88 : 0.54) * b.fadeIn;
+
+        if (b.type === 'ringed_gas' || b.type === 'ice_giant') {
+          const ice = b.type === 'ice_giant';
+          cosG.save();
+          cosG.translate(cx, cy);
+          cosG.rotate(ice ? 0.32 : -0.28);
+          cosG.strokeStyle = ice ? 'rgba(145,212,255,0.48)' : 'rgba(235,194,126,0.52)';
+          cosG.lineWidth = 1.8;
+          cosG.beginPath();
+          cosG.ellipse(0, 0, b.radius * 2.05, b.radius * 0.55, 0, Math.PI, Math.PI * 2);
+          cosG.stroke();
+          cosG.restore();
+
+          const pg = cosG.createRadialGradient(cx - 2, cy - 2, 1, cx, cy, b.radius);
+          pg.addColorStop(0, ice ? '#bfe8ff' : '#ffe6b8');
+          pg.addColorStop(0.55, ice ? '#4e8cd8' : '#b97b45');
+          pg.addColorStop(1, ice ? '#192a56' : '#3a1d3d');
+          cosG.fillStyle = pg;
+          cosG.beginPath();
+          cosG.arc(cx, cy, b.radius, 0, Math.PI * 2);
+          cosG.fill();
+
+          cosG.save();
+          cosG.translate(cx, cy);
+          cosG.rotate(ice ? 0.32 : -0.28);
+          cosG.strokeStyle = ice ? 'rgba(182,230,255,0.72)' : 'rgba(255,218,148,0.75)';
+          cosG.lineWidth = 2.0;
+          cosG.beginPath();
+          cosG.ellipse(0, 0, b.radius * 2.05, b.radius * 0.55, 0, 0, Math.PI);
+          cosG.stroke();
+          cosG.restore();
+        } else if (b.type === 'red_dwarf') {
+          const halo = cosG.createRadialGradient(cx, cy, 2, cx, cy, b.radius * 2.1);
+          halo.addColorStop(0, 'rgba(255,146,84,0.85)');
+          halo.addColorStop(0.5, 'rgba(205,62,48,0.36)');
+          halo.addColorStop(1, 'rgba(140,32,64,0)');
+          cosG.fillStyle = halo;
+          cosG.beginPath();
+          cosG.arc(cx, cy, b.radius * 2.1, 0, Math.PI * 2);
+          cosG.fill();
+          cosG.fillStyle = '#ffbfa0';
+          cosG.beginPath();
+          cosG.arc(cx, cy, b.radius * 0.78, 0, Math.PI * 2);
+          cosG.fill();
+        } else {
+          // binary_system: primary star + orbiting moon
+          const sg = cosG.createRadialGradient(cx, cy, 1, cx, cy, b.radius * 1.8);
+          sg.addColorStop(0, '#fff3cf');
+          sg.addColorStop(0.5, 'rgba(255,190,92,0.58)');
+          sg.addColorStop(1, 'rgba(165,102,245,0)');
+          cosG.fillStyle = sg;
+          cosG.beginPath();
+          cosG.arc(cx, cy, b.radius * 1.8, 0, Math.PI * 2);
+          cosG.fill();
+          const mx = cx + Math.cos(b.phaseAngle) * 14, my = cy + Math.sin(b.phaseAngle) * 8;
+          cosG.fillStyle = '#c8b6ff';
+          cosG.beginPath();
+          cosG.arc(mx, my, 2.6, 0, Math.PI * 2);
+          cosG.fill();
+        }
+
+        if (cracking) {
+          cosG.strokeStyle = `rgba(255,168,76,${(0.55 + 0.45 * ck).toFixed(2)})`;
+          cosG.lineWidth = 1.25;
+          for (let k = 0; k < 5; k++) {
+            const a = k * 1.26 + b.idx;
+            cosG.beginPath();
+            cosG.moveTo(cx, cy);
+            cosG.lineTo(cx + Math.cos(a) * b.radius * 0.6, cy + Math.sin(a) * b.radius * 0.6);
+            cosG.lineTo(cx + Math.cos(a + 0.32) * b.radius * 1.25, cy + Math.sin(a + 0.32) * b.radius * 1.25);
+            cosG.stroke();
+          }
+        }
+        cosG.restore();
+      }
+
+      // Layer 2c: Shattered meteor fragments spaghettifying into Black Hole
+      for (const f of fragmentsPool) {
+        if (!f.active) continue;
+        const dx = f.x - f.prevX, dy = f.y - f.prevY;
+        const stretch = 1.8 + Math.min(4.2, f.age / 260);
+        const tx = f.x - dx * stretch, ty = f.y - dy * stretch;
+        const fg = cosG.createLinearGradient(tx, ty, f.x, f.y);
+        fg.addColorStop(0, `rgba(${f.hue},0)`);
+        fg.addColorStop(1, `rgba(${f.hue},0.92)`);
+        cosG.strokeStyle = fg;
+        cosG.lineWidth = f.size;
+        cosG.beginPath();
+        cosG.moveTo(tx, ty);
+        cosG.lineTo(f.x, f.y);
+        cosG.stroke();
+      }
+
+      // Layer 3a: Foreground ambient stardust spaghettification
+      for (const p of stardustPool) {
+        const spd = Math.hypot(p.vx, p.vy);
+        const len = Math.min(26, 1.2 + spd * 0.11);
+        const ux = spd > 0.1 ? p.vx / spd : 0, uy = spd > 0.1 ? p.vy / spd : 0;
+        const tx = p.x - ux * len, ty = p.y - uy * len;
+        const sg = cosG.createLinearGradient(tx, ty, p.x, p.y);
+        sg.addColorStop(0, `rgba(${p.hue},0)`);
+        sg.addColorStop(1, `rgba(${p.hue},0.62)`);
+        cosG.strokeStyle = sg;
+        cosG.lineWidth = p.size;
+        cosG.beginPath();
+        cosG.moveTo(tx, ty);
+        cosG.lineTo(p.x, p.y);
+        cosG.stroke();
+      }
+
+      // Layer 3b: Gravity Cursor curved stardust motes & magnetic lead filament
+      if (cosmosCursor.active && singFx.phase === 'divine') {
+        const dist = Math.hypot(bhX - cosmosCursor.x, bhY - cosmosCursor.y);
+        if (dist > 14 && dist < 215) {
+          const alpha = ((1 - dist / 215) * 0.28).toFixed(3);
+          const midX = (cosmosCursor.x + bhX) * 0.5 - (bhY - cosmosCursor.y) * 0.18;
+          const midY = (cosmosCursor.y + bhY) * 0.5 + (bhX - cosmosCursor.x) * 0.18;
+          cosG.strokeStyle = `rgba(245,216,152,${alpha})`;
+          cosG.lineWidth = 0.9;
+          cosG.beginPath();
+          cosG.moveTo(cosmosCursor.x, cosmosCursor.y);
+          cosG.quadraticCurveTo(midX, midY, bhX, bhY);
+          cosG.stroke();
+        }
+      }
+      for (const m of cursorPool) {
+        if (!m.active) continue;
+        const tx = m.x - (m.x - m.prevX) * 2.4, ty = m.y - (m.y - m.prevY) * 2.4;
+        const alpha = clamp(1 - m.age / 920) * 0.78;
+        cosG.strokeStyle = `rgba(${m.hue},${alpha.toFixed(2)})`;
+        cosG.lineWidth = m.size;
+        cosG.beginPath();
+        cosG.moveTo(tx, ty);
+        cosG.lineTo(m.x, m.y);
+        cosG.stroke();
+      }
+    }
+
+    win.addEventListener('pointerdown', e => {
+      const tgt = e.target;
+      if (tgt && tgt.tagName === 'INPUT' && String(tgt.type || '').toLowerCase() === 'range') {
+        cosmosCursor.rangeDragging = true;
+      }
+    });
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(type =>
+      win.addEventListener(type, () => { cosmosCursor.rangeDragging = false; }));
+    win.addEventListener('pointerleave', () => { cosmosCursor.active = false; });
+    win.addEventListener('pointermove', e => {
+      if (st.index !== SINGULARITY || !isAnimated()) return;
+      const wRect = win.getBoundingClientRect();
+      const cx = (e.clientX ?? 0) - (wRect.left || 0);
+      const cy = (e.clientY ?? 0) - (wRect.top || 0);
+      cosmosCursor.x = cx;
+      cosmosCursor.y = cy;
+      cosmosCursor.active = true;
+      if (singFx.phase === 'divine' && !st.dragging && !cosmosCursor.rangeDragging) {
+        const distBh = Math.hypot(singFx.thumbWinX - cx, singFx.thumbWinY - cy);
+        if (distBh < 230 || rnd() < 0.45) spawnCursorMote(cx, cy, singFx.thumbWinX, singFx.thumbWinY);
+      }
+      if (canTriggerDestruction()) {
+        for (const b of bodiesPool) {
+          if (b.state === 'idle' && Math.hypot(cx - b.x, cy - b.y) <= b.hitR) {
+            b.state = 'crack';
+            b.timer = 0;
+          }
+        }
+      }
+    });
+    new ResizeObserver(() => {
+      const nw = Math.max(360, win.clientWidth || 482);
+      const nh = Math.max(410, win.clientHeight || 720);
+      if (nw !== cosmosW || nh !== cosmosH) {
+        cosmosW = nw; cosmosH = nh;
+        cosmosCanvas.width = cosmosW * dpr; cosmosCanvas.height = cosmosH * dpr;
+        cosG.scale(dpr, dpr);
+      }
+    }).observe(win);
+    win._singularityDiag = () => ({
+      phase: singFx.phase,
+      bhX: singFx.thumbWinX,
+      bhY: singFx.thumbWinY,
+      stardustCount: stardustPool.length,
+      bodies: bodiesPool.map(b => ({ idx: b.idx, type: b.type, state: b.state, x: b.x, y: b.y, hitR: b.hitR, respawnMs: b.respawnMs })),
+      activeFragments: fragmentsPool.reduce((n, f) => n + (f.active ? 1 : 0), 0),
+      activeShockwaves: localWavesPool.reduce((n, w) => n + (w.active ? 1 : 0), 0),
+      cursorParticles: cursorPool.reduce((n, c) => n + (c.active ? 1 : 0), 0),
+    });
     const reducedMotion = () => Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     const TRACK_STREAKS = Array.from({ length: 16 }, (_, i) => ({
       seed: (i + 0.35) / 16,
@@ -1592,7 +2090,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       if (singFx.phase === 'fadeout') {
         const kf = clamp((t - singFx.fadeStart) / (220 * S()));
         cosmosWrap.style.opacity = String((singFx.fadeFrom * (1 - kf)).toFixed(3));
-        if (kf >= 1) { cosmosWrap.style.opacity = '0'; setSingPhase('off'); }
+        updateCosmos(dt);
+        if (kf >= 1) { cosmosWrap.style.opacity = '0'; setSingPhase('off'); cosG.clearRect(0, 0, cosmosW, cosmosH); }
       } else if (st.index === SINGULARITY && isAnimated()) {
         singFx.diskAngle = (singFx.diskAngle + dt * 0.0032) % (Math.PI * 2);
         singFx.streakT += dt * 0.00085;
@@ -1615,6 +2114,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
             shockwaveEl.style.opacity = '0';
           }
         }
+        if (singFx.phase === 'supernova' || singFx.phase === 'divine') updateCosmos(dt);
       }
     }
 
@@ -1728,6 +2228,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
             win.style.transform = '';
           }
           knob.style.opacity = '0';
+          renderCosmos();
           drawSingularityTrackFx(fillWidth, 'supernova', kSup);
           drawBlackHoleCanvas(x, 'supernova', kSup);
         } else {
@@ -1737,10 +2238,12 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
           cosmosWrap.style.opacity = '1';
           cosmosWrap.style.clipPath = 'none';
           shockwaveEl.style.opacity = '0';
+          renderCosmos();
           drawSingularityTrackFx(fillWidth, 'divine', 1);
           drawBlackHoleCanvas(x, 'divine', 1);
         }
       } else {
+        if (singFx.phase === 'fadeout') renderCosmos();
         if (uLevel > .001 || xLevel > .001) drawFx(uLevel, xLevel, fillWidth); else g.clearRect(0, 0, GW, TH);
         bhG.clearRect(0, 0, bhW, BH_H);
       }
@@ -1805,6 +2308,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
   let raf=0;
   function refresh(){
     cancelAnimationFrame(raf);
+    raf = 0;
     document.querySelectorAll('.xm-bolts').forEach(node=>node.replaceChildren());
     if(!document.hidden && dialogs.some(dialog => dialog.animated())) {
       last=performance.now();raf=requestAnimationFrame(frame);
@@ -1812,6 +2316,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
   }
   document.addEventListener('visibilitychange',refresh);
   function frame(t) {
+    if (document.hidden || !dialogs.some(d => d.animated())) { raf = 0; return; }
     const dt = clamp(t - last, 0, 100);
     last = t;
     {

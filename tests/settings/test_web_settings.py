@@ -1688,6 +1688,260 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
     assert res.returncode == 0, f"Node Singularity Task 2 JS check failed:\n{res.stderr}"
 
 
+def test_web_settings_singularity_cosmic_destruction_cursor_pull_and_raf_cleanup(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    session = WebSettingsSession(
+        Mock(), tmp_path,
+        OCRSettings(settings_interface="advanced", animation_enabled=True),
+        "VI", Mock(),
+    )
+    boot = _request(session, "bootstrap")
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+
+    js_harness = f"""
+const assert = require('assert');
+let nowMs = 0;
+let rafCb = null;
+let rafId = 1;
+let cancelCount = 0;
+const docListeners = new Map();
+const elements = new Map();
+let labelButtons = [];
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), type: '',
+    style: {{
+      transform: '', transformOrigin: '', clipPath: '', opacity: '', width: '', background: '', borderColor: '',
+      setProperty(k, v) {{ this[k] = v; }},
+    }},
+    dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ textContent: 'A' }}, {{ textContent: 'B' }}, {{ textContent: 'C' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{
+      if (id === '.xm-win') return {{ left: 0, top: 0, width: 482, height: 720 }};
+      return {{ left: 30, top: 72, width: 422, height: 42 }};
+    }},
+    clientWidth: id === '.xm-win' ? 482 : 422,
+    clientHeight: id === '.xm-win' ? 720 : 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, pointerId: 1, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{
+        scale(){{}}, clearRect(){{}}, fillRect(){{}}, strokeRect(){{}},
+        createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}},
+        beginPath(){{}}, arc(){{}}, ellipse(){{}}, moveTo(){{}}, lineTo(){{}},
+        quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, clip(){{}}, drawImage(){{}},
+      }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#context' || key === '#history-turns' || key === '#post-translation-delay' || key === '#overlay-idle-timeout') {{
+      el.tagName = 'INPUT';
+      el.type = 'number';
+    }} else if (key === '#qwen-temperature' || key === '#overlay-bg-opacity') {{
+      el.tagName = 'INPUT';
+      el.type = 'range';
+    }} else if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+function stepMs(delta) {{
+  const steps = Math.max(1, Math.ceil(delta / 25));
+  const slice = delta / steps;
+  for (let i = 0; i < steps; i++) {{
+    nowMs += slice;
+    const cb = rafCb;
+    if (cb) {{
+      rafCb = null;
+      cb(nowMs);
+    }}
+  }}
+}}
+global.performance = {{ now: () => nowMs }};
+global.requestAnimationFrame = cb => {{ rafCb = cb; return ++rafId; }};
+global.cancelAnimationFrame = () => {{ cancelCount += 1; rafCb = null; }};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: false, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener(type, fn) {{
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  }},
+  dispatch(type) {{
+    for (const fn of docListeners.get(type) || []) fn();
+  }},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate() {{ return {{ ok: false, message: 'Preview', color: '#f9e2af', preset: 'Singularity' }}; }},
+  async save() {{ return {{ ok: false }}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const win = getEl('.xm-win');
+  const slider = getEl('.xm-slider');
+  const contextInput = getEl('#context');
+  const tempRange = getEl('#qwen-temperature');
+
+  // 1. Enter Singularity and reach divine steady state
+  labelButtons[6].dispatch('click');
+  stepMs(820);
+  assert.strictEqual(win.dataset.singularityPhase, 'divine');
+  assert.strictEqual(typeof win._singularityDiag, 'function', 'missing win._singularityDiag');
+
+  let diag = win._singularityDiag();
+  assert.ok(diag.bodies.length >= 3, 'expected >= 3 floating celestial bodies');
+  assert.strictEqual(diag.stardustCount, 56);
+  assert.ok(diag.bodies.every(b => b.state === 'idle'));
+
+  // 2. Gravity Cursor trail check near slider black hole
+  win.dispatch('pointermove', {{ clientX: diag.bhX - 90, clientY: diag.bhY + 40 }});
+  stepMs(40);
+  diag = win._singularityDiag();
+  assert.ok(diag.cursorParticles > 0, 'expected Gravity Cursor stardust motes when moving near Black Hole');
+
+  // 3a. Suppression check while typing in number input (#context focused)
+  const targetBody = diag.bodies[0];
+  document.activeElement = contextInput;
+  win.dispatch('pointermove', {{ clientX: targetBody.x, clientY: targetBody.y }});
+  stepMs(50);
+  assert.strictEqual(win._singularityDiag().bodies[0].state, 'idle', 'must not detonate planet while typing in input');
+  document.activeElement = null;
+
+  // 3b. Suppression check while dragging range input or main slider
+  win.dispatch('pointerdown', {{ target: tempRange, clientX: 200, clientY: 400 }});
+  win.dispatch('pointermove', {{ target: tempRange, clientX: targetBody.x, clientY: targetBody.y }});
+  stepMs(50);
+  assert.strictEqual(win._singularityDiag().bodies[0].state, 'idle', 'must not detonate planet while dragging range slider');
+  win.dispatch('pointerup', {{ target: tempRange }});
+
+  slider.dispatch('pointerdown', {{ clientX: 438, clientY: 90 }});
+  win.dispatch('pointermove', {{ clientX: targetBody.x, clientY: targetBody.y }});
+  stepMs(50);
+  assert.strictEqual(win.dataset.tier, 'singularity');
+  assert.strictEqual(win._singularityDiag().bodies[0].state, 'idle', 'must not detonate planet while dragging preset slider');
+  slider.dispatch('pointerup', {{}});
+
+  // 4. Touch of Destruction 4-stage chain: crack (0..100ms) -> shatter & local shockwave (100..400ms) -> absorb into BH -> 6-8s cooldown
+  const bodyNow = win._singularityDiag().bodies[0];
+  win.dispatch('pointermove', {{ clientX: bodyNow.x, clientY: bodyNow.y }});
+  stepMs(50);
+  diag = win._singularityDiag();
+  assert.strictEqual(diag.bodies[0].state, 'crack', 'expected Step 1 tidal magma cracking at 50ms');
+
+  stepMs(170); // 220ms total -> shattered into meteor fragments + local shockwave
+  diag = win._singularityDiag();
+  assert.ok(diag.bodies[0].state === 'shatter' || diag.bodies[0].state === 'absorb', 'expected shatter/absorb at 220ms, got ' + diag.bodies[0].state);
+  assert.ok(diag.activeShockwaves >= 1, 'expected local shockwave ripple');
+  assert.ok(diag.activeFragments > 0, 'expected fiery meteor fragments');
+
+  stepMs(2100); // > 2.3s total -> fragments sucked into Black Hole & body enters calm 6-8s cooldown
+  diag = win._singularityDiag();
+  assert.strictEqual(diag.activeFragments, 0, 'all fragments should be swallowed by Black Hole');
+  assert.strictEqual(diag.bodies[0].state, 'cooldown', 'expected calm respawn cooldown');
+  assert.ok(diag.bodies[0].respawnMs >= 5000, 'expected >= 5s remaining cooldown before respawn, got ' + diag.bodies[0].respawnMs);
+
+  // 5. Zero-GPU shutdown check when Animation toggled off and when document hidden
+  const prevCancels = cancelCount;
+  const animToggle = getEl('#animation-enabled');
+  animToggle.checked = false;
+  animToggle.dispatch('change');
+  assert.ok(cancelCount > prevCancels, 'expected cancelAnimationFrame on animation disable');
+  assert.strictEqual(rafCb, null, 'must have zero scheduled RAF when animation is off');
+
+  animToggle.checked = true;
+  animToggle.dispatch('change');
+  assert.ok(rafCb !== null, 'RAF resumes when animation re-enabled');
+  document.hidden = true;
+  document.dispatch('visibilitychange');
+  assert.strictEqual(rafCb, null, 'must have zero scheduled RAF when window/tab hidden');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_task3.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity Task 3 JS check failed:\n{res.stderr}"
+
+
+
 
 
 
