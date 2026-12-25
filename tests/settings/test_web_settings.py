@@ -1468,6 +1468,227 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
     assert res.returncode == 0, f"Node Singularity Task 1 JS check failed:\n{res.stderr}"
 
 
+def test_web_settings_singularity_three_phase_transition_and_abort_cleanup(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    session = WebSettingsSession(
+        Mock(), tmp_path,
+        OCRSettings(settings_interface="advanced", animation_enabled=True),
+        "VI", Mock(),
+    )
+    boot = _request(session, "bootstrap")
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+
+    js_harness = f"""
+const assert = require('assert');
+let nowMs = 0;
+let rafCb = null;
+let rafId = 1;
+const elements = new Map();
+let labelButtons = [];
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(),
+    style: {{
+      transform: '', transformOrigin: '', clipPath: '', opacity: '', width: '', background: '', borderColor: '',
+      setProperty(k, v) {{ this[k] = v; }},
+    }},
+    dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ textContent: 'A' }}, {{ textContent: 'B' }}, {{ textContent: 'C' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{
+      if (id === '.xm-win') return {{ left: 0, top: 0, width: 482, height: 700 }};
+      return {{ left: 30, top: 72, width: 422, height: 42 }};
+    }},
+    clientWidth: id === '.xm-win' ? 482 : 422,
+    clientHeight: id === '.xm-win' ? 700 : 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{
+        scale(){{}}, clearRect(){{}}, fillRect(){{}}, strokeRect(){{}},
+        createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}},
+        beginPath(){{}}, arc(){{}}, ellipse(){{}}, moveTo(){{}}, lineTo(){{}},
+        quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, clip(){{}}, drawImage(){{}},
+      }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+function stepMs(delta) {{
+  const steps = Math.max(1, Math.ceil(delta / 25));
+  const slice = delta / steps;
+  for (let i = 0; i < steps; i++) {{
+    nowMs += slice;
+    const cb = rafCb;
+    if (cb) {{
+      rafCb = null;
+      cb(nowMs);
+    }}
+  }}
+}}
+global.performance = {{ now: () => nowMs }};
+global.requestAnimationFrame = cb => {{ rafCb = cb; return ++rafId; }};
+global.cancelAnimationFrame = () => {{ rafCb = null; }};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: false, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate() {{ return {{ ok: false, message: 'Preview', color: '#f9e2af', preset: 'Singularity' }}; }},
+  async save() {{ return {{ ok: false }}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const dialogHtml = getEl('.xm-dialog').innerHTML;
+  assert.ok(dialogHtml.includes('xm-cosmos-wrap'), 'missing .xm-cosmos-wrap');
+  assert.ok(dialogHtml.includes('xm-bh'), 'missing .xm-bh');
+  assert.ok(dialogHtml.includes('xm-shockwave'), 'missing .xm-shockwave');
+  assert.strictEqual(labelButtons.length, 7);
+
+  const win = getEl('.xm-win');
+  const track = getEl('.xm-track');
+  const cosmosWrap = getEl('.xm-cosmos-wrap');
+  assert.strictEqual(win.dataset.animation, 'on');
+
+  // Enter Singularity -> Phase 1 implode -> Hit-stop -> Phase 2 supernova -> Phase 3 divine
+  labelButtons[6].dispatch('click');
+  stepMs(120);
+  assert.strictEqual(win.dataset.tier, 'singularity');
+  assert.strictEqual(win.dataset.singularityPhase, 'implode');
+  assert.ok(track.style.transform.includes('scaleY'), 'track should compress vertically in Phase 1: ' + track.style.transform);
+
+  stepMs(170); // t = 290ms -> hitstop (260..320ms)
+  assert.strictEqual(win.dataset.singularityPhase, 'hitstop');
+
+  stepMs(160); // t = 450ms -> supernova (320..720ms)
+  assert.strictEqual(win.dataset.singularityPhase, 'supernova');
+  assert.ok(cosmosWrap.style.clipPath.startsWith('circle('), 'supernova should tear background with circle clip-path: ' + cosmosWrap.style.clipPath);
+
+  stepMs(360); // t = 810ms -> divine steady state (>= 720ms)
+  assert.strictEqual(win.dataset.singularityPhase, 'divine');
+  assert.strictEqual(win.style.transform, '');
+  assert.ok(cosmosWrap.style.clipPath === '' || cosmosWrap.style.clipPath === 'none');
+  assert.strictEqual(String(cosmosWrap.style.opacity), '1');
+
+  // Rapid mid-transition cancellation check: jump to 0, enter 6 for 150ms, then abort to 5 (Ultimate)
+  labelButtons[0].dispatch('click');
+  stepMs(300);
+  assert.strictEqual(win.dataset.singularityPhase, 'off');
+
+  labelButtons[6].dispatch('click');
+  stepMs(150);
+  assert.strictEqual(win.dataset.singularityPhase, 'implode');
+
+  labelButtons[5].dispatch('click'); // Abort mid-implosion to Ultimate!
+  stepMs(40);
+  assert.strictEqual(win.dataset.tier, 'max');
+  assert.ok(win.dataset.singularityPhase === 'off' || win.dataset.singularityPhase === 'fadeout');
+  assert.strictEqual(win.style.transform, '');
+  assert.ok(!track.style.transform.includes('scaleY(0.1'), 'track compression must be cleared on abort');
+  assert.strictEqual(cosmosWrap.style.clipPath, '');
+  stepMs(250);
+  assert.strictEqual(win.dataset.singularityPhase, 'off');
+
+  // Static mode (Animation off) check
+  const animToggle = getEl('#animation-enabled');
+  animToggle.checked = false;
+  animToggle.dispatch('change');
+  labelButtons[6].dispatch('click');
+  assert.strictEqual(win.dataset.animation, 'off');
+  assert.strictEqual(win.dataset.tier, 'singularity');
+  assert.strictEqual(win.dataset.singularityPhase, 'off');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_task2.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity Task 2 JS check failed:\n{res.stderr}"
+
+
+
 
 
 

@@ -92,6 +92,8 @@ body { background: #101019; align-items: start; }
 main { width: min(516px, 100%); margin: 18px auto; padding: 12px; }
 .xm-stage { overflow: visible; }
 .xm-win {
+  position: relative;
+  isolation: isolate;
   overflow: hidden;
   --ink: #e9ecfa;
   --ink-soft: #e9ecfa;
@@ -163,6 +165,104 @@ main { width: min(516px, 100%); margin: 18px auto; padding: 12px; }
   --thumb-bg: #ffe8b3;
   background: #06030d;
   border-color: #6b5336;
+}
+.xm-cosmos-wrap {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(ellipse at 78% 14%, #140529 0%, #060111 48%, #030008 100%);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+.xm-cosmos { width: 100%; height: 100%; display: block; }
+.xm-shockwave {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  pointer-events: none;
+  opacity: 0;
+  z-index: 6;
+  transform: translate(-50%, -50%) scale(0);
+  background: radial-gradient(circle, rgba(255,255,255,0) 42%, rgba(157,107,255,.52) 60%, rgba(255,207,112,.88) 76%, rgba(232,248,255,.98) 88%, rgba(255,255,255,0) 100%);
+  box-shadow: 0 0 26px 6px rgba(190,228,255,.78), inset 0 0 14px rgba(255,212,126,.65);
+}
+.xm-win > :not(.xm-cosmos-wrap):not(.xm-shockwave) { position: relative; z-index: 1; }
+.xm-bh {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 100%;
+  height: 108px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  z-index: 4;
+}
+.xm-win[data-animation="on"][data-tier="singularity"] {
+  background: #030008;
+  border-color: rgba(218, 184, 116, 0.62);
+  box-shadow: 0 0 32px rgba(112, 62, 225, 0.22);
+}
+.xm-win[data-animation="on"][data-tier="singularity"] :is(.xm-slider, .xm-panel, .xm-box) { overflow: visible; }
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-panel { background: transparent; }
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-box {
+  background: rgba(7, 3, 16, 0.76);
+  border-color: rgba(218, 184, 116, 0.56);
+  box-shadow: 0 0 24px rgba(126, 74, 245, 0.16), inset 0 0 18px rgba(218, 184, 116, 0.07);
+}
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-box::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: conic-gradient(from var(--corona-angle, 0deg), rgba(214,178,110,.08) 0deg, rgba(255,245,214,.92) 42deg, rgba(155,102,255,.55) 96deg, rgba(214,178,110,.06) 180deg, rgba(255,228,166,.78) 232deg, rgba(132,82,235,.42) 288deg, rgba(214,178,110,.08) 360deg);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+}
+.xm-win[data-animation="on"][data-tier="singularity"] :is(.advanced summary, .field select, .field input, .field textarea, .interface-row select, .interface-row input, .settings-action) {
+  background: rgba(10, 5, 22, 0.78);
+  border-color: rgba(214, 178, 110, 0.50);
+  box-shadow: 0 0 10px rgba(214, 178, 110, 0.08), inset 0 0 8px rgba(145, 96, 255, 0.06);
+}
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-track {
+  background: #05020d;
+  box-shadow: inset 0 0 8px rgba(155, 102, 255, 0.32), 0 0 0 1px rgba(214, 178, 110, 0.26);
+}
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-dot:not(:last-of-type) { opacity: 0.22; }
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-crys { display: none; }
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-name:not(.is-custom) {
+  text-transform: uppercase;
+  letter-spacing: 0.20em;
+  font-weight: 800;
+}
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-name .xm-tok {
+  background: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  color: #fff9e8;
+  text-shadow: var(--sing-ca, -1.2px 0 8px rgba(155,92,255,.85), 1.2px 0 10px rgba(255,202,99,.9), 0 0 18px rgba(255,235,180,.5));
+}
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-labels button:not(:last-child) {
+  opacity: 0.24;
+  color: #8f8aa8;
+  background: transparent !important;
+  transition: opacity 180ms ease, color 180ms ease;
+}
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-labels:hover button:not(:last-child) {
+  opacity: 0.82;
+  color: #ded8f4;
+}
+.xm-win[data-animation="on"][data-tier="singularity"] .xm-labels button:last-child {
+  color: #fff4d2;
+  font-weight: 600;
+  text-shadow: 0 0 10px rgba(255, 210, 122, 0.78);
 }
 .xm-title { margin: 0 0 14px; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .xm-version { font-size: 12px; font-weight: 500; color: var(--muted); background: var(--surface); border: 1px solid var(--edge); border-radius: 999px; padding: 1px 8px; letter-spacing: .01em; font-variant-numeric: tabular-nums; flex: 0 0 auto; transition: color 160ms ease, border-color 160ms ease, background-color 160ms ease; }
@@ -249,7 +349,7 @@ main { width: min(516px, 100%); margin: 18px auto; padding: 12px; }
 .xm-win[data-animation="off"] .xm-knob { top:18px; }
 .xm-win[data-animation="off"] .xm-specs { border-top:1px solid var(--edge); }
 .xm-win[data-animation="off"][data-tier="base"] .xm-specs { border:0; }
-.xm-win[data-animation="off"] :is(.xm-sky, .xm-bolts, .xm-fx, .xm-ahead, .xm-outline, .xm-contact, .xm-wave, .xm-glow, .xm-core, .xm-box-glow, .xm-crys, .xm-name:not(.is-custom)) { display:none; }
+.xm-win[data-animation="off"] :is(.xm-sky, .xm-bolts, .xm-fx, .xm-ahead, .xm-outline, .xm-contact, .xm-wave, .xm-glow, .xm-core, .xm-box-glow, .xm-crys, .xm-cosmos-wrap, .xm-shockwave, .xm-bh, .xm-name:not(.is-custom)) { display:none; }
 .xm-win[data-animation="off"] .tier-text { transition:none; animation:none; background:none; color:var(--ink-soft); }
 @media (max-width: 420px) {
   main { margin: 0 auto; padding: 8px; }
@@ -425,7 +525,9 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
 
   function createDialog(host) {
     host.innerHTML = `
-      <div class="xm-win" data-tier="base" data-animation="off" inert>
+      <div class="xm-win" data-tier="base" data-animation="off" data-singularity-phase="off" inert>
+        <div class="xm-cosmos-wrap" aria-hidden="true"><canvas class="xm-cosmos"></canvas></div>
+        <div class="xm-shockwave" aria-hidden="true"></div>
         <h1 class="xm-title"><span class="tier-text">Cài đặt Live Trans</span><span class="xm-version" id="app-version" hidden></span></h1>
         <div class="xm-box">
           <div class="xm-sky"></div><svg class="xm-bolts" viewBox="0 0 400 100" preserveAspectRatio="none" aria-hidden="true"></svg><div class="xm-box-glow"><i></i></div>
@@ -438,6 +540,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
             <div class="xm-contact"></div>
             <div class="xm-wave"></div>
             <div class="xm-knob"><div class="xm-glow"><i></i></div><div class="xm-thumb"></div><div class="xm-core"></div></div>
+            <canvas class="xm-bh" aria-hidden="true"></canvas>
           </div>
           <div class="xm-labels">${P.map(p => `<button type="button">${p.name}</button>`).join('')}</div>
           </div>
@@ -598,14 +701,81 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       </div>`;
     const $ = s => host.querySelector(s);
     const win = $('.xm-win'), box = $('.xm-box'), boxGlow = $('.xm-box-glow'), boxGlowI = $('.xm-box-glow i');
+    const cosmosWrap = $('.xm-cosmos-wrap'), cosmosCanvas = $('.xm-cosmos'), shockwaveEl = $('.xm-shockwave');
     const nameEl = $('.xm-name'), ocrEl = $('.xm-ocr'), modelEl = $('.xm-model'), routeEl = $('.xm-route');
-    const slider = $('.xm-slider'), fill = $('.xm-fill'), fx = $('.xm-fx'), ahead = $('.xm-ahead'), outline = $('.xm-outline');
+    const slider = $('.xm-slider'), trackEl = $('.xm-track'), fill = $('.xm-fill'), fx = $('.xm-fx'), bhCanvas = $('.xm-bh'), ahead = $('.xm-ahead'), outline = $('.xm-outline');
     const contact = $('.xm-contact'), wave = $('.xm-wave'), knob = $('.xm-knob'), glow = $('.xm-glow'), glowI = $('.xm-glow i');
     const thumb = $('.xm-thumb'), core = $('.xm-core');
     const buttons = [...host.querySelectorAll('.xm-labels button')];
+    const BH_H = 108;
+    let bhW = W;
     fx.width = GW * dpr; fx.height = TH * dpr;
     const g = fx.getContext('2d');
     g.scale(dpr, dpr);
+    bhCanvas.width = bhW * dpr; bhCanvas.height = BH_H * dpr;
+    const bhG = bhCanvas.getContext('2d');
+    bhG.scale(dpr, dpr);
+    const reducedMotion = () => Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const TRACK_STREAKS = Array.from({ length: 16 }, (_, i) => ({
+      seed: (i + 0.35) / 16,
+      y: 4 + (i * 7 % 16),
+      speed: 0.55 + (i % 5) * 0.14,
+      hue: i % 3 === 0 ? '255,222,148' : i % 3 === 1 ? '182,138,255' : '255,248,232',
+    }));
+    const singFx = {
+      seqId: 0, phase: 'off', startedAt: 0, fadeFrom: 0, fadeStart: 0,
+      diskAngle: 0, streakT: 0, rippleT: 0.6, flare: 0,
+      thumbWinX: 394, thumbWinY: 92, coronaDeg: 0,
+    };
+    function setSingPhase(phase) {
+      singFx.phase = phase;
+      win.dataset.singularityPhase = phase;
+    }
+    function clearSingInlineStyles() {
+      win.style.transform = '';
+      win.style.transformOrigin = '';
+      trackEl.style.transform = '';
+      trackEl.style.transformOrigin = '';
+      cosmosWrap.style.clipPath = '';
+      shockwaveEl.style.opacity = '0';
+      shockwaveEl.style.transform = 'translate(-50%, -50%) scale(0)';
+      knob.style.opacity = '';
+      thumb.style.background = '';
+      thumb.style.boxShadow = '';
+      bhG.clearRect(0, 0, bhW, BH_H);
+    }
+    function enterSingularity(animated, immediateDivine = false) {
+      ++singFx.seqId;
+      clearSingInlineStyles();
+      if (!animated) {
+        cosmosWrap.style.opacity = '0';
+        setSingPhase('off');
+        return;
+      }
+      singFx.startedAt = now();
+      singFx.rippleT = 0.25;
+      if (immediateDivine) {
+        cosmosWrap.style.opacity = '1';
+        cosmosWrap.style.clipPath = 'none';
+        setSingPhase('divine');
+      } else {
+        cosmosWrap.style.opacity = '0';
+        setSingPhase('implode');
+      }
+    }
+    function exitSingularity(animated) {
+      ++singFx.seqId;
+      const prevOpacity = parseFloat(cosmosWrap.style.opacity || '0') || 0;
+      clearSingInlineStyles();
+      if (animated && prevOpacity > 0.02 && singFx.phase !== 'off') {
+        singFx.fadeFrom = prevOpacity;
+        singFx.fadeStart = now();
+        setSingPhase('fadeout');
+      } else {
+        cosmosWrap.style.opacity = '0';
+        setSingPhase('off');
+      }
+    }
     const pickU = new Set(['name', 'ocr:1', 'ocr:2', 'model:0']);
     const pickX = new Set(['name', 'ocr:1', 'ocr:2', 'model:0', 'model:1', 'route:0']);
     const crystals = new Set(['name', 'model:0']);
@@ -1030,6 +1200,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       const old = st.index;
       if (index === old) return;
       st.index = index;
+      if (index === SINGULARITY && old !== SINGULARITY) enterSingularity(isAnimated(), false);
+      else if (old === SINGULARITY && index !== SINGULARITY) exitSingularity(isAnimated());
       if(index===ULTIMATE || old===ULTIMATE){
         tween('gold',index===ULTIMATE?1:0,index===ULTIMATE?140:250);
         nextStorm=now()+R(3000,5000)*S();
@@ -1039,7 +1211,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       if (old >= ULTRA && index < ULTRA) { tween('eU', 0, 300); st.armed = false; }
       if (old < ULTRA && index >= ULTRA) tween('eU', 1, 200);
       if (old >= EXTREME && index < EXTREME) { tween('eX', 0, 250); tween('crys', 0, 200); st.armed = false; }
-      if (old < EXTREME && index >= EXTREME) { tween('eX', 1, 200); tween('crys', 1, 260, easeOutBack); st.shim = 0; }
+      if (old < EXTREME && index >= EXTREME) { tween('eX', 1, 200); tween('crys', index === SINGULARITY ? 0 : 1, 260, easeOutBack); st.shim = 0; }
+      if (index === SINGULARITY) setNow('crys', 0);
     }
 
     function flashName(color) {
@@ -1062,11 +1235,11 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     }
 
     function arrive(gate) {
-      if(gate>=ULTIMATE){
+      if (gate === SINGULARITY) return;
+      if(gate===ULTIMATE){
         thumb.animate([{transform:'scale(1.25)'},{transform:'scale(.94)',offset:.55},{transform:'scale(1)'}],{duration:230*S()});
         box.animate([0,3,-3,1,0].map(x=>({transform:`translateX(${x}px)`})),{duration:150*S()});
-        const colors = gate === SINGULARITY ? ['#c49bff', '#fff1c2'] : ['#ff643c', '#ffeaaa'];
-        for(const [i,color] of colors.entries()){
+        for(const [i,color] of ['#ff643c', '#ffeaaa'].entries()){
           const ring=wave.cloneNode(); slider.append(ring);
           Object.assign(ring.style,{left:((START+SEG*gate)/W*100)+'%',borderColor:color,boxShadow:'0 0 6px '+color});
           ring.animate([{width:'24px',height:'24px',opacity:.95},{width:'740px',height:'68px',opacity:0}],{duration:470*S(),delay:i*90*S()}).onfinish=()=>ring.remove();
@@ -1172,8 +1345,187 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         eU: index >= ULTRA ? 1 : 0, eX: index >= EXTREME ? 1 : 0, crys: index >= EXTREME && index < SINGULARITY ? 1 : 0,
         boxBase: (index < HIGH ? BORDER_LOW : BORDER_HIGH).slice(), breath: 0, shim: 0,
       });
+      if (index === SINGULARITY) enterSingularity(isAnimated(), true);
+      else exitSingularity(false);
       if (apply) renderSpecs(); else renderSummary();
       if (!isAnimated()) renderStatic();
+    }
+
+    function drawSingularityTrackFx(fillWidth, phase, kPhase) {
+      g.clearRect(0, 0, GW, TH);
+      g.fillStyle = '#04010a';
+      g.fillRect(0, 0, GW, TH);
+      const destX = Math.min(GW - 2, Math.max(24, fillWidth));
+      if (phase === 'implode' || phase === 'hitstop') {
+        const pull = phase === 'hitstop' ? 1 : easeOutCubic(kPhase);
+        const startX = destX * pull * 0.86;
+        const grad = g.createLinearGradient(startX, 0, destX, 0);
+        grad.addColorStop(0, 'rgba(59,130,246,0)');
+        grad.addColorStop(0.35, 'rgba(155,108,255,0.65)');
+        grad.addColorStop(0.75, 'rgba(255,196,110,0.92)');
+        grad.addColorStop(1, '#ffffff');
+        g.fillStyle = grad;
+        g.fillRect(startX, 0, Math.max(2, destX - startX), TH);
+        return;
+      }
+      // Event horizon track spaghettification streaks sucked from left into Black Hole
+      const throat = g.createRadialGradient(destX, TH / 2, 1, destX, TH / 2, 56);
+      throat.addColorStop(0, 'rgba(0,0,0,0.98)');
+      throat.addColorStop(0.35, 'rgba(98,54,185,0.34)');
+      throat.addColorStop(1, 'rgba(10,4,24,0)');
+      g.fillStyle = throat;
+      g.fillRect(0, 0, GW, TH);
+      for (const s of TRACK_STREAKS) {
+        const u = (s.seed + singFx.streakT * s.speed) % 1;
+        const accel = u * u * u;
+        const headX = accel * destX;
+        const len = 6 + 44 * u * u;
+        const tailX = Math.max(0, headX - len);
+        const y = s.y + (TH / 2 - s.y) * (u * u * 0.82);
+        const sg = g.createLinearGradient(tailX, y, headX, y);
+        sg.addColorStop(0, `rgba(${s.hue},0)`);
+        sg.addColorStop(0.7, `rgba(${s.hue},${(0.22 + 0.55 * u).toFixed(2)})`);
+        sg.addColorStop(1, `rgba(255,252,240,${(0.35 + 0.6 * (1 - u * 0.3)).toFixed(2)})`);
+        g.strokeStyle = sg;
+        g.lineWidth = 0.8 + 0.9 * (1 - u * 0.5);
+        g.beginPath();
+        g.moveTo(tailX, y);
+        g.lineTo(headX, y);
+        g.stroke();
+      }
+    }
+
+    function drawBlackHoleCanvas(x, phase, kPhase) {
+      bhG.clearRect(0, 0, bhW, BH_H);
+      const cy = BH_H / 2;
+      if (phase === 'implode' || phase === 'hitstop') {
+        const inten = phase === 'hitstop' ? 1 : easeOutCubic(kPhase);
+        const halo = bhG.createRadialGradient(x, cy, 1, x, cy, 26 + 14 * inten);
+        halo.addColorStop(0, 'rgba(255,255,255,0.98)');
+        halo.addColorStop(0.3, 'rgba(195,235,255,0.85)');
+        halo.addColorStop(0.65, 'rgba(165,120,255,0.42)');
+        halo.addColorStop(1, 'rgba(165,120,255,0)');
+        bhG.fillStyle = halo;
+        bhG.beginPath();
+        bhG.arc(x, cy, 26 + 14 * inten, 0, Math.PI * 2);
+        bhG.fill();
+        // Converging compression rays
+        for (let i = 0; i < 8; i++) {
+          const ang = i * Math.PI / 4 + kPhase * 2.4;
+          const rOuter = (1 - inten * 0.55) * 34 + 10;
+          bhG.strokeStyle = `rgba(235,246,255,${(0.35 + 0.55 * inten).toFixed(2)})`;
+          bhG.lineWidth = 1.2;
+          bhG.beginPath();
+          bhG.moveTo(x + Math.cos(ang) * rOuter, cy + Math.sin(ang) * rOuter);
+          bhG.lineTo(x + Math.cos(ang) * 5, cy + Math.sin(ang) * 5);
+          bhG.stroke();
+        }
+        return;
+      }
+      const emerge = phase === 'supernova' ? easeOutCubic(clamp(kPhase * 1.4)) : 1;
+      const boost = 1 + singFx.flare * 0.45;
+      bhG.save();
+      bhG.globalAlpha = emerge;
+
+      // 1. Spacetime Ripple every 2.5s
+      const rip = singFx.rippleT % 1;
+      if (phase === 'divine' && rip < 0.72) {
+        const rk = rip / 0.72;
+        const rx = 14 + 84 * easeOutCubic(rk), ry = 9 + 34 * easeOutCubic(rk);
+        bhG.strokeStyle = `rgba(210,185,255,${((1 - rk) * 0.34).toFixed(3)})`;
+        bhG.lineWidth = 1.1;
+        bhG.beginPath();
+        bhG.ellipse(x, cy, rx, ry, 0, 0, Math.PI * 2);
+        bhG.stroke();
+      }
+
+      // 2. Relativistic Gamma Jets (top & bottom vertical beams escaping slider bounds)
+      const jetBreath = 0.78 + 0.22 * Math.sin(singFx.diskAngle * 1.7);
+      const jetLen = 50 * jetBreath;
+      for (const dir of [-1, 1]) {
+        const jg = bhG.createLinearGradient(x, cy, x, cy + dir * jetLen);
+        jg.addColorStop(0, `rgba(225,242,255,${(0.72 * boost).toFixed(2)})`);
+        jg.addColorStop(0.35, 'rgba(154,172,255,0.42)');
+        jg.addColorStop(0.75, 'rgba(136,88,240,0.16)');
+        jg.addColorStop(1, 'rgba(136,88,240,0)');
+        bhG.fillStyle = jg;
+        bhG.beginPath();
+        bhG.moveTo(x - 2.1, cy + dir * 7);
+        bhG.lineTo(x + 2.1, cy + dir * 7);
+        bhG.lineTo(x + 0.5, cy + dir * jetLen);
+        bhG.lineTo(x - 0.5, cy + dir * jetLen);
+        bhG.closePath();
+        bhG.fill();
+      }
+
+      // 3. Gargantua Gravitationally-Lensed Upper & Lower Halo Arcs
+      const outerGlow = bhG.createRadialGradient(x, cy, 7, x, cy, 28);
+      outerGlow.addColorStop(0, 'rgba(255,214,132,0.55)');
+      outerGlow.addColorStop(0.45, 'rgba(158,92,245,0.28)');
+      outerGlow.addColorStop(1, 'rgba(158,92,245,0)');
+      bhG.fillStyle = outerGlow;
+      bhG.beginPath();
+      bhG.arc(x, cy, 28, 0, Math.PI * 2);
+      bhG.fill();
+
+      for (const arch of [-1, 1]) {
+        bhG.strokeStyle = arch < 0 ? 'rgba(255,206,118,0.72)' : 'rgba(215,155,255,0.52)';
+        bhG.lineWidth = arch < 0 ? 2.4 : 1.7;
+        bhG.beginPath();
+        bhG.ellipse(x, cy + arch * 1.2, 13.5, 12.2, -0.14, arch < 0 ? Math.PI * 1.08 : 0.08 * Math.PI, arch < 0 ? Math.PI * 1.92 : 0.92 * Math.PI);
+        bhG.stroke();
+      }
+
+      // 4. Back half of Tilted Accretion Disk
+      bhG.save();
+      bhG.translate(x, cy);
+      bhG.rotate(-0.19);
+      bhG.strokeStyle = 'rgba(255,176,78,0.62)';
+      bhG.lineWidth = 3.2;
+      bhG.beginPath();
+      bhG.ellipse(0, 0, 22, 5.6, 0, Math.PI, Math.PI * 2);
+      bhG.stroke();
+      bhG.restore();
+
+      // 5. Pitch-Black Event Horizon & Metallic Photon Ring
+      bhG.fillStyle = '#000000';
+      bhG.beginPath();
+      bhG.arc(x, cy, 8.6, 0, Math.PI * 2);
+      bhG.fill();
+
+      bhG.strokeStyle = `rgba(255,248,225,${Math.min(1, 0.92 * boost).toFixed(2)})`;
+      bhG.lineWidth = 1.35;
+      bhG.beginPath();
+      bhG.arc(x, cy, 9.1, 0, Math.PI * 2);
+      bhG.stroke();
+
+      // 6. Front half of Swirling Accretion Disk (Doppler-brightened left side)
+      bhG.save();
+      bhG.translate(x, cy);
+      bhG.rotate(-0.19);
+      const dg = bhG.createLinearGradient(-24, 0, 24, 0);
+      dg.addColorStop(0, 'rgba(255,246,214,0.95)');
+      dg.addColorStop(0.32, 'rgba(255,198,96,0.95)');
+      dg.addColorStop(0.68, 'rgba(228,124,56,0.86)');
+      dg.addColorStop(1, 'rgba(156,88,235,0.78)');
+      bhG.strokeStyle = dg;
+      bhG.lineWidth = 3.6;
+      bhG.beginPath();
+      bhG.ellipse(0, 0, 22.5, 5.8, 0, 0, Math.PI);
+      bhG.stroke();
+
+      // Orbiting hot plasma knots along foreground disk
+      for (let i = 0; i < 4; i++) {
+        const a = (singFx.diskAngle + i * Math.PI * 0.5) % (Math.PI * 2);
+        if (Math.sin(a) < -0.08) continue;
+        const px = Math.cos(a) * 21.5, py = Math.sin(a) * 5.5;
+        bhG.fillStyle = '#fffdf4';
+        bhG.beginPath();
+        bhG.arc(px, py, 1.3, 0, Math.PI * 2);
+        bhG.fill();
+      }
+      bhG.restore();
+      bhG.restore();
     }
 
     function drawFx(uLevel, xLevel, fillWidth) {
@@ -1237,11 +1589,41 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       st.breath = (st.breath + dt / ((2000 - 500 * clamp(st.eX) - 500*st.gold) * S())) % 1;
       if(st.index===ULTIMATE && t>=nextStorm) storm(t);
       if (st.index >= EXTREME) st.shim += dt / S();
+      if (singFx.phase === 'fadeout') {
+        const kf = clamp((t - singFx.fadeStart) / (220 * S()));
+        cosmosWrap.style.opacity = String((singFx.fadeFrom * (1 - kf)).toFixed(3));
+        if (kf >= 1) { cosmosWrap.style.opacity = '0'; setSingPhase('off'); }
+      } else if (st.index === SINGULARITY && isAnimated()) {
+        singFx.diskAngle = (singFx.diskAngle + dt * 0.0032) % (Math.PI * 2);
+        singFx.streakT += dt * 0.00085;
+        singFx.rippleT = (singFx.rippleT + dt / 2500) % 1;
+        singFx.coronaDeg = (singFx.coronaDeg + dt * 0.032) % 360;
+        singFx.flare = Math.max(0, singFx.flare - dt * 0.0018);
+        if (singFx.phase !== 'divine') {
+          const elapsed = (t - singFx.startedAt) / S();
+          if (elapsed < 260) { if (singFx.phase !== 'implode') setSingPhase('implode'); }
+          else if (elapsed < 320) { if (singFx.phase !== 'hitstop') setSingPhase('hitstop'); }
+          else if (elapsed < 720) { if (singFx.phase !== 'supernova') setSingPhase('supernova'); }
+          else {
+            setSingPhase('divine');
+            win.style.transform = '';
+            win.style.transformOrigin = '';
+            trackEl.style.transform = '';
+            trackEl.style.transformOrigin = '';
+            cosmosWrap.style.clipPath = 'none';
+            cosmosWrap.style.opacity = '1';
+            shockwaveEl.style.opacity = '0';
+          }
+        }
+      }
     }
 
     let sliderWidth = slider.clientWidth;
     new ResizeObserver(() => {
       sliderWidth = slider.clientWidth;
+      bhW = Math.max(1, sliderWidth || W);
+      bhCanvas.width = bhW * dpr; bhCanvas.height = BH_H * dpr;
+      bhG.scale(dpr, dpr);
       slider.style.setProperty('--fx-width', Math.max(0, sliderWidth - 2) + 'px');
       if (!isAnimated()) renderStatic();
     }).observe(slider);
@@ -1255,11 +1637,14 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     function renderStatic() {
       const x = (START + SEG * st.index) / W * sliderWidth;
       win.dataset.tier = tierFor(st.index);
+      clearSingInlineStyles();
+      cosmosWrap.style.opacity = '0';
+      setSingPhase('off');
       knob.style.transform = `translateX(${x}px)`;
       fill.style.width = `${st.index / LAST * 100}%`;
       fill.style.background = '';
       box.style.borderColor = '';
-      $('.xm-track').style.transform = '';
+      trackEl.style.transform = '';
       nameEl.style.color = '';
       paintButtons('var(--preset-sel)');
     }
@@ -1277,17 +1662,88 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         theme.name = mix(theme.name, [255, 246, 222], kSing);
       }
       $('.xm-sky').style.opacity=st.gold;
-      $('.xm-track').style.transformOrigin='left center';
-      $('.xm-track').style.transform='scaleX('+(1+.008*Math.max(tensionGold, tensionSing))+')';
+      trackEl.style.transformOrigin='left center';
+      trackEl.style.transform='scaleX('+(1+.008*Math.max(tensionGold, tensionSing))+')';
       win.style.setProperty('--acc', csv(theme.acc));
       win.dataset.tier = tierFor(st.index);
       knob.style.transform = `translateX(${x}px)`;
       const fillWidth = (W - 2) * clamp(p / LAST);
       fill.style.width = `${clamp(p / LAST) * 100}%`;
-      fill.style.background = rgb(p <= HIGH ? mix(BLUE, INDIGO, clamp(p - 1)) : INDIGO);
+      fill.style.background = st.index === SINGULARITY ? 'transparent' : rgb(p <= HIGH ? mix(BLUE, INDIGO, clamp(p - 1)) : INDIGO);
       const zoneU = st.tGate === ULTRA ? st.tension : 0, zoneX = st.tGate === EXTREME ? st.tension : 0;
       const uLevel = p >= ULTRA ? 1 : Math.max(zoneU, st.eU), xLevel = clamp(Math.max(zoneX, st.eX));
-      if (uLevel > .001 || xLevel > .001) drawFx(uLevel, xLevel, fillWidth); else g.clearRect(0, 0, GW, TH);
+
+      if (st.index === SINGULARITY) {
+        const wRect = win.getBoundingClientRect(), sRect = slider.getBoundingClientRect();
+        singFx.thumbWinX = ((sRect.left || 30) - (wRect.left || 0)) + x;
+        singFx.thumbWinY = ((sRect.top || 72) - (wRect.top || 0)) + (sRect.height || 42) * 0.5;
+        const elapsed = (now() - singFx.startedAt) / S();
+        const noMotion = reducedMotion();
+        win.style.setProperty('--corona-angle', `${singFx.coronaDeg.toFixed(1)}deg`);
+        const caShift = (1.1 + 0.45 * Math.sin(singFx.diskAngle * 0.7)).toFixed(2);
+        win.style.setProperty('--sing-ca', `-${caShift}px 0 9px rgba(155,92,255,.88), ${caShift}px 0 11px rgba(255,202,99,.92), 0 0 18px rgba(255,236,185,.5)`);
+
+        if (singFx.phase === 'implode' || singFx.phase === 'hitstop') {
+          const kImp = singFx.phase === 'hitstop' ? 1 : clamp(elapsed / 260);
+          const sy = (1 - 0.90 * easeOutCubic(kImp)).toFixed(3);
+          trackEl.style.transformOrigin = `${x.toFixed(1)}px center`;
+          trackEl.style.transform = `scaleY(${sy})`;
+          knob.style.opacity = '1';
+          thumb.style.background = 'radial-gradient(circle, #ffffff 0%, #e4f5ff 45%, #8ec5ff 78%, #ffd27d 100%)';
+          thumb.style.boxShadow = '0 0 22px 7px rgba(210,242,255,.95), 0 0 38px 12px rgba(165,126,255,.72)';
+          if (singFx.phase === 'implode' && !noMotion) {
+            const jx = (Math.sin(elapsed * 1.45) * 2.2).toFixed(2);
+            const jy = (Math.cos(elapsed * 1.85) * 1.8).toFixed(2);
+            knob.style.transform = `translateX(${(x + Number(jx)).toFixed(2)}px) translateY(${jy}px)`;
+          }
+          if (!noMotion) {
+            win.style.transformOrigin = `${singFx.thumbWinX.toFixed(1)}px ${singFx.thumbWinY.toFixed(1)}px`;
+            win.style.transform = `scale(${(1 - 0.013 * easeOutCubic(kImp)).toFixed(4)})`;
+          }
+          drawSingularityTrackFx(fillWidth, singFx.phase, kImp);
+          drawBlackHoleCanvas(x, singFx.phase, kImp);
+        } else if (singFx.phase === 'supernova') {
+          const kSup = clamp((elapsed - 320) / 400);
+          const easeSup = 1 - (1 - kSup) ** 4;
+          const sy = (0.10 + 0.90 * easeOutCubic(clamp(kSup * 1.8))).toFixed(3);
+          trackEl.style.transformOrigin = `${x.toFixed(1)}px center`;
+          trackEl.style.transform = `scaleY(${sy})`;
+          const maxR = Math.hypot(
+            Math.max(singFx.thumbWinX, ((wRect.width || 482) - singFx.thumbWinX)),
+            Math.max(singFx.thumbWinY, ((wRect.height || 720) - singFx.thumbWinY)),
+          ) + 40;
+          const rPx = maxR * easeSup;
+          cosmosWrap.style.opacity = '1';
+          cosmosWrap.style.clipPath = `circle(${rPx.toFixed(1)}px at ${singFx.thumbWinX.toFixed(1)}px ${singFx.thumbWinY.toFixed(1)}px)`;
+          shockwaveEl.style.left = `${singFx.thumbWinX.toFixed(1)}px`;
+          shockwaveEl.style.top = `${singFx.thumbWinY.toFixed(1)}px`;
+          shockwaveEl.style.opacity = ((1 - kSup) ** 1.35).toFixed(3);
+          shockwaveEl.style.transform = `translate(-50%, -50%) scale(${(rPx / 10).toFixed(2)})`;
+          if (!noMotion && kSup < 0.94) {
+            const decay = Math.exp(-7 * kSup);
+            const sx = 6 * decay * Math.cos(28 * kSup), syShake = 4.2 * decay * Math.sin(34 * kSup);
+            win.style.transformOrigin = '50% 50%';
+            win.style.transform = `translate(${sx.toFixed(2)}px, ${syShake.toFixed(2)}px)`;
+          } else {
+            win.style.transform = '';
+          }
+          knob.style.opacity = '0';
+          drawSingularityTrackFx(fillWidth, 'supernova', kSup);
+          drawBlackHoleCanvas(x, 'supernova', kSup);
+        } else {
+          knob.style.opacity = '0';
+          trackEl.style.transform = '';
+          win.style.transform = '';
+          cosmosWrap.style.opacity = '1';
+          cosmosWrap.style.clipPath = 'none';
+          shockwaveEl.style.opacity = '0';
+          drawSingularityTrackFx(fillWidth, 'divine', 1);
+          drawBlackHoleCanvas(x, 'divine', 1);
+        }
+      } else {
+        if (uLevel > .001 || xLevel > .001) drawFx(uLevel, xLevel, fillWidth); else g.clearRect(0, 0, GW, TH);
+        bhG.clearRect(0, 0, bhW, BH_H);
+      }
 
       slider.style.setProperty('--heat', csv(st.tGate === SINGULARITY ? PLATINUM : st.tGate === ULTIMATE ? GOLD : st.tGate === EXTREME ? JADE.acc : NEB.acc));
       contact.style.opacity = st.tension;
@@ -1302,9 +1758,9 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       const breathing = st.index >= ULTRA && !st.dragging;
       const b = 0.5 - 0.5 * Math.cos(2 * Math.PI * st.breath);
       const pulse = breathing ? 0.3 + 0.7 * b : 0.75;
-      glow.style.opacity = st.eU; glowI.style.opacity = pulse;
-      boxGlow.style.opacity = st.eU; boxGlowI.style.opacity = pulse;
-      core.style.opacity = clamp(st.eX) * (breathing ? 0.7 + 0.3 * b : 1);
+      glow.style.opacity = st.index === SINGULARITY && (singFx.phase === 'supernova' || singFx.phase === 'divine') ? 0 : st.eU; glowI.style.opacity = pulse;
+      boxGlow.style.opacity = st.index === SINGULARITY ? st.eU * 0.45 : st.eU; boxGlowI.style.opacity = pulse;
+      core.style.opacity = st.index === SINGULARITY ? 0 : clamp(st.eX) * (breathing ? 0.7 + 0.3 * b : 1);
       box.style.borderColor = rgb(mix(st.boxBase, theme.acc, st.eU));
       box.style.setProperty('--tok-hide', 1 - st.eU);
       box.style.setProperty('--tok-pos', `${driftN * 0.5}px`);
