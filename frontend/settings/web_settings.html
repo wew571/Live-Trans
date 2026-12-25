@@ -194,25 +194,25 @@ main { width: min(516px, 100%); margin: 18px auto; padding: 12px; }
 .xm-win > :not(.xm-cosmos-wrap):not(.xm-shockwave) { position: relative; z-index: 1; }
 .xm-bh {
   position: absolute;
-  left: -32px;
+  left: -84px;
   top: 50%;
-  width: calc(100% + 64px);
-  height: 108px;
+  width: calc(100% + 168px);
+  height: 228px;
   transform: translateY(-50%);
   pointer-events: none;
   z-index: 4;
 }
 .xm-win[data-animation="on"][data-tier="singularity"] {
   background: #030008;
-  border-color: rgba(218, 184, 116, 0.62);
-  box-shadow: 0 0 32px rgba(112, 62, 225, 0.22);
+  border-color: rgba(196, 174, 245, 0.56);
+  box-shadow: 0 0 34px rgba(102, 74, 235, 0.28);
 }
 .xm-win[data-animation="on"][data-tier="singularity"] :is(.xm-slider, .xm-panel, .xm-box) { overflow: visible; }
 .xm-win[data-animation="on"][data-tier="singularity"] .xm-panel { background: transparent; }
 .xm-win[data-animation="on"][data-tier="singularity"] .xm-box {
-  background: rgba(7, 3, 16, 0.76);
-  border-color: rgba(218, 184, 116, 0.56);
-  box-shadow: 0 0 24px rgba(126, 74, 245, 0.16), inset 0 0 18px rgba(218, 184, 116, 0.07);
+  background: rgba(6, 3, 16, 0.66);
+  border-color: rgba(214, 184, 146, 0.52);
+  box-shadow: 0 0 calc(24px + var(--surge-glow, 0px)) rgba(126, 94, 255, calc(0.20 + var(--surge-alpha, 0))), inset 0 0 18px rgba(176, 198, 255, 0.08);
 }
 .xm-win[data-animation="on"][data-tier="singularity"] .xm-box::after {
   content: "";
@@ -220,16 +220,16 @@ main { width: min(516px, 100%); margin: 18px auto; padding: 12px; }
   inset: -1px;
   border-radius: inherit;
   padding: 1px;
-  background: conic-gradient(from var(--corona-angle, 0deg), rgba(214,178,110,.08) 0deg, rgba(255,245,214,.92) 42deg, rgba(155,102,255,.55) 96deg, rgba(214,178,110,.06) 180deg, rgba(255,228,166,.78) 232deg, rgba(132,82,235,.42) 288deg, rgba(214,178,110,.08) 360deg);
+  background: conic-gradient(from var(--corona-angle, 0deg), rgba(140,176,255,.12) 0deg, rgba(255,244,228,.95) 42deg, rgba(164,108,255,.68) 96deg, rgba(255,126,174,.28) 150deg, rgba(110,164,255,.12) 190deg, rgba(220,236,255,.86) 244deg, rgba(132,82,235,.52) 298deg, rgba(140,176,255,.12) 360deg);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
   pointer-events: none;
 }
 .xm-win[data-animation="on"][data-tier="singularity"] :is(.advanced summary, .field select, .field input, .field textarea, .interface-row select, .interface-row input, .settings-action) {
-  background: rgba(10, 5, 22, 0.78);
-  border-color: rgba(214, 178, 110, 0.50);
-  box-shadow: 0 0 10px rgba(214, 178, 110, 0.08), inset 0 0 8px rgba(145, 96, 255, 0.06);
+  background: rgba(8, 4, 20, 0.68);
+  border-color: rgba(204, 182, 148, 0.48);
+  box-shadow: 0 0 10px rgba(164, 134, 255, 0.10), inset 0 0 8px rgba(145, 168, 255, 0.07);
 }
 .xm-win[data-animation="on"][data-tier="singularity"] .xm-track {
   background: #05020d;
@@ -707,7 +707,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     const contact = $('.xm-contact'), wave = $('.xm-wave'), knob = $('.xm-knob'), glow = $('.xm-glow'), glowI = $('.xm-glow i');
     const thumb = $('.xm-thumb'), core = $('.xm-core');
     const buttons = [...host.querySelectorAll('.xm-labels button')];
-    const BH_H = 108, BH_PAD = 32;
+    const BH_H = 228, BH_PAD = 84, BH_TILT = -0.38, BH_SQUASH = 0.48;
+    const NEB_W = 540, NEB_H = 820;
     let bhW = W + BH_PAD * 2;
     fx.width = GW * dpr; fx.height = TH * dpr;
     const g = fx.getContext('2d');
@@ -715,46 +716,205 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     bhCanvas.width = bhW * dpr; bhCanvas.height = BH_H * dpr;
     const bhG = bhCanvas.getContext('2d');
     bhG.scale(dpr, dpr);
+
+    // Pre-computed Ice-Violet Spiral Vortex arms & starlight grains (Ref 4 + Ref 6)
+    const VORTEX_ARMS = Array.from({ length: 42 }, (_, i) => ({
+      baseA: (i / 42) * Math.PI * 2 + R(-0.08, 0.08),
+      outerR: R(48, 70),
+      twist: R(1.75, 2.65),
+      width: R(0.95, 2.35),
+      alpha: R(0.32, 0.72),
+      speed: R(0.75, 1.35),
+      tint: i % 5 === 0 ? 'rose' : i % 3 === 0 ? 'lavender' : 'ice',
+    }));
+    const VORTEX_GRAINS = Array.from({ length: 56 }, (_, i) => ({
+      r: R(12, 64),
+      a: (i / 56) * Math.PI * 2 + R(-0.2, 0.2),
+      speed: 0.45 + 18 / (R(12, 64) + 6),
+      size: R(0.65, 1.45),
+      hue: i % 4 === 0 ? '255,196,222' : i % 2 === 0 ? '218,232,255' : '196,174,255',
+    }));
+    const JET_KNOTS = Array.from({ length: 12 }, (_, i) => ({
+      dir: i % 2 === 0 ? -1 : 1,
+      seed: (i / 12),
+      speed: R(0.45, 0.82),
+      size: R(1.4, 2.8),
+      spread: R(-1.8, 1.8),
+    }));
+
+    // Multi-palette Volumetric Nebula generator (Ref 1, 2, 3) with fresh random positions & colors on every Singularity entry
+    const NEBULA_PALETTES = {
+      carina_crimson: { deep: '198,28,58', mid: '245,78,92', bright: '255,168,186', dust: '18,3,14', star: '255,212,224' },
+      celestial_rift: { deep: '34,158,196', mid: '242,164,114', bright: '192,244,255', dust: '12,6,26', star: '220,248,255' },
+      cosmic_cliffs: { deep: '18,88,202', mid: '26,204,232', bright: '148,250,255', dust: '5,11,28', star: '184,244,255' },
+      amethyst_gold: { deep: '146,56,228', mid: '92,158,255', bright: '255,216,154', dust: '14,5,24', star: '234,218,255' },
+    };
+    const NEBULA_PALETTE_KEYS = Object.keys(NEBULA_PALETTES);
+    let nebulaRollSeq = 0;
     let deepCosmosCanvas = null;
-    function makeDeepCosmos() {
-      const cw = 540, ch = 760;
+    let nebulaClusters = [];
+
+    function drawDiffractionStar(cg, sx, sy, size, col, cw, ch) {
+      for (const wx of [-cw, 0, cw]) {
+        const px = sx + wx;
+        if (px < -size * 3 || px > cw + size * 3) continue;
+        const halo = cg.createRadialGradient(px, sy, 0, px, sy, size * 2.2);
+        halo.addColorStop(0, `rgba(255,255,255,0.95)`);
+        halo.addColorStop(0.28, `rgba(${col},0.55)`);
+        halo.addColorStop(1, `rgba(${col},0)`);
+        cg.fillStyle = halo;
+        cg.beginPath();
+        cg.arc(px, sy, size * 2.2, 0, Math.PI * 2);
+        cg.fill();
+        // 4-point diffraction cross spikes
+        cg.fillStyle = `rgba(255,255,255,0.88)`;
+        const sp = size * 2.8, w = Math.max(0.55, size * 0.16);
+        cg.beginPath();
+        cg.moveTo(px - sp, sy); cg.lineTo(px, sy - w); cg.lineTo(px + sp, sy); cg.lineTo(px, sy + w); cg.closePath();
+        cg.fill();
+        cg.beginPath();
+        cg.moveTo(px, sy - sp); cg.lineTo(px + w, sy); cg.lineTo(px, sy + sp); cg.lineTo(px - w, sy); cg.closePath();
+        cg.fill();
+      }
+    }
+
+    function makeDeepCosmos(seed) {
+      const cw = NEB_W, ch = NEB_H;
+      const nrnd = mulberry32(seed >>> 0);
+      const nR = (a, b) => a + (b - a) * nrnd();
       const c = document.createElement('canvas');
       c.width = cw * dpr; c.height = ch * dpr;
       const cg = c.getContext('2d');
       cg.scale(dpr, dpr);
       cg.fillStyle = '#030008';
       cg.fillRect(0, 0, cw, ch);
-      const clouds = [
-        [110, 140, 190, 120, '24, 7, 48', 0.62],
-        [410, 110, 210, 130, '18, 9, 44', 0.58],
-        [85, 430, 220, 160, '14, 18, 52', 0.52],
-        [420, 520, 230, 170, '32, 8, 58', 0.56],
-        [250, 290, 240, 150, '19, 6, 41', 0.45],
-      ];
-      for (const [cx, cy, rx, ry, col, a] of clouds) {
-        for (const wrapX of [-cw, 0, cw]) {
-          cg.save();
-          cg.translate(cx + wrapX, cy);
-          cg.scale(rx, ry);
-          const rg = cg.createRadialGradient(0, 0, 0, 0, 0, 1);
-          rg.addColorStop(0, `rgba(${col},${a})`);
-          rg.addColorStop(0.55, `rgba(${col},${(a * 0.45).toFixed(2)})`);
-          rg.addColorStop(1, `rgba(${col},0)`);
-          cg.fillStyle = rg;
-          cg.beginPath();
-          cg.arc(0, 0, 1, 0, Math.PI * 2);
-          cg.fill();
-          cg.restore();
+
+      // Pick 4-5 randomized cloud clusters using shuffled palettes & random window coordinates
+      const clusterCount = 4 + (nrnd() < 0.55 ? 1 : 0);
+      const shuffled = NEBULA_PALETTE_KEYS.slice();
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(nrnd() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      const nextClusters = [];
+      for (let idx = 0; idx < clusterCount; idx++) {
+        const paletteKey = shuffled[idx % shuffled.length];
+        const pal = NEBULA_PALETTES[paletteKey];
+        const cx = nR(35, cw - 35);
+        const cy = ((idx + 0.5) / clusterCount) * ch + nR(-75, 75);
+        const clampedY = ((cy % ch) + ch) % ch;
+        const baseR = nR(115, 185);
+        const ridgeAng = nR(-0.65, 0.65);
+        nextClusters.push({ x: cx, y: clampedY, palette: paletteKey, radius: baseR });
+
+        // 20 billowing volumetric cloud puffs wrapped seamlessly in X and Y
+        for (let p = 0; p < 20; p++) {
+          const along = nR(-baseR * 0.92, baseR * 0.92);
+          const perp = nR(-baseR * 0.44, baseR * 0.44);
+          const px = cx + Math.cos(ridgeAng) * along - Math.sin(ridgeAng) * perp;
+          const py = clampedY + Math.sin(ridgeAng) * along + Math.cos(ridgeAng) * perp;
+          const rx = nR(baseR * 0.24, baseR * 0.72);
+          const ry = rx * nR(0.45, 0.85);
+          const rot = ridgeAng + nR(-0.45, 0.45);
+          const col = p < 8 ? pal.deep : p < 16 ? pal.mid : pal.bright;
+          const alpha = p < 8 ? nR(0.24, 0.40) : p < 16 ? nR(0.18, 0.34) : nR(0.14, 0.28);
+          cg.globalCompositeOperation = p >= 12 ? 'screen' : 'source-over';
+          for (const wx of [-cw, 0, cw]) {
+            for (const wy of [-ch, 0, ch]) {
+              const bx = px + wx, by = py + wy;
+              if (bx < -rx || bx > cw + rx || by < -ry || by > ch + ry) continue;
+              cg.save();
+              cg.translate(bx, by);
+              cg.rotate(rot);
+              cg.scale(rx, ry);
+              const rg = cg.createRadialGradient(0, 0, 0, 0, 0, 1);
+              rg.addColorStop(0, `rgba(${col},${alpha.toFixed(3)})`);
+              rg.addColorStop(0.55, `rgba(${col},${(alpha * 0.42).toFixed(3)})`);
+              rg.addColorStop(1, `rgba(${col},0)`);
+              cg.fillStyle = rg;
+              cg.beginPath();
+              cg.arc(0, 0, 1, 0, Math.PI * 2);
+              cg.fill();
+              cg.restore();
+            }
+          }
+        }
+
+        // Sculpted glowing rim-lit gas ridges (Cosmic Cliffs / Celestial Rift look)
+        cg.globalCompositeOperation = 'screen';
+        for (let rIdx = 0; rIdx < 3; rIdx++) {
+          const span = baseR * nR(0.85, 1.35);
+          const x0 = cx - Math.cos(ridgeAng) * span * 0.5 + nR(-24, 24);
+          const y0 = clampedY - Math.sin(ridgeAng) * span * 0.5 + nR(-24, 24);
+          const x2 = x0 + Math.cos(ridgeAng) * span;
+          const y2 = y0 + Math.sin(ridgeAng) * span;
+          const x1 = (x0 + x2) * 0.5 + nR(-38, 38);
+          const y1 = (y0 + y2) * 0.5 + nR(-38, 38);
+          for (const wx of [-cw, 0, cw]) {
+            cg.strokeStyle = `rgba(${pal.bright},${nR(0.14, 0.28).toFixed(3)})`;
+            cg.lineWidth = nR(5, 12);
+            cg.lineCap = 'round';
+            cg.beginPath();
+            cg.moveTo(x0 + wx, y0);
+            cg.quadraticCurveTo(x1 + wx, y1, x2 + wx, y2);
+            cg.stroke();
+            cg.strokeStyle = `rgba(255,255,255,${nR(0.10, 0.22).toFixed(3)})`;
+            cg.lineWidth = nR(1.2, 2.4);
+            cg.stroke();
+          }
+        }
+
+        // Dark dust-pillar occlusions carving depth pockets (Carina Crimson pillars)
+        cg.globalCompositeOperation = 'source-over';
+        for (let dIdx = 0; dIdx < 4; dIdx++) {
+          const dx = cx + nR(-baseR * 0.55, baseR * 0.55);
+          const dy = clampedY + nR(-baseR * 0.45, baseR * 0.45);
+          const drx = nR(22, 52), dry = nR(16, 40);
+          for (const wx of [-cw, 0, cw]) {
+            cg.save();
+            cg.translate(dx + wx, dy);
+            cg.rotate(nR(-0.8, 0.8));
+            cg.scale(drx, dry);
+            const dg = cg.createRadialGradient(0, 0, 0, 0, 0, 1);
+            dg.addColorStop(0, `rgba(${pal.dust},0.68)`);
+            dg.addColorStop(0.65, `rgba(${pal.dust},0.28)`);
+            dg.addColorStop(1, `rgba(${pal.dust},0)`);
+            cg.fillStyle = dg;
+            cg.beginPath();
+            cg.arc(0, 0, 1, 0, Math.PI * 2);
+            cg.fill();
+            cg.restore();
+          }
         }
       }
-      for (let i = 0; i < 130; i++) {
-        const sx = (i * 73.7) % cw, sy = (i * 139.3) % ch;
-        const sr = i % 9 === 0 ? 1.3 : 0.8;
-        const sa = 0.16 + (i % 7) * 0.06;
-        cg.fillStyle = i % 4 === 0 ? `rgba(255,228,175,${sa.toFixed(2)})` : `rgba(198,185,255,${sa.toFixed(2)})`;
+
+      // Dense background starfield + 18 crisp 4-point diffraction-spike stars
+      cg.globalCompositeOperation = 'source-over';
+      for (let i = 0; i < 160; i++) {
+        const sx = nR(0, cw), sy = nR(0, ch);
+        const sr = nrnd() < 0.14 ? 1.4 : 0.85;
+        const sa = nR(0.18, 0.68);
+        const sc = i % 3 === 0 ? '255,228,185' : i % 3 === 1 ? '176,232,255' : '226,196,255';
+        cg.fillStyle = `rgba(${sc},${sa.toFixed(2)})`;
         cg.fillRect(sx, sy, sr, sr);
       }
+      cg.globalCompositeOperation = 'screen';
+      for (let sIdx = 0; sIdx < 18; sIdx++) {
+        const cl = nextClusters[sIdx % nextClusters.length];
+        const pal = NEBULA_PALETTES[cl.palette];
+        const sx = ((cl.x + nR(-135, 135)) % cw + cw) % cw;
+        const sy = ((cl.y + nR(-135, 135)) % ch + ch) % ch;
+        drawDiffractionStar(cg, sx, sy, nR(2.2, 4.6), pal.star, cw, ch);
+      }
+      cg.globalCompositeOperation = 'source-over';
+      nebulaClusters = nextClusters;
       return c;
+    }
+
+    function regenerateNebula() {
+      ++nebulaRollSeq;
+      const seed = (Date.now() ^ (nebulaRollSeq * 2654435761) ^ Math.floor(Math.random() * 1e9)) >>> 0;
+      deepCosmosCanvas = makeDeepCosmos(seed);
     }
 
     let cosmosW = Math.max(360, win.clientWidth || 482);
@@ -824,6 +984,357 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     }));
     const cosmosCursor = { x: -999, y: -999, active: false, rangeDragging: false, nebulaDrift: 0 };
 
+    // 5 Randomly-Selected Energy Flow & Cosmic Cataclysm Modes
+    const ENERGY_MODES = ['dark_lightning', 'magma_collision', 'glass_rain', 'quasar_surge', 'dimensional_rift'];
+    const modeState = {
+      active: 'dark_lightning',
+      last: null,
+      boltTimer: 0,
+      collisionTimer: 0,
+      surgeTimer: 0,
+      jetEmitTimer: 0,
+      surgePulse: 0,
+      surgeEvents: 0,
+      riftTimer: 0,
+      colPair: { active: false, phase: 'idle', ax: 0, ay: 0, bx: 0, by: 0, cx: 0, cy: 0, t: 0, flash: 0 },
+    };
+    const lightningPool = Array.from({ length: 5 }, () => ({
+      active: false, age: 0, dur: 200, pts: [], branch: [], hue: '164,218,255',
+    }));
+    const magmaNodes = Array.from({ length: 42 }, () => ({
+      active: false, x: 0, y: 0, prevX: 0, prevY: 0, vx: 0, vy: 0, age: 0, maxAge: 1600, size: 2.2, heat: 1,
+    }));
+    const glassShards = Array.from({ length: 44 }, () => ({
+      x: 0, y: 0, vx: 0, vy: 0, rot: 0, spin: 0, size: 4, aspect: 0.45, hue: '158,236,255', glint: 0,
+    }));
+    const surgeRings = Array.from({ length: 4 }, () => ({
+      active: false, x: 0, y: 0, age: 0, dur: 680, maxR: 520,
+    }));
+    const jetProjectiles = Array.from({ length: 18 }, () => ({
+      active: false, dir: -1, dist: 0, speed: 320, age: 0, maxAge: 460, size: 2.2, lateral: 0,
+    }));
+    const riftsPool = Array.from({ length: 3 }, () => ({
+      active: false, x: 0, y: 0, angle: 0, len: 68, age: 0, dur: 960, segs: [], side: [],
+    }));
+    const riftShards = Array.from({ length: 24 }, () => ({
+      active: false, x: 0, y: 0, prevX: 0, prevY: 0, vx: 0, vy: 0, age: 0, size: 1.5, hue: '255,142,202',
+    }));
+
+    function spawnGlassShard(sh, scatter = false) {
+      if (scatter) {
+        sh.x = R(0, cosmosW);
+        sh.y = R(0, cosmosH);
+      } else if (rnd() < 0.65) {
+        sh.x = R(-20, cosmosW * 0.72);
+        sh.y = -12;
+      } else {
+        sh.x = -12;
+        sh.y = R(0, cosmosH * 0.85);
+      }
+      sh.vx = R(46, 118);
+      sh.vy = R(62, 132);
+      sh.rot = R(0, Math.PI * 2);
+      sh.spin = R(-5.5, 5.5);
+      sh.size = R(3.2, 7.2);
+      sh.aspect = R(0.32, 0.58);
+      sh.hue = rnd() < 0.45 ? '156,238,255' : rnd() < 0.78 ? '210,174,255' : '255,176,214';
+      sh.glint = 0;
+      return sh;
+    }
+
+    function resetEnergyPools() {
+      for (const b of lightningPool) b.active = false;
+      for (const n of magmaNodes) n.active = false;
+      for (const r of surgeRings) r.active = false;
+      for (const j of jetProjectiles) j.active = false;
+      for (const rf of riftsPool) rf.active = false;
+      for (const rs of riftShards) rs.active = false;
+      modeState.colPair.active = false;
+      modeState.colPair.phase = 'idle';
+      modeState.colPair.flash = 0;
+      modeState.boltTimer = 10;
+      modeState.collisionTimer = 320;
+      modeState.surgeTimer = 260;
+      modeState.jetEmitTimer = 60;
+      modeState.surgePulse = 0;
+      modeState.surgeEvents = 0;
+      modeState.riftTimer = 140;
+      for (const sh of glassShards) spawnGlassShard(sh, true);
+      win.style.setProperty('--surge-glow', '0px');
+      win.style.setProperty('--surge-alpha', '0');
+    }
+
+    function setEnergyMode(mode) {
+      if (!ENERGY_MODES.includes(mode)) return;
+      modeState.active = mode;
+      modeState.last = mode;
+      win.dataset.energyMode = mode;
+      resetEnergyPools();
+    }
+
+    function rollEnergyMode() {
+      const pool = modeState.last ? ENERGY_MODES.filter(m => m !== modeState.last) : ENERGY_MODES;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      setEnergyMode(pick);
+    }
+
+    function spawnVoidLightning(bhLocalX, cy) {
+      const slot = lightningPool.find(b => !b.active) || lightningPool[0];
+      const startX = BH_PAD + R(16, Math.max(40, sliderWidth * 0.42));
+      const endX = bhLocalX - R(6, 12);
+      const pts = [];
+      const steps = 8;
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        const px = startX + (endX - startX) * u;
+        const spread = Math.sin(u * Math.PI) * 26;
+        const py = cy + (i === steps ? R(-4, 4) : R(-spread, spread));
+        pts.push([px, py]);
+      }
+      const mid = pts[3];
+      const branch = [mid, [mid[0] + R(14, 34), mid[1] + R(-22, 22)], [mid[0] + R(30, 56), mid[1] + R(-28, 28)]];
+      Object.assign(slot, {
+        active: true, age: 0, dur: R(210, 290), pts, branch,
+        hue: rnd() < 0.55 ? '176,226,255' : '220,148,255',
+      });
+    }
+
+    function startProtoplanetCollision() {
+      const cx = R(cosmosW * 0.16, cosmosW * 0.54);
+      const cy = R(Math.max(195, cosmosH * 0.30), Math.min(cosmosH - 95, cosmosH * 0.66));
+      const ang = R(-0.6, 0.6);
+      const dist = 54;
+      Object.assign(modeState.colPair, {
+        active: true, phase: 'approach',
+        ax: cx - Math.cos(ang) * dist, ay: cy - Math.sin(ang) * dist,
+        bx: cx + Math.cos(ang) * dist, by: cy + Math.sin(ang) * dist,
+        cx, cy, t: 0, flash: 0,
+      });
+    }
+
+    function spawnMagmaRiver(cx, cy, bhX, bhY) {
+      const dx = bhX - cx, dy = bhY - cy;
+      const dist = Math.max(40, Math.hypot(dx, dy));
+      const nx = dx / dist, ny = dy / dist;
+      let count = 0;
+      for (const n of magmaNodes) {
+        if (n.active) continue;
+        const spread = R(-0.42, 0.42);
+        const ca = Math.cos(spread), sa = Math.sin(spread);
+        const dirX = nx * ca - ny * sa, dirY = nx * sa + ny * ca;
+        const spd = R(42, 118);
+        Object.assign(n, {
+          active: true,
+          x: cx + R(-8, 8), y: cy + R(-8, 8), prevX: cx, prevY: cy,
+          vx: dirX * spd - ny * R(38, 92), vy: dirY * spd + nx * R(38, 92),
+          age: count * 14, maxAge: R(1350, 1850), size: R(1.8, 3.6), heat: R(0.65, 1),
+        });
+        if (++count >= 38) break;
+      }
+      spawnLocalWave(cx, cy, 210);
+    }
+
+    function spawnJetProjectiles(count, speedMin, speedMax, sizeMin, sizeMax) {
+      let fired = 0;
+      for (const jp of jetProjectiles) {
+        if (jp.active) continue;
+        Object.assign(jp, {
+          active: true,
+          dir: fired % 2 === 0 ? -1 : 1,
+          dist: R(10, 22),
+          speed: R(speedMin, speedMax),
+          age: 0,
+          maxAge: R(420, 620),
+          size: R(sizeMin, sizeMax),
+          lateral: R(-3.2, 3.2),
+        });
+        if (++fired >= count) break;
+      }
+    }
+
+    function triggerQuasarSurge(bhX, bhY) {
+      modeState.surgePulse = 1.0;
+      modeState.surgeEvents += 1;
+      singFx.flare = Math.min(1.8, singFx.flare + 1.15);
+      const rSlot = surgeRings.find(r => !r.active) || surgeRings[0];
+      Object.assign(rSlot, { active: true, x: bhX, y: bhY, age: 0, dur: 680, maxR: Math.max(460, cosmosH * 0.72) });
+      spawnJetProjectiles(8, 220, 340, 2.2, 3.8);
+    }
+
+    function spawnDimensionalRift(bhX, bhY) {
+      const slot = riftsPool.find(rf => !rf.active) || riftsPool[0];
+      const rx = R(58, Math.max(120, cosmosW - 64));
+      const ry = R(135, Math.min(cosmosH - 72, Math.max(260, bhY + 340)));
+      const ang = Math.atan2(bhY - ry, bhX - rx) + R(-0.9, 0.9);
+      const len = R(58, 96);
+      const segs = [];
+      for (let i = 0; i <= 6; i++) {
+        const u = i / 6 - 0.5;
+        const j = i === 0 || i === 6 ? 0 : R(-10, 10);
+        segs.push([
+          rx + Math.cos(ang) * len * u - Math.sin(ang) * j,
+          ry + Math.sin(ang) * len * u + Math.cos(ang) * j,
+        ]);
+      }
+      const m = segs[3];
+      const side = [m, [m[0] + R(-24, 24), m[1] + R(-24, 24)], [m[0] + R(-36, 36), m[1] + R(-36, 36)]];
+      Object.assign(slot, { active: true, x: rx, y: ry, angle: ang, len, age: 0, dur: 980, segs, side });
+      let spawned = 0;
+      for (const rs of riftShards) {
+        if (rs.active) continue;
+        Object.assign(rs, {
+          active: true,
+          x: rx + R(-16, 16), y: ry + R(-16, 16), prevX: rx, prevY: ry,
+          vx: R(-28, 28), vy: R(-28, 28), age: 0, size: R(1.2, 2.3),
+          hue: rnd() < 0.5 ? '255,112,188' : '188,136,255',
+        });
+        if (++spawned >= 7) break;
+      }
+    }
+
+    function updateEnergyMode(dt, bhX, bhY) {
+      const dtSec = dt / 1000;
+      const mode = modeState.active;
+      modeState.surgePulse = Math.max(0, modeState.surgePulse - dtSec * 1.45);
+      win.style.setProperty('--surge-glow', `${(modeState.surgePulse * 24).toFixed(1)}px`);
+      win.style.setProperty('--surge-alpha', (modeState.surgePulse * 0.42).toFixed(3));
+
+      // Update active lightning bolts
+      for (const b of lightningPool) {
+        if (!b.active) continue;
+        b.age += dt;
+        if (b.age >= b.dur) b.active = false;
+      }
+      if (mode === 'dark_lightning' && singFx.phase === 'divine') {
+        modeState.boltTimer -= dt;
+        if (modeState.boltTimer <= 0) {
+          const bhLocalX = ((START + SEG * st.display) / W * sliderWidth) + BH_PAD;
+          spawnVoidLightning(bhLocalX, BH_H / 2);
+          if (rnd() < 0.45) spawnVoidLightning(bhLocalX, BH_H / 2);
+          modeState.boltTimer = R(105, 175);
+          singFx.flare = Math.min(1.5, singFx.flare + 0.16);
+        }
+      }
+
+      // Update autonomous planetary collision & Tidal Disruption Magma Stream
+      const cp = modeState.colPair;
+      if (mode === 'magma_collision' && singFx.phase === 'divine') {
+        if (!cp.active) {
+          modeState.collisionTimer -= dt;
+          if (modeState.collisionTimer <= 0) {
+            startProtoplanetCollision();
+            modeState.collisionTimer = 3100;
+          }
+        } else if (cp.phase === 'approach') {
+          cp.t += dt;
+          const k = clamp(cp.t / 320);
+          if (k >= 1) {
+            cp.phase = 'flash';
+            cp.t = 0;
+            cp.flash = 1;
+            spawnMagmaRiver(cp.cx, cp.cy, bhX, bhY);
+          }
+        } else if (cp.phase === 'flash') {
+          cp.t += dt;
+          cp.flash = Math.max(0, 1 - cp.t / 340);
+          if (cp.t >= 340) { cp.active = false; cp.phase = 'idle'; }
+        }
+      }
+      for (const n of magmaNodes) {
+        if (!n.active) continue;
+        n.age += dt;
+        n.prevX = n.x; n.prevY = n.y;
+        const dx = bhX - n.x, dy = bhY - n.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 13 || n.age >= n.maxAge) {
+          n.active = false;
+          singFx.flare = Math.min(1.6, singFx.flare + 0.045);
+          continue;
+        }
+        const nx = dx / dist, ny = dy / dist;
+        const pull = 190 + 78000 / (dist * dist + 280);
+        const swirl = 125 * clamp(dist / 220, 0.2, 1);
+        n.vx = n.vx * 0.91 + (nx * pull - ny * swirl) * dtSec * 2.5;
+        n.vy = n.vy * 0.91 + (ny * pull + nx * swirl) * dtSec * 2.5;
+        n.x += n.vx * dtSec;
+        n.y += n.vy * dtSec;
+      }
+
+      // Update polygonal spacetime glass rain
+      if (mode === 'glass_rain' && (singFx.phase === 'divine' || singFx.phase === 'supernova')) {
+        for (const sh of glassShards) {
+          const dx = bhX - sh.x, dy = bhY - sh.y;
+          const r2 = dx * dx + dy * dy;
+          const r = Math.sqrt(r2);
+          if (r < 12 || sh.x > cosmosW + 24 || sh.y > cosmosH + 24) {
+            spawnGlassShard(sh, false);
+            continue;
+          }
+          const nx = dx / r, ny = dy / r;
+          const pull = 36 + 56000 / (r2 + 480);
+          sh.vx = sh.vx * 0.97 + (nx * pull - ny * pull * 0.16) * dtSec * 2.8;
+          sh.vy = sh.vy * 0.97 + (ny * pull + nx * pull * 0.16) * dtSec * 2.8;
+          sh.x += sh.vx * dtSec;
+          sh.y += sh.vy * dtSec;
+          sh.rot += sh.spin * dtSec;
+          sh.glint = Math.max(0, Math.abs(Math.sin(sh.rot * 2)) - 0.84) / 0.16;
+        }
+      }
+
+      // Update Quasar Surge EMP rings & jet projectiles
+      if (mode === 'quasar_surge' && singFx.phase === 'divine') {
+        modeState.surgeTimer -= dt;
+        if (modeState.surgeTimer <= 0) {
+          triggerQuasarSurge(bhX, bhY);
+          modeState.surgeTimer = 2200;
+        }
+        modeState.jetEmitTimer -= dt;
+        if (modeState.jetEmitTimer <= 0) {
+          spawnJetProjectiles(2, 185, 290, 1.8, 3.0);
+          modeState.jetEmitTimer = 135;
+        }
+      }
+      for (const r of surgeRings) {
+        if (!r.active) continue;
+        r.age += dt;
+        if (r.age >= r.dur) r.active = false;
+      }
+      for (const jp of jetProjectiles) {
+        if (!jp.active) continue;
+        jp.age += dt;
+        jp.dist += jp.speed * dtSec;
+        if (jp.age >= jp.maxAge || jp.dist > 118) jp.active = false;
+      }
+
+      // Update Dimensional Reality Rifts & peeled reality shards
+      if (mode === 'dimensional_rift' && singFx.phase === 'divine') {
+        modeState.riftTimer -= dt;
+        if (modeState.riftTimer <= 0) {
+          spawnDimensionalRift(bhX, bhY);
+          modeState.riftTimer = R(580, 900);
+        }
+      }
+      for (const rf of riftsPool) {
+        if (!rf.active) continue;
+        rf.age += dt;
+        if (rf.age >= rf.dur) rf.active = false;
+      }
+      for (const rs of riftShards) {
+        if (!rs.active) continue;
+        rs.age += dt;
+        rs.prevX = rs.x; rs.prevY = rs.y;
+        const dx = bhX - rs.x, dy = bhY - rs.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 12 || rs.age >= 1150) { rs.active = false; continue; }
+        const nx = dx / dist, ny = dy / dist;
+        const pull = 220 + 52000 / (dist * dist + 240);
+        rs.vx = rs.vx * 0.90 + (nx * pull - ny * 72) * dtSec * 2.5;
+        rs.vy = rs.vy * 0.90 + (ny * pull + nx * 72) * dtSec * 2.5;
+        rs.x += rs.vx * dtSec;
+        rs.y += rs.vy * dtSec;
+      }
+    }
+
     function isTypingInField() {
       const el = document.activeElement;
       if (!el || !el.tagName) return false;
@@ -884,7 +1395,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     function updateCosmos(dt) {
       const dtSec = dt / 1000;
       const bhX = singFx.thumbWinX, bhY = singFx.thumbWinY;
-      cosmosCursor.nebulaDrift = (cosmosCursor.nebulaDrift + dtSec * 3.2) % 540;
+      cosmosCursor.nebulaDrift = (cosmosCursor.nebulaDrift + dtSec * 3.8) % NEB_W;
+      updateEnergyMode(dt, bhX, bhY);
 
       // 1. Stardust gravitational inflow & spaghettification
       for (const p of stardustPool) {
@@ -1006,14 +1518,155 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
 
     function renderCosmos() {
       cosG.clearRect(0, 0, cosmosW, cosmosH);
-      const bg = (deepCosmosCanvas ??= makeDeepCosmos());
+      if (!deepCosmosCanvas) regenerateNebula();
+      const bg = deepCosmosCanvas;
       const ox = cosmosCursor.nebulaDrift;
-      for (let dy = 0; dy < cosmosH; dy += 760) {
-        cosG.drawImage(bg, -ox, dy, 540, 760);
-        cosG.drawImage(bg, 540 - ox, dy, 540, 760);
+      for (let dy = 0; dy < cosmosH; dy += NEB_H) {
+        cosG.drawImage(bg, -ox, dy, NEB_W, NEB_H);
+        cosG.drawImage(bg, NEB_W - ox, dy, NEB_W, NEB_H);
       }
 
       const bhX = singFx.thumbWinX, bhY = singFx.thumbWinY;
+
+      // Mode-specific Cosmic Cataclysm layers
+      // A. Quasar Surge Magnetar EMP rings
+      for (const r of surgeRings) {
+        if (!r.active) continue;
+        const kr = clamp(r.age / r.dur);
+        const rad = 16 + (r.maxR - 16) * easeOutCubic(kr);
+        cosG.save();
+        cosG.strokeStyle = `rgba(148,220,255,${((1 - kr) * 0.65).toFixed(3)})`;
+        cosG.lineWidth = 3.2 * (1 - kr * 0.65);
+        cosG.beginPath();
+        cosG.arc(r.x, r.y, rad, 0, Math.PI * 2);
+        cosG.stroke();
+        cosG.strokeStyle = `rgba(194,118,255,${((1 - kr) * 0.48).toFixed(3)})`;
+        cosG.lineWidth = 1.6;
+        cosG.beginPath();
+        cosG.arc(r.x, r.y, rad * 0.92, 0, Math.PI * 2);
+        cosG.stroke();
+        cosG.restore();
+      }
+
+      // B. Autonomous Planetary Collision & Tidal Disruption Magma Stream
+      const cp = modeState.colPair;
+      if (cp.active) {
+        if (cp.phase === 'approach') {
+          const k = clamp(cp.t / 320);
+          const ax = cp.ax + (cp.cx - cp.ax) * k, ay = cp.ay + (cp.cy - cp.ay) * k;
+          const bx = cp.bx + (cp.cx - cp.bx) * k, by = cp.by + (cp.cy - cp.by) * k;
+          for (const [px, py, col] of [[ax, ay, '#ff8e42'], [bx, by, '#ff4d6d']]) {
+            const pg = cosG.createRadialGradient(px, py, 1, px, py, 12);
+            pg.addColorStop(0, '#fff5d6');
+            pg.addColorStop(0.45, col);
+            pg.addColorStop(1, 'rgba(255,80,30,0)');
+            cosG.fillStyle = pg;
+            cosG.beginPath();
+            cosG.arc(px, py, 12, 0, Math.PI * 2);
+            cosG.fill();
+          }
+        } else if (cp.flash > 0.01) {
+          const fg = cosG.createRadialGradient(cp.cx, cp.cy, 2, cp.cx, cp.cy, 58 * (1.2 - cp.flash * 0.4));
+          fg.addColorStop(0, `rgba(255,252,235,${(cp.flash * 0.95).toFixed(2)})`);
+          fg.addColorStop(0.35, `rgba(255,156,58,${(cp.flash * 0.72).toFixed(2)})`);
+          fg.addColorStop(1, 'rgba(255,58,20,0)');
+          cosG.fillStyle = fg;
+          cosG.beginPath();
+          cosG.arc(cp.cx, cp.cy, 58, 0, Math.PI * 2);
+          cosG.fill();
+        }
+      }
+      for (const n of magmaNodes) {
+        if (!n.active) continue;
+        const dx = n.x - n.prevX, dy = n.y - n.prevY;
+        const tx = n.x - dx * 4.2, ty = n.y - dy * 4.2;
+        const mg = cosG.createLinearGradient(tx, ty, n.x, n.y);
+        mg.addColorStop(0, 'rgba(255,42,0,0)');
+        mg.addColorStop(0.55, `rgba(255,126,38,${(0.75 * n.heat).toFixed(2)})`);
+        mg.addColorStop(1, 'rgba(255,244,196,0.96)');
+        cosG.strokeStyle = mg;
+        cosG.lineWidth = n.size;
+        cosG.lineCap = 'round';
+        cosG.beginPath();
+        cosG.moveTo(tx, ty);
+        cosG.lineTo(n.x, n.y);
+        cosG.stroke();
+      }
+
+      // C. Polygonal Spacetime Glass Rain with prismatic specular glints
+      if (modeState.active === 'glass_rain') {
+        for (const sh of glassShards) {
+          cosG.save();
+          cosG.translate(sh.x, sh.y);
+          cosG.rotate(sh.rot);
+          const s = sh.size, a = sh.size * sh.aspect;
+          cosG.fillStyle = `rgba(${sh.hue},${(0.28 + sh.glint * 0.62).toFixed(2)})`;
+          cosG.strokeStyle = `rgba(240,252,255,${(0.45 + sh.glint * 0.55).toFixed(2)})`;
+          cosG.lineWidth = 0.85;
+          cosG.beginPath();
+          cosG.moveTo(-s, 0);
+          cosG.lineTo(0, -a);
+          cosG.lineTo(s, a * 0.25);
+          cosG.lineTo(-s * 0.25, a);
+          cosG.closePath();
+          cosG.fill();
+          cosG.stroke();
+          if (sh.glint > 0.12) {
+            const gl = sh.size * (1.2 + sh.glint * 1.4);
+            cosG.strokeStyle = `rgba(255,255,255,${(sh.glint * 0.92).toFixed(2)})`;
+            cosG.lineWidth = 0.9;
+            cosG.beginPath();
+            cosG.moveTo(-gl, 0); cosG.lineTo(gl, 0);
+            cosG.moveTo(0, -gl); cosG.lineTo(0, gl);
+            cosG.stroke();
+          }
+          cosG.restore();
+        }
+      }
+
+      // D. Dimensional Reality Rifts (jagged spacetime fissures + peeled void shards)
+      for (const rf of riftsPool) {
+        if (!rf.active || rf.segs.length < 2) continue;
+        const kOpen = rf.age < 180 ? easeOutCubic(rf.age / 180) : clamp(1 - (rf.age - 180) / (rf.dur - 180));
+        if (kOpen <= 0.01) continue;
+        cosG.save();
+        cosG.lineCap = 'round';
+        cosG.lineJoin = 'round';
+        // Outer magenta-violet reality tear bloom
+        cosG.strokeStyle = `rgba(182,84,255,${(kOpen * 0.55).toFixed(2)})`;
+        cosG.lineWidth = 7.5 * kOpen;
+        cosG.beginPath();
+        cosG.moveTo(rf.segs[0][0], rf.segs[0][1]);
+        for (let i = 1; i < rf.segs.length; i++) cosG.lineTo(rf.segs[i][0], rf.segs[i][1]);
+        cosG.stroke();
+        // Mid crimson-gold molten rift edge
+        cosG.strokeStyle = `rgba(255,104,172,${(kOpen * 0.85).toFixed(2)})`;
+        cosG.lineWidth = 3.2 * kOpen;
+        cosG.stroke();
+        // Blinding white fracture core + side crack
+        cosG.strokeStyle = `rgba(255,250,255,${(kOpen * 0.96).toFixed(2)})`;
+        cosG.lineWidth = 1.25 * kOpen;
+        cosG.stroke();
+        if (rf.side.length >= 2) {
+          cosG.strokeStyle = `rgba(218,162,255,${(kOpen * 0.72).toFixed(2)})`;
+          cosG.lineWidth = 1.4 * kOpen;
+          cosG.beginPath();
+          cosG.moveTo(rf.side[0][0], rf.side[0][1]);
+          for (let i = 1; i < rf.side.length; i++) cosG.lineTo(rf.side[i][0], rf.side[i][1]);
+          cosG.stroke();
+        }
+        cosG.restore();
+      }
+      for (const rs of riftShards) {
+        if (!rs.active) continue;
+        const tx = rs.x - (rs.x - rs.prevX) * 2.8, ty = rs.y - (rs.y - rs.prevY) * 2.8;
+        cosG.strokeStyle = `rgba(${rs.hue},0.85)`;
+        cosG.lineWidth = rs.size;
+        cosG.beginPath();
+        cosG.moveTo(tx, ty);
+        cosG.lineTo(rs.x, rs.y);
+        cosG.stroke();
+      }
 
       // Layer 2a: Local shockwaves
       for (const w of localWavesPool) {
@@ -1223,10 +1876,24 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         }
       }
     }).observe(win);
+    win._setSingularityMode = mode => {
+      if (ENERGY_MODES.includes(mode)) setEnergyMode(mode);
+    };
     win._singularityDiag = () => ({
       phase: singFx.phase,
       bhX: singFx.thumbWinX,
       bhY: singFx.thumbWinY,
+      energyMode: modeState.active,
+      nebulaClusters: nebulaClusters.map(c => ({ x: c.x, y: c.y, palette: c.palette, radius: c.radius })),
+      modeMetrics: {
+        lightningBolts: lightningPool.reduce((n, b) => n + (b.active ? 1 : 0), 0),
+        magmaNodes: magmaNodes.reduce((n, m) => n + (m.active ? 1 : 0), 0),
+        glassShards: modeState.active === 'glass_rain' ? glassShards.length : 0,
+        jetProjectiles: jetProjectiles.reduce((n, j) => n + (j.active ? 1 : 0), 0),
+        surgeEvents: modeState.surgeEvents,
+        surgePulse: modeState.surgePulse,
+        activeRifts: riftsPool.reduce((n, rf) => n + (rf.active ? 1 : 0), 0),
+      },
       stardustCount: stardustPool.length,
       bodies: bodiesPool.map(b => ({ idx: b.idx, type: b.type, state: b.state, x: b.x, y: b.y, hitR: b.hitR, respawnMs: b.respawnMs })),
       activeFragments: fragmentsPool.reduce((n, f) => n + (f.active ? 1 : 0), 0),
@@ -1260,6 +1927,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       knob.style.opacity = '';
       thumb.style.background = '';
       thumb.style.boxShadow = '';
+      win.style.setProperty('--surge-glow', '0px');
+      win.style.setProperty('--surge-alpha', '0');
       bhG.clearRect(0, 0, bhW, BH_H);
     }
     function enterSingularity(animated, immediateDivine = false) {
@@ -1270,6 +1939,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         setSingPhase('off');
         return;
       }
+      regenerateNebula();
+      rollEnergyMode();
       singFx.startedAt = now();
       singFx.rippleT = 0.25;
       if (immediateDivine) {
@@ -1884,37 +2555,162 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         const grad = g.createLinearGradient(startX, 0, destX, 0);
         grad.addColorStop(0, 'rgba(59,130,246,0)');
         grad.addColorStop(0.35, 'rgba(155,108,255,0.65)');
-        grad.addColorStop(0.75, 'rgba(255,196,110,0.92)');
+        grad.addColorStop(0.75, 'rgba(255,148,196,0.92)');
         grad.addColorStop(1, '#ffffff');
         g.fillStyle = grad;
         g.fillRect(startX, 0, Math.max(2, destX - startX), TH);
         return;
       }
-      // Event horizon track spaghettification streaks sucked from left into Black Hole
-      const throat = g.createRadialGradient(destX, TH / 2, 1, destX, TH / 2, 56);
-      throat.addColorStop(0, 'rgba(0,0,0,0.98)');
-      throat.addColorStop(0.35, 'rgba(98,54,185,0.34)');
-      throat.addColorStop(1, 'rgba(10,4,24,0)');
-      g.fillStyle = throat;
-      g.fillRect(0, 0, GW, TH);
+
+      // 1. Braided multi-strand vortex energy conduit (mode-reactive palette)
+      const mode = modeState.active;
+      const braidPal = mode === 'magma_collision'
+        ? ['rgba(255,96,38,0.68)', 'rgba(255,198,104,0.82)', 'rgba(176,108,255,0.45)']
+        : mode === 'dark_lightning'
+        ? ['rgba(126,68,255,0.82)', 'rgba(156,226,255,0.88)', 'rgba(235,96,158,0.62)']
+        : mode === 'glass_rain'
+        ? ['rgba(116,232,255,0.75)', 'rgba(222,232,255,0.85)', 'rgba(255,148,204,0.58)']
+        : mode === 'dimensional_rift'
+        ? ['rgba(248,88,168,0.78)', 'rgba(176,106,255,0.82)', 'rgba(255,214,148,0.65)']
+        : ['rgba(116,178,255,0.78)', 'rgba(210,164,255,0.85)', 'rgba(255,152,196,0.68)'];
+
+      const baseGlow = g.createLinearGradient(0, 0, destX, 0);
+      baseGlow.addColorStop(0, 'rgba(24,14,52,0.18)');
+      baseGlow.addColorStop(0.55, 'rgba(72,42,148,0.34)');
+      baseGlow.addColorStop(0.88, 'rgba(182,88,162,0.42)');
+      baseGlow.addColorStop(1, 'rgba(0,0,0,0.98)');
+      g.fillStyle = baseGlow;
+      g.fillRect(0, 0, destX, TH);
+
+      for (let bIdx = 0; bIdx < 3; bIdx++) {
+        g.strokeStyle = braidPal[bIdx];
+        g.lineWidth = bIdx === 1 ? 2.1 : 1.45;
+        g.beginPath();
+        for (let step = 0; step <= 32; step++) {
+          const u = step / 32;
+          const px = u * destX;
+          const funnel = 1 - u * u * 0.82;
+          const wave = Math.sin(u * 13 - singFx.streakT * (7.5 + bIdx * 1.4) + bIdx * 2.09);
+          const py = TH / 2 + wave * 7.8 * funnel;
+          if (step === 0) g.moveTo(px, py); else g.lineTo(px, py);
+        }
+        g.stroke();
+      }
+
+      // Dark-matter core ribbon inside track when dark_lightning is active
+      if (mode === 'dark_lightning') {
+        g.strokeStyle = '#020006';
+        g.lineWidth = 4.2;
+        g.beginPath();
+        for (let step = 0; step <= 26; step++) {
+          const u = step / 26;
+          const px = u * destX;
+          const py = TH / 2 + Math.sin(u * 10 - singFx.streakT * 9.5) * 4.4 * (1 - u * 0.7);
+          if (step === 0) g.moveTo(px, py); else g.lineTo(px, py);
+        }
+        g.stroke();
+      }
+
+      // Quasar surge compression pulses racing into core
+      if (mode === 'quasar_surge') {
+        for (let i = 0; i < 3; i++) {
+          const u = (singFx.streakT * 1.45 + i / 3) % 1;
+          const px = (u * u) * destX;
+          const rg = g.createRadialGradient(px, TH / 2, 1, px, TH / 2, 16);
+          rg.addColorStop(0, 'rgba(235,248,255,0.92)');
+          rg.addColorStop(0.5, 'rgba(156,118,255,0.45)');
+          rg.addColorStop(1, 'rgba(156,118,255,0)');
+          g.fillStyle = rg;
+          g.beginPath();
+          g.arc(px, TH / 2, 16, 0, Math.PI * 2);
+          g.fill();
+        }
+      }
+
+      // 2. High-speed spaghettified energy streaks pulled into the Black Hole throat
       for (const s of TRACK_STREAKS) {
-        const u = (s.seed + singFx.streakT * s.speed) % 1;
+        const u = (s.seed + singFx.streakT * s.speed * 1.25) % 1;
         const accel = u * u * u;
         const headX = accel * destX;
-        const len = 6 + 44 * u * u;
+        const len = 8 + 52 * u * u;
         const tailX = Math.max(0, headX - len);
-        const y = s.y + (TH / 2 - s.y) * (u * u * 0.82);
+        const y = s.y + (TH / 2 - s.y) * (u * u * 0.85);
         const sg = g.createLinearGradient(tailX, y, headX, y);
         sg.addColorStop(0, `rgba(${s.hue},0)`);
-        sg.addColorStop(0.7, `rgba(${s.hue},${(0.22 + 0.55 * u).toFixed(2)})`);
-        sg.addColorStop(1, `rgba(255,252,240,${(0.35 + 0.6 * (1 - u * 0.3)).toFixed(2)})`);
+        sg.addColorStop(0.65, `rgba(${s.hue},${(0.28 + 0.60 * u).toFixed(2)})`);
+        sg.addColorStop(1, `rgba(255,252,255,${(0.45 + 0.55 * (1 - u * 0.25)).toFixed(2)})`);
         g.strokeStyle = sg;
-        g.lineWidth = 0.8 + 0.9 * (1 - u * 0.5);
+        g.lineWidth = 0.9 + 1.15 * (1 - u * 0.45);
         g.beginPath();
         g.moveTo(tailX, y);
         g.lineTo(headX, y);
         g.stroke();
       }
+    }
+
+    function drawHelicalPlasmaJet(x, cy, dir, jetLen, boost) {
+      bhG.save();
+      bhG.translate(x, cy);
+      bhG.rotate(BH_TILT); // Perpendicular to tilted vortex disk plane (Ref 6!)
+      // 1. Soft collimated violet-blue plasma sheath
+      const jg = bhG.createLinearGradient(0, dir * 8, 0, dir * jetLen);
+      jg.addColorStop(0, `rgba(245,232,255,${Math.min(1, 0.86 * boost).toFixed(2)})`);
+      jg.addColorStop(0.25, `rgba(166,124,255,${Math.min(1, 0.62 * boost).toFixed(2)})`);
+      jg.addColorStop(0.65, `rgba(92,164,255,${Math.min(1, 0.34 * boost).toFixed(2)})`);
+      jg.addColorStop(1, 'rgba(92,118,255,0)');
+      bhG.fillStyle = jg;
+      bhG.beginPath();
+      bhG.moveTo(-2.6 * boost, dir * 7);
+      bhG.lineTo(2.6 * boost, dir * 7);
+      bhG.lineTo(7.2 * boost, dir * jetLen);
+      bhG.lineTo(-7.2 * boost, dir * jetLen);
+      bhG.closePath();
+      bhG.fill();
+
+      // 2. Braided Double-Helix Plasma Filaments (Ref 6 twisted purple-cyan beam)
+      for (const strand of [0, 1]) {
+        const sg = bhG.createLinearGradient(0, dir * 9, 0, dir * jetLen);
+        sg.addColorStop(0, `rgba(255,244,255,${Math.min(1, 0.95 * boost).toFixed(2)})`);
+        sg.addColorStop(0.45, strand === 0 ? `rgba(182,126,255,${Math.min(1, 0.85 * boost).toFixed(2)})` : `rgba(126,226,255,${Math.min(1, 0.78 * boost).toFixed(2)})`);
+        sg.addColorStop(1, 'rgba(130,96,255,0)');
+        bhG.strokeStyle = sg;
+        bhG.lineWidth = (strand === 0 ? 1.85 : 1.35) * Math.min(1.45, boost);
+        bhG.beginPath();
+        for (let step = 0; step <= 22; step++) {
+          const u = step / 22;
+          const dist = 9 + (jetLen - 9) * u;
+          const env = (1.6 + 5.6 * u) * (1 - u * 0.25);
+          const wave = Math.sin(u * 13.5 - singFx.diskAngle * 4.2 + strand * Math.PI) * env;
+          if (step === 0) bhG.moveTo(wave, dir * dist); else bhG.lineTo(wave, dir * dist);
+        }
+        bhG.stroke();
+      }
+
+      // 3. Relativistic plasma knots streaming outward along the beam
+      for (const kn of JET_KNOTS) {
+        if (kn.dir !== dir) continue;
+        const u = (kn.seed + singFx.streakT * kn.speed * 1.6) % 1;
+        const dist = 10 + (jetLen - 12) * u;
+        const kx = kn.spread * (0.4 + u * 1.4);
+        const alpha = (1 - u) * 0.88 * Math.min(1.2, boost);
+        bhG.fillStyle = `rgba(232,244,255,${alpha.toFixed(2)})`;
+        bhG.beginPath();
+        bhG.arc(kx, dir * dist, kn.size * (1 - u * 0.45), 0, Math.PI * 2);
+        bhG.fill();
+      }
+
+      // 4. Quasar Surge high-energy plasma projectiles
+      for (const jp of jetProjectiles) {
+        if (!jp.active || jp.dir !== dir) continue;
+        const k = 1 - jp.age / jp.maxAge;
+        bhG.strokeStyle = `rgba(204,244,255,${(k * 0.96).toFixed(2)})`;
+        bhG.lineWidth = jp.size;
+        bhG.beginPath();
+        bhG.moveTo(jp.lateral, dir * Math.max(8, jp.dist - 14));
+        bhG.lineTo(jp.lateral, dir * jp.dist);
+        bhG.stroke();
+      }
+      bhG.restore();
     }
 
     function drawBlackHoleCanvas(rawX, phase, kPhase) {
@@ -1923,21 +2719,20 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       const cy = BH_H / 2;
       if (phase === 'implode' || phase === 'hitstop') {
         const inten = phase === 'hitstop' ? 1 : easeOutCubic(kPhase);
-        const halo = bhG.createRadialGradient(x, cy, 1, x, cy, 26 + 14 * inten);
+        const halo = bhG.createRadialGradient(x, cy, 1, x, cy, 28 + 18 * inten);
         halo.addColorStop(0, 'rgba(255,255,255,0.98)');
-        halo.addColorStop(0.3, 'rgba(195,235,255,0.85)');
-        halo.addColorStop(0.65, 'rgba(165,120,255,0.42)');
+        halo.addColorStop(0.3, 'rgba(195,235,255,0.88)');
+        halo.addColorStop(0.65, 'rgba(165,120,255,0.48)');
         halo.addColorStop(1, 'rgba(165,120,255,0)');
         bhG.fillStyle = halo;
         bhG.beginPath();
-        bhG.arc(x, cy, 26 + 14 * inten, 0, Math.PI * 2);
+        bhG.arc(x, cy, 28 + 18 * inten, 0, Math.PI * 2);
         bhG.fill();
-        // Converging compression rays
         for (let i = 0; i < 8; i++) {
           const ang = i * Math.PI / 4 + kPhase * 2.4;
-          const rOuter = (1 - inten * 0.55) * 34 + 10;
+          const rOuter = (1 - inten * 0.55) * 42 + 12;
           bhG.strokeStyle = `rgba(235,246,255,${(0.35 + 0.55 * inten).toFixed(2)})`;
-          bhG.lineWidth = 1.2;
+          bhG.lineWidth = 1.25;
           bhG.beginPath();
           bhG.moveTo(x + Math.cos(ang) * rOuter, cy + Math.sin(ang) * rOuter);
           bhG.lineTo(x + Math.cos(ang) * 5, cy + Math.sin(ang) * 5);
@@ -1946,108 +2741,170 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         return;
       }
       const emerge = phase === 'supernova' ? easeOutCubic(clamp(kPhase * 1.4)) : 1;
-      const boost = 1 + singFx.flare * 0.45;
+      const boost = 1 + singFx.flare * 0.45 + modeState.surgePulse * 0.72;
       bhG.save();
       bhG.globalAlpha = emerge;
 
-      // 1. Spacetime Ripple every 2.5s
+      // 1. Wide Background-Bleeding Glacial Sapphire & Violet Aura (bleeds past slider into background!)
+      const bleedAura = bhG.createRadialGradient(x, cy, 10, x, cy, 78);
+      bleedAura.addColorStop(0, `rgba(242,126,184,${Math.min(0.65, 0.34 * boost).toFixed(2)})`);
+      bleedAura.addColorStop(0.32, `rgba(148,134,255,${Math.min(0.55, 0.28 * boost).toFixed(2)})`);
+      bleedAura.addColorStop(0.66, 'rgba(64,122,238,0.16)');
+      bleedAura.addColorStop(1, 'rgba(32,58,160,0)');
+      bhG.fillStyle = bleedAura;
+      bhG.beginPath();
+      bhG.arc(x, cy, 78, 0, Math.PI * 2);
+      bhG.fill();
+
+      // 2. Spacetime Ripple every 2.5s
       const rip = singFx.rippleT % 1;
       if (phase === 'divine' && rip < 0.72) {
         const rk = rip / 0.72;
-        const rx = 14 + 84 * easeOutCubic(rk), ry = 9 + 34 * easeOutCubic(rk);
-        bhG.strokeStyle = `rgba(210,185,255,${((1 - rk) * 0.34).toFixed(3)})`;
-        bhG.lineWidth = 1.1;
+        const rx = 20 + 82 * easeOutCubic(rk), ry = 12 + 44 * easeOutCubic(rk);
+        bhG.strokeStyle = `rgba(186,214,255,${((1 - rk) * 0.36).toFixed(3)})`;
+        bhG.lineWidth = 1.15;
         bhG.beginPath();
-        bhG.ellipse(x, cy, rx, ry, 0, 0, Math.PI * 2);
+        bhG.ellipse(x, cy, rx, ry, BH_TILT, 0, Math.PI * 2);
         bhG.stroke();
       }
 
-      // 2. Relativistic Gamma Jets (top & bottom vertical beams escaping slider bounds)
-      const jetBreath = 0.78 + 0.22 * Math.sin(singFx.diskAngle * 1.7);
-      const jetLen = 50 * jetBreath;
-      for (const dir of [-1, 1]) {
-        const jg = bhG.createLinearGradient(x, cy, x, cy + dir * jetLen);
-        jg.addColorStop(0, `rgba(225,242,255,${(0.72 * boost).toFixed(2)})`);
-        jg.addColorStop(0.35, 'rgba(154,172,255,0.42)');
-        jg.addColorStop(0.75, 'rgba(136,88,240,0.16)');
-        jg.addColorStop(1, 'rgba(136,88,240,0)');
-        bhG.fillStyle = jg;
-        bhG.beginPath();
-        bhG.moveTo(x - 2.1, cy + dir * 7);
-        bhG.lineTo(x + 2.1, cy + dir * 7);
-        bhG.lineTo(x + 0.5, cy + dir * jetLen);
-        bhG.lineTo(x - 0.5, cy + dir * jetLen);
-        bhG.closePath();
-        bhG.fill();
-      }
+      // 3. Upper Tilted Double-Helix Violet-Blue Plasma Jet (behind foreground vortex arms)
+      const jetBreath = 0.88 + 0.12 * Math.sin(singFx.diskAngle * 1.7);
+      const jetLen = (96 + modeState.surgePulse * 14) * jetBreath;
+      drawHelicalPlasmaJet(x, cy, -1, jetLen, boost);
 
-      // 3. Gargantua Gravitationally-Lensed Upper & Lower Halo Arcs
-      const outerGlow = bhG.createRadialGradient(x, cy, 7, x, cy, 28);
-      outerGlow.addColorStop(0, 'rgba(255,214,132,0.55)');
-      outerGlow.addColorStop(0.45, 'rgba(158,92,245,0.28)');
-      outerGlow.addColorStop(1, 'rgba(158,92,245,0)');
-      bhG.fillStyle = outerGlow;
-      bhG.beginPath();
-      bhG.arc(x, cy, 28, 0, Math.PI * 2);
-      bhG.fill();
-
-      for (const arch of [-1, 1]) {
-        bhG.strokeStyle = arch < 0 ? 'rgba(255,206,118,0.72)' : 'rgba(215,155,255,0.52)';
-        bhG.lineWidth = arch < 0 ? 2.4 : 1.7;
-        bhG.beginPath();
-        bhG.ellipse(x, cy + arch * 1.2, 13.5, 12.2, -0.14, arch < 0 ? Math.PI * 1.08 : 0.08 * Math.PI, arch < 0 ? Math.PI * 1.92 : 0.92 * Math.PI);
-        bhG.stroke();
-      }
-
-      // 4. Back half of Tilted Accretion Disk
+      // 4. Ice-Violet Fibrous Multi-Arm Logarithmic Spiral Vortex (Ref 4 — bleeding wide into background!)
       bhG.save();
       bhG.translate(x, cy);
-      bhG.rotate(-0.19);
-      bhG.strokeStyle = 'rgba(255,176,78,0.62)';
-      bhG.lineWidth = 3.2;
+      bhG.rotate(BH_TILT);
+      bhG.scale(1, BH_SQUASH);
+
+      // Soft spiral disk underglow
+      const diskBase = bhG.createRadialGradient(0, 0, 9, 0, 0, 72);
+      diskBase.addColorStop(0, 'rgba(255,212,234,0.88)');
+      diskBase.addColorStop(0.18, 'rgba(232,96,148,0.68)');
+      diskBase.addColorStop(0.42, 'rgba(218,224,255,0.48)');
+      diskBase.addColorStop(0.72, 'rgba(84,142,242,0.22)');
+      diskBase.addColorStop(1, 'rgba(42,84,196,0)');
+      bhG.fillStyle = diskBase;
       bhG.beginPath();
-      bhG.ellipse(0, 0, 22, 5.6, 0, Math.PI, Math.PI * 2);
-      bhG.stroke();
+      bhG.arc(0, 0, 72, 0, Math.PI * 2);
+      bhG.fill();
+
+      // 42 curved fibrous spiral arms transitioning Ice-Blue -> Lavender-White -> Crimson-Rose inner throat
+      bhG.lineCap = 'round';
+      for (const arm of VORTEX_ARMS) {
+        const spin = singFx.diskAngle * arm.speed;
+        const rInner = 9.4;
+        const rMid = 26;
+        const rOuter = arm.outerR;
+        // Outer glacial sapphire-ice segment
+        bhG.strokeStyle = arm.tint === 'lavender'
+          ? `rgba(156,164,255,${(arm.alpha * 0.56).toFixed(2)})`
+          : `rgba(98,158,248,${(arm.alpha * 0.62).toFixed(2)})`;
+        bhG.lineWidth = arm.width * 1.15;
+        bhG.beginPath();
+        for (let s = 0; s <= 6; s++) {
+          const u = s / 6;
+          const r = rOuter + (rMid - rOuter) * u;
+          const a = arm.baseA + spin + u * arm.twist * 0.55;
+          const px = Math.cos(a) * r, py = Math.sin(a) * r;
+          if (s === 0) bhG.moveTo(px, py); else bhG.lineTo(px, py);
+        }
+        bhG.stroke();
+
+        // Mid luminous white-lavender segment
+        bhG.strokeStyle = arm.tint === 'rose'
+          ? `rgba(246,196,232,${(arm.alpha * 0.85).toFixed(2)})`
+          : `rgba(234,240,255,${(arm.alpha * 0.88).toFixed(2)})`;
+        bhG.lineWidth = arm.width * 0.92;
+        bhG.beginPath();
+        for (let s = 0; s <= 5; s++) {
+          const u = s / 5;
+          const r = rMid + (15.5 - rMid) * u;
+          const a = arm.baseA + spin + (0.55 + u * 0.30) * arm.twist;
+          const px = Math.cos(a) * r, py = Math.sin(a) * r;
+          if (s === 0) bhG.moveTo(px, py); else bhG.lineTo(px, py);
+        }
+        bhG.stroke();
+
+        // Inner crimson-rose shear throat segment
+        bhG.strokeStyle = `rgba(244,98,152,${Math.min(1, arm.alpha * 1.05 * boost).toFixed(2)})`;
+        bhG.lineWidth = arm.width * 0.78;
+        bhG.beginPath();
+        for (let s = 0; s <= 4; s++) {
+          const u = s / 4;
+          const r = 15.5 + (rInner - 15.5) * u;
+          const a = arm.baseA + spin + (0.85 + u * 0.28) * arm.twist;
+          const px = Math.cos(a) * r, py = Math.sin(a) * r;
+          if (s === 0) bhG.moveTo(px, py); else bhG.lineTo(px, py);
+        }
+        bhG.stroke();
+      }
+
+      // Orbiting starlight grains embedded in the spiral arms
+      for (const gr of VORTEX_GRAINS) {
+        const a = gr.a + singFx.diskAngle * gr.speed;
+        const gx = Math.cos(a) * gr.r, gy = Math.sin(a) * gr.r;
+        bhG.fillStyle = `rgba(${gr.hue},0.78)`;
+        bhG.beginPath();
+        bhG.arc(gx, gy, gr.size, 0, Math.PI * 2);
+        bhG.fill();
+      }
       bhG.restore();
 
-      // 5. Pitch-Black Event Horizon & Metallic Photon Ring
+      // 5. Lower Tilted Double-Helix Plasma Jet (in front of lower vortex lip)
+      drawHelicalPlasmaJet(x, cy, 1, jetLen, boost);
+
+      // 6. Pitch-Black Event Horizon Void & Razor Rose-White Photon Ring
+      const throatRing = bhG.createRadialGradient(x, cy, 7.8, x, cy, 16.5);
+      throatRing.addColorStop(0, 'rgba(0,0,0,1)');
+      throatRing.addColorStop(0.56, 'rgba(0,0,0,0.98)');
+      throatRing.addColorStop(0.68, `rgba(255,228,244,${Math.min(1, 0.95 * boost).toFixed(2)})`);
+      throatRing.addColorStop(0.84, 'rgba(235,88,142,0.72)');
+      throatRing.addColorStop(1, 'rgba(182,126,255,0)');
+      bhG.fillStyle = throatRing;
+      bhG.beginPath();
+      bhG.arc(x, cy, 16.5, 0, Math.PI * 2);
+      bhG.fill();
+
       bhG.fillStyle = '#000000';
       bhG.beginPath();
-      bhG.arc(x, cy, 8.6, 0, Math.PI * 2);
+      bhG.arc(x, cy, 9.2, 0, Math.PI * 2);
       bhG.fill();
 
-      bhG.strokeStyle = `rgba(255,248,225,${Math.min(1, 0.92 * boost).toFixed(2)})`;
-      bhG.lineWidth = 1.35;
+      bhG.strokeStyle = `rgba(255,242,250,${Math.min(1, 0.94 * boost).toFixed(2)})`;
+      bhG.lineWidth = 1.2;
       bhG.beginPath();
-      bhG.arc(x, cy, 9.1, 0, Math.PI * 2);
+      bhG.arc(x, cy, 9.7, 0, Math.PI * 2);
       bhG.stroke();
 
-      // 6. Front half of Swirling Accretion Disk (Doppler-brightened left side)
-      bhG.save();
-      bhG.translate(x, cy);
-      bhG.rotate(-0.19);
-      const dg = bhG.createLinearGradient(-24, 0, 24, 0);
-      dg.addColorStop(0, 'rgba(255,246,214,0.95)');
-      dg.addColorStop(0.32, 'rgba(255,198,96,0.95)');
-      dg.addColorStop(0.68, 'rgba(228,124,56,0.86)');
-      dg.addColorStop(1, 'rgba(156,88,235,0.78)');
-      bhG.strokeStyle = dg;
-      bhG.lineWidth = 3.6;
-      bhG.beginPath();
-      bhG.ellipse(0, 0, 22.5, 5.8, 0, 0, Math.PI);
-      bhG.stroke();
-
-      // Orbiting hot plasma knots along foreground disk
-      for (let i = 0; i < 4; i++) {
-        const a = (singFx.diskAngle + i * Math.PI * 0.5) % (Math.PI * 2);
-        if (Math.sin(a) < -0.08) continue;
-        const px = Math.cos(a) * 21.5, py = Math.sin(a) * 5.5;
-        bhG.fillStyle = '#fffdf4';
+      // 7. Mode Overlay on .xm-bh: Branching Void Lightning crackling along track into Black Hole
+      for (const b of lightningPool) {
+        if (!b.active || b.pts.length < 2) continue;
+        const k = 1 - b.age / b.dur;
+        bhG.save();
+        bhG.lineCap = 'round';
+        bhG.lineJoin = 'round';
+        bhG.strokeStyle = `rgba(116,42,235,${(k * 0.72).toFixed(2)})`;
+        bhG.lineWidth = 5.2 * k;
         bhG.beginPath();
-        bhG.arc(px, py, 1.3, 0, Math.PI * 2);
-        bhG.fill();
+        bhG.moveTo(b.pts[0][0], b.pts[0][1]);
+        for (let i = 1; i < b.pts.length; i++) bhG.lineTo(b.pts[i][0], b.pts[i][1]);
+        bhG.stroke();
+        bhG.strokeStyle = `rgba(${b.hue},${(k * 0.96).toFixed(2)})`;
+        bhG.lineWidth = 1.65 * k;
+        bhG.stroke();
+        if (b.branch.length >= 2) {
+          bhG.strokeStyle = `rgba(240,248,255,${(k * 0.85).toFixed(2)})`;
+          bhG.lineWidth = 1.1 * k;
+          bhG.beginPath();
+          bhG.moveTo(b.branch[0][0], b.branch[0][1]);
+          for (let i = 1; i < b.branch.length; i++) bhG.lineTo(b.branch[i][0], b.branch[i][1]);
+          bhG.stroke();
+        }
+        bhG.restore();
       }
-      bhG.restore();
       bhG.restore();
     }
 

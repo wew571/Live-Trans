@@ -1962,8 +1962,8 @@ def test_web_settings_singularity_review_fixes_crystals_nebula_pad_lanes_range_a
     script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
     boot_json = json.dumps(boot)
 
-    # Assert CSS unclips .xm-bh horizontally with negative left offset
-    assert "left: -32px;" in html and "calc(100% + 64px)" in html
+    # Assert CSS unclips .xm-bh horizontally & vertically for wide spiral vortex + diagonal plasma jets
+    assert "left: -84px;" in html and "calc(100% + 168px)" in html and "height: 228px;" in html
 
     js_harness = f"""
 const assert = require('assert');
@@ -2038,7 +2038,7 @@ function makeEl(id, tag='div') {{
         createLinearGradient:()=>g, createRadialGradient:()=>g,
         save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}},
         beginPath(){{}},
-        arc(x, y, r) {{ if (id === '.xm-bh' && Math.abs(r - 8.6) < 0.05) bhArcXs.push(x); }},
+        arc(x, y, r) {{ if (id === '.xm-bh' && Math.abs(r - 9.2) < 0.1) bhArcXs.push(x); }},
         ellipse(){{}}, moveTo(){{}}, lineTo(){{}},
         quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, clip(){{}},
         drawImage(_img, dx, dy, dw, dh) {{ if (id === '.xm-cosmos') drawImageCalls.push({{ dx, dy, dw, dh }}); }},
@@ -2143,7 +2143,7 @@ global.window = {{
   stepMs(320);
   assert.ok(Number(box.style['--crys']) > 0.95, 'Extreme crystals must restore on 6->5->4, got ' + box.style['--crys']);
 
-  // Fix 2 & 3: Deep Nebula covers full tall window (1280px > 760px) & .xm-bh has BH_PAD=32 so stop 6 disk has >= 40px right margin
+  // Fix 2 & 3: Deep Nebula covers full tall window (1280px > 760px) & .xm-bh has BH_PAD=84 so stop 6 spiral vortex has >= 90px right margin
   drawImageCalls.length = 0;
   bhArcXs.length = 0;
   labelButtons[6].dispatch('click');
@@ -2151,7 +2151,7 @@ global.window = {{
   const maxDrawnY = Math.max(...drawImageCalls.map(c => c.dy + c.dh));
   assert.ok(maxDrawnY >= 1280, 'Deep Nebula must cover tall 1280px expanded Advanced window, maxDrawnY=' + maxDrawnY);
   const lastBhX = bhArcXs.at(-1);
-  assert.ok(bhCanvas.width - lastBhX >= 40, 'Black hole center needs >= 40px right buffer for unclipped accretion disk, got ' + (bhCanvas.width - lastBhX));
+  assert.ok(bhCanvas.width - lastBhX >= 90, 'Black hole center needs >= 90px right buffer for unclipped spiral vortex, got ' + (bhCanvas.width - lastBhX));
 
   // Fix 4: Resizing down to min_size height (410px) must not flip lower body vy every frame
   winHeight = 410;
@@ -2298,6 +2298,235 @@ assert.ok(getEl('.xm-model').innerHTML.includes('Qwen3.5-4B-Live-Trans v1'));
     standalone_file.write_text(standalone_js, encoding="utf-8")
     res2 = subprocess.run([node_bin, str(standalone_file)], capture_output=True, text=True, check=False)
     assert res2.returncode == 0, f"Node standalone file:// check failed:\n{res2.stderr}"
+
+
+def test_web_settings_singularity_v2_random_nebula_vortex_and_five_energy_modes(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    session = WebSettingsSession(
+        Mock(), tmp_path,
+        OCRSettings(settings_interface="advanced", animation_enabled=True),
+        "VI", Mock(),
+    )
+    boot = _request(session, "bootstrap")
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+
+    js_harness = f"""
+const assert = require('assert');
+let nowMs = 0;
+let rafCb = null;
+let rafId = 1;
+const elements = new Map();
+let labelButtons = [];
+const bhStrokeCounts = {{ total: 0 }};
+
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), type: '',
+    style: {{
+      transform: '', transformOrigin: '', clipPath: '', opacity: '', width: '', background: '', borderColor: '',
+      setProperty(k, v) {{ this[k] = v; }},
+    }},
+    dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ textContent: 'A' }}, {{ textContent: 'B' }}, {{ textContent: 'C' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{
+      if (id === '.xm-win') return {{ left: 0, top: 0, width: 482, height: 760 }};
+      return {{ left: 30, top: 72, width: 422, height: 42 }};
+    }},
+    clientWidth: id === '.xm-win' ? 482 : 422,
+    clientHeight: id === '.xm-win' ? 760 : 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, pointerId: 1, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{
+        scale(){{}}, clearRect(){{}}, fillRect(){{}}, strokeRect(){{}},
+        createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}},
+        beginPath(){{}}, arc(){{}}, ellipse(){{}}, moveTo(){{}}, lineTo(){{}},
+        quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}},
+        stroke() {{ if (id === '.xm-bh') bhStrokeCounts.total += 1; }},
+        clip(){{}}, drawImage(){{}}, setLineDash(){{}},
+      }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+function stepMs(delta) {{
+  const steps = Math.max(1, Math.ceil(delta / 25));
+  const slice = delta / steps;
+  for (let i = 0; i < steps; i++) {{
+    nowMs += slice;
+    const cb = rafCb;
+    if (cb) {{ rafCb = null; cb(nowMs); }}
+  }}
+}}
+global.performance = {{ now: () => nowMs }};
+global.requestAnimationFrame = cb => {{ rafCb = cb; return ++rafId; }};
+global.cancelAnimationFrame = () => {{ rafCb = null; }};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: false, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate() {{ return {{ ok: false, message: 'Preview', color: '#f9e2af', preset: 'Singularity' }}; }},
+  async save() {{ return {{ ok: false }}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const win = getEl('.xm-win');
+  const VALID_MODES = ['dark_lightning', 'magma_collision', 'glass_rain', 'quasar_surge', 'dimensional_rift'];
+  const VALID_PALETTES = ['carina_crimson', 'celestial_rift', 'cosmic_cliffs', 'amethyst_gold'];
+
+  // 1. Enter Singularity repeatedly -> verify randomized nebula clusters (positions & palettes) and non-repeating 1-of-5 mode roll
+  const seenModes = [];
+  const clusterSnapshots = [];
+  for (let round = 0; round < 4; round++) {{
+    labelButtons[5].dispatch('click');
+    stepMs(260);
+    labelButtons[6].dispatch('click');
+    stepMs(820);
+    const d = win._singularityDiag();
+    assert.ok(VALID_MODES.includes(d.energyMode), 'invalid energyMode: ' + d.energyMode);
+    if (seenModes.length > 0) {{
+      assert.notStrictEqual(d.energyMode, seenModes.at(-1), 'consecutive Singularity entries must not repeat the exact same energy mode');
+    }}
+    seenModes.push(d.energyMode);
+    assert.ok(Array.isArray(d.nebulaClusters) && d.nebulaClusters.length >= 4, 'expected >= 4 randomized nebula clusters');
+    for (const cl of d.nebulaClusters) {{
+      assert.ok(VALID_PALETTES.includes(cl.palette), 'unexpected nebula palette: ' + cl.palette);
+    }}
+    clusterSnapshots.push(JSON.stringify(d.nebulaClusters.map(c => [Math.round(c.x), Math.round(c.y), c.palette])));
+  }}
+  assert.ok(new Set(clusterSnapshots).size >= 3, 'nebula cluster positions/palettes must randomize across appearances');
+  assert.ok(bhStrokeCounts.total > 40, 'spiral vortex black hole + helical jets must draw rich spiral & plasma strokes');
+
+  // 2. Deterministically verify ALL 5 high-impact energy modes via win._setSingularityMode
+  assert.strictEqual(typeof win._setSingularityMode, 'function', 'missing win._setSingularityMode');
+
+  // Mode 1: dark_lightning
+  win._setSingularityMode('dark_lightning');
+  stepMs(350);
+  let m = win._singularityDiag().modeMetrics;
+  assert.ok(m.lightningBolts > 0, 'dark_lightning must spawn branching void lightning bolts, got ' + JSON.stringify(m));
+
+  // Mode 2: magma_collision
+  win._setSingularityMode('magma_collision');
+  stepMs(900);
+  m = win._singularityDiag().modeMetrics;
+  assert.ok(m.magmaNodes > 0, 'magma_collision must trigger planetary collision and TDE magma stream, got ' + JSON.stringify(m));
+
+  // Mode 3: glass_rain
+  win._setSingularityMode('glass_rain');
+  stepMs(400);
+  m = win._singularityDiag().modeMetrics;
+  assert.ok(m.glassShards >= 36, 'glass_rain must run >= 36 polygonal glass shards, got ' + JSON.stringify(m));
+
+  // Mode 4: quasar_surge
+  win._setSingularityMode('quasar_surge');
+  stepMs(1100);
+  m = win._singularityDiag().modeMetrics;
+  assert.ok(m.jetProjectiles > 0 && m.surgeEvents >= 1, 'quasar_surge must erupt magnetar pulse and fire jet projectiles, got ' + JSON.stringify(m));
+
+  // Mode 5: dimensional_rift
+  win._setSingularityMode('dimensional_rift');
+  stepMs(450);
+  m = win._singularityDiag().modeMetrics;
+  assert.ok(m.activeRifts >= 1, 'dimensional_rift must tear open jagged spacetime rifts, got ' + JSON.stringify(m));
+
+  // 3. Turning Animation off cleanly shuts down RAF
+  const animToggle = getEl('#animation-enabled');
+  animToggle.checked = false;
+  animToggle.dispatch('change');
+  assert.strictEqual(rafCb, null, 'Animation off must stop RAF');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_v2.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity v2 check failed:\n{res.stderr}"
+
 
 
 
