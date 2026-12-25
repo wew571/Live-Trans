@@ -3250,6 +3250,248 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
     assert res.returncode == 0, f"Node Singularity v3 evolution check failed:\n{res.stderr}"
 
 
+def test_web_settings_singularity_v3_review_fixes(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    session = WebSettingsSession(
+        Mock(), tmp_path,
+        OCRSettings(settings_interface="advanced", animation_enabled=True),
+        "VI", Mock(),
+    )
+    boot = _request(session, "bootstrap")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    raw_html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    # Important #5: :not(:last-child) must not strip transform transition from Extreme/Ultimate labels
+    assert "transition: opacity 180ms ease, color 180ms ease;" not in raw_html
+
+    script_src = _load_web_settings_scripts()
+    boot_json = json.dumps(boot)
+
+    js_harness = f"""
+const assert = require('assert');
+let nowMs = 0;
+let rafCb = null;
+let rafId = 1;
+const elements = new Map();
+let labelButtons = [];
+const stampArcYs = [];
+
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const props = {{}};
+  const el = {{
+    id, tagName: tag.toUpperCase(), type: '',
+    style: {{
+      transform: '', transformOrigin: '', clipPath: '', opacity: '', width: '', background: '', borderColor: '',
+      setProperty(k, v) {{ props[k] = v; this[k] = v; }},
+      getPropertyValue(k) {{ return props[k] ?? ''; }},
+    }},
+    dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ textContent: 'A' }}, {{ textContent: 'B' }}, {{ textContent: 'C' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{
+      if (id === '.xm-win') return {{ left: 0, top: 0, width: 482, height: 1280 }};
+      return {{ left: 30, top: 72, width: 422, height: 42 }};
+    }},
+    clientWidth: id === '.xm-win' ? 482 : 422,
+    clientHeight: id === '.xm-win' ? 1280 : 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, pointerId: 1, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{
+        scale(){{}}, clearRect(){{}}, fillRect(){{}}, strokeRect(){{}},
+        createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}},
+        beginPath(){{}},
+        arc(x, y, r) {{ if (id === 'created-canvas' && r === 68) stampArcYs.push(y); }},
+        ellipse(){{}}, moveTo(){{}}, lineTo(){{}},
+        quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}},
+        clip(){{}}, drawImage(){{}}, setLineDash(){{}},
+      }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+function stepMs(delta) {{
+  const steps = Math.max(1, Math.ceil(delta / 20));
+  const slice = delta / steps;
+  for (let i = 0; i < steps; i++) {{
+    nowMs += slice;
+    const cb = rafCb;
+    if (cb) {{ rafCb = null; cb(nowMs); }}
+  }}
+}}
+global.performance = {{ now: () => nowMs }};
+global.requestAnimationFrame = cb => {{ rafCb = cb; return ++rafId; }};
+global.cancelAnimationFrame = () => {{ rafCb = null; }};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: false, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate() {{ return {{ ok: false, message: 'Preview', color: '#f9e2af', preset: 'Singularity' }}; }},
+  async save() {{ return {{ ok: false }}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const win = getEl('.xm-win');
+
+  // Important #4a: triggerEvent off-Singularity is rejected and must not leak dataset.timeReversal
+  assert.strictEqual(win._triggerSingularityEvent('time_reversal'), false, 'time_reversal off-Singularity must return false');
+  assert.notStrictEqual(win.dataset.timeReversal, 'active', 'off-Singularity trigger must not leak timeReversal');
+
+  // Enter Singularity & lock dark_lightning
+  labelButtons[6].dispatch('click');
+  stepMs(820);
+  win._setSingularityMode('dark_lightning');
+
+  // Important #1a: Leaving Singularity while 4th body is mid-crack must NOT shatter during fadeout or leak timeReversal
+  for (let i = 0; i < 3; i++) {{
+    const bi = win._singularityDiag().bodies[i];
+    win.dispatch('pointermove', {{ clientX: bi.x, clientY: bi.y }});
+    stepMs(130);
+  }}
+  const b3 = win._singularityDiag().bodies[3];
+  win.dispatch('pointermove', {{ clientX: b3.x, clientY: b3.y }});
+  stepMs(40); // b3 is now mid-crack
+  labelButtons[0].dispatch('click'); // Exit Singularity into fadeout!
+  stepMs(260); // Full fadeout completes
+  assert.strictEqual(win.dataset.timeReversal, 'off', 'fadeout must not detonate mid-crack body and leak timeReversal=active');
+
+  // Important #1b: Mid-false_vacuum abort resets riftOpen to 0; rapid re-enter clears leftover pools
+  win._setSingularityIntro('false_vacuum');
+  labelButtons[6].dispatch('click');
+  stepMs(450);
+  assert.ok(win._singularityDiag().introMetrics.riftOpen > 0.2);
+  labelButtons[5].dispatch('click');
+  assert.strictEqual(win._singularityDiag().introMetrics.riftOpen, 0, 'aborting false_vacuum must reset riftOpen to 0');
+  // Re-enter quickly and verify pools are clean
+  labelButtons[6].dispatch('click');
+  stepMs(20);
+  const dRe = win._singularityDiag();
+  assert.strictEqual(dRe.activeFragments, 0, 'fresh enter must clear leftover fragments');
+  assert.strictEqual(dRe.activeShockwaves, 0, 'fresh enter must clear leftover shockwaves');
+  assert.strictEqual(dRe.cursorParticles, 0, 'fresh enter must clear leftover cursor particles');
+  stepMs(820);
+
+  // Important #2: vacuum_decay reforming cross-fades cleanly (only swaps/releases decayCanvas at end of reforming)
+  win._setSingularityMode('vacuum_decay');
+  stepMs(2650); // past expand (460+500=960) + hold (1650 -> 2610), now inside reforming (2610..2990)
+  const dRef = win._singularityDiag();
+  assert.strictEqual(dRef.modeMetrics.decayPhase, 'reforming', 'expected reforming phase, got ' + JSON.stringify(dRef.modeMetrics));
+  assert.strictEqual(dRef.modeMetrics.decayCrossfading, true, 'reforming must crossfade distinct old and decay canvases rather than double-drawing same canvas');
+  stepMs(450); // complete reforming so all bodies respawn to idle cleanly
+  assert.strictEqual(win._singularityDiag().modeMetrics.decayPhase, 'idle');
+
+  // Important #3: Hypernova remnant stamp executes cleanly on idle body (and wraps X/Y seams)
+  win._setSingularityMode('dark_lightning');
+  stampArcYs.length = 0;
+  assert.strictEqual(win._triggerSingularityEvent('hypernova', 2), true, 'hypernova on idle body[2] must succeed');
+  stepMs(300);
+  assert.ok(stampArcYs.length >= 1, 'hypernova must stamp nebula remnant onto deepCosmosCanvas: ' + JSON.stringify(stampArcYs));
+
+  // Important #4b: Time Reversal freezes diskAngle during freeze, rewinds diskAngle during rewind,
+  // and cleanly cancels an active vacuum_decay expansion so reassembled bodies stay idle
+  win._setSingularityMode('vacuum_decay');
+  stepMs(600); // vacuum_decay now in expanding phase
+  assert.strictEqual(win._triggerSingularityEvent('time_reversal'), true);
+  const angFreeze0 = win._singularityDiag().diskAngle;
+  stepMs(140);
+  const angFreeze1 = win._singularityDiag().diskAngle;
+  assert.strictEqual(angFreeze1, angFreeze0, 'diskAngle must stay frozen during Time Reversal freeze');
+  stepMs(400); // now inside rewind
+  const angRew = win._singularityDiag().diskAngle;
+  assert.notStrictEqual(angRew, angFreeze1, 'diskAngle should animate smoothly in reverse during rewind');
+  stepMs(1400); // Time Reversal completes
+  const dPost = win._singularityDiag();
+  assert.strictEqual(dPost.timeReversal.phase, 'off');
+  assert.notStrictEqual(dPost.modeMetrics.decayPhase, 'expanding', 'completing Time Reversal must reset paused vacuum_decay expansion');
+  assert.ok(dPost.bodies.every(b => b.state === 'idle'), 'reassembled bodies must not be immediately re-disintegrated');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_v3_review_fixes.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity v3 review fixes check failed:\n{res.stderr}"
+
+
 
 
 

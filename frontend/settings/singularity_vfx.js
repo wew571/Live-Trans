@@ -248,20 +248,24 @@
       for (const wx of [-NEB_W, 0, NEB_W]) {
         const px = sx + wx;
         if (px < -110 || px > NEB_W + 110) continue;
-        const rg = cg.createRadialGradient(px, sy, 2, px, sy, 68);
-        rg.addColorStop(0, `rgba(${pal.bright},0.55)`);
-        rg.addColorStop(0.38, `rgba(${pal.mid},0.32)`);
-        rg.addColorStop(0.75, `rgba(${pal.deep},0.16)`);
-        rg.addColorStop(1, `rgba(${pal.deep},0)`);
-        cg.fillStyle = rg;
-        cg.beginPath();
-        cg.arc(px, sy, 68, 0, Math.PI * 2);
-        cg.fill();
-        cg.strokeStyle = `rgba(${pal.bright},0.34)`;
-        cg.lineWidth = 2.0;
-        cg.beginPath();
-        cg.arc(px, sy, 28, 0, Math.PI * 2);
-        cg.stroke();
+        for (const wy of [-NEB_H, 0, NEB_H]) {
+          const py = sy + wy;
+          if (py < -110 || py > NEB_H + 110) continue;
+          const rg = cg.createRadialGradient(px, py, 2, px, py, 68);
+          rg.addColorStop(0, `rgba(${pal.bright},0.55)`);
+          rg.addColorStop(0.38, `rgba(${pal.mid},0.32)`);
+          rg.addColorStop(0.75, `rgba(${pal.deep},0.16)`);
+          rg.addColorStop(1, `rgba(${pal.deep},0)`);
+          cg.fillStyle = rg;
+          cg.beginPath();
+          cg.arc(px, py, 68, 0, Math.PI * 2);
+          cg.fill();
+          cg.strokeStyle = `rgba(${pal.bright},0.34)`;
+          cg.lineWidth = 2.0;
+          cg.beginPath();
+          cg.arc(px, py, 28, 0, Math.PI * 2);
+          cg.stroke();
+        }
       }
       cg.restore();
       hyperState.remnantStamps += 1;
@@ -280,14 +284,18 @@
       for (const wx of [-NEB_W, 0, NEB_W]) {
         const px = sx + wx;
         if (px < -90 || px > NEB_W + 90) continue;
-        const rg = cg.createRadialGradient(px, sy, 2, px, sy, 48);
-        rg.addColorStop(0, `rgba(${pal.bright},0.34)`);
-        rg.addColorStop(0.45, `rgba(${pal.mid},0.22)`);
-        rg.addColorStop(1, `rgba(${pal.deep},0)`);
-        cg.fillStyle = rg;
-        cg.beginPath();
-        cg.arc(px, sy, 48, 0, Math.PI * 2);
-        cg.fill();
+        for (const wy of [-NEB_H, 0, NEB_H]) {
+          const py = sy + wy;
+          if (py < -90 || py > NEB_H + 90) continue;
+          const rg = cg.createRadialGradient(px, py, 2, px, py, 48);
+          rg.addColorStop(0, `rgba(${pal.bright},0.34)`);
+          rg.addColorStop(0.45, `rgba(${pal.mid},0.22)`);
+          rg.addColorStop(1, `rgba(${pal.deep},0)`);
+          cg.fillStyle = rg;
+          cg.beginPath();
+          cg.arc(px, py, 48, 0, Math.PI * 2);
+          cg.fill();
+        }
       }
       cg.restore();
     }
@@ -1068,8 +1076,6 @@
           if (vacuumState.age >= vacuumState.holdDur) {
             vacuumState.phase = 'reforming';
             vacuumState.age = 0;
-            deepCosmosCanvas = vacuumState.decayCanvas || deepCosmosCanvas;
-            nebulaClusters = vacuumState.decayClusters || nebulaClusters;
           }
         } else if (vacuumState.phase === 'reforming') {
           vacuumState.age += dt;
@@ -1077,6 +1083,8 @@
             vacuumState.phase = 'idle';
             vacuumState.timer = 3800;
             vacuumState.r = 0;
+            vacuumState.decayCanvas = null;
+            vacuumState.decayClusters = null;
             win.dataset.vacuumPhase = 'idle';
             win.style.setProperty('--decay-tint', '');
             for (const b of bodiesPool) {
@@ -1228,6 +1236,15 @@
           if (trState.timer >= 1480) {
             trState.phase = 'resume';
             win.dataset.timeReversal = 'off';
+            if (vacuumState.phase !== 'idle') {
+              vacuumState.phase = 'idle';
+              vacuumState.timer = 1800;
+              vacuumState.r = 0;
+              vacuumState.decayCanvas = null;
+              vacuumState.decayClusters = null;
+              win.dataset.vacuumPhase = 'idle';
+              win.style.setProperty('--decay-tint', '');
+            }
             for (const b of bodiesPool) {
               if (b.state !== 'idle') {
                 b.state = 'idle';
@@ -1845,7 +1862,7 @@
       if (trState.phase === 'rewind') {
         const elapsedRev = trState.timer - 240;
         for (const rw of reverseWaves) {
-          if (!rw.active) continue;
+          if (!rw.active || elapsedRev < rw.delay) continue;
           const kw = clamp((elapsedRev - rw.delay) / 1100);
           const rad = Math.max(4, rw.maxR * (1 - easeOutCubic(kw)));
           cosG.strokeStyle = `rgba(220,242,255,${(0.22 + 0.52 * kw).toFixed(3)})`;
@@ -2065,14 +2082,24 @@
       win.style.setProperty('--decay-tint', '');
       win.dataset.vacuumPhase = 'idle';
       win.dataset.timeReversal = 'off';
+      introState.riftOpen = 0;
+      introState.parallelCanvas = null;
+      introState.parallelClusters = null;
       vacuumState.phase = 'idle';
       vacuumState.r = 0;
+      vacuumState.decayCanvas = null;
+      vacuumState.decayClusters = null;
       ehState.factor = 0;
       ehState.target = 0;
       ehState.lensedArcs = 0;
       clearLabelWarps();
       trState.phase = 'off';
       trState.timer = 0;
+      for (const b of bodiesPool) {
+        if (b.state === 'crack' || b.state === 'hyper_collapse') { b.state = 'idle'; b.timer = 0; }
+      }
+      for (const dm of decayMotes) dm.active = false;
+      for (const stStar of riftSpillStars) stStar.active = false;
       for (const rf of rewindFrags) rf.active = false;
       for (const rw of reverseWaves) rw.active = false;
       for (const hb of hyperBeamsPool) hb.active = false;
@@ -2095,6 +2122,11 @@
       rollEnergyMode();
       trState.destructionCount = 0;
       trState.history = [];
+      hyperState.remnantStamps = 0;
+      cosmosCursor.active = false;
+      for (const f of fragmentsPool) f.active = false;
+      for (const w of localWavesPool) w.active = false;
+      for (const m of cursorPool) m.active = false;
       evoState.spawnTimer = 550;
       evoState.stagesSeen.clear();
       evoState.protoplanetsSeen = 0;
@@ -2520,18 +2552,22 @@
       if (singFx.phase === 'fadeout') {
         const kf = clamp((t - singFx.fadeStart) / (220 * S()));
         cosmosWrap.style.opacity = String((singFx.fadeFrom * (1 - kf)).toFixed(3));
-        updateCosmos(dt);
         if (kf >= 1) {
           cosmosWrap.style.opacity = '0';
           setSingPhase('off');
           cosG.clearRect(0, 0, cosmosW, cosmosH);
         }
       } else if (isSingularity() && isAnimated()) {
-        singFx.diskAngle = (singFx.diskAngle + dt * (0.0032 * (1 + evoState.bhMass * 0.45))) % (Math.PI * 2);
-        singFx.streakT += dt * 0.00085;
-        singFx.rippleT = (singFx.rippleT + dt / 2500) % 1;
-        singFx.coronaDeg = (singFx.coronaDeg + dt * 0.032) % 360;
-        singFx.flare = Math.max(0, singFx.flare - dt * 0.0018);
+        if (trState.phase === 'rewind') {
+          singFx.diskAngle = (singFx.diskAngle - dt * 0.0046 + Math.PI * 2) % (Math.PI * 2);
+          singFx.streakT = Math.max(0, singFx.streakT - dt * 0.0011);
+        } else if (trState.phase !== 'freeze') {
+          singFx.diskAngle = (singFx.diskAngle + dt * (0.0032 * (1 + evoState.bhMass * 0.45))) % (Math.PI * 2);
+          singFx.streakT += dt * 0.00085;
+          singFx.rippleT = (singFx.rippleT + dt / 2500) % 1;
+          singFx.coronaDeg = (singFx.coronaDeg + dt * 0.032) % 360;
+          singFx.flare = Math.max(0, singFx.flare - dt * 0.0018);
+        }
         if (singFx.phase !== 'divine') {
           const elapsed = (t - singFx.startedAt) / S();
           if (elapsed < 260) {
@@ -2751,6 +2787,7 @@
         },
         bhX: singFx.thumbWinX,
         bhY: singFx.thumbWinY,
+        diskAngle: singFx.diskAngle,
         energyMode: modeState.active,
         nebulaClusters: nebulaClusters.map(c => ({ x: c.x, y: c.y, palette: c.palette, radius: c.radius })),
         modeMetrics: {
@@ -2764,6 +2801,7 @@
           decayBubbles: vacuumState.bubbleCount,
           decayPhase: vacuumState.phase,
           decayDisintegrated: vacuumState.disintegrated,
+          decayCrossfading: vacuumState.phase === 'reforming' && Boolean(vacuumState.decayCanvas && vacuumState.decayCanvas !== deepCosmosCanvas),
         },
         stardustCount: stardustPool.length,
         bodies: bodiesPool.map(b => ({ idx: b.idx, type: b.type, state: b.state, x: b.x, y: b.y, hitR: b.hitR, respawnMs: b.respawnMs })),
@@ -2802,13 +2840,16 @@
     }
 
     function triggerEvent(name, payload) {
+      if (!isSingularity() || !isAnimated() || singFx.phase !== 'divine') return false;
       if (name === 'hypernova') {
         const target = typeof payload === 'number'
           ? bodiesPool[payload]
-          : bodiesPool.find(b => b.type === 'red_dwarf' || b.type === 'binary_system') || bodiesPool[0];
+          : bodiesPool.find(b => b.state === 'idle' && (b.type === 'red_dwarf' || b.type === 'binary_system')) || bodiesPool[0];
+        if (!target || target.state !== 'idle') return false;
         return triggerHypernovaOnBody(target);
       }
       if (name === 'time_reversal') {
+        if (trState.phase !== 'off') return false;
         startTimeReversal();
         return true;
       }
