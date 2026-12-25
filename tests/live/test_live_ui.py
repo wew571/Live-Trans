@@ -1390,6 +1390,30 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         assert slider.get() == 4
         assert dialog.preset_name.cget("text") == "Extreme"
         assert dialog.save_button.cget("state") == "normal"
+
+        # Native OCRSettingsWindow Singularity preview interactions: Vision disabled, spec hint, custom edits, flow switch
+        dialog.vision_checkbox.select()
+        dialog._update_selection()
+        assert bool(dialog.vision_checkbox.get()) is True
+        dialog.preset_buttons[6].invoke()
+        assert slider.get() == 6
+        assert bool(dialog.vision_checkbox.get()) is False
+        assert dialog.vision_checkbox.cget("state") == "disabled"
+        assert dialog.vision_hint.winfo_manager()
+        dialog.speculative_menu.set("Live EAGLE 3 v3")
+        dialog._update_selection()
+        assert dialog.speculative_hint.winfo_manager()
+        dialog.quant_menu.set("Q5_K_M")
+        dialog.det_menu.set("PP-OCRv6 Small")
+        dialog._update_selection()
+        assert slider.get() == 6
+        assert dialog.preset_name.cget("text") == "Tùy chỉnh"
+        assert dialog.save_button.cget("state") == "disabled"
+        assert "Live EAGLE 3" in dialog.status.cget("text")
+        dialog.flow_menu.set("Nhật → Việt · Anh → Việt (NLLB + VinAI)")
+        dialog._update_selection()
+        assert slider.get() == 1
+        assert dialog.save_button.cget("state") == "normal"
     finally:
         dialog.destroy()
 

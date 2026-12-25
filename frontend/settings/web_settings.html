@@ -194,9 +194,9 @@ main { width: min(516px, 100%); margin: 18px auto; padding: 12px; }
 .xm-win > :not(.xm-cosmos-wrap):not(.xm-shockwave) { position: relative; z-index: 1; }
 .xm-bh {
   position: absolute;
-  left: 0;
+  left: -32px;
   top: 50%;
-  width: 100%;
+  width: calc(100% + 64px);
   height: 108px;
   transform: translateY(-50%);
   pointer-events: none;
@@ -707,8 +707,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     const contact = $('.xm-contact'), wave = $('.xm-wave'), knob = $('.xm-knob'), glow = $('.xm-glow'), glowI = $('.xm-glow i');
     const thumb = $('.xm-thumb'), core = $('.xm-core');
     const buttons = [...host.querySelectorAll('.xm-labels button')];
-    const BH_H = 108;
-    let bhW = W;
+    const BH_H = 108, BH_PAD = 32;
+    let bhW = W + BH_PAD * 2;
     fx.width = GW * dpr; fx.height = TH * dpr;
     const g = fx.getContext('2d');
     g.scale(dpr, dpr);
@@ -732,18 +732,20 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         [250, 290, 240, 150, '19, 6, 41', 0.45],
       ];
       for (const [cx, cy, rx, ry, col, a] of clouds) {
-        cg.save();
-        cg.translate(cx, cy);
-        cg.scale(rx, ry);
-        const rg = cg.createRadialGradient(0, 0, 0, 0, 0, 1);
-        rg.addColorStop(0, `rgba(${col},${a})`);
-        rg.addColorStop(0.55, `rgba(${col},${(a * 0.45).toFixed(2)})`);
-        rg.addColorStop(1, `rgba(${col},0)`);
-        cg.fillStyle = rg;
-        cg.beginPath();
-        cg.arc(0, 0, 1, 0, Math.PI * 2);
-        cg.fill();
-        cg.restore();
+        for (const wrapX of [-cw, 0, cw]) {
+          cg.save();
+          cg.translate(cx + wrapX, cy);
+          cg.scale(rx, ry);
+          const rg = cg.createRadialGradient(0, 0, 0, 0, 0, 1);
+          rg.addColorStop(0, `rgba(${col},${a})`);
+          rg.addColorStop(0.55, `rgba(${col},${(a * 0.45).toFixed(2)})`);
+          rg.addColorStop(1, `rgba(${col},0)`);
+          cg.fillStyle = rg;
+          cg.beginPath();
+          cg.arc(0, 0, 1, 0, Math.PI * 2);
+          cg.fill();
+          cg.restore();
+        }
       }
       for (let i = 0; i < 130; i++) {
         const sx = (i * 73.7) % cw, sy = (i * 139.3) % ch;
@@ -784,13 +786,19 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       p.hue = rnd() < 0.38 ? '255,224,158' : rnd() < 0.72 ? '190,162,255' : '236,244,255';
       return p;
     }
+    function bodyLaneBounds(lane) {
+      const lx0 = lane.xMin < 0 ? cosmosW + lane.xMin : lane.xMin;
+      const lx1 = lane.xMax < 0 ? cosmosW + lane.xMax : lane.xMax;
+      const yHi = Math.max(180, Math.min(cosmosH - 36, lane.yMax));
+      const yLo = Math.min(lane.yMin, Math.max(142, yHi - 40));
+      return { lx0, lx1, yLo, yHi };
+    }
     const stardustPool = Array.from({ length: STARDUST_COUNT }, () => spawnStardust({ x: 0, y: 0, vx: 0, vy: 0, size: 1, hue: '236,244,255' }, true));
     function placeCelestialBody(b, initial = false) {
       const lane = BODY_LANES[b.idx % BODY_LANES.length];
-      const lx0 = lane.xMin < 0 ? cosmosW + lane.xMin : lane.xMin;
-      const lx1 = lane.xMax < 0 ? cosmosW + lane.xMax : lane.xMax;
+      const { lx0, lx1, yLo, yHi } = bodyLaneBounds(lane);
       b.x = (lx0 + lx1) * 0.5 + R(-8, 8);
-      b.y = clamp(R(lane.yMin, Math.min(cosmosH - 42, lane.yMax)), 155, Math.max(200, cosmosH - 42));
+      b.y = clamp(R(yLo, yHi), yLo, yHi);
       b.vx = R(-2.2, 2.2);
       b.vy = R(-3.2, 3.2);
       b.type = BODY_TYPES[b.idx % BODY_TYPES.length];
@@ -911,10 +919,11 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
           b.x += b.vx * dtSec;
           b.y += b.vy * dtSec;
           const lane = BODY_LANES[b.idx % BODY_LANES.length];
-          const lx0 = lane.xMin < 0 ? cosmosW + lane.xMin : lane.xMin;
-          const lx1 = lane.xMax < 0 ? cosmosW + lane.xMax : lane.xMax;
-          if (b.x < lx0 || b.x > lx1) b.vx = -b.vx;
-          if (b.y < lane.yMin || b.y > Math.min(cosmosH - 36, lane.yMax)) b.vy = -b.vy;
+          const { lx0, lx1, yLo, yHi } = bodyLaneBounds(lane);
+          if (b.x < lx0) { b.x = lx0; b.vx = Math.abs(b.vx); }
+          else if (b.x > lx1) { b.x = lx1; b.vx = -Math.abs(b.vx); }
+          if (b.y < yLo) { b.y = yLo; b.vy = Math.abs(b.vy); }
+          else if (b.y > yHi) { b.y = yHi; b.vy = -Math.abs(b.vy); }
         } else if (b.state === 'crack') {
           b.timer += dt;
           if (b.timer >= 100) {
@@ -999,8 +1008,10 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       cosG.clearRect(0, 0, cosmosW, cosmosH);
       const bg = (deepCosmosCanvas ??= makeDeepCosmos());
       const ox = cosmosCursor.nebulaDrift;
-      cosG.drawImage(bg, -ox, 0, 540, 760);
-      cosG.drawImage(bg, 540 - ox, 0, 540, 760);
+      for (let dy = 0; dy < cosmosH; dy += 760) {
+        cosG.drawImage(bg, -ox, dy, 540, 760);
+        cosG.drawImage(bg, 540 - ox, dy, 540, 760);
+      }
 
       const bhX = singFx.thumbWinX, bhY = singFx.thumbWinY;
 
@@ -1172,6 +1183,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     });
     ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(type =>
       win.addEventListener(type, () => { cosmosCursor.rangeDragging = false; }));
+    ['pointerup', 'pointercancel', 'blur'].forEach(type =>
+      window.addEventListener(type, () => { cosmosCursor.rangeDragging = false; }));
     win.addEventListener('pointerleave', () => { cosmosCursor.active = false; });
     win.addEventListener('pointermove', e => {
       if (st.index !== SINGULARITY || !isAnimated()) return;
@@ -1201,6 +1214,13 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         cosmosW = nw; cosmosH = nh;
         cosmosCanvas.width = cosmosW * dpr; cosmosCanvas.height = cosmosH * dpr;
         cosG.scale(dpr, dpr);
+        for (const b of bodiesPool) {
+          if (b.state === 'idle') {
+            const { lx0, lx1, yLo, yHi } = bodyLaneBounds(BODY_LANES[b.idx % BODY_LANES.length]);
+            b.x = clamp(b.x, lx0, lx1);
+            b.y = clamp(b.y, yLo, yHi);
+          }
+        }
       }
     }).observe(win);
     win._singularityDiag = () => ({
@@ -1406,7 +1426,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     }
     let canSave = true;
     async function validate() {
-      if (!boot) return; const n = ++serial;
+      if (!boot || !(window.pywebview && window.pywebview.api)) return;
+      const n = ++serial;
       try {
         const result = await window.pywebview.api.validate(draft());
         if (n !== serial) return;
@@ -1698,6 +1719,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       const old = st.index;
       if (index === old) return;
       st.index = index;
+      win.dataset.tier = tierFor(index);
       if (index === SINGULARITY && old !== SINGULARITY) enterSingularity(isAnimated(), false);
       else if (old === SINGULARITY && index !== SINGULARITY) exitSingularity(isAnimated());
       if(index===ULTIMATE || old===ULTIMATE){
@@ -1709,7 +1731,8 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       if (old >= ULTRA && index < ULTRA) { tween('eU', 0, 300); st.armed = false; }
       if (old < ULTRA && index >= ULTRA) tween('eU', 1, 200);
       if (old >= EXTREME && index < EXTREME) { tween('eX', 0, 250); tween('crys', 0, 200); st.armed = false; }
-      if (old < EXTREME && index >= EXTREME) { tween('eX', 1, 200); tween('crys', index === SINGULARITY ? 0 : 1, 260, easeOutBack); st.shim = 0; }
+      else if (old < EXTREME && index >= EXTREME) { tween('eX', 1, 200); tween('crys', index === SINGULARITY ? 0 : 1, 260, easeOutBack); st.shim = 0; }
+      else if (index === EXTREME && st.crys < 1) { tween('crys', 1, 220, easeOutBack); }
       if (index === SINGULARITY) setNow('crys', 0);
     }
 
@@ -1843,6 +1866,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         eU: index >= ULTRA ? 1 : 0, eX: index >= EXTREME ? 1 : 0, crys: index >= EXTREME && index < SINGULARITY ? 1 : 0,
         boxBase: (index < HIGH ? BORDER_LOW : BORDER_HIGH).slice(), breath: 0, shim: 0,
       });
+      win.dataset.tier = tierFor(index);
       if (index === SINGULARITY) enterSingularity(isAnimated(), true);
       else exitSingularity(false);
       if (apply) renderSpecs(); else renderSummary();
@@ -1893,8 +1917,9 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       }
     }
 
-    function drawBlackHoleCanvas(x, phase, kPhase) {
+    function drawBlackHoleCanvas(rawX, phase, kPhase) {
       bhG.clearRect(0, 0, bhW, BH_H);
+      const x = rawX + BH_PAD;
       const cy = BH_H / 2;
       if (phase === 'implode' || phase === 'hitstop') {
         const inten = phase === 'hitstop' ? 1 : easeOutCubic(kPhase);
@@ -2121,7 +2146,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     let sliderWidth = slider.clientWidth;
     new ResizeObserver(() => {
       sliderWidth = slider.clientWidth;
-      bhW = Math.max(1, sliderWidth || W);
+      bhW = Math.max(1, sliderWidth || W) + BH_PAD * 2;
       bhCanvas.width = bhW * dpr; bhCanvas.height = BH_H * dpr;
       bhG.scale(dpr, dpr);
       slider.style.setProperty('--fx-width', Math.max(0, sliderWidth - 2) + 'px');
@@ -2297,15 +2322,51 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     });
     buttons.forEach((button, i) => button.addEventListener('click', () => select(i)));
 
+    function standaloneBootstrap() {
+      boot = {
+        language: 'VI',
+        default_translation_color: '#f8fafc',
+        qwen_default_quant: 'Q4_K_M',
+        qwen_models: { '2b': 'Qwen3.5-2B', '4b': 'Qwen3.5-4B', '9b': 'Qwen3.5-9B', '27b': 'Qwen3.8-27B', '4b-live-v1': 'Qwen3.5-4B-Live-Trans v1' },
+        qwen_quants: {
+          '2b': ['IQ3_XS', 'IQ4_XS', 'Q4_K_M', 'Q6_K', 'Q8_0'],
+          '4b': ['IQ3_XS', 'IQ4_XS', 'Q4_K_M', 'UD-Q5_K_XL', 'Q6_K', 'Q8_0'],
+          '9b': ['IQ3_XS', 'IQ4_XS', 'Q4_K_M', 'Q6_K', 'Q8_0'],
+          '27b': ['IQ4_XS', 'Q4_K_M', 'Q6_K', 'Q8_0'],
+          '4b-live-v1': ['IQ4_XS', 'Q4_K_M', 'Q5_K_M', 'Q6_K', 'Q8_0'],
+        },
+        qwen_vision_models: ['2b', '4b', '9b', '27b'],
+        qwen_option_labels: { spec_4b_only: 'Chỉ áp dụng cho Qwen 4B (khi tắt Thinking và Vision).' },
+        presets: [
+          { name: 'Flash', det: 'small', rec: 'small', ja_model: 'mitsua', flow: 'pivot', qwen_model: '4b', qwen_quant: 'Q4_K_M' },
+          { name: 'Medium', det: 'medium', rec: 'small', ja_model: 'mitsua', flow: 'nllb-vinai', qwen_model: '4b', qwen_quant: 'Q4_K_M' },
+          { name: 'High', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '2b', qwen_quant: 'Q4_K_M' },
+          { name: 'Ultra', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b', qwen_quant: 'UD-Q5_K_XL' },
+          { name: 'Extreme', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '9b', qwen_quant: 'Q4_K_M' },
+          { name: 'Ultimate', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '27b', qwen_quant: 'Q4_K_M' },
+          { name: 'Singularity', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b-live-v1', qwen_quant: 'Q4_K_M', preview: true },
+        ],
+      };
+      settingsInterface.value = 'advanced';
+      animation.checked = true;
+      det.value = 'small'; rec.value = 'small'; flow.value = 'pivot'; jaModel.value = 'mitsua';
+      win.inert = false;
+      if (win.removeAttribute) win.removeAttribute('inert');
+      applyAnimation();
+      renderFields();
+      renderSummary();
+    }
+
     reset(0, false); nextStorm=now()+R(3000,5000);
-    if (window.pywebview && window.pywebview.api) bootstrap(); else window.addEventListener('pywebviewready', bootstrap, {once:true});
+    if (window.pywebview && window.pywebview.api) bootstrap();
+    else if (typeof location !== 'undefined' && location.protocol === 'file:') standaloneBootstrap();
+    else window.addEventListener('pywebviewready', bootstrap, {once:true});
 
     return { update, render, animated: isAnimated };
   }
 
-  const dialogs = [...document.querySelectorAll('.xm-dialog')].map(createDialog);
-  let last = performance.now();
-  let raf=0;
+  let dialogs = [], last = performance.now(), raf = 0;
+  dialogs = [...document.querySelectorAll('.xm-dialog')].map(createDialog);
   function refresh(){
     cancelAnimationFrame(raf);
     raf = 0;

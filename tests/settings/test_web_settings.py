@@ -1941,6 +1941,366 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
     assert res.returncode == 0, f"Node Singularity Task 3 JS check failed:\n{res.stderr}"
 
 
+def test_web_settings_singularity_review_fixes_crystals_nebula_pad_lanes_range_abort_and_standalone(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    session = WebSettingsSession(
+        Mock(), tmp_path,
+        OCRSettings(settings_interface="advanced", animation_enabled=True),
+        "VI", Mock(),
+    )
+    boot = _request(session, "bootstrap")
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+
+    # Assert CSS unclips .xm-bh horizontally with negative left offset
+    assert "left: -32px;" in html and "calc(100% + 64px)" in html
+
+    js_harness = f"""
+const assert = require('assert');
+let nowMs = 0;
+let rafCb = null;
+let rafId = 1;
+const winListeners = new Map();
+const elements = new Map();
+let labelButtons = [];
+const drawImageCalls = [];
+const bhArcXs = [];
+let winHeight = 1280; // Tall expanded Advanced window (> 760px)
+const resizeCallbacks = [];
+
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const props = {{}};
+  const el = {{
+    id, tagName: tag.toUpperCase(), type: '',
+    style: {{
+      transform: '', transformOrigin: '', clipPath: '', opacity: '', width: '', background: '', borderColor: '',
+      setProperty(k, v) {{ props[k] = v; this[k] = v; }},
+      getPropertyValue(k) {{ return props[k] ?? ''; }},
+    }},
+    dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ textContent: 'A' }}, {{ textContent: 'B' }}, {{ textContent: 'C' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{
+      if (id === '.xm-win') return {{ left: 0, top: 0, width: 482, height: winHeight }};
+      return {{ left: 30, top: 72, width: 422, height: 42 }};
+    }},
+    get clientWidth() {{ return id === '.xm-win' ? 482 : 422; }},
+    get clientHeight() {{ return id === '.xm-win' ? winHeight : 42; }},
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, pointerId: 1, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{
+        scale(){{}}, clearRect(){{}}, fillRect(){{}}, strokeRect(){{}},
+        createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}},
+        beginPath(){{}},
+        arc(x, y, r) {{ if (id === '.xm-bh' && Math.abs(r - 8.6) < 0.05) bhArcXs.push(x); }},
+        ellipse(){{}}, moveTo(){{}}, lineTo(){{}},
+        quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, clip(){{}},
+        drawImage(_img, dx, dy, dw, dh) {{ if (id === '.xm-cosmos') drawImageCalls.push({{ dx, dy, dw, dh }}); }},
+      }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#qwen-temperature') {{ el.tagName = 'INPUT'; el.type = 'range'; }}
+    else if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+function stepMs(delta) {{
+  const steps = Math.max(1, Math.ceil(delta / 20));
+  const slice = delta / steps;
+  for (let i = 0; i < steps; i++) {{
+    nowMs += slice;
+    const cb = rafCb;
+    if (cb) {{ rafCb = null; cb(nowMs); }}
+  }}
+}}
+global.performance = {{ now: () => nowMs }};
+global.requestAnimationFrame = cb => {{ rafCb = cb; return ++rafId; }};
+global.cancelAnimationFrame = () => {{ rafCb = null; }};
+global.ResizeObserver = class {{
+  constructor(cb) {{ resizeCallbacks.push(cb); }}
+  observe() {{}}
+}};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: false, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate(d) {{
+    if (d.flow === 'direct' && d.qwen_model === '4b-live-v1') return {{ ok: false, message: 'Preview', color: '#f9e2af' }};
+    return {{ ok: true, message: '' }};
+  }},
+  async save() {{ return {{ ok: false }}; }},
+  async close() {{}},
+}};
+global.window = {{
+  pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}),
+  addEventListener(type, fn) {{
+    if (!winListeners.has(type)) winListeners.set(type, []);
+    winListeners.get(type).push(fn);
+  }},
+  dispatch(type) {{
+    for (const fn of winListeners.get(type) || []) fn({{}});
+  }},
+}};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const win = getEl('.xm-win');
+  const box = getEl('.xm-box');
+  const cosmosWrap = getEl('.xm-cosmos-wrap');
+  const bhCanvas = getEl('.xm-bh');
+
+  // Fix 1: Extreme crystals restore after visiting Singularity (6 -> 4 and 6 -> 5 -> 4)
+  labelButtons[6].dispatch('click');
+  stepMs(820);
+  assert.strictEqual(Number(box.style['--crys']), 0);
+  labelButtons[4].dispatch('click'); // 6 -> 4 (Extreme)
+  stepMs(320);
+  assert.ok(Number(box.style['--crys']) > 0.95, 'Extreme crystals must restore after leaving Singularity (6->4), got ' + box.style['--crys']);
+
+  labelButtons[6].dispatch('click');
+  stepMs(820);
+  labelButtons[5].dispatch('click'); // 6 -> 5 (Ultimate)
+  stepMs(200);
+  labelButtons[4].dispatch('click'); // 5 -> 4 (Extreme)
+  stepMs(320);
+  assert.ok(Number(box.style['--crys']) > 0.95, 'Extreme crystals must restore on 6->5->4, got ' + box.style['--crys']);
+
+  // Fix 2 & 3: Deep Nebula covers full tall window (1280px > 760px) & .xm-bh has BH_PAD=32 so stop 6 disk has >= 40px right margin
+  drawImageCalls.length = 0;
+  bhArcXs.length = 0;
+  labelButtons[6].dispatch('click');
+  stepMs(820);
+  const maxDrawnY = Math.max(...drawImageCalls.map(c => c.dy + c.dh));
+  assert.ok(maxDrawnY >= 1280, 'Deep Nebula must cover tall 1280px expanded Advanced window, maxDrawnY=' + maxDrawnY);
+  const lastBhX = bhArcXs.at(-1);
+  assert.ok(bhCanvas.width - lastBhX >= 40, 'Black hole center needs >= 40px right buffer for unclipped accretion disk, got ' + (bhCanvas.width - lastBhX));
+
+  // Fix 4: Resizing down to min_size height (410px) must not flip lower body vy every frame
+  winHeight = 410;
+  resizeCallbacks.forEach(cb => cb());
+  const ys = [];
+  for (let i = 0; i < 6; i++) {{
+    stepMs(20);
+    ys.push(win._singularityDiag().bodies[2].y);
+  }}
+  const deltas = ys.slice(1).map((y, i) => y - ys[i]);
+  const signFlips = deltas.slice(1).filter((d, i) => d * deltas[i] < -1e-6).length;
+  assert.ok(signFlips <= 1, 'Lower celestial body must not jitter/flip velocity every frame at 410px height: ' + JSON.stringify(ys));
+  winHeight = 720;
+  resizeCallbacks.forEach(cb => cb());
+
+  // Fix 5: Releasing a range slider outside .xm-win (on global window) clears rangeDragging so planet hover works
+  const tempRange = getEl('#qwen-temperature');
+  win.dispatch('pointerdown', {{ target: tempRange, clientX: 100, clientY: 300 }});
+  window.dispatch('pointerup'); // Released outside .xm-win!
+  const b0 = win._singularityDiag().bodies[0];
+  win.dispatch('pointermove', {{ clientX: b0.x, clientY: b0.y }});
+  stepMs(40);
+  assert.strictEqual(win._singularityDiag().bodies[0].state, 'crack', 'window pointerup must clear rangeDragging latch');
+
+  // Fix 6a: Abort mid-hitstop (290ms) AND mid-supernova (450ms when circle clip-path & shake are active)
+  labelButtons[0].dispatch('click');
+  stepMs(280);
+  labelButtons[6].dispatch('click');
+  stepMs(290);
+  assert.strictEqual(win.dataset.singularityPhase, 'hitstop');
+  labelButtons[2].dispatch('click');
+  assert.strictEqual(win.style.transform, '');
+  assert.strictEqual(cosmosWrap.style.clipPath, '');
+
+  stepMs(280);
+  labelButtons[6].dispatch('click');
+  stepMs(450);
+  assert.strictEqual(win.dataset.singularityPhase, 'supernova');
+  assert.ok(cosmosWrap.style.clipPath.startsWith('circle('));
+  labelButtons[5].dispatch('click'); // Abort mid-supernova!
+  assert.strictEqual(win.style.transform, '');
+  assert.strictEqual(cosmosWrap.style.clipPath, '');
+
+  // Fix 6b: Editing det on Singularity keeps tier 'singularity' + Custom, switching flow to 'nllb-vinai' jumps to Medium (index 1)
+  stepMs(280);
+  labelButtons[6].dispatch('click');
+  stepMs(820);
+  const det = getEl('#det');
+  det.value = 'small';
+  det.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.dataset.tier, 'singularity');
+  assert.ok(getEl('.xm-name').innerHTML.includes('Tùy chỉnh'));
+
+  const flow = getEl('#flow');
+  flow.value = 'nllb-vinai';
+  flow.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.dataset.tier, 'base');
+  assert.strictEqual(getEl('#xm-slider-idx') ? 1 : Number(getEl('.xm-slider')['attr_aria-valuenow']), 1);
+
+  // Fix 6c: Switching #settings-interface to 'minimal' stops RAF
+  const iface = getEl('#settings-interface');
+  iface.value = 'minimal';
+  iface.dispatch('change');
+  assert.strictEqual(rafCb, null, 'minimal interface must stop RAF scheduling');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_review_fixes.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity review fixes check failed:\n{res.stderr}"
+
+    # Fix 7: Standalone file:// open without window.pywebview un-inerts dialog and activates 7-stop preview
+    standalone_js = f"""
+const assert = require('assert');
+const elements = new Map();
+let labelButtons = [];
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), type: '', inert: true,
+    style: {{ setProperty() {{}} }}, dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ value: 'medium', textContent: 'PP-OCRv6 Medium' }}, {{ value: 'direct', textContent: 'Direct' }}, {{ value: 'nllb-vinai', textContent: 'NLLB' }}],
+    selectedOptions: [{{ textContent: 'PP-OCRv6 Medium' }}],
+    classList: {{ toggle() {{}} }}, setAttribute() {{}}, removeAttribute(k) {{ if (k === 'inert') el.inert = false; }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }}, getAnimations() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 422, height: 42 }}; }},
+    clientWidth: 422, clientHeight: 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }}, add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{ if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); }},
+    dispatch(type, extra={{}}) {{ for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, preventDefault() {{}}, ...extra }}); }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{ scale(){{}}, clearRect(){{}}, fillRect(){{}}, createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}}, beginPath(){{}}, arc(){{}}, ellipse(){{}},
+        moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, drawImage(){{}} }};
+    }},
+  }};
+  return el;
+}}
+function getEl(s) {{ const k = s.replace(/ span$/, '').replace(/ i$/, ''); if (!elements.has(k)) elements.set(k, makeEl(k)); return elements.get(k); }}
+global.location = {{ protocol: 'file:' }};
+global.performance = {{ now: () => 0 }};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {{}};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: false, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+global.window = {{ devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+assert.strictEqual(getEl('.xm-win').inert, false, 'file:// standalone open must un-inert .xm-win');
+labelButtons[6].dispatch('click');
+assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
+assert.ok(getEl('.xm-model').innerHTML.includes('Qwen3.5-4B-Live-Trans v1'));
+"""
+    standalone_file = tmp_path / "web_settings_standalone_file.js"
+    standalone_file.write_text(standalone_js, encoding="utf-8")
+    res2 = subprocess.run([node_bin, str(standalone_file)], capture_output=True, text=True, check=False)
+    assert res2.returncode == 0, f"Node standalone file:// check failed:\n{res2.stderr}"
+
+
+
 
 
 
