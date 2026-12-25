@@ -267,6 +267,31 @@
       hyperState.remnantStamps += 1;
     }
 
+    function stampEvolutionNebula(winX, winY, paletteKey) {
+      if (!deepCosmosCanvas) regenerateNebula();
+      const cg = deepCosmosCanvas.getContext('2d');
+      if (!cg) return;
+      const pal = NEBULA_PALETTES[paletteKey] || NEBULA_PALETTES.celestial_rift;
+      const ox = cosmosCursor.nebulaDrift;
+      const sx = ((winX + ox) % NEB_W + NEB_W) % NEB_W;
+      const sy = ((winY) % NEB_H + NEB_H) % NEB_H;
+      cg.save();
+      cg.globalCompositeOperation = 'screen';
+      for (const wx of [-NEB_W, 0, NEB_W]) {
+        const px = sx + wx;
+        if (px < -90 || px > NEB_W + 90) continue;
+        const rg = cg.createRadialGradient(px, sy, 2, px, sy, 48);
+        rg.addColorStop(0, `rgba(${pal.bright},0.34)`);
+        rg.addColorStop(0.45, `rgba(${pal.mid},0.22)`);
+        rg.addColorStop(1, `rgba(${pal.deep},0)`);
+        cg.fillStyle = rg;
+        cg.beginPath();
+        cg.arc(px, sy, 48, 0, Math.PI * 2);
+        cg.fill();
+      }
+      cg.restore();
+    }
+
     let cosmosW = Math.max(360, win.clientWidth || 482);
     let cosmosH = Math.max(410, win.clientHeight || 720);
     cosmosCanvas.width = cosmosW * dpr; cosmosCanvas.height = cosmosH * dpr;
@@ -440,6 +465,93 @@
       trState.destructionCount += 1;
       if (trState.destructionCount >= TIME_REVERSAL_THRESHOLD) {
         startTimeReversal();
+      }
+    }
+
+    // #7 Cosmic Evolution: Accelerated Living Stellar Ecosystem + Black Hole Mass Growth
+    const evoState = {
+      spawnTimer: 550,
+      stagesSeen: new Set(),
+      protoplanetsSeen: 0,
+      nebulaeBorn: 0,
+      bhMass: 0,
+    };
+    const evoPool = Array.from({ length: 5 }, () => ({
+      active: false, stage: 'idle', age: 0, x: 0, y: 0, radius: 5,
+      palette: 'celestial_rift', impactFlash: 0, impactDone: false,
+      planets: [],
+    }));
+
+    function feedBlackHole(amount) {
+      evoState.bhMass = clamp(evoState.bhMass + amount, 0, 1);
+    }
+
+    function spawnEvolutionSite() {
+      const slot = evoPool.find(e => !e.active);
+      if (!slot) return;
+      const leftSide = rnd() < 0.5;
+      const x = leftSide ? R(24, Math.max(58, cosmosW * 0.24)) : R(Math.min(cosmosW - 58, cosmosW * 0.76), cosmosW - 24);
+      const y = R(150, Math.max(220, cosmosH - 64));
+      const palKey = NEBULA_PALETTE_KEYS[Math.floor(rnd() * NEBULA_PALETTE_KEYS.length)];
+      const pCount = 1 + (rnd() < 0.65 ? 1 : 0);
+      const planets = Array.from({ length: pCount }, (_, pi) => ({
+        dist: 11 + pi * 7 + R(0, 3),
+        ang: R(0, Math.PI * 2),
+        speed: (pi === 0 ? 1.8 : -1.25) + R(-0.25, 0.25),
+        size: R(1.3, 2.2),
+        col: pi === 0 ? '#a8d8ff' : '#ffd29a',
+      }));
+      Object.assign(slot, {
+        active: true, stage: 'nebula_knot', age: 0, x, y,
+        radius: R(4.2, 6.4), palette: palKey, impactFlash: 0, impactDone: false, planets,
+      });
+      evoState.stagesSeen.add('nebula_knot');
+    }
+
+    function updateEvolution(dt) {
+      const dtSec = dt / 1000;
+      evoState.bhMass = Math.max(0, evoState.bhMass - dtSec * 0.028);
+      if (singFx.phase !== 'divine') return;
+
+      evoState.spawnTimer -= dt;
+      if (evoState.spawnTimer <= 0) {
+        spawnEvolutionSite();
+        evoState.spawnTimer = 2400;
+      }
+
+      for (const e of evoPool) {
+        if (!e.active) continue;
+        e.age += dt;
+        e.impactFlash = Math.max(0, e.impactFlash - dtSec * 2.4);
+        for (const pl of e.planets) {
+          pl.ang = (pl.ang + pl.speed * dtSec) % (Math.PI * 2);
+        }
+        if (e.stage === 'nebula_knot' && e.age >= 2400) {
+          e.stage = 'young_star';
+          e.age = 0;
+          evoState.stagesSeen.add('young_star');
+          evoState.protoplanetsSeen += e.planets.length;
+        } else if (e.stage === 'young_star' && e.age >= 3400) {
+          e.stage = 'aging_star';
+          e.age = 0;
+          evoState.stagesSeen.add('aging_star');
+        } else if (e.stage === 'aging_star') {
+          if (!e.impactDone && e.planets.length >= 2 && e.age >= 1300) {
+            e.impactDone = true;
+            e.impactFlash = 1;
+          }
+          if (e.age >= 3000) {
+            e.stage = 'remnant_burst';
+            e.age = 0;
+            evoState.stagesSeen.add('remnant_burst');
+            stampEvolutionNebula(e.x, e.y, e.palette);
+            evoState.nebulaeBorn += 1;
+            spawnLocalWave(e.x, e.y, 130);
+          }
+        } else if (e.stage === 'remnant_burst' && e.age >= 950) {
+          e.active = false;
+          e.stage = 'idle';
+        }
       }
     }
 
@@ -817,6 +929,7 @@
         if (dist < 13 || n.age >= n.maxAge) {
           n.active = false;
           singFx.flare = Math.min(1.6, singFx.flare + 0.045);
+          feedBlackHole(0.014);
           continue;
         }
         const nx = dx / dist, ny = dy / dist;
@@ -890,7 +1003,7 @@
         rs.prevX = rs.x; rs.prevY = rs.y;
         const dx = bhX - rs.x, dy = bhY - rs.y;
         const dist = Math.hypot(dx, dy);
-        if (dist < 12 || rs.age >= 1150) { rs.active = false; continue; }
+        if (dist < 12 || rs.age >= 1150) { rs.active = false; feedBlackHole(0.016); continue; }
         const nx = dx / dist, ny = dy / dist;
         const pull = 220 + 52000 / (dist * dist + 240);
         rs.vx = rs.vx * 0.90 + (nx * pull - ny * 72) * dtSec * 2.5;
@@ -1143,6 +1256,7 @@
 
       cosmosCursor.nebulaDrift = (cosmosCursor.nebulaDrift + dtSec * 3.8) % NEB_W;
       updateEnergyMode(dt, bhX, bhY);
+      updateEvolution(dt);
 
       // Update Hypernova twin beams & temporary Mini Black Holes (#6)
       for (const hb of hyperBeamsPool) {
@@ -1166,6 +1280,7 @@
         const r = Math.sqrt(r2);
         if (r < 11) {
           spawnStardust(p, false);
+          feedBlackHole(0.002);
           continue;
         }
         let ax = 0, ay = 0;
@@ -1274,6 +1389,7 @@
         if (dist < 13 || f.age >= f.maxAge) {
           f.active = false;
           singFx.flare = Math.min(1.4, singFx.flare + 0.055);
+          feedBlackHole(0.025);
           continue;
         }
         const nx = dx / dist, ny = dy / dist;
@@ -1576,6 +1692,65 @@
         cosG.beginPath();
         cosG.arc(w.x, w.y, r, 0, Math.PI * 2);
         cosG.stroke();
+      }
+
+      // #7 Cosmic Evolution: Dust Accretion -> Young Star & Protoplanets -> Aging Giant -> Nebula Birth
+      for (const e of evoPool) {
+        if (!e.active) continue;
+        const pal = NEBULA_PALETTES[e.palette] || NEBULA_PALETTES.celestial_rift;
+        cosG.save();
+        if (e.stage === 'nebula_knot') {
+          const k = clamp(e.age / 2400);
+          const rad = 26 * (1 - k * 0.65) + 5;
+          const kg = cosG.createRadialGradient(e.x, e.y, 1, e.x, e.y, rad);
+          kg.addColorStop(0, `rgba(${pal.bright},${(0.18 + 0.55 * k).toFixed(2)})`);
+          kg.addColorStop(0.55, `rgba(${pal.mid},${(0.12 + 0.25 * k).toFixed(2)})`);
+          kg.addColorStop(1, `rgba(${pal.deep},0)`);
+          cosG.fillStyle = kg;
+          cosG.beginPath();
+          cosG.arc(e.x, e.y, rad, 0, Math.PI * 2);
+          cosG.fill();
+        } else if (e.stage === 'young_star' || e.stage === 'aging_star') {
+          const aging = e.stage === 'aging_star';
+          const k = clamp(e.age / (aging ? 3000 : 3400));
+          const starR = aging ? e.radius * (1.0 + 0.65 * k) : e.radius * (0.75 + 0.25 * k);
+          const halo = cosG.createRadialGradient(e.x, e.y, 1, e.x, e.y, starR * 2.8);
+          halo.addColorStop(0, aging ? 'rgba(255,220,165,0.92)' : 'rgba(240,250,255,0.94)');
+          halo.addColorStop(0.42, aging ? 'rgba(255,96,68,0.52)' : `rgba(${pal.bright},0.48)`);
+          halo.addColorStop(1, 'rgba(140,60,180,0)');
+          cosG.fillStyle = halo;
+          cosG.beginPath();
+          cosG.arc(e.x, e.y, starR * 2.8, 0, Math.PI * 2);
+          cosG.fill();
+          cosG.fillStyle = aging ? '#ffaa78' : '#eef8ff';
+          cosG.beginPath();
+          cosG.arc(e.x, e.y, starR * 0.62, 0, Math.PI * 2);
+          cosG.fill();
+          // Orbiting baby protoplanets
+          for (const pl of e.planets) {
+            const px = e.x + Math.cos(pl.ang) * pl.dist;
+            const py = e.y + Math.sin(pl.ang) * pl.dist * 0.62;
+            cosG.fillStyle = pl.col;
+            cosG.beginPath();
+            cosG.arc(px, py, pl.size, 0, Math.PI * 2);
+            cosG.fill();
+          }
+          if (e.impactFlash > 0.02) {
+            cosG.fillStyle = `rgba(255,244,196,${(e.impactFlash * 0.85).toFixed(2)})`;
+            cosG.beginPath();
+            cosG.arc(e.x + 12, e.y, 12 * e.impactFlash, 0, Math.PI * 2);
+            cosG.fill();
+          }
+        } else if (e.stage === 'remnant_burst') {
+          const kb = clamp(e.age / 950);
+          const rad = 10 + 46 * easeOutCubic(kb);
+          cosG.strokeStyle = `rgba(${pal.bright},${((1 - kb) * 0.65).toFixed(2)})`;
+          cosG.lineWidth = 2.6 * (1 - kb * 0.5);
+          cosG.beginPath();
+          cosG.arc(e.x, e.y, rad, 0, Math.PI * 2);
+          cosG.stroke();
+        }
+        cosG.restore();
       }
 
       // #1 Event Horizon: Einstein Lensing Arcs & Refractive Halo around Black Hole
@@ -1920,6 +2095,12 @@
       rollEnergyMode();
       trState.destructionCount = 0;
       trState.history = [];
+      evoState.spawnTimer = 550;
+      evoState.stagesSeen.clear();
+      evoState.protoplanetsSeen = 0;
+      evoState.nebulaeBorn = 0;
+      evoState.bhMass = 0;
+      for (const e of evoPool) { e.active = false; e.stage = 'idle'; }
       for (const b of bodiesPool) placeCelestialBody(b, true);
       singFx.startedAt = now();
       singFx.rippleT = 0.25;
@@ -2180,18 +2361,19 @@
         return;
       }
       const emerge = phase === 'supernova' ? easeOutCubic(clamp(kPhase * 1.4)) : 1;
-      const boost = 1 + singFx.flare * 0.45 + modeState.surgePulse * 0.72;
+      const massScale = 1 + evoState.bhMass * 0.14;
+      const boost = 1 + singFx.flare * 0.45 + modeState.surgePulse * 0.72 + evoState.bhMass * 0.55;
       bhG.save();
       bhG.globalAlpha = emerge;
 
-      const bleedAura = bhG.createRadialGradient(x, cy, 10, x, cy, 78);
-      bleedAura.addColorStop(0, `rgba(242,126,184,${Math.min(0.65, 0.34 * boost).toFixed(2)})`);
-      bleedAura.addColorStop(0.32, `rgba(148,134,255,${Math.min(0.55, 0.28 * boost).toFixed(2)})`);
+      const bleedAura = bhG.createRadialGradient(x, cy, 10, x, cy, 78 * massScale);
+      bleedAura.addColorStop(0, `rgba(242,126,184,${Math.min(0.68, 0.34 * boost).toFixed(2)})`);
+      bleedAura.addColorStop(0.32, `rgba(148,134,255,${Math.min(0.58, 0.28 * boost).toFixed(2)})`);
       bleedAura.addColorStop(0.66, 'rgba(64,122,238,0.16)');
       bleedAura.addColorStop(1, 'rgba(32,58,160,0)');
       bhG.fillStyle = bleedAura;
       bhG.beginPath();
-      bhG.arc(x, cy, 78, 0, Math.PI * 2);
+      bhG.arc(x, cy, 78 * massScale, 0, Math.PI * 2);
       bhG.fill();
 
       const rip = singFx.rippleT % 1;
@@ -2212,7 +2394,7 @@
       bhG.save();
       bhG.translate(x, cy);
       bhG.rotate(BH_TILT);
-      bhG.scale(1, BH_SQUASH);
+      bhG.scale(massScale, BH_SQUASH * massScale);
 
       const diskBase = bhG.createRadialGradient(0, 0, 9, 0, 0, 72);
       diskBase.addColorStop(0, 'rgba(255,212,234,0.88)');
@@ -2345,7 +2527,7 @@
           cosG.clearRect(0, 0, cosmosW, cosmosH);
         }
       } else if (isSingularity() && isAnimated()) {
-        singFx.diskAngle = (singFx.diskAngle + dt * 0.0032) % (Math.PI * 2);
+        singFx.diskAngle = (singFx.diskAngle + dt * (0.0032 * (1 + evoState.bhMass * 0.45))) % (Math.PI * 2);
         singFx.streakT += dt * 0.00085;
         singFx.rippleT = (singFx.rippleT + dt / 2500) % 1;
         singFx.coronaDeg = (singFx.coronaDeg + dt * 0.032) % 360;
@@ -2603,6 +2785,14 @@
           destructionCount: trState.destructionCount,
           rewindFragments: rewindFrags.reduce((n, r) => n + (r.active ? 1 : 0), 0),
           reverseWaves: reverseWaves.reduce((n, r) => n + (r.active ? 1 : 0), 0),
+        },
+        evolution: {
+          activeSites: evoPool.reduce((n, e) => n + (e.active ? 1 : 0), 0),
+          stagesSeen: [...evoState.stagesSeen],
+          protoplanetsSeen: evoState.protoplanetsSeen,
+          nebulaeBorn: evoState.nebulaeBorn,
+          bhMass: evoState.bhMass,
+          vortexScale: 1 + evoState.bhMass * 0.14,
         },
       };
     }
