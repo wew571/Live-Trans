@@ -315,7 +315,7 @@ def _main():
     bridge = _ChildBridge(output)
     html = Path(__file__).with_name('web_settings.html').read_text(encoding='utf-8')
     bridge._window = webview.create_window('Live Trans Settings', html=html, js_api=bridge,
-                                          width=488, height=760, min_size=(360, 410), on_top=True)
+                                          width=536, height=760, min_size=(400, 410), on_top=True)
     bridge._window.events.closing += bridge._closing
     threading.Thread(target=bridge._read_parent, daemon=True).start()
     webview.start(gui='edgechromium')

@@ -80,7 +80,7 @@ def test_bootstrap_and_save_use_real_presets_and_rule_snapshot(tmp_path, monkeyp
     session = WebSettingsSession(Mock(), tmp_path, original, "EN", applied)
 
     boot = _request(session, "bootstrap")
-    assert [preset["name"] for preset in boot["presets"]] == list(PRESETS)
+    assert [preset["name"] for preset in boot["presets"]] == [*PRESETS, "Singularity"]
     assert boot["settings"] == {**_draft(original), "rule_name": rule.name}
     assert boot["language"] == "EN"
     assert rule.text not in str(boot)
@@ -1241,6 +1241,232 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, addEventListener()
     script_file.write_text(harness, encoding="utf-8")
     completed = subprocess.run([node_bin, str(script_file)], capture_output=True, text=True, check=False)
     assert completed.returncode == 0, f"Node Dual Text Hook JS check failed:\n{completed.stderr}"
+
+
+def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_recovers_on_flow_switch(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    applied = Mock()
+    session_vi = WebSettingsSession(Mock(), tmp_path, OCRSettings(), "VI", applied)
+    session_en = WebSettingsSession(Mock(), tmp_path, OCRSettings(), "EN", applied)
+
+    boot = _request(session_vi, "bootstrap")
+    assert [p["name"] for p in boot["presets"]] == [*PRESETS, "Singularity"]
+    singularity_preset = boot["presets"][-1]
+    assert singularity_preset["qwen_model"] == "4b-live-v1"
+    assert singularity_preset["qwen_quant"] == "Q4_K_M"
+    assert singularity_preset["flow"] == "direct"
+    assert boot["qwen_models"]["4b-live-v1"] == "Qwen3.5-4B-Live-Trans v1"
+    assert boot["qwen_quants"]["4b-live-v1"] == ["IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
+    assert "4b-live-v1" not in boot["qwen_vision_models"]
+
+    base_draft = _draft(OCRSettings()) | {
+        "det": "medium", "rec": "medium", "flow": "direct",
+        "qwen_model": "4b-live-v1", "qwen_quant": "Q4_K_M",
+    }
+    expected_vi = "Singularity (Qwen3.5-4B-Live-Trans v1) đang hoàn thiện bộ tăng tốc Live EAGLE 3 — sắp mở."
+    expected_en = "Singularity (Qwen3.5-4B-Live-Trans v1) is finalizing Live EAGLE 3 acceleration — coming soon."
+
+    for method in ("validate", "save"):
+        res_vi = _request(session_vi, method, base_draft)
+        assert res_vi == {"ok": False, "message": expected_vi, "preset": "Singularity", "color": "#f9e2af"}
+        res_en = _request(session_en, method, base_draft)
+        assert res_en == {"ok": False, "message": expected_en, "preset": "Singularity", "color": "#f9e2af"}
+
+    assert not (tmp_path / "config" / "settings.json").exists()
+    applied.assert_not_called()
+
+    # Editing quant or OCR det/rec on 4b-live-v1 switches preset to None (Custom) but still returns coming-soon notice
+    for custom_patch in ({"qwen_quant": "Q5_K_M"}, {"det": "small"}):
+        custom_res = _request(session_vi, "save", base_draft | custom_patch)
+        assert custom_res == {"ok": False, "message": expected_vi, "preset": None, "color": "#f9e2af"}
+    assert not (tmp_path / "config" / "settings.json").exists()
+
+    # Unknown quant on 4b-live-v1 is rejected cleanly
+    bad_quant = _request(session_vi, "validate", base_draft | {"qwen_quant": "UD-Q5_K_XL"})
+    assert bad_quant["ok"] is False and bad_quant["message"] == "Chưa lưu được cài đặt."
+
+    # Switching flow away from direct exits preview and allows saving
+    pivot_draft = base_draft | {"flow": "pivot", "det": "medium", "rec": "small"}
+    assert _request(session_vi, "validate", pivot_draft)["ok"] is True
+    assert _request(session_vi, "save", pivot_draft)["ok"] is True
+    saved_pivot = OCRSettings.load(tmp_path)
+    assert saved_pivot.flow == "pivot" and saved_pivot.det == "medium"
+    assert applied.call_count == 1
+
+    # Also verify HTML JS wiring for 7th stop Singularity (Vision off, spec hint, Custom vs Singularity, flow switch)
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    boot_json = json.dumps(boot)
+    js_harness = f"""
+const assert = require('assert');
+const elements = new Map();
+let labelButtons = [];
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), style: {{ setProperty() {{}} }}, dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ textContent: 'A' }}, {{ textContent: 'B' }}, {{ textContent: 'C' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 422, height: 42 }}; }},
+    clientWidth: 422, clientHeight: 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{ scale(){{}}, clearRect(){{}}, fillRect(){{}}, createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}}, beginPath(){{}}, arc(){{}}, ellipse(){{}},
+        moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, clip(){{}}, drawImage(){{}} }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+const validated = [];
+global.performance = {{ now: () => 0 }};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {{}};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: true, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate(d) {{
+    validated.push(d);
+    if (d.flow === 'direct' && d.qwen_model === '4b-live-v1') {{
+      return {{ ok: false, message: '{expected_vi}', color: '#f9e2af', preset: d.qwen_quant === 'Q4_K_M' && d.det === 'medium' && d.rec === 'medium' ? 'Singularity' : null }};
+    }}
+    return {{ ok: true, message: '', preset: null }};
+  }},
+  async save() {{ return {{ ok: false }}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(labelButtons.length, 7);
+  assert.strictEqual(labelButtons[6].textContent, 'Singularity');
+
+  // Enable vision on 4b first, then click Singularity -> vision must auto-uncheck and disable
+  labelButtons[3].dispatch('click'); // Ultra (4b)
+  await new Promise(r => setTimeout(r, 10));
+  const vision = getEl('#qwen-vision');
+  vision.checked = true;
+  vision.dispatch('change');
+
+  labelButtons[6].dispatch('click'); // Singularity
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
+  assert.strictEqual(vision.checked, false);
+  assert.strictEqual(vision.disabled, true);
+  assert.strictEqual(getEl('#qwen-vision-hint').hidden, false);
+  assert.strictEqual(getEl('#save').disabled, true);
+  assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
+  assert.ok(getEl('.xm-model').innerHTML.includes('Qwen3.5-4B-Live-Trans v1 Q4_K_M'));
+
+  // Selecting speculative eagle3_v3 on Singularity shows 4b_only hint
+  const spec = getEl('#qwen-speculative');
+  spec.value = 'eagle3_v3';
+  spec.dispatch('change');
+  assert.strictEqual(getEl('#qwen-speculative-hint').hidden, false);
+
+  // Changing quant to Q5_K_M stays on stop 6 (singularity tier) but marks name as Custom (Tùy chỉnh)
+  const quant = getEl('#qwen-quant');
+  quant.value = 'Q5_K_M';
+  quant.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
+  assert.ok(getEl('.xm-name').innerHTML.includes('Tùy chỉnh'));
+  assert.strictEqual(getEl('#save').disabled, true);
+
+  // Switching flow to pivot jumps to stop 0 (base tier) and re-enables Save
+  const flow = getEl('#flow');
+  flow.value = 'pivot';
+  flow.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(getEl('.xm-win').dataset.tier, 'base');
+  assert.strictEqual(getEl('#save').disabled, false);
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_task1.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity Task 1 JS check failed:\n{res.stderr}"
+
 
 
 

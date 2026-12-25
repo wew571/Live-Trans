@@ -1158,7 +1158,7 @@ def test_dashboard_uses_one_web_settings_window_and_falls_back_on_startup_failur
     _, request, fallback, closed = constructor.call_args.args
     reply = Mock()
     request("bootstrap", None, reply)
-    assert len(reply.call_args.args[0]["presets"]) == 6
+    assert len(reply.call_args.args[0]["presets"]) == 7
     fallback()
     closed()
     assert isinstance(dashboard._settings_window, OCRSettingsWindow)
@@ -1320,9 +1320,9 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
             sleep(0.01)
         assert canvas.winfo_ismapped()
         assert [button.cget("text") for button in dialog.preset_buttons] == [
-            "Flash", "Medium", "High", "Ultra", "Extreme", "Ultimate",
+            "Flash", "Medium", "High", "Ultra", "Extreme", "Ultimate", "Singularity",
         ]
-        assert len(canvas.find_withtag("preset-marker")) == 6
+        assert len(canvas.find_withtag("preset-marker")) == 7
 
         def track_bounds():
             track_x = [
@@ -1343,14 +1343,14 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         _, _, start, travel = slider._geometry()
 
         def drag_to(position):
-            canvas.event_generate("<B1-Motion>", x=round(start + travel * position / 5), y=y)
+            canvas.event_generate("<B1-Motion>", x=round(start + travel * position / 6), y=y)
 
         canvas.event_generate("<Button-1>", x=int(left), y=y)
         drag_to(2.6)
         assert slider.get() == 2
-        canvas.event_generate("<ButtonRelease-1>", x=round(start + travel * 2.6 / 5), y=y)
+        canvas.event_generate("<ButtonRelease-1>", x=round(start + travel * 2.6 / 6), y=y)
         assert slider.get() == 2
-        canvas.event_generate("<Button-1>", x=round(start + travel * 2 / 5), y=y)
+        canvas.event_generate("<Button-1>", x=round(start + travel * 2 / 6), y=y)
         drag_to(2.8)
         assert slider.get() == 3
         drag_to(3.6)
@@ -1359,15 +1359,26 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         assert slider.get() == 4
         drag_to(4.8)
         assert slider.get() == 4
-        canvas.event_generate("<ButtonRelease-1>", x=round(start + travel * 4.8 / 5), y=y)
+        drag_to(5.0)
+        assert slider.get() == 5
+        assert dialog.preset_name.cget("text") == "Ultimate"
+        assert "Qwen3.8-27B" in dialog.summary.cget("text")
+        drag_to(5.8)
+        assert slider.get() == 5
+        canvas.event_generate("<ButtonRelease-1>", x=round(start + travel * 5.8 / 6), y=y)
 
         canvas.event_generate("<Button-1>", x=int(left), y=y)
         canvas.event_generate("<B1-Motion>", x=int(right), y=y)
         canvas.event_generate("<ButtonRelease-1>", x=int(right), y=y)
-        assert slider.get() == 5
-        assert dialog.preset_name.cget("text") == "Ultimate"
-        assert "Qwen3.8-27B" in dialog.summary.cget("text")
+        assert slider.get() == 6
+        assert dialog.preset_name.cget("text") == "Singularity"
+        assert "Qwen3.5-4B-Live-Trans v1 Q4_K_M" in dialog.summary.cget("text")
         assert "Nhật → Việt · Anh → Việt" in dialog.summary.cget("text")
+        assert dialog.save_button.cget("state") == "disabled"
+        assert "Live EAGLE 3" in dialog.status.cget("text")
+        dialog._save()
+        assert dialog.winfo_exists()
+        assert not (tmp_path / "config" / "settings.json").exists()
 
         deadline = monotonic() + 1
         while thumb_bounds()[1] < right - 1 and monotonic() < deadline:
@@ -1378,6 +1389,7 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         dialog.preset_buttons[4].invoke()
         assert slider.get() == 4
         assert dialog.preset_name.cget("text") == "Extreme"
+        assert dialog.save_button.cget("state") == "normal"
     finally:
         dialog.destroy()
 
@@ -1411,7 +1423,7 @@ def test_settings_tier_text_colors_follow_preset_and_reset(panel, tmp_path, monk
         dialog.animation_switch.toggle()
         neutral = None
         for index, family in [(0, None), (1, None), (2, None), (3, (0.70, 0.88)),
-                              (4, (0.24, 0.48)), (5, (0.04, 0.16)), (0, None)]:
+                              (4, (0.24, 0.48)), (5, (0.04, 0.16)), (6, (0.08, 0.16)), (0, None)]:
             dialog.preset_buttons[index].invoke()
             assert dialog.preset_name.winfo_manager()
             current = colors()
@@ -4029,9 +4041,9 @@ def test_minimal_settings_syncs_slider_controls_and_tiered_text_colors(panel, tm
     try:
         dashboard.update()
         canvas = dialog.slider.canvas
-        expected_slider_fills = {3: "#514b91", 4: "#236c3b", 5: "#a9542e"}
-        expected_mixes = {"Ultra": 0.60, "Extreme": 0.80, "Ultimate": 0.95}
-        for index, name in ((3, "Ultra"), (4, "Extreme"), (5, "Ultimate")):
+        expected_slider_fills = {3: "#514b91", 4: "#236c3b", 5: "#a9542e", 6: "#261742"}
+        expected_mixes = {"Ultra": 0.60, "Extreme": 0.80, "Ultimate": 0.95, "Singularity": 0.95}
+        for index, name in ((3, "Ultra"), (4, "Extreme"), (5, "Ultimate"), (6, "Singularity")):
             dialog.preset_buttons[index].invoke()
             dashboard.update()
             theme = _PRESET_APPEARANCES[name]
@@ -4044,7 +4056,7 @@ def test_minimal_settings_syncs_slider_controls_and_tiered_text_colors(panel, tm
             assert dialog.font_scale_menu.cget("fg_color") == theme.control
             assert dialog.crop_count_menu.cget("fg_color") == theme.control
             assert dialog.translation_color_button.cget("fg_color") == theme.control
-            assert dialog.save_button.cget("fg_color") == theme.control
+            assert dialog.save_button.cget("fg_color") == ("#313244" if name == "Singularity" else theme.control)
             assert dialog.text_outline_switch.cget("progress_color") == theme.selected
             assert dialog.bg_opacity_slider.cget("progress_color") == theme.selected
             assert dialog.delay_entry.cget("border_color") == theme.border
@@ -4064,7 +4076,7 @@ def test_minimal_settings_syncs_slider_controls_and_tiered_text_colors(panel, tm
         dialog.destroy()
 
 
-@pytest.mark.parametrize("preset", ["Ultra", "Extreme", "Ultimate"])
+@pytest.mark.parametrize("preset", ["Ultra", "Extreme", "Ultimate", "Singularity"])
 def test_game_script_and_dictionary_editors_inherit_preset_theme(panel, tmp_path, monkeypatch, preset):
     from frontend.settings.ocr_settings_window import _PRESET_APPEARANCES
     from frontend.settings.web_settings import WebSettingsSession

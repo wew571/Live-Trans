@@ -61,11 +61,32 @@ from frontend.settings.qwen_rules_window import QwenRulesWindow
 
 _OCR_OPTIONS = {f"PP-OCRv6 {size.title()}": size for size in OCR_SIZES}
 _JA_OPTIONS = {"Mitsua ElanMT": DEFAULT_JA_MODEL, "NLLB-200 Distilled 600M": "nllb"}
-_QWEN_MODEL_NAMES = {
-    variant: label.removesuffix(f" {DEFAULT_QWEN_QUANT}") for variant, label in QWEN_MODEL_LABELS.items()
+PREVIEW_QWEN_LIVE_V1 = "4b-live-v1"
+SINGULARITY_PRESET_NAME = "Singularity"
+PREVIEW_QWEN_LIVE_V1_LABEL = "Qwen3.5-4B-Live-Trans v1"
+PREVIEW_QWEN_LIVE_V1_QUANTS = ("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0")
+_SINGULARITY_PRESET_FIELDS = {
+    "det": "medium",
+    "rec": "medium",
+    "ja_model": DEFAULT_JA_MODEL,
+    "flow": FLOW_DIRECT,
+    "qwen_model": PREVIEW_QWEN_LIVE_V1,
+    "qwen_quant": DEFAULT_QWEN_QUANT,
+    "preview": True,
 }
-_PRESET_NAMES = tuple(PRESETS)
+_QWEN_MODEL_NAMES = {
+    **{variant: label.removesuffix(f" {DEFAULT_QWEN_QUANT}") for variant, label in QWEN_MODEL_LABELS.items()},
+    PREVIEW_QWEN_LIVE_V1: PREVIEW_QWEN_LIVE_V1_LABEL,
+}
+_PRESET_NAMES = (*PRESETS, SINGULARITY_PRESET_NAME)
+_UI_PRESET_NAMES = _PRESET_NAMES
 _LOCKED_FLOW_PRESETS = ("Flash", "Medium")
+
+
+def _qwen_quants_for(variant: str) -> tuple[str, ...]:
+    if variant == PREVIEW_QWEN_LIVE_V1:
+        return PREVIEW_QWEN_LIVE_V1_QUANTS
+    return qwen_quant_options(variant)
 
 
 @dataclass(frozen=True)
@@ -87,6 +108,9 @@ _PRESET_APPEARANCES = {
     "Ultra": _PresetAppearance("#d3c7ff", "#eee3ff", "#272542", "#7774cc", "#373c73", "#474e8e", "#464b92", 0.60),
     "Extreme": _PresetAppearance("#b5f4c0", "#e4ffce", "#20382e", "#509668", "#24523e", "#347050", "#336c4d", 0.80),
     "Ultimate": _PresetAppearance("#ffcf9f", "#fff0c5", "#3d282a", "#bb713d", "#653822", "#854a2b", "#8b481f", 0.95),
+    SINGULARITY_PRESET_NAME: _PresetAppearance(
+        "#f5dfab", "#fff2c7", "#0c0718", "#d6b26e", "#22163a", "#322052", "#3a255e", 0.95,
+    ),
 }
 
 
@@ -166,6 +190,7 @@ _LABELS = {
         "active_rule": "Quy tắc chung · {name}", "no_rule": "Không có", "manage_rules": "Quản lý quy tắc",
         "shared_rule_hint": "Áp dụng cho tất cả vùng khi dùng Qwen. Bấm Lưu để áp dụng.",
         "text_hook_dual_streams": "Đa luồng Text Hook (2 luồng chữ song song)",
+        "singularity_preview": "Singularity (Qwen3.5-4B-Live-Trans v1) đang hoàn thiện bộ tăng tốc Live EAGLE 3 — sắp mở.",
     },
     "EN": {
         "title": "Live Trans settings", "custom": "Custom", "advanced": "Advanced",
@@ -213,6 +238,7 @@ _LABELS = {
         "active_rule": "Shared rule · {name}", "no_rule": "None", "manage_rules": "Manage rules",
         "shared_rule_hint": "Applies to all regions when using Qwen. Select Save to apply.",
         "text_hook_dual_streams": "Dual Text Hook streams (2 parallel streams)",
+        "singularity_preview": "Singularity (Qwen3.5-4B-Live-Trans v1) is finalizing Live EAGLE 3 acceleration — coming soon.",
     },
 }
 
@@ -222,6 +248,8 @@ def _label_for(options, value):
 
 
 def _routing_preset_index(flow, ja_model, qwen_model):
+    if flow == FLOW_DIRECT and qwen_model == PREVIEW_QWEN_LIVE_V1:
+        return _PRESET_NAMES.index(SINGULARITY_PRESET_NAME)
     for index, preset in enumerate(PRESETS.values()):
         if preset.flow != flow:
             continue
@@ -312,7 +340,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.configure(fg_color="#181825")
         self.bind("<Escape>", lambda _event: self.destroy())
 
-        self._content = content = ctk.CTkFrame(self, fg_color="transparent", width=394)
+        self._content = content = ctk.CTkFrame(self, fg_color="transparent", width=436)
         content.pack(padx=18, pady=10, fill="both", expand=True)
         self._header = ctk.CTkFrame(content, fg_color="transparent")
         self._header.pack(fill="x", pady=(0, 6))
@@ -334,7 +362,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._footer.pack(side="bottom", fill="x", pady=(6, 0))
         self.guide = ctk.CTkLabel(self._footer, text=self._texts["guide"], text_color="#bac2de")
         self.guide.pack(anchor="w", pady=(0, 2))
-        self.status = ctk.CTkLabel(self._footer, text="", anchor="w", justify="left", wraplength=385)
+        self.status = ctk.CTkLabel(self._footer, text="", anchor="w", justify="left", wraplength=425)
         self.save_button = ctk.CTkButton(
             self._footer, text=self._texts["save"], text_color_disabled="#6c7086", command=self._save,
         )
@@ -344,7 +372,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._body_host.pack(fill="both", expand=True)
         self._body_canvas = Canvas(self._body_host, bg="#181825", highlightthickness=0, bd=0)
         self._body_canvas.pack(side="left", fill="both", expand=True)
-        self._body = body = ctk.CTkFrame(self._body_canvas, fg_color="transparent", width=394)
+        self._body = body = ctk.CTkFrame(self._body_canvas, fg_color="transparent", width=436)
         self._body_window_id = self._body_canvas.create_window((0, 0), window=body, anchor="nw")
         self._body_scrollbar = ctk.CTkScrollbar(self._body_host, command=self._body_canvas.yview)
         self._body_canvas.configure(yscrollcommand=self._body_scrollbar.set)
@@ -352,7 +380,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.levels = ctk.CTkFrame(body, fg_color=_STANDARD.surface, border_width=1, corner_radius=8)
         self.levels.pack(fill="x", pady=(2, 6))
         self.slider = PresetSlider(
-            self.levels, stop_count=len(PRESETS), initial_index=_initial_preset_index(settings),
+            self.levels, stop_count=len(_PRESET_NAMES), initial_index=_initial_preset_index(settings),
             command=self._choose_preset,
             animation_enabled=settings.settings_interface == INTERFACE_ADVANCED and settings.animation_enabled,
         )
@@ -361,9 +389,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         labels.pack(fill="x", padx=8)
         self.preset_buttons = []
         for index, name in enumerate(_PRESET_NAMES):
-            labels.grid_columnconfigure(index, weight=1, uniform="presets")
+            labels.grid_columnconfigure(index, weight=1)
             button = ctk.CTkButton(
-                labels, text=name, width=54, height=26, fg_color="transparent", hover_color="#313244",
+                labels, text=name, width=44, height=26, fg_color="transparent", hover_color="#313244",
                 text_color="#cdd6f4", command=lambda index=index: self._choose_preset(index),
             )
             button.grid(row=0, column=index, sticky="ew", padx=1)
@@ -373,7 +401,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.level_divider.pack(fill="x", padx=14, pady=(6, 3))
         self.preset_name = ctk.CTkLabel(self.levels, height=20, font=ctk.CTkFont(size=15, weight="bold"), text="")
         self.preset_name.pack(anchor="w", padx=14)
-        self.summary = ctk.CTkLabel(self.levels, text="", text_color="#bac2de", justify="left", wraplength=365)
+        self.summary = ctk.CTkLabel(self.levels, text="", text_color="#bac2de", justify="left", wraplength=405)
         self.summary.pack(anchor="w", padx=14, pady=(0, 6))
 
         interface_row = ctk.CTkFrame(body, fg_color="transparent")
@@ -522,7 +550,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         quant_label.pack(side="left")
         self._field_labels["qwen_quant"] = quant_label
         self.quant_menu = ctk.CTkOptionMenu(
-            quant_row, values=list(qwen_quant_options(self._qwen_model)), width=136, command=self._update_selection,
+            quant_row, values=list(_qwen_quants_for(self._qwen_model)), width=136, command=self._update_selection,
         )
         self.quant_menu.set(settings.qwen_quant)
         self.quant_menu.pack(side="right")
@@ -796,7 +824,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.update_idletasks()
         work_left, work_top, work_right, work_bottom = self._work_area(self._parent if initial else self)
         chrome_w, chrome_h = self._chrome_size()
-        body_w = max(self._body.winfo_reqwidth(), round(self._body._apply_widget_scaling(394)))
+        body_w = max(self._body.winfo_reqwidth(), round(self._body._apply_widget_scaling(436)))
         body_req_h = self._body.winfo_reqheight()
         self._body_canvas.itemconfigure(self._body_window_id, width=body_w)
         self._body_canvas.configure(scrollregion=(0, 0, body_w, body_req_h))
@@ -1021,12 +1049,23 @@ class OCRSettingsWindow(ctk.CTkToplevel):
     def _choose_preset(self, index):
         index = round(index)
         name = _PRESET_NAMES[index]
-        preset = PRESETS[name]
         self.slider.set(index)
         self._locked_flow = name in _LOCKED_FLOW_PRESETS
+        if name == SINGULARITY_PRESET_NAME:
+            self._qwen_model = PREVIEW_QWEN_LIVE_V1
+            quants = list(_qwen_quants_for(self._qwen_model))
+            if self.quant_menu.cget("values") != quants:
+                self.quant_menu.configure(values=quants)
+            self.quant_menu.set(DEFAULT_QWEN_QUANT)
+            self.det_menu.set(_label_for(_OCR_OPTIONS, "medium"))
+            self.rec_menu.set(_label_for(_OCR_OPTIONS, "medium"))
+            self.flow_menu.set(_label_for(self._flow_options, FLOW_DIRECT))
+            self._update_selection()
+            return
+        preset = PRESETS[name]
         if preset.flow == FLOW_DIRECT:
             self._qwen_model = preset.qwen_model
-            quants = list(qwen_quant_options(self._qwen_model))
+            quants = list(_qwen_quants_for(self._qwen_model))
             if self.quant_menu.cget("values") != quants:
                 self.quant_menu.configure(values=quants)
             self.quant_menu.set(preset.qwen_quant)
@@ -1094,7 +1133,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._update_selection()
 
     def _sync_qwen_options(self, flow):
-        quants = list(qwen_quant_options(self._qwen_model))
+        quants = list(_qwen_quants_for(self._qwen_model))
         if self.quant_menu.cget("values") != quants:
             self.quant_menu.configure(values=quants)
         if self.quant_menu.get() not in quants:
@@ -1153,6 +1192,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             if flow == FLOW_DIRECT:
                 return None
             context = self._original.qwen_context
+        if flow == FLOW_DIRECT and self._qwen_model == PREVIEW_QWEN_LIVE_V1:
+            return None
+        qwen_model = self._original.qwen_model if self._qwen_model == PREVIEW_QWEN_LIVE_V1 else self._qwen_model
+        qwen_quant = self._original.qwen_quant if self._qwen_model == PREVIEW_QWEN_LIVE_V1 else self.quant_menu.get()
         using_vision = flow == FLOW_DIRECT and bool(self.vision_checkbox.get())
         game_dictionary_enabled = (
             False if using_vision
@@ -1172,8 +1215,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         return replace(
             self._original, det=_OCR_OPTIONS[self.det_menu.get()], rec=_OCR_OPTIONS[self.rec_menu.get()],
             ja_model=_JA_OPTIONS[self.ja_menu.get()], flow=flow, qwen_context=context,
-            qwen_rule=self._selected_rule, qwen_model=self._qwen_model,
-            qwen_quant=self.quant_menu.get(),
+            qwen_rule=self._selected_rule, qwen_model=qwen_model,
+            qwen_quant=qwen_quant,
             qwen_thinking=bool(self.thinking_checkbox.get()),
             qwen_vision=using_vision,
             qwen_vision_fast=using_vision and bool(self.vision_fast_checkbox.get()) and not game_script_enabled,
@@ -1287,7 +1330,18 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.temperature_value.configure(text=f"{normalize_qwen_temperature(self.temperature_slider.get()):.1f}")
         qwen_label = f"{_QWEN_MODEL_NAMES[self._qwen_model]} {self.quant_menu.get()}"
         self.context_label.configure(text=self._texts["context"].format(model=qwen_label))
-        preset = settings.preset if settings else None
+        if direct and self._qwen_model == PREVIEW_QWEN_LIVE_V1:
+            preset = (
+                SINGULARITY_PRESET_NAME
+                if (
+                    _OCR_OPTIONS[self.det_menu.get()],
+                    _OCR_OPTIONS[self.rec_menu.get()],
+                    self.quant_menu.get(),
+                ) == ("medium", "medium", DEFAULT_QWEN_QUANT)
+                else None
+            )
+        else:
+            preset = settings.preset if settings else None
         self.preset_name.configure(text=preset or self._texts["custom"])
         index = _routing_preset_index(flow, _JA_OPTIONS[self.ja_menu.get()], self._qwen_model)
         if preset:
@@ -1356,6 +1410,19 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self._show_status(self._texts["invalid_history"], "#f38ba8")
             self._set_save_enabled(False)
             return False
+        if settings is None and self._flow_options[self.flow_menu.get()] == FLOW_DIRECT:
+            try:
+                context = int(self.context_text.get())
+            except ValueError:
+                context = 0
+            if not QWEN_CONTEXT_MIN <= context <= QWEN_CONTEXT_MAX:
+                self._show_status(self._texts["invalid_context"], "#f9e2af")
+                self._set_save_enabled(False)
+                return False
+            if self._qwen_model == PREVIEW_QWEN_LIVE_V1:
+                self._show_status(self._texts["singularity_preview"], "#f9e2af")
+                self._set_save_enabled(False)
+                return False
         message, color = selection_status(
             self._root_path, settings, self._texts, original=self._original,
         )

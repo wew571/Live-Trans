@@ -9,8 +9,8 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 
-_DRAG_THRESHOLDS = {3: 2.7, 4: 3.7, 5: 4.9}
-_GLOW_COLORS = ("#7979bf", "#5ea978", "#c47c4c")
+_DRAG_THRESHOLDS = {3: 2.7, 4: 3.7, 5: 4.9, 6: 5.9}
+_GLOW_COLORS = ("#7979bf", "#5ea978", "#c47c4c", "#d6b26e")
 
 
 class PresetSlider(ctk.CTkFrame):
@@ -18,7 +18,7 @@ class PresetSlider(ctk.CTkFrame):
     _FRAME_MS = 15
 
     def __init__(self, parent, *, stop_count, initial_index, command, animation_enabled=False):
-        super().__init__(parent, width=359, height=34, fg_color="transparent", corner_radius=0)
+        super().__init__(parent, width=401, height=34, fg_color="transparent", corner_radius=0)
         self.pack_propagate(False)
         self._last_index = stop_count - 1
         self._index = initial_index
@@ -174,8 +174,8 @@ class PresetSlider(ctk.CTkFrame):
         canvas.create_polygon(outline, fill="#40404d", tags="preset-track")
         if progress > 0:
             clipped = [(min(x, fill_edge), y) for x, y in outline]
-            colors = ("#3b82f6", "#3b82f6", "#6366f1", "#514b91", "#236c3b", "#a9542e")
-            fill = colors[min(self._index, 5)]
+            colors = ("#3b82f6", "#3b82f6", "#6366f1", "#514b91", "#236c3b", "#a9542e", "#261742")
+            fill = colors[min(self._index, 6)]
             canvas.create_polygon(clipped, fill=fill, tags="preset-fill")
             if self._animation_enabled and self._index >= 3:
                 self._draw_texture(fill_edge, center_y, track_radius)
@@ -189,7 +189,7 @@ class PresetSlider(ctk.CTkFrame):
         x = start + travel * progress
         glow_tier = self._drag_gate or self._index
         if self._animation_enabled and glow_tier >= 3:
-            glow = _GLOW_COLORS[min(glow_tier, 5) - 3]
+            glow = _GLOW_COLORS[min(glow_tier, 6) - 3]
             pulse = 1.2 + 0.6 * sin(monotonic() * 2)
             canvas.create_oval(x-radius-pulse, center_y-radius-pulse, x+radius+pulse, center_y+radius+pulse,
                                outline=glow, width=3, tags="preset-halo")
@@ -198,22 +198,23 @@ class PresetSlider(ctk.CTkFrame):
                 ring = radius + 2 + age * 24
                 canvas.create_oval(x-ring, center_y-ring, x+ring, center_y+ring,
                                    outline=glow, width=2, tags="preset-arrival")
-        thumb_colors = ("#ffffff", "#ffffff", "#ffffff", "#e2e5ff", "#d6ffdf", "#ffe2c1")
+        thumb_colors = ("#ffffff", "#ffffff", "#ffffff", "#e2e5ff", "#d6ffdf", "#ffe2c1", "#ffe8b3")
         canvas.create_oval(x - radius, center_y - radius, x + radius, center_y + radius,
-                           fill=thumb_colors[min(self._index, 5)],
+                           fill=thumb_colors[min(self._index, 6)],
                            width=0, tags="preset-thumb")
 
     def _draw_texture(self, edge, center_y, radius):
         """Cache blurred, deterministic tier textures; crop only when the fill moves."""
         width = max(1, self.canvas.winfo_width() - 2)
         height = max(1, round(radius * 2))
-        tier = min(self._index, 5)
+        tier = min(self._index, 6)
         key = (tier, width, height)
         if key not in self._texture_cache:
             base, clouds = {
                 3: ((53, 51, 107), ((93, 102, 191), (135, 112, 197), (111, 154, 220))),
                 4: ((15, 71, 37), ((37, 143, 72), (100, 204, 118), (43, 116, 90))),
                 5: ((91, 39, 42), ((195, 85, 44), (221, 138, 62), (130, 70, 111))),
+                6: ((12, 7, 24), ((88, 56, 150), (214, 178, 110), (245, 223, 171))),
             }[tier]
             rng = Random(20261123 + tier)
             image = Image.new("RGB", (width, height), base)
@@ -258,7 +259,8 @@ class PresetSlider(ctk.CTkFrame):
             3: ("#706bc0", "#a6b7ff", "#d4dcff"),
             4: ("#43a563", "#88eaa1", "#d4ffdf"),
             5: ("#d87a3e", "#ffc47a", "#fff0c9"),
-        }[min(self._index, 5)]
+            6: ("#8f68d4", "#e5c178", "#fff6db"),
+        }[min(self._index, 6)]
         # Narrow ribbons stay inside the rounded track and suggest the tier's atmosphere.
         for row in range(2):
             points = []
@@ -277,10 +279,16 @@ class PresetSlider(ctk.CTkFrame):
             x = left + span * 0.72
             canvas.create_polygon(x, center_y-6, x+4, center_y, x, center_y+6, x-4, center_y,
                                   fill=palette[1], outline=palette[2], tags="preset-atmosphere")
-        elif self._index >= 5 and (t - self._arrival_started < 0.8 or sin(t * 2.1) > 0.88):
+        elif self._index == 5 and (t - self._arrival_started < 0.8 or sin(t * 2.1) > 0.88):
             x = left + span * 0.78
             canvas.create_line(x, center_y-7, x-4, center_y, x, center_y-1, x-3, center_y+7,
                                fill=palette[2], width=2, tags="preset-atmosphere")
+        elif self._index >= 6:
+            x = left + span * 0.82
+            canvas.create_oval(x-7, center_y-4, x+7, center_y+4,
+                               outline=palette[1], width=1, tags="preset-atmosphere")
+            canvas.create_oval(x-3, center_y-3, x+3, center_y+3,
+                               fill="#030008", outline=palette[2], width=1, tags="preset-atmosphere")
 
     @staticmethod
     def _track_outline(right, center_y, radius):

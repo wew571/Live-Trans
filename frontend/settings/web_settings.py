@@ -33,7 +33,16 @@ from core.setup.setup_models import (
 )
 from frontend.live.game_dictionary_window import SCRIPT_LABELS, SPEAKER_BOX_LABELS
 from frontend.settings.ocr_settings_window import (
-    _LABELS, _PRESET_APPEARANCES, _QWEN_MODEL_NAMES, _call_with_appearance, selection_status,
+    PREVIEW_QWEN_LIVE_V1,
+    PREVIEW_QWEN_LIVE_V1_QUANTS,
+    SINGULARITY_PRESET_NAME,
+    _LABELS,
+    _PRESET_APPEARANCES,
+    _QWEN_MODEL_NAMES,
+    _SINGULARITY_PRESET_FIELDS,
+    _call_with_appearance,
+    _qwen_quants_for,
+    selection_status,
 )
 from frontend.settings.qwen_rules_window import QwenRulesWindow
 from frontend.windows_shell import place_window_beside, raise_settings_window
@@ -132,10 +141,13 @@ class WebSettingsSession:
                 "text_hook_dual_streams": self._original.text_hook_dual_streams,
                 "rule_name": self._rule_name(),
             },
-            "presets": [{"name": name, **_preset_fields(preset)} for name, preset in PRESETS.items()],
+            "presets": [
+                *[{"name": name, **_preset_fields(preset)} for name, preset in PRESETS.items()],
+                {"name": SINGULARITY_PRESET_NAME, **_SINGULARITY_PRESET_FIELDS},
+            ],
             "qwen_models": _QWEN_MODEL_NAMES,
             "qwen_default_quant": DEFAULT_QWEN_QUANT,
-            "qwen_quants": {variant: list(qwen_quant_options(variant)) for variant in _QWEN_MODEL_NAMES},
+            "qwen_quants": {variant: list(_qwen_quants_for(variant)) for variant in _QWEN_MODEL_NAMES},
             "qwen_vision_models": [variant for variant in _QWEN_MODEL_NAMES if supports_qwen_vision(variant)],
             "qwen_option_labels": {
                 key: self._texts[f"qwen_{key}"]
@@ -215,9 +227,31 @@ class WebSettingsSession:
                     return {"ok": False, "message": self._texts["invalid_context"], "preset": None}
                 context = self._original.qwen_context
             variant = draft["qwen_model"]
+            if variant == PREVIEW_QWEN_LIVE_V1:
+                if flow == FLOW_DIRECT:
+                    quant = draft.get("qwen_quant", DEFAULT_QWEN_QUANT)
+                    if (
+                        draft.get("det") not in ("tiny", "small", "medium")
+                        or draft.get("rec") not in ("tiny", "small", "medium")
+                        or quant not in PREVIEW_QWEN_LIVE_V1_QUANTS
+                    ):
+                        return {"ok": False, "message": self._texts["error"], "preset": None}
+                    preset = (
+                        SINGULARITY_PRESET_NAME
+                        if (draft["det"], draft["rec"], quant) == ("medium", "medium", DEFAULT_QWEN_QUANT)
+                        else None
+                    )
+                    return {
+                        "ok": False,
+                        "message": self._texts["singularity_preview"],
+                        "preset": preset,
+                        "color": "#f9e2af",
+                    }
+                variant = self._original.qwen_model
             quants = qwen_quant_options(variant)
             default_quant = self._original.qwen_quant if self._original.qwen_quant in quants else DEFAULT_QWEN_QUANT
-            quant = draft.get("qwen_quant", default_quant)
+            raw_quant = draft.get("qwen_quant", default_quant)
+            quant = default_quant if draft["qwen_model"] == PREVIEW_QWEN_LIVE_V1 else raw_quant
             thinking = draft.get("qwen_thinking", self._original.qwen_thinking)
             vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(variant)
             vision = draft.get("qwen_vision", vision_supported and self._original.qwen_vision)
