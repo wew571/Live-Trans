@@ -23,6 +23,16 @@ def _request(session, method, draft=None):
     return reply.call_args.args[0]
 
 
+def _load_web_settings_scripts():
+    import re
+    from frontend.settings.web_settings_host import load_web_settings_html
+
+    inlined = load_web_settings_html()
+    blocks = re.findall(r"<script>([\s\S]*?)</script>", inlined)
+    assert len(blocks) >= 2, f"Expected singularity_vfx.js + main inline script, got {len(blocks)}"
+    return "\n;\n".join(blocks)
+
+
 def test_advanced_web_settings_open_speaker_boxes_editor(tmp_path):
     from frontend.settings.web_settings import WebSettingsSession
 
@@ -502,7 +512,7 @@ def test_web_settings_script_and_dictionary_mutual_exclusion_and_manage_script(t
 
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
     harness = f"""
 const assert = require('assert');
@@ -694,7 +704,7 @@ def test_web_settings_hides_dictionary_and_ocr_fields_under_vision(tmp_path, mon
 
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
     harness = f"""
 const assert = require('assert');
@@ -943,7 +953,7 @@ def test_web_qwen_temperature_round_trips_validates_and_renders_slider(tmp_path,
     html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
     harness = f"""
 const assert = require('assert');
@@ -1143,7 +1153,7 @@ def test_web_settings_html_wires_text_hook_dual_streams_in_advanced_section(tmp_
 
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
     harness = f"""
 const assert = require('assert');
@@ -1304,7 +1314,7 @@ def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_reco
     html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
     js_harness = f"""
 const assert = require('assert');
@@ -1486,7 +1496,7 @@ def test_web_settings_singularity_three_phase_transition_and_abort_cleanup(tmp_p
     html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
 
     js_harness = f"""
@@ -1706,7 +1716,7 @@ def test_web_settings_singularity_cosmic_destruction_cursor_pull_and_raf_cleanup
     html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
 
     js_harness = f"""
@@ -1959,7 +1969,7 @@ def test_web_settings_singularity_review_fixes_crystals_nebula_pad_lanes_range_a
     html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
 
     # Assert CSS unclips .xm-bh horizontally & vertically for wide spiral vortex + diagonal plasma jets
@@ -2318,7 +2328,7 @@ def test_web_settings_singularity_v2_random_nebula_vortex_and_five_energy_modes(
     html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
     node_bin = shutil.which("node")
     assert node_bin is not None
-    script_src = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
 
     js_harness = f"""

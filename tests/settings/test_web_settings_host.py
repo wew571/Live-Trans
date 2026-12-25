@@ -286,3 +286,24 @@ def test_child_bridge_closing_event_drains_pending_and_open_editor_tolerates_tea
         bridge3.manage_rules('Extreme')
 
 
+def test_load_web_settings_html_inlines_singularity_vfx_script(tmp_path):
+    from pathlib import Path
+    from frontend.settings.web_settings_host import load_web_settings_html
+
+    # 1. Production settings dir: raw web_settings.html keeps external <script src="singularity_vfx.js">
+    #    for standalone file:// opens, while load_web_settings_html() inlines it for WebView2.
+    settings_dir = Path(__file__).resolve().parents[2] / "frontend" / "settings"
+    raw_html = (settings_dir / "web_settings.html").read_text(encoding="utf-8")
+    assert '<script src="singularity_vfx.js"></script>' in raw_html
+    assert (settings_dir / "singularity_vfx.js").is_file()
+
+    inlined = load_web_settings_html()
+    assert '<script src="singularity_vfx.js"></script>' not in inlined
+    assert "createSingularityVfx" in inlined
+
+    # 2. Custom directory without the external script tag passes through unchanged.
+    (tmp_path / "web_settings.html").write_text("<html><body>plain</body></html>", encoding="utf-8")
+    assert load_web_settings_html(tmp_path) == "<html><body>plain</body></html>"
+
+
+

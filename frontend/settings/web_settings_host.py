@@ -305,6 +305,16 @@ class _ChildBridge:
                     pass
 
 
+def load_web_settings_html(settings_dir: Path | None = None) -> str:
+    base = settings_dir if settings_dir is not None else Path(__file__).resolve().parent
+    html = (base / 'web_settings.html').read_text(encoding='utf-8')
+    vfx_tag = '<script src="singularity_vfx.js"></script>'
+    if vfx_tag in html:
+        vfx_js = (base / 'singularity_vfx.js').read_text(encoding='utf-8')
+        html = html.replace(vfx_tag, f'<script>\n{vfx_js}\n</script>', 1)
+    return html
+
+
 def _main():
     if not _webview2_installed():
         return 1
@@ -313,7 +323,7 @@ def _main():
     sys.stdout = sys.stderr
     import webview
     bridge = _ChildBridge(output)
-    html = Path(__file__).with_name('web_settings.html').read_text(encoding='utf-8')
+    html = load_web_settings_html()
     bridge._window = webview.create_window('Live Trans Settings', html=html, js_api=bridge,
                                           width=536, height=760, min_size=(400, 410), on_top=True)
     bridge._window.events.closing += bridge._closing
