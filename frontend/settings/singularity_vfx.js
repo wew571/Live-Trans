@@ -60,10 +60,10 @@
 
     // Multi-palette Volumetric Nebula generator (Ref 1, 2, 3) with fresh random positions & colors on every Singularity entry
     const NEBULA_PALETTES = {
-      carina_crimson: { deep: '198,28,58', mid: '245,78,92', bright: '255,168,186', dust: '18,3,14', star: '255,212,224' },
-      celestial_rift: { deep: '34,158,196', mid: '242,164,114', bright: '192,244,255', dust: '12,6,26', star: '220,248,255' },
-      cosmic_cliffs: { deep: '18,88,202', mid: '26,204,232', bright: '148,250,255', dust: '5,11,28', star: '184,244,255' },
-      amethyst_gold: { deep: '146,56,228', mid: '92,158,255', bright: '255,216,154', dust: '14,5,24', star: '234,218,255' },
+      carina_crimson: { deep: '198,28,58', mid: '245,78,92', bright: '255,168,186', dust: '18,3,14', star: '255,212,224', tint: 'rgba(255,112,148,0.62)' },
+      celestial_rift: { deep: '34,158,196', mid: '242,164,114', bright: '192,244,255', dust: '12,6,26', star: '220,248,255', tint: 'rgba(98,236,242,0.62)' },
+      cosmic_cliffs: { deep: '18,88,202', mid: '26,204,232', bright: '148,250,255', dust: '5,11,28', star: '184,244,255', tint: 'rgba(84,218,255,0.64)' },
+      amethyst_gold: { deep: '146,56,228', mid: '92,158,255', bright: '255,216,154', dust: '14,5,24', star: '234,218,255', tint: 'rgba(216,142,255,0.62)' },
     };
     const NEBULA_PALETTE_KEYS = Object.keys(NEBULA_PALETTES);
     let nebulaRollSeq = 0;
@@ -93,7 +93,7 @@
       }
     }
 
-    function makeDeepCosmos(seed) {
+    function makeDeepCosmos(seed, excludedPalette = null) {
       const cw = NEB_W, ch = NEB_H;
       const nrnd = mulberry32(seed >>> 0);
       const nR = (a, b) => a + (b - a) * nrnd();
@@ -105,7 +105,10 @@
       cg.fillRect(0, 0, cw, ch);
 
       const clusterCount = 4 + (nrnd() < 0.55 ? 1 : 0);
-      const shuffled = NEBULA_PALETTE_KEYS.slice();
+      const poolKeys = excludedPalette
+        ? NEBULA_PALETTE_KEYS.filter(k => k !== excludedPalette)
+        : NEBULA_PALETTE_KEYS.slice();
+      const shuffled = poolKeys.slice();
       for (let i = shuffled.length - 1; i > 0; i--) {
         const j = Math.floor(nrnd() * (i + 1));
         [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
@@ -217,14 +220,19 @@
         drawDiffractionStar(cg, sx, sy, nR(2.2, 4.6), pal.star, cw);
       }
       cg.globalCompositeOperation = 'source-over';
-      nebulaClusters = nextClusters;
-      return c;
+      return { canvas: c, clusters: nextClusters };
     }
 
-    function regenerateNebula() {
+    function nextNebulaSeed() {
       ++nebulaRollSeq;
-      const seed = (Date.now() ^ (nebulaRollSeq * 2654435761) ^ Math.floor(Math.random() * 1e9)) >>> 0;
-      deepCosmosCanvas = makeDeepCosmos(seed);
+      return (Date.now() ^ (nebulaRollSeq * 2654435761) ^ Math.floor(Math.random() * 1e9)) >>> 0;
+    }
+
+    function regenerateNebula(excludedPalette = null) {
+      const built = makeDeepCosmos(nextNebulaSeed(), excludedPalette);
+      deepCosmosCanvas = built.canvas;
+      nebulaClusters = built.clusters;
+      return built;
     }
 
     let cosmosW = Math.max(360, win.clientWidth || 482);
@@ -294,8 +302,86 @@
     }));
     const cosmosCursor = { x: -999, y: -999, active: false, rangeDragging: false, nebulaDrift: 0 };
 
-    // Randomly-Selected Energy Flow & Cosmic Cataclysm Modes
-    const ENERGY_MODES = ['dark_lightning', 'magma_collision', 'glass_rain', 'quasar_surge', 'dimensional_rift'];
+    // 3 Opening Transition Styles (Supernova, Binary Black Hole Merger, False Vacuum Rift)
+    const INTRO_STYLES = ['supernova', 'binary_merger', 'false_vacuum'];
+    const introState = {
+      style: 'supernova',
+      last: null,
+      forced: null,
+      binarySep: 0,
+      binaryAngle: 0,
+      gravWavesFired: 0,
+      riftOpen: 0,
+      parallelCanvas: null,
+      parallelClusters: null,
+      parallelPalette: null,
+      adoptedParallel: false,
+      faultPts: [],
+    };
+    const gravWavesPool = Array.from({ length: 4 }, () => ({
+      active: false, x: 0, y: 0, age: 0, dur: 520, maxR: 540,
+    }));
+    const riftSpillStars = Array.from({ length: 28 }, () => ({
+      active: false, x: 0, y: 0, vx: 0, vy: 0, size: 1.5, hue: '220,248,255',
+    }));
+
+    function rollIntroStyle() {
+      let pick = introState.forced;
+      introState.forced = null;
+      if (!pick || !INTRO_STYLES.includes(pick)) {
+        const pool = introState.last ? INTRO_STYLES.filter(s => s !== introState.last) : INTRO_STYLES;
+        pick = pool[Math.floor(Math.random() * pool.length)];
+      }
+      introState.style = pick;
+      introState.last = pick;
+      win.dataset.singularityIntro = pick;
+      introState.binarySep = pick === 'binary_merger' ? 148 : 0;
+      introState.binaryAngle = 0;
+      introState.gravWavesFired = 0;
+      introState.riftOpen = 0;
+      introState.adoptedParallel = false;
+      for (const gw of gravWavesPool) gw.active = false;
+      for (const stStar of riftSpillStars) stStar.active = false;
+      if (pick === 'false_vacuum') {
+        const prevPal = nebulaClusters[0]?.palette || null;
+        const built = makeDeepCosmos(nextNebulaSeed(), prevPal);
+        introState.parallelCanvas = built.canvas;
+        introState.parallelClusters = built.clusters;
+        introState.parallelPalette = built.clusters[0]?.palette || 'cosmic_cliffs';
+        const pts = [];
+        for (let i = 0; i <= 8; i++) {
+          const u = i / 8;
+          const jitter = (i === 0 || i === 8) ? 0 : R(-18, 18);
+          pts.push([cosmosW * (0.12 + 0.76 * u) + jitter, cosmosH * (0.04 + 0.92 * u) - jitter * 0.5]);
+        }
+        introState.faultPts = pts;
+        const pCol = NEBULA_PALETTES[introState.parallelPalette]?.star || '220,248,255';
+        for (let i = 0; i < riftSpillStars.length; i++) {
+          const seg = pts[1 + (i % (pts.length - 2))];
+          const ang = R(0, Math.PI * 2);
+          const spd = R(44, 145);
+          Object.assign(riftSpillStars[i], {
+            active: true, x: seg[0], y: seg[1],
+            vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd,
+            size: R(1.1, 2.5), hue: pCol,
+          });
+        }
+      } else {
+        introState.parallelCanvas = null;
+        introState.parallelClusters = null;
+        introState.parallelPalette = null;
+        introState.faultPts = [];
+      }
+    }
+
+    function spawnGravWave(x, y, maxR) {
+      const slot = gravWavesPool.find(w => !w.active) || gravWavesPool[0];
+      Object.assign(slot, { active: true, x, y, age: 0, dur: 520, maxR });
+      introState.gravWavesFired += 1;
+    }
+
+    // 6 Randomly-Selected Energy Flow & Cosmic Cataclysm Modes
+    const ENERGY_MODES = ['dark_lightning', 'magma_collision', 'glass_rain', 'quasar_surge', 'dimensional_rift', 'vacuum_decay'];
     const modeState = {
       active: 'dark_lightning',
       last: null,
@@ -308,6 +394,26 @@
       riftTimer: 0,
       colPair: { active: false, phase: 'idle', ax: 0, ay: 0, bx: 0, by: 0, cx: 0, cy: 0, t: 0, flash: 0 },
     };
+    const vacuumState = {
+      phase: 'idle',
+      timer: 200,
+      x: 240,
+      y: 340,
+      r: 0,
+      maxR: 600,
+      age: 0,
+      expandDur: 500,
+      holdDur: 1650,
+      reformDur: 380,
+      bubbleCount: 0,
+      disintegrated: 0,
+      decayCanvas: null,
+      decayClusters: null,
+      decayPalette: null,
+    };
+    const decayMotes = Array.from({ length: 48 }, () => ({
+      active: false, x: 0, y: 0, vx: 0, vy: 0, age: 0, maxAge: 900, size: 1.8, hue: '148,250,255',
+    }));
     const lightningPool = Array.from({ length: 5 }, () => ({
       active: false, age: 0, dur: 200, pts: [], branch: [], hue: '164,218,255',
     }));
@@ -359,6 +465,7 @@
       for (const j of jetProjectiles) j.active = false;
       for (const rf of riftsPool) rf.active = false;
       for (const rs of riftShards) rs.active = false;
+      for (const dm of decayMotes) dm.active = false;
       modeState.colPair.active = false;
       modeState.colPair.phase = 'idle';
       modeState.colPair.flash = 0;
@@ -369,6 +476,17 @@
       modeState.surgePulse = 0;
       modeState.surgeEvents = 0;
       modeState.riftTimer = 140;
+      vacuumState.phase = 'idle';
+      vacuumState.timer = 460;
+      vacuumState.r = 0;
+      vacuumState.age = 0;
+      vacuumState.bubbleCount = 0;
+      vacuumState.disintegrated = 0;
+      vacuumState.decayCanvas = null;
+      vacuumState.decayClusters = null;
+      vacuumState.decayPalette = null;
+      win.dataset.vacuumPhase = 'idle';
+      win.style.setProperty('--decay-tint', '');
       for (const sh of glassShards) spawnGlassShard(sh, true);
       win.style.setProperty('--surge-glow', '0px');
       win.style.setProperty('--surge-alpha', '0');
@@ -639,6 +757,103 @@
         rs.x += rs.vx * dtSec;
         rs.y += rs.vy * dtSec;
       }
+
+      // Vacuum Decay phase-transition bubble (#2)
+      if (mode === 'vacuum_decay' && singFx.phase === 'divine') {
+        if (vacuumState.phase === 'idle') {
+          vacuumState.timer -= dt;
+          if (vacuumState.timer <= 0) {
+            const curPal = nebulaClusters[0]?.palette || null;
+            const built = makeDeepCosmos(nextNebulaSeed(), curPal);
+            vacuumState.decayCanvas = built.canvas;
+            vacuumState.decayClusters = built.clusters;
+            vacuumState.decayPalette = built.clusters[0]?.palette || 'cosmic_cliffs';
+            vacuumState.x = R(cosmosW * 0.22, cosmosW * 0.78);
+            vacuumState.y = R(Math.max(180, cosmosH * 0.26), Math.min(cosmosH - 120, cosmosH * 0.68));
+            vacuumState.maxR = Math.hypot(cosmosW, cosmosH) + 32;
+            vacuumState.r = 2;
+            vacuumState.age = 0;
+            vacuumState.phase = 'expanding';
+            vacuumState.bubbleCount += 1;
+            singFx.flare = Math.min(1.6, singFx.flare + 0.65);
+          }
+        } else if (vacuumState.phase === 'expanding') {
+          vacuumState.age += dt;
+          const ke = clamp(vacuumState.age / vacuumState.expandDur);
+          vacuumState.r = vacuumState.maxR * (1 - (1 - ke) ** 3);
+          const pCol = NEBULA_PALETTES[vacuumState.decayPalette]?.star || '184,244,255';
+          for (const b of bodiesPool) {
+            if (b.state === 'idle' && Math.hypot(b.x - vacuumState.x, b.y - vacuumState.y) <= vacuumState.r + 18) {
+              b.state = 'cooldown';
+              b.respawnMs = 2300;
+              vacuumState.disintegrated += 1;
+              let emitted = 0;
+              for (const dm of decayMotes) {
+                if (dm.active) continue;
+                const ang = R(0, Math.PI * 2), spd = R(24, 96);
+                Object.assign(dm, {
+                  active: true, x: b.x, y: b.y,
+                  vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd,
+                  age: 0, maxAge: R(680, 1050), size: R(1.2, 2.6), hue: pCol,
+                });
+                if (++emitted >= 12) break;
+              }
+            }
+          }
+          if (ke >= 0.35 && win.dataset.vacuumPhase !== 'shifted') {
+            win.dataset.vacuumPhase = 'shifted';
+            const tint = NEBULA_PALETTES[vacuumState.decayPalette]?.tint || 'rgba(116,255,232,0.62)';
+            win.style.setProperty('--decay-tint', tint);
+          }
+          if (ke >= 1) {
+            vacuumState.phase = 'shifted';
+            vacuumState.age = 0;
+          }
+        } else if (vacuumState.phase === 'shifted') {
+          vacuumState.age += dt;
+          if (vacuumState.age >= vacuumState.holdDur) {
+            vacuumState.phase = 'reforming';
+            vacuumState.age = 0;
+            deepCosmosCanvas = vacuumState.decayCanvas || deepCosmosCanvas;
+            nebulaClusters = vacuumState.decayClusters || nebulaClusters;
+          }
+        } else if (vacuumState.phase === 'reforming') {
+          vacuumState.age += dt;
+          if (vacuumState.age >= vacuumState.reformDur) {
+            vacuumState.phase = 'idle';
+            vacuumState.timer = 3800;
+            vacuumState.r = 0;
+            win.dataset.vacuumPhase = 'idle';
+            win.style.setProperty('--decay-tint', '');
+            for (const b of bodiesPool) {
+              if (b.state === 'cooldown') placeCelestialBody(b, false);
+            }
+          }
+        }
+      }
+      for (const dm of decayMotes) {
+        if (!dm.active) continue;
+        dm.age += dt;
+        dm.x += dm.vx * dtSec;
+        dm.y += dm.vy * dtSec;
+        dm.vx *= 0.96;
+        dm.vy *= 0.96;
+        if (dm.age >= dm.maxAge) dm.active = false;
+      }
+
+      // Gravitational wave rings from Binary Merger
+      for (const gw of gravWavesPool) {
+        if (!gw.active) continue;
+        gw.age += dt;
+        if (gw.age >= gw.dur) gw.active = false;
+      }
+      if (introState.style === 'false_vacuum' && (singFx.phase === 'supernova' || singFx.phase === 'hitstop')) {
+        for (const stStar of riftSpillStars) {
+          if (!stStar.active) continue;
+          stStar.x += stStar.vx * dtSec;
+          stStar.y += stStar.vy * dtSec;
+        }
+      }
     }
 
     function isTypingInField() {
@@ -828,6 +1043,119 @@
       }
 
       const bhX = singFx.thumbWinX, bhY = singFx.thumbWinY;
+
+      // False Vacuum Parallel Universe Portal Rift (#5) during intro
+      if (introState.style === 'false_vacuum' && introState.parallelCanvas && introState.riftOpen > 0.01 && singFx.phase !== 'divine') {
+        const pts = introState.faultPts;
+        if (pts.length >= 2) {
+          const halfW = introState.riftOpen * Math.max(cosmosW, cosmosH) * 0.78;
+          const pBg = introState.parallelCanvas;
+          cosG.save();
+          cosG.beginPath();
+          for (let i = 0; i < pts.length; i++) {
+            const px = pts[i][0] - halfW * 0.85, py = pts[i][1] + halfW * 0.55;
+            if (i === 0) cosG.moveTo(px, py); else cosG.lineTo(px, py);
+          }
+          for (let i = pts.length - 1; i >= 0; i--) {
+            const px = pts[i][0] + halfW * 0.85, py = pts[i][1] - halfW * 0.55;
+            cosG.lineTo(px, py);
+          }
+          cosG.closePath();
+          if (typeof cosG.clip === 'function') cosG.clip();
+          for (let dy = 0; dy < cosmosH; dy += NEB_H) {
+            cosG.drawImage(pBg, -ox, dy, NEB_W, NEB_H);
+            cosG.drawImage(pBg, NEB_W - ox, dy, NEB_W, NEB_H);
+          }
+          cosG.restore();
+
+          // Glowing distorted rift edges + spilling stars from parallel dimension
+          cosG.save();
+          cosG.lineCap = 'round';
+          for (const side of [-1, 1]) {
+            cosG.strokeStyle = 'rgba(136,240,255,0.82)';
+            cosG.lineWidth = 4.2;
+            cosG.beginPath();
+            for (let i = 0; i < pts.length; i++) {
+              const px = pts[i][0] + side * halfW * 0.85;
+              const py = pts[i][1] - side * halfW * 0.55;
+              if (i === 0) cosG.moveTo(px, py); else cosG.lineTo(px, py);
+            }
+            cosG.stroke();
+            cosG.strokeStyle = 'rgba(255,244,255,0.95)';
+            cosG.lineWidth = 1.6;
+            cosG.stroke();
+          }
+          for (const stStar of riftSpillStars) {
+            if (!stStar.active) continue;
+            cosG.fillStyle = `rgba(${stStar.hue},0.92)`;
+            cosG.beginPath();
+            cosG.arc(stStar.x, stStar.y, stStar.size, 0, Math.PI * 2);
+            cosG.fill();
+          }
+          cosG.restore();
+        }
+      }
+
+      // Vacuum Decay Expanding Phase-Transition Bubble (#2)
+      if ((vacuumState.phase === 'expanding' || vacuumState.phase === 'shifted' || vacuumState.phase === 'reforming') && vacuumState.decayCanvas) {
+        const dBg = vacuumState.decayCanvas;
+        cosG.save();
+        if (vacuumState.phase === 'expanding') {
+          cosG.beginPath();
+          cosG.arc(vacuumState.x, vacuumState.y, Math.max(2, vacuumState.r), 0, Math.PI * 2);
+          if (typeof cosG.clip === 'function') cosG.clip();
+        } else if (vacuumState.phase === 'reforming') {
+          cosG.globalAlpha = clamp(1 - vacuumState.age / vacuumState.reformDur);
+        }
+        for (let dy = 0; dy < cosmosH; dy += NEB_H) {
+          cosG.drawImage(dBg, -ox, dy, NEB_W, NEB_H);
+          cosG.drawImage(dBg, NEB_W - ox, dy, NEB_W, NEB_H);
+        }
+        cosG.restore();
+
+        if (vacuumState.phase === 'expanding') {
+          const ke = clamp(vacuumState.age / vacuumState.expandDur);
+          cosG.save();
+          cosG.strokeStyle = `rgba(116,255,232,${(0.95 * (1 - ke * 0.35)).toFixed(2)})`;
+          cosG.lineWidth = 5.5 * (1 - ke * 0.45);
+          cosG.beginPath();
+          cosG.arc(vacuumState.x, vacuumState.y, Math.max(2, vacuumState.r), 0, Math.PI * 2);
+          cosG.stroke();
+          cosG.strokeStyle = `rgba(255,112,216,${(0.75 * (1 - ke * 0.35)).toFixed(2)})`;
+          cosG.lineWidth = 2.4;
+          cosG.beginPath();
+          cosG.arc(vacuumState.x, vacuumState.y, Math.max(1, vacuumState.r - 5), 0, Math.PI * 2);
+          cosG.stroke();
+          cosG.restore();
+        }
+      }
+      for (const dm of decayMotes) {
+        if (!dm.active) continue;
+        const a = clamp(1 - dm.age / dm.maxAge);
+        cosG.fillStyle = `rgba(${dm.hue},${(a * 0.92).toFixed(2)})`;
+        cosG.beginPath();
+        cosG.arc(dm.x, dm.y, dm.size * (0.4 + 0.6 * a), 0, Math.PI * 2);
+        cosG.fill();
+      }
+
+      // Binary Black Hole Merger Gravitational Wave Rings (#3)
+      for (const gw of gravWavesPool) {
+        if (!gw.active) continue;
+        const k = clamp(gw.age / gw.dur);
+        const rad = 18 + (gw.maxR - 18) * easeOutCubic(k);
+        cosG.save();
+        cosG.strokeStyle = `rgba(210,192,255,${((1 - k) * 0.72).toFixed(3)})`;
+        cosG.lineWidth = 3.8 * (1 - k * 0.65);
+        cosG.beginPath();
+        cosG.ellipse(gw.x, gw.y, rad, rad * 0.88, singFx.diskAngle * 0.3, 0, Math.PI * 2);
+        cosG.stroke();
+        cosG.strokeStyle = `rgba(255,236,196,${((1 - k) * 0.52).toFixed(3)})`;
+        cosG.lineWidth = 1.4;
+        cosG.beginPath();
+        cosG.ellipse(gw.x, gw.y, rad * 0.93, rad * 0.82, singFx.diskAngle * 0.3, 0, Math.PI * 2);
+        cosG.stroke();
+        cosG.restore();
+      }
 
       for (const r of surgeRings) {
         if (!r.active) continue;
@@ -1145,6 +1473,12 @@
       thumb.style.boxShadow = '';
       win.style.setProperty('--surge-glow', '0px');
       win.style.setProperty('--surge-alpha', '0');
+      win.style.setProperty('--gv-wave', '0px');
+      win.style.setProperty('--decay-tint', '');
+      win.dataset.vacuumPhase = 'idle';
+      vacuumState.phase = 'idle';
+      vacuumState.r = 0;
+      for (const gw of gravWavesPool) gw.active = false;
       bhG.clearRect(0, 0, bhW, BH_H);
     }
 
@@ -1156,11 +1490,18 @@
         setSingPhase('off');
         return;
       }
-      regenerateNebula();
+      if (!deepCosmosCanvas) regenerateNebula();
+      rollIntroStyle();
+      if (introState.style !== 'false_vacuum') regenerateNebula();
       rollEnergyMode();
       singFx.startedAt = now();
       singFx.rippleT = 0.25;
       if (immediateDivine) {
+        if (introState.style === 'false_vacuum' && introState.parallelCanvas) {
+          deepCosmosCanvas = introState.parallelCanvas;
+          nebulaClusters = introState.parallelClusters;
+          introState.adoptedParallel = true;
+        }
         cosmosWrap.style.opacity = '1';
         cosmosWrap.style.clipPath = 'none';
         setSingPhase('divine');
@@ -1211,6 +1552,8 @@
         ? ['rgba(116,232,255,0.75)', 'rgba(222,232,255,0.85)', 'rgba(255,148,204,0.58)']
         : mode === 'dimensional_rift'
         ? ['rgba(248,88,168,0.78)', 'rgba(176,106,255,0.82)', 'rgba(255,214,148,0.65)']
+        : mode === 'vacuum_decay'
+        ? ['rgba(96,255,228,0.84)', 'rgba(255,112,216,0.82)', 'rgba(255,244,196,0.72)']
         : ['rgba(116,178,255,0.78)', 'rgba(210,164,255,0.85)', 'rgba(255,152,196,0.68)'];
 
       const baseGlow = g.createLinearGradient(0, 0, destX, 0);
@@ -1350,6 +1693,43 @@
       const x = rawX + BH_PAD;
       const cy = BH_H / 2;
       if (phase === 'implode' || phase === 'hitstop') {
+        if (introState.style === 'binary_merger') {
+          const sep = introState.binarySep;
+          const ang = introState.binaryAngle;
+          const b1x = x - Math.cos(ang) * sep, b1y = cy - Math.sin(ang) * sep * 0.42;
+          const b2x = x + Math.cos(ang) * sep, b2y = cy + Math.sin(ang) * sep * 0.42;
+          // Tidal matter bridge stretched between the two inspiraling black holes
+          const bridge = bhG.createLinearGradient(b1x, b1y, b2x, b2y);
+          bridge.addColorStop(0, 'rgba(134,196,255,0.85)');
+          bridge.addColorStop(0.5, 'rgba(255,220,175,0.92)');
+          bridge.addColorStop(1, 'rgba(224,118,255,0.85)');
+          bhG.strokeStyle = bridge;
+          bhG.lineWidth = 2.6;
+          bhG.beginPath();
+          bhG.moveTo(b1x, b1y);
+          bhG.quadraticCurveTo(x, cy - sep * 0.28, b2x, b2y);
+          bhG.stroke();
+          bhG.beginPath();
+          bhG.moveTo(b2x, b2y);
+          bhG.quadraticCurveTo(x, cy + sep * 0.28, b1x, b1y);
+          bhG.stroke();
+          for (const [bx, by, haloCol] of [[b1x, b1y, '118,186,255'], [b2x, b2y, '232,108,218']]) {
+            const hg = bhG.createRadialGradient(bx, by, 5, bx, by, 24);
+            hg.addColorStop(0, 'rgba(0,0,0,1)');
+            hg.addColorStop(0.42, 'rgba(255,244,255,0.95)');
+            hg.addColorStop(0.72, `rgba(${haloCol},0.55)`);
+            hg.addColorStop(1, `rgba(${haloCol},0)`);
+            bhG.fillStyle = hg;
+            bhG.beginPath();
+            bhG.arc(bx, by, 24, 0, Math.PI * 2);
+            bhG.fill();
+            bhG.fillStyle = '#000000';
+            bhG.beginPath();
+            bhG.arc(bx, by, 7.2, 0, Math.PI * 2);
+            bhG.fill();
+          }
+          return;
+        }
         const inten = phase === 'hitstop' ? 1 : easeOutCubic(kPhase);
         const halo = bhG.createRadialGradient(x, cy, 1, x, cy, 28 + 18 * inten);
         halo.addColorStop(0, 'rgba(255,255,255,0.98)');
@@ -1545,15 +1925,56 @@
         singFx.flare = Math.max(0, singFx.flare - dt * 0.0018);
         if (singFx.phase !== 'divine') {
           const elapsed = (t - singFx.startedAt) / S();
-          if (elapsed < 260) { if (singFx.phase !== 'implode') setSingPhase('implode'); }
-          else if (elapsed < 320) { if (singFx.phase !== 'hitstop') setSingPhase('hitstop'); }
-          else if (elapsed < 720) { if (singFx.phase !== 'supernova') setSingPhase('supernova'); }
-          else {
+          if (elapsed < 260) {
+            if (singFx.phase !== 'implode') setSingPhase('implode');
+            const ki = clamp(elapsed / 260);
+            if (introState.style === 'binary_merger') {
+              introState.binarySep = Math.max(8, 148 * (1 - ki * ki));
+              introState.binaryAngle += dt * (0.008 + 0.026 * ki);
+            } else if (introState.style === 'false_vacuum') {
+              introState.riftOpen = 0.03 + 0.12 * ki;
+            }
+          } else if (elapsed < 320) {
+            if (singFx.phase !== 'hitstop') setSingPhase('hitstop');
+            if (introState.style === 'binary_merger') {
+              introState.binarySep = 4;
+              introState.binaryAngle += dt * 0.036;
+            } else if (introState.style === 'false_vacuum') {
+              introState.riftOpen = 0.16;
+            }
+          } else if (elapsed < 720) {
+            if (singFx.phase !== 'supernova') {
+              setSingPhase('supernova');
+              if (introState.style === 'binary_merger') {
+                spawnGravWave(singFx.thumbWinX, singFx.thumbWinY, Math.max(cosmosW, cosmosH) * 1.15);
+              }
+            }
+            const ks = clamp((elapsed - 320) / 400);
+            if (introState.style === 'binary_merger') {
+              introState.binarySep = 0;
+              if (introState.gravWavesFired < 2 && ks >= 0.28) {
+                spawnGravWave(singFx.thumbWinX, singFx.thumbWinY, Math.max(cosmosW, cosmosH) * 1.1);
+              }
+              if (introState.gravWavesFired < 3 && ks >= 0.58) {
+                spawnGravWave(singFx.thumbWinX, singFx.thumbWinY, Math.max(cosmosW, cosmosH) * 1.05);
+              }
+              const gvAmp = (Math.abs(Math.sin(ks * Math.PI * 5)) * (1 - ks) * 18 + 2 * (1 - ks)).toFixed(1);
+              win.style.setProperty('--gv-wave', `${gvAmp}px`);
+            } else if (introState.style === 'false_vacuum') {
+              introState.riftOpen = 0.16 + 0.92 * easeOutCubic(ks);
+            }
+          } else {
+            if (introState.style === 'false_vacuum' && !introState.adoptedParallel && introState.parallelCanvas) {
+              deepCosmosCanvas = introState.parallelCanvas;
+              nebulaClusters = introState.parallelClusters;
+              introState.adoptedParallel = true;
+            }
             setSingPhase('divine');
             win.style.transform = '';
             win.style.transformOrigin = '';
             trackEl.style.transform = '';
             trackEl.style.transformOrigin = '';
+            win.style.setProperty('--gv-wave', '0px');
             cosmosWrap.style.clipPath = 'none';
             cosmosWrap.style.opacity = '1';
             shockwaveEl.style.opacity = '0';
@@ -1578,7 +1999,7 @@
         const sy = (1 - 0.90 * easeOutCubic(kImp)).toFixed(3);
         trackEl.style.transformOrigin = `${x.toFixed(1)}px center`;
         trackEl.style.transform = `scaleY(${sy})`;
-        knob.style.opacity = '1';
+        knob.style.opacity = introState.style === 'binary_merger' ? '0' : '1';
         thumb.style.background = 'radial-gradient(circle, #ffffff 0%, #e4f5ff 45%, #8ec5ff 78%, #ffd27d 100%)';
         thumb.style.boxShadow = '0 0 22px 7px rgba(210,242,255,.95), 0 0 38px 12px rgba(165,126,255,.72)';
         if (singFx.phase === 'implode' && !noMotion) {
@@ -1589,6 +2010,10 @@
         if (!noMotion) {
           win.style.transformOrigin = `${singFx.thumbWinX.toFixed(1)}px ${singFx.thumbWinY.toFixed(1)}px`;
           win.style.transform = `scale(${(1 - 0.013 * easeOutCubic(kImp)).toFixed(4)})`;
+        }
+        if (introState.style === 'false_vacuum') {
+          cosmosWrap.style.opacity = String((0.35 + 0.55 * kImp).toFixed(2));
+          renderCosmos();
         }
         drawSingularityTrackFx(fillWidth, singFx.phase, kImp);
         drawBlackHoleCanvas(x, singFx.phase, kImp);
@@ -1704,6 +2129,13 @@
     function diag() {
       return {
         phase: singFx.phase,
+        introStyle: introState.style,
+        introMetrics: {
+          binarySep: introState.binarySep,
+          gravWaves: gravWavesPool.reduce((n, w) => n + (w.active ? 1 : 0), 0),
+          riftOpen: introState.riftOpen,
+          parallelPalette: introState.parallelPalette,
+        },
         bhX: singFx.thumbWinX,
         bhY: singFx.thumbWinY,
         energyMode: modeState.active,
@@ -1716,6 +2148,9 @@
           surgeEvents: modeState.surgeEvents,
           surgePulse: modeState.surgePulse,
           activeRifts: riftsPool.reduce((n, rf) => n + (rf.active ? 1 : 0), 0),
+          decayBubbles: vacuumState.bubbleCount,
+          decayPhase: vacuumState.phase,
+          decayDisintegrated: vacuumState.disintegrated,
         },
         stardustCount: stardustPool.length,
         bodies: bodiesPool.map(b => ({ idx: b.idx, type: b.type, state: b.state, x: b.x, y: b.y, hitR: b.hitR, respawnMs: b.respawnMs })),
@@ -1725,9 +2160,14 @@
       };
     }
 
+    function setIntroStyle(style) {
+      if (INTRO_STYLES.includes(style)) introState.forced = style;
+    }
+
     win._setSingularityMode = mode => {
       if (ENERGY_MODES.includes(mode)) setEnergyMode(mode);
     };
+    win._setSingularityIntro = setIntroStyle;
     win._singularityDiag = diag;
 
     return {
@@ -1741,6 +2181,7 @@
       renderInactive,
       getPhase: () => singFx.phase,
       setEnergyMode,
+      setIntroStyle,
       diag,
     };
   }

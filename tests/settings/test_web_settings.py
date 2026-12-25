@@ -2466,7 +2466,7 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
 (async () => {{
   await new Promise(r => setTimeout(r, 20));
   const win = getEl('.xm-win');
-  const VALID_MODES = ['dark_lightning', 'magma_collision', 'glass_rain', 'quasar_surge', 'dimensional_rift'];
+  const VALID_MODES = ['dark_lightning', 'magma_collision', 'glass_rain', 'quasar_surge', 'dimensional_rift', 'vacuum_decay'];
   const VALID_PALETTES = ['carina_crimson', 'celestial_rift', 'cosmic_cliffs', 'amethyst_gold'];
 
   // 1. Enter Singularity repeatedly -> verify randomized nebula clusters (positions & palettes) and non-repeating 1-of-5 mode roll
@@ -2536,6 +2536,260 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
     js_file.write_text(js_harness, encoding="utf-8")
     res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"Node Singularity v2 check failed:\n{res.stderr}"
+
+
+def test_web_settings_singularity_v3_intros_and_vacuum_decay(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    session = WebSettingsSession(
+        Mock(), tmp_path,
+        OCRSettings(settings_interface="advanced", animation_enabled=True),
+        "VI", Mock(),
+    )
+    boot = _request(session, "bootstrap")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = _load_web_settings_scripts()
+    boot_json = json.dumps(boot)
+
+    js_harness = f"""
+const assert = require('assert');
+let nowMs = 0;
+let rafCb = null;
+let rafId = 1;
+const elements = new Map();
+let labelButtons = [];
+
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const props = {{}};
+  const el = {{
+    id, tagName: tag.toUpperCase(), type: '',
+    style: {{
+      transform: '', transformOrigin: '', clipPath: '', opacity: '', width: '', background: '', borderColor: '',
+      setProperty(k, v) {{ props[k] = v; this[k] = v; }},
+      getPropertyValue(k) {{ return props[k] ?? ''; }},
+    }},
+    dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ textContent: 'A' }}, {{ textContent: 'B' }}, {{ textContent: 'C' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{
+      if (id === '.xm-win') return {{ left: 0, top: 0, width: 482, height: 760 }};
+      return {{ left: 30, top: 72, width: 422, height: 42 }};
+    }},
+    clientWidth: id === '.xm-win' ? 482 : 422,
+    clientHeight: id === '.xm-win' ? 760 : 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, pointerId: 1, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{
+        scale(){{}}, clearRect(){{}}, fillRect(){{}}, strokeRect(){{}},
+        createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}},
+        beginPath(){{}}, arc(){{}}, ellipse(){{}}, moveTo(){{}}, lineTo(){{}},
+        quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}},
+        clip(){{}}, drawImage(){{}}, setLineDash(){{}},
+      }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+function stepMs(delta) {{
+  const steps = Math.max(1, Math.ceil(delta / 20));
+  const slice = delta / steps;
+  for (let i = 0; i < steps; i++) {{
+    nowMs += slice;
+    const cb = rafCb;
+    if (cb) {{ rafCb = null; cb(nowMs); }}
+  }}
+}}
+global.performance = {{ now: () => nowMs }};
+global.requestAnimationFrame = cb => {{ rafCb = cb; return ++rafId; }};
+global.cancelAnimationFrame = () => {{ rafCb = null; }};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: false, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate() {{ return {{ ok: false, message: 'Preview', color: '#f9e2af', preset: 'Singularity' }}; }},
+  async save() {{ return {{ ok: false }}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const win = getEl('.xm-win');
+  const cosmosWrap = getEl('.xm-cosmos-wrap');
+  const VALID_INTROS = ['supernova', 'binary_merger', 'false_vacuum'];
+  const VALID_PALETTES = ['carina_crimson', 'celestial_rift', 'cosmic_cliffs', 'amethyst_gold'];
+
+  // 1. Consecutive Singularity entries roll across 3 intros without immediate repeat
+  const seenIntros = [];
+  for (let i = 0; i < 4; i++) {{
+    labelButtons[5].dispatch('click');
+    stepMs(260);
+    labelButtons[6].dispatch('click');
+    stepMs(820);
+    const d = win._singularityDiag();
+    assert.ok(VALID_INTROS.includes(d.introStyle), 'unexpected introStyle: ' + d.introStyle);
+    assert.strictEqual(win.dataset.singularityIntro, d.introStyle);
+    if (seenIntros.length > 0) {{
+      assert.notStrictEqual(d.introStyle, seenIntros.at(-1), 'consecutive entries must not repeat exact intro style');
+    }}
+    seenIntros.push(d.introStyle);
+  }}
+
+  // 2. Binary Black Hole Merger intro (#3)
+  assert.strictEqual(typeof win._setSingularityIntro, 'function', 'missing win._setSingularityIntro');
+  labelButtons[5].dispatch('click');
+  stepMs(260);
+  win._setSingularityIntro('binary_merger');
+  labelButtons[6].dispatch('click');
+  stepMs(100);
+  const sepEarly = win._singularityDiag().introMetrics.binarySep;
+  assert.ok(sepEarly > 30, 'binary merger must start with two separated black holes, got ' + sepEarly);
+  stepMs(130); // 230ms (still in implode)
+  const sepLate = win._singularityDiag().introMetrics.binarySep;
+  assert.ok(sepLate < sepEarly, 'binary black holes must spiral closer together: ' + sepEarly + ' -> ' + sepLate);
+  stepMs(210); // 440ms (supernova / merger wave)
+  let dBin = win._singularityDiag();
+  assert.strictEqual(win.dataset.singularityPhase, 'supernova');
+  assert.ok(dBin.introMetrics.gravWaves >= 1, 'merger must emit gravitational wave rings, got ' + JSON.stringify(dBin.introMetrics));
+  assert.ok(cosmosWrap.style.clipPath.startsWith('circle('), 'binary_merger must preserve circle clipPath expansion');
+  assert.notStrictEqual(win.style['--gv-wave'], '0px', 'merger gravitational waves must pulse --gv-wave');
+  stepMs(420); // divine
+  assert.strictEqual(win.dataset.singularityPhase, 'divine');
+  assert.strictEqual(win.style.transform, '');
+  assert.strictEqual(win.style['--gv-wave'], '0px');
+
+  // Mid-binary-merger abort clears transform, clipPath, and --gv-wave
+  labelButtons[5].dispatch('click');
+  stepMs(260);
+  win._setSingularityIntro('binary_merger');
+  labelButtons[6].dispatch('click');
+  stepMs(440);
+  labelButtons[0].dispatch('click');
+  assert.strictEqual(win.style.transform, '');
+  assert.strictEqual(cosmosWrap.style.clipPath, '');
+  assert.strictEqual(win.style['--gv-wave'], '0px');
+
+  // 3. False Vacuum Parallel Universe intro (#5)
+  stepMs(260);
+  labelButtons[6].dispatch('click');
+  stepMs(820);
+  const prevPalette = win._singularityDiag().nebulaClusters[0].palette;
+  labelButtons[5].dispatch('click');
+  stepMs(260);
+  win._setSingularityIntro('false_vacuum');
+  labelButtons[6].dispatch('click');
+  stepMs(460); // supernova rift open
+  const dFv = win._singularityDiag();
+  assert.strictEqual(win.dataset.singularityPhase, 'supernova');
+  assert.ok(dFv.introMetrics.riftOpen > 0.2, 'false_vacuum must pry open a giant diagonal rift, got ' + JSON.stringify(dFv.introMetrics));
+  assert.ok(VALID_PALETTES.includes(dFv.introMetrics.parallelPalette), 'invalid parallelPalette: ' + dFv.introMetrics.parallelPalette);
+  assert.notStrictEqual(dFv.introMetrics.parallelPalette, prevPalette, 'parallel universe must use a distinct dominant palette');
+  assert.ok(cosmosWrap.style.clipPath.startsWith('circle('));
+  stepMs(400); // divine -> adopts new parallel universe
+  assert.strictEqual(win.dataset.singularityPhase, 'divine');
+  assert.strictEqual(win._singularityDiag().nebulaClusters[0].palette, dFv.introMetrics.parallelPalette);
+
+  // 4. Vacuum Decay mode (#2, 6th energy mode)
+  win._setSingularityMode('vacuum_decay');
+  stepMs(1050);
+  let dm = win._singularityDiag().modeMetrics;
+  assert.ok(dm.decayBubbles >= 1, 'vacuum_decay must expand a phase-transition bubble, got ' + JSON.stringify(dm));
+  assert.strictEqual(win.dataset.vacuumPhase, 'shifted', 'vacuum_decay must temporarily shift universe palette');
+  assert.ok(dm.decayDisintegrated >= 1, 'expanding vacuum bubble must disintegrate crossed celestial bodies, got ' + JSON.stringify(dm));
+
+  stepMs(2400); // reforms cosmos after temporary shift
+  assert.strictEqual(win.dataset.vacuumPhase, 'idle', 'vacuum_decay must smoothly reform cosmos after hold');
+
+  // Mid-decay abort clears vacuumPhase and --decay-tint cleanly
+  win._setSingularityMode('vacuum_decay');
+  stepMs(1050);
+  assert.strictEqual(win.dataset.vacuumPhase, 'shifted');
+  labelButtons[5].dispatch('click');
+  assert.strictEqual(win.dataset.vacuumPhase, 'idle', 'leaving Singularity mid-decay must clear vacuumPhase');
+  assert.strictEqual(win.style['--decay-tint'], '', 'leaving Singularity mid-decay must clear --decay-tint');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_v3_intros_decay.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity v3 intros/decay check failed:\n{res.stderr}"
 
 
 
