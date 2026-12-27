@@ -78,6 +78,10 @@ _EXHIBIT_CTRL_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ADVHD_RUBY_RE = re.compile(r"\{([^{}:;\r\n]{1,48})[:;][^{}:;\r\n]{1,48}\}")
+_ADVHD_NL_RE = re.compile(r"(?:\\n|%N(?![a-z]))")
+_ADVHD_CTRL_RE = re.compile(r"%(?:L[FCR]|X[A-Z]\d*|C[0-9A-Fa-f]{6}|[KP](?![a-z]))")
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -399,6 +403,12 @@ def _strip_exhibit_tags(text: str) -> str:
     return _EXHIBIT_CTRL_TAG_RE.sub("", out)
 
 
+def _strip_advhd_tags(text: str) -> str:
+    out = _ADVHD_RUBY_RE.sub(r"\1", text)
+    out = _ADVHD_NL_RE.sub("\n", out)
+    return _ADVHD_CTRL_RE.sub("", out)
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -420,6 +430,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_softpal_tags(text)
     if eid == "exhibit":
         return _strip_exhibit_tags(text)
+    if eid == "advhd":
+        return _strip_advhd_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):

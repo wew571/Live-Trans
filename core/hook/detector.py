@@ -34,6 +34,7 @@ EngineId = Literal[
     "nscripter",
     "softpal",
     "exhibit",
+    "advhd",
     "unity",
     "dotnet",
     "webview",
@@ -134,6 +135,13 @@ _EXHIBIT_PROFILE = EngineProfile(
     "exhibit",
     "ExHIBIT",
     ("exhibit.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_ADVHD_PROFILE = EngineProfile(
+    "advhd",
+    "AdvHD / WillPlus",
+    ("advhd.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -992,6 +1000,166 @@ def _is_exhibit(roots: list[Path]) -> bool:
     return has_pe_export(resident_dll, _EXHIBIT_RESIDENT_EXPORTS)
 
 
+_ADVHD_COMPETING_ARC_MAGICS = (
+    b"PackFile",
+    b"BURIKO ARC20",
+    b"MajiroArcV",
+    b"ARCX",
+    b"SARC",
+    b"ARCV",
+    b"GXP\x00",
+)
+
+_ADVHD_ARC_CANDIDATE_NAMES = (
+    "rio.arc",
+    "rio1.arc",
+    "script.arc",
+    "script2.arc",
+    "chip1.arc",
+    "sysgraphic.arc",
+)
+
+_ADVHD_ARCHIVE_INNER_EXTS = (
+    ".ws2",
+    ".wsc",
+    ".lua",
+    ".inc",
+    ".pna",
+    ".mos",
+    ".ogg",
+    ".wav",
+    ".png",
+    ".fx",
+    ".wip",
+    ".msk",
+    ".txt",
+    ".dat",
+    ".bin",
+)
+
+
+def _is_advhd_v2_arc(path: Path) -> bool:
+    """Validate AdvHD v2 .arc binary header (uint32 count, uint32 index_size, offset==0, UTF-16LE name)."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 24:
+            return False
+        with path.open("rb") as fh:
+            hdr = fh.read(512)
+    except OSError:
+        return False
+
+    if len(hdr) < 24:
+        return False
+    for magic in _ADVHD_COMPETING_ARC_MAGICS:
+        if hdr.startswith(magic):
+            return False
+
+    file_count, index_size = struct.unpack_from("<II", hdr, 0)
+    if file_count < 1 or file_count > 200_000:
+        return False
+    if index_size < file_count * 10 or 8 + index_size > file_size:
+        return False
+
+    first_size, first_offset = struct.unpack_from("<II", hdr, 8)
+    if first_offset != 0 or first_size == 0 or 8 + index_size + first_size > file_size:
+        return False
+
+    # First entry name is a NUL-terminated UTF-16LE filename starting at offset 16.
+    end = 16
+    limit = min(len(hdr) - 1, 16 + 256)
+    found_nul = False
+    while end < limit:
+        if hdr[end] == 0 and hdr[end + 1] == 0:
+            found_nul = True
+            break
+        end += 2
+    if not found_nul or end <= 16:
+        return False
+
+    try:
+        first_name = hdr[16:end].decode("utf-16-le")
+    except UnicodeDecodeError:
+        return False
+
+    lower_name = first_name.strip().lower()
+    if len(lower_name) < 3 or "." not in lower_name:
+        return False
+    if any(ord(ch) < 0x20 for ch in lower_name):
+        return False
+    return lower_name.endswith(_ADVHD_ARCHIVE_INNER_EXTS)
+
+
+def _pe_has_advhd_markers(exe_path: Path) -> bool:
+    """Read-only check for WillPlus / AdvHD version strings in executable metadata."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    markers = (
+        b"A\x00d\x00v\x00H\x00D\x00",
+        b"W\x00i\x00l\x00l\x00P\x00l\x00u\x00s\x00",
+        b"LegacyGame__lua_",
+    )
+    return any(marker in data for marker in markers)
+
+
+def _is_advhd(exe_path: Path, roots: list[Path]) -> bool:
+    if exe_path.name.lower() == "advhd.exe":
+        return True
+
+    for root in roots:
+        if _find_case_insensitive_file(root, "advhdlang.dll") is not None:
+            return True
+        if _find_case_insensitive_file(root, "advhd.ini") is not None:
+            return True
+        dll_dir = root / "dll"
+        if dll_dir.is_dir() and _find_case_insensitive_file(dll_dir, "advhdlang.dll") is not None:
+            return True
+
+    for root in roots:
+        for arc_name in _ADVHD_ARC_CANDIDATE_NAMES:
+            arc = _find_case_insensitive_file(root, arc_name)
+            if arc is not None and _is_advhd_v2_arc(arc):
+                return True
+        try:
+            for entry in root.iterdir():
+                if not entry.is_file():
+                    continue
+                low = entry.name.lower()
+                if low.startswith("scn") and low.endswith(".arc") and _is_advhd_v2_arc(entry):
+                    return True
+        except OSError:
+            pass
+
+    # Legacy AdvHD v1 fallback (non-competing Rio.arc + Chip/Pna/SysGraphic.arc + PE marker)
+    for root in roots:
+        rio = _find_case_insensitive_file(root, "rio.arc")
+        if rio is None:
+            continue
+        has_companion = any(
+            _find_case_insensitive_file(root, nm) is not None
+            for nm in ("chip.arc", "chip1.arc", "pna.arc", "sysgraphic.arc")
+        )
+        if not has_companion:
+            continue
+        try:
+            with rio.open("rb") as fh:
+                head = fh.read(16)
+        except OSError:
+            continue
+        if any(head.startswith(m) for m in _ADVHD_COMPETING_ARC_MAGICS):
+            continue
+        if _pe_has_advhd_markers(exe_path):
+            return True
+
+    return False
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1295,6 +1463,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _SOFTPAL_PROFILE
     if _is_exhibit(roots):
         return _EXHIBIT_PROFILE
+    if _is_advhd(exe_path, roots):
+        return _ADVHD_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):
