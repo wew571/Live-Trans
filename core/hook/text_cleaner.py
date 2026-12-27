@@ -72,6 +72,12 @@ _NSCRIPTER_LIGATURES = str.maketrans(
 _SOFTPAL_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _SOFTPAL_TAG_RE = re.compile(r"<(?:(?:bkcolor|color|size)\s*=[^<>]*|/?(?:b|i|u))?>", re.IGNORECASE)
 
+_EXHIBIT_RUBY_RE = re.compile(r"《([^《》:\r\n]{1,48}):[^《》:\r\n]{1,48}》")
+_EXHIBIT_CTRL_TAG_RE = re.compile(
+    r"\{/?(?:CH|POS|MOV|[CPLUISTWEV])(?::[^{}\r\n]*)?\}",
+    re.IGNORECASE,
+)
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -388,6 +394,11 @@ def _strip_softpal_tags(text: str) -> str:
     return _SOFTPAL_TAG_RE.sub("", out)
 
 
+def _strip_exhibit_tags(text: str) -> str:
+    out = _EXHIBIT_RUBY_RE.sub(r"\1", text)
+    return _EXHIBIT_CTRL_TAG_RE.sub("", out)
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -407,6 +418,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_nscripter_tags(text)
     if eid == "softpal":
         return _strip_softpal_tags(text)
+    if eid == "exhibit":
+        return _strip_exhibit_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):

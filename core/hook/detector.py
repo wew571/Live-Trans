@@ -33,6 +33,7 @@ EngineId = Literal[
     "rgss",
     "nscripter",
     "softpal",
+    "exhibit",
     "unity",
     "dotnet",
     "webview",
@@ -126,6 +127,13 @@ _SOFTPAL_PROFILE = EngineProfile(
     "softpal",
     "Softpal / Pal",
     ("softpal.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_EXHIBIT_PROFILE = EngineProfile(
+    "exhibit",
+    "ExHIBIT",
+    ("exhibit.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -940,6 +948,50 @@ def _is_softpal(roots: list[Path]) -> bool:
     return False
 
 
+_EXHIBIT_RESIDENT_EXPORTS = frozenset(
+    {
+        b"?setHistory@RetouchPrintManager@@QAEXHHPBD0K@Z",
+        b"?setHistory@RetouchPrintManager@@QEAAXHHPBD0K@Z",
+        b"?printSub@RetouchPrintManager@@AAEXPBDK@Z",
+        b"?printEx@RetouchPrintManager@@QAEXHHPBD0KK@Z",
+        b"?printEx@RetouchPrintManager@@QEAAXHHPBD0KK@Z",
+        b"?printEx@RetouchPrintManager@@QAEXHHPBD0KK0@Z",
+        b"?printEx@RetouchPrintManager@@QEAAXHHPBD0KK0@Z",
+        b"?print@RetouchPrintManager@@QAEXHHPBD0_NK@Z",
+    }
+)
+
+
+def _is_exhibit(roots: list[Path]) -> bool:
+    resident_dll: Path | None = None
+    for root in roots:
+        resident_dll = _find_case_insensitive_file(root, "resident.dll")
+        if resident_dll is not None:
+            break
+        dll_dir = root / "dll"
+        if dll_dir.is_dir():
+            resident_dll = _find_case_insensitive_file(dll_dir, "resident.dll")
+            if resident_dll is not None:
+                break
+
+    if resident_dll is None:
+        return False
+
+    for root in roots:
+        if _find_case_insensitive_file(root, "exhibit.ini") is not None:
+            return True
+        if _has_file_matching(root, lambda n: n.endswith((".rld", ".gyu", ".gy2"))):
+            return True
+        rld_dir = root / "rld"
+        if rld_dir.is_dir() and _has_file_matching(rld_dir, lambda n: n.endswith(".rld")):
+            return True
+        res_dir = root / "res"
+        if res_dir.is_dir() and _has_file_matching(res_dir, lambda n: n.endswith((".gyu", ".gy2"))):
+            return True
+
+    return has_pe_export(resident_dll, _EXHIBIT_RESIDENT_EXPORTS)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1241,6 +1293,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _NSCRIPTER_PROFILE
     if _is_softpal(roots):
         return _SOFTPAL_PROFILE
+    if _is_exhibit(roots):
+        return _EXHIBIT_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):
