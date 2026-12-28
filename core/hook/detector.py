@@ -36,6 +36,7 @@ EngineId = Literal[
     "exhibit",
     "advhd",
     "bgi",
+    "catsystem2",
     "unity",
     "dotnet",
     "webview",
@@ -150,6 +151,13 @@ _BGI_PROFILE = EngineProfile(
     "bgi",
     "BGI / Ethornell",
     ("bgi.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_CATSYSTEM2_PROFILE = EngineProfile(
+    "catsystem2",
+    "CatSystem2",
+    ("catsystem2.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -1236,6 +1244,99 @@ def _is_bgi(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_bgi_markers(exe_path)
 
 
+_CS2_EXE_NAMES = ("cs2.exe", "cs2_debug.exe", "catsystem2.exe")
+_CS2_MARKER_DLLS = ("cs2conf.dll", "cs2confx.dll")
+_CS2_PRIORITY_INT_NAMES = ("scene.int", "config.int", "fes.int", "kcs.int")
+_CS2_SUBDIRS = ("GameData", "data", "boot", "scene")
+
+
+def _has_file_magic(path: Path, magic: bytes) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(len(magic)) == magic
+    except OSError:
+        return False
+
+
+def _dir_has_catsystem2_files(directory: Path) -> bool:
+    for dll_name in _CS2_MARKER_DLLS:
+        if _find_case_insensitive_file(directory, dll_name) is not None:
+            return True
+
+    checked: set[Path] = set()
+    for int_name in _CS2_PRIORITY_INT_NAMES:
+        arc = _find_case_insensitive_file(directory, int_name)
+        if arc is not None:
+            checked.add(arc)
+            if _has_file_magic(arc, b"KIF\x00"):
+                return True
+
+    int_checked = 0
+    hg3_checked = 0
+    cst_checked = 0
+    for entry in _iter_entries(directory):
+        if entry in checked:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            low = entry.name.lower()
+        except OSError:
+            continue
+        if low.endswith(".int") and int_checked < 16:
+            int_checked += 1
+            if _has_file_magic(entry, b"KIF\x00"):
+                return True
+        elif low.endswith(".hg3") and hg3_checked < 8:
+            hg3_checked += 1
+            if _has_file_magic(entry, b"HG-3"):
+                return True
+        elif low.endswith(".cst") and cst_checked < 8:
+            cst_checked += 1
+            if _has_file_magic(entry, b"CatScene"):
+                return True
+    return False
+
+
+def _pe_has_catsystem2_markers(exe_path: Path) -> bool:
+    """Read-only check for CatSystem2 / CoreSystem2 signatures in executable metadata."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    markers = (
+        b"CoreSystem2",
+        b"C\x00o\x00r\x00e\x00S\x00y\x00s\x00t\x00e\x00m\x002\x00",
+        b".?AVkcTaskStringPlane2@@",
+        b".?AVkcTaskStringPlaneUTF8@@",
+        b".?AVkcFEScriptObjLogString@@",
+    )
+    return any(marker in data for marker in markers)
+
+
+def _is_catsystem2(exe_path: Path, roots: list[Path]) -> bool:
+    if exe_path.name.lower() in _CS2_EXE_NAMES:
+        return True
+
+    for root in roots:
+        if _dir_has_catsystem2_files(root):
+            return True
+        for sub_name in _CS2_SUBDIRS:
+            sub = root / sub_name
+            if not sub.is_dir():
+                continue
+            if sub_name.lower() in ("gamedata", "data") and _find_case_insensitive_file(sub, "cs2.exe") is not None:
+                return True
+            if _dir_has_catsystem2_files(sub):
+                return True
+
+    return _pe_has_catsystem2_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1543,6 +1644,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _ADVHD_PROFILE
     if _is_bgi(exe_path, roots):
         return _BGI_PROFILE
+    if _is_catsystem2(exe_path, roots):
+        return _CATSYSTEM2_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):

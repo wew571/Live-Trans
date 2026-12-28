@@ -97,6 +97,16 @@ _BGI_CTRL_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CS2_RUBY_RE = re.compile(r"\[([^[\]/\r\n]{1,48})/[^[\]/\r\n]{1,48}\]")
+_CS2_NL_RE = re.compile(r"\\[nr](?![A-Za-z])")
+_CS2_CTRL_RE = re.compile(
+    r"\\(?:pc|pl|pr|fn|wf|wp|tl|tr|tc|fr|fl)(?![A-Za-z]);?"
+    r"|\\(?:fc|cl|c)[0-9a-fA-F]{1,8};?"
+    r"|\\(?:f|s|w)[+-]?\d+(?:;|\b)?"
+    r"|\\[@kp](?![A-Za-z])"
+    r"|[\uffff\uf8f1-\uf8f3]"
+)
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -430,6 +440,12 @@ def _strip_bgi_tags(text: str) -> str:
     return _BGI_RUBY_RE.sub(r"\1", out)
 
 
+def _strip_catsystem2_tags(text: str) -> str:
+    out = _CS2_RUBY_RE.sub(r"\1", text)
+    out = _CS2_NL_RE.sub("\n", out)
+    return _CS2_CTRL_RE.sub("", out)
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -455,6 +471,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_advhd_tags(text)
     if eid == "bgi":
         return _strip_bgi_tags(text)
+    if eid == "catsystem2":
+        return _strip_catsystem2_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
