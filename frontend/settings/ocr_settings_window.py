@@ -403,7 +403,19 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._update_settings = None
         self._save_enabled = True
         self._ready = False
+        self._singularity_model_id = _DEFAULT_SINGULARITY_MODEL.id
+        self._singularity_speculative = _DEFAULT_SINGULARITY_MODEL.default_speculative
+        self._singularity_deck_visible = False
         self._flow_options = {self._texts[flow]: flow for flow in (FLOW_PIVOT, FLOW_NLLB_VINAI, FLOW_DIRECT)}
+        self._backend_options = {
+            self._texts["qwen_backend_auto"]: QWEN_BACKEND_AUTO,
+            self._texts["qwen_backend_vulkan"]: QWEN_BACKEND_VULKAN,
+            self._texts["qwen_backend_cuda"]: QWEN_BACKEND_CUDA,
+        }
+        self._singularity_model_options = {spec.label: spec.id for spec in SINGULARITY_MODELS}
+        self._singularity_spec_options = {
+            self._texts[f"qwen_spec_{code}"]: code for code in SINGULARITY_SPEC_OPTIONS
+        }
 
         self.title(self._texts["title"])
         self.transient(parent)
@@ -474,6 +486,90 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.preset_name.pack(anchor="w", padx=14)
         self.summary = ctk.CTkLabel(self.levels, text="", text_color="#bac2de", justify="left", wraplength=405)
         self.summary.pack(anchor="w", padx=14, pady=(0, 6))
+
+        self.singularity_deck = ctk.CTkFrame(self.levels, fg_color="transparent")
+        self._sing_deck_divider = ctk.CTkFrame(self.singularity_deck, height=1, fg_color=_STANDARD.border)
+        self._sing_deck_divider.pack(fill="x", pady=(0, 6))
+        sing_grid = ctk.CTkFrame(self.singularity_deck, fg_color="transparent")
+        sing_grid.pack(fill="x")
+        sing_grid.grid_columnconfigure(0, weight=1, uniform="sing")
+        sing_grid.grid_columnconfigure(1, weight=1, uniform="sing")
+        caption_font = ctk.CTkFont(size=11)
+
+        sing_model_cell = ctk.CTkFrame(sing_grid, fg_color="transparent")
+        sing_model_cell.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 5))
+        sing_model_lbl = ctk.CTkLabel(sing_model_cell, text=self._texts["singularity_model"], font=caption_font, height=16)
+        sing_model_lbl.pack(anchor="w")
+        self._muted_labels.append(sing_model_lbl)
+        self.sing_model_menu = ctk.CTkOptionMenu(
+            sing_model_cell, values=list(self._singularity_model_options), height=26,
+            command=self._on_singularity_model_change,
+        )
+        self.sing_model_menu.set(_DEFAULT_SINGULARITY_MODEL.label)
+        self.sing_model_menu.pack(fill="x", pady=(2, 0))
+
+        sing_quant_cell = ctk.CTkFrame(sing_grid, fg_color="transparent")
+        sing_quant_cell.grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=(0, 5))
+        sing_quant_lbl = ctk.CTkLabel(sing_quant_cell, text=self._texts["qwen_quant"], font=caption_font, height=16)
+        sing_quant_lbl.pack(anchor="w")
+        self._muted_labels.append(sing_quant_lbl)
+        self.sing_quant_menu = ctk.CTkOptionMenu(
+            sing_quant_cell, values=list(_DEFAULT_SINGULARITY_MODEL.quants), height=26,
+            command=self._on_singularity_quant_change,
+        )
+        self.sing_quant_menu.set(_DEFAULT_SINGULARITY_MODEL.default_quant)
+        self.sing_quant_menu.pack(fill="x", pady=(2, 0))
+
+        sing_spec_cell = ctk.CTkFrame(sing_grid, fg_color="transparent")
+        sing_spec_cell.grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=(0, 5))
+        sing_spec_lbl = ctk.CTkLabel(sing_spec_cell, text=self._texts["qwen_speculative"], font=caption_font, height=16)
+        sing_spec_lbl.pack(anchor="w")
+        self._muted_labels.append(sing_spec_lbl)
+        self.sing_spec_menu = ctk.CTkOptionMenu(
+            sing_spec_cell, values=list(self._singularity_spec_options), height=26,
+            command=self._on_singularity_spec_change,
+        )
+        self.sing_spec_menu.set(_label_for(self._singularity_spec_options, self._singularity_speculative))
+        self.sing_spec_menu.pack(fill="x", pady=(2, 0))
+
+        sing_backend_cell = ctk.CTkFrame(sing_grid, fg_color="transparent")
+        sing_backend_cell.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(0, 5))
+        sing_backend_lbl = ctk.CTkLabel(sing_backend_cell, text=self._texts["qwen_backend"], font=caption_font, height=16)
+        sing_backend_lbl.pack(anchor="w")
+        self._muted_labels.append(sing_backend_lbl)
+        self.sing_backend_menu = ctk.CTkOptionMenu(
+            sing_backend_cell, values=list(self._backend_options), height=26,
+            command=self._on_singularity_backend_change,
+        )
+        self.sing_backend_menu.set(_label_for(self._backend_options, settings.qwen_backend))
+        self.sing_backend_menu.pack(fill="x", pady=(2, 0))
+
+        sing_temp_row = ctk.CTkFrame(self.singularity_deck, fg_color="transparent")
+        sing_temp_row.pack(fill="x", pady=(1, 4))
+        sing_temp_lbl = ctk.CTkLabel(sing_temp_row, text=self._texts["qwen_temperature"], height=20)
+        sing_temp_lbl.pack(side="left")
+        self._primary_labels.append(sing_temp_lbl)
+        self.sing_temp_value = ctk.CTkLabel(
+            sing_temp_row, text=f"{settings.qwen_temperature:.1f}", width=32, anchor="e",
+        )
+        self.sing_temp_value.pack(side="right")
+        self._primary_labels.append(self.sing_temp_value)
+        self.sing_temp_slider = ctk.CTkSlider(
+            sing_temp_row, from_=QWEN_TEMPERATURE_MIN, to=QWEN_TEMPERATURE_MAX,
+            number_of_steps=15, width=116, height=16, command=self._on_singularity_temp_change,
+        )
+        self.sing_temp_slider.set(settings.qwen_temperature)
+        self.sing_temp_slider.pack(side="right", padx=(0, 6))
+
+        sing_rule_row = ctk.CTkFrame(self.singularity_deck, fg_color="transparent")
+        sing_rule_row.pack(fill="x", pady=(0, 2))
+        self.sing_rule_label = ctk.CTkLabel(sing_rule_row, text="", anchor="w")
+        self.sing_rule_label.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._muted_labels.append(self.sing_rule_label)
+        self.sing_manage_rules_button = ctk.CTkButton(
+            sing_rule_row, text=self._texts["manage_rules"], width=124, height=26, command=self._manage_rules,
+        )
+        self.sing_manage_rules_button.pack(side="right")
 
         interface_row = ctk.CTkFrame(body, fg_color="transparent")
         interface_row.pack(fill="x", pady=(0, 5))
@@ -615,7 +711,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.context_text = StringVar(self, str(settings.qwen_context))
         self.context_entry = ctk.CTkEntry(self.context_frame, textvariable=self.context_text)
         self.context_entry.pack(fill="x")
-        quant_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        self._quant_row = quant_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
         quant_row.pack(fill="x", pady=(8, 0))
         quant_label = ctk.CTkLabel(quant_row, text=self._texts["qwen_quant"])
         quant_label.pack(side="left")
@@ -625,16 +721,11 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         )
         self.quant_menu.set(settings.qwen_quant)
         self.quant_menu.pack(side="right")
-        backend_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        self._backend_row = backend_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
         backend_row.pack(fill="x", pady=(8, 0))
         backend_label = ctk.CTkLabel(backend_row, text=self._texts["qwen_backend"])
         backend_label.pack(side="left")
         self._field_labels["qwen_backend"] = backend_label
-        self._backend_options = {
-            self._texts["qwen_backend_auto"]: QWEN_BACKEND_AUTO,
-            self._texts["qwen_backend_vulkan"]: QWEN_BACKEND_VULKAN,
-            self._texts["qwen_backend_cuda"]: QWEN_BACKEND_CUDA,
-        }
         self.backend_menu = ctk.CTkOptionMenu(
             backend_row, values=list(self._backend_options), width=176, command=self._update_selection,
         )
@@ -663,7 +754,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         )
         self._muted_labels.append(self.speculative_hint)
         self._speculative_row = speculative_row
-        temperature_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        self._temperature_row = temperature_row = ctk.CTkFrame(self.context_frame, fg_color="transparent")
         temperature_row.pack(fill="x", pady=(8, 0))
         temperature_label = ctk.CTkLabel(temperature_row, text=self._texts["qwen_temperature"])
         temperature_label.pack(side="left")
@@ -685,7 +776,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         )
         self.temperature_hint.pack(fill="x", pady=(2, 0))
         self._muted_labels.append(self.temperature_hint)
-        toggles = ctk.CTkFrame(self.context_frame, fg_color="transparent")
+        self._qwen_toggles_row = toggles = ctk.CTkFrame(self.context_frame, fg_color="transparent")
         toggles.pack(fill="x", pady=(8, 0))
         self.thinking_checkbox = ctk.CTkCheckBox(
             toggles, text=self._texts["qwen_thinking"], command=self._update_selection,
@@ -711,7 +802,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.vision_fast_checkbox.select()
         self.active_rule_label = ctk.CTkLabel(self.context_frame, text="", anchor="w", wraplength=380)
         self.active_rule_label.pack(fill="x", pady=(8, 2))
-        shared_rule_hint = ctk.CTkLabel(
+        self._shared_rule_hint = shared_rule_hint = ctk.CTkLabel(
             self.context_frame, text=self._texts["shared_rule_hint"], text_color="#bac2de",
             anchor="w", justify="left", wraplength=380,
         )
@@ -978,7 +1069,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                   self.thinking_checkbox, self.vision_checkbox, *switches)
         actions = (
             self.translation_color_button, self.translation_color_reset,
-            self.manage_rules_button, self.save_button,
+            self.manage_rules_button, self.sing_manage_rules_button, self.save_button,
             *(w for w in (self.game_dictionary_button, self.speaker_boxes_button, self.game_script_button) if w is not None),
         )
         muted = tuple(self._muted_labels)
@@ -1060,11 +1151,13 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.levels.configure(fg_color=theme.surface, border_color=theme.border)
             self.slider.set_surface_color(theme.surface)
             self.level_divider.configure(fg_color=theme.border)
+            self._sing_deck_divider.configure(fg_color=theme.border)
             self._show_ultimate_sky(animated and theme is _PRESET_APPEARANCES["Ultimate"])
             for menu in (
                 self.interface_menu, self.font_scale_menu, self.crop_count_menu,
                 self.det_menu, self.rec_menu, self.flow_menu, self.ja_menu,
                 self.quant_menu, self.backend_menu, self.speculative_menu,
+                self.sing_model_menu, self.sing_quant_menu, self.sing_spec_menu, self.sing_backend_menu,
             ):
                 menu.configure(
                     fg_color=theme.control, button_color=theme.hover,
@@ -1074,7 +1167,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 entry.configure(border_color=theme.border)
             for button in (
                 self.translation_color_button, self.translation_color_reset,
-                self.manage_rules_button, self.save_button,
+                self.manage_rules_button, self.sing_manage_rules_button, self.save_button,
                 self.game_dictionary_button, self.speaker_boxes_button, self.game_script_button,
             ):
                 if button is not None:
@@ -1092,7 +1185,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             ):
                 if switch is not None:
                     switch.configure(progress_color=accent)
-            for slider in (self.bg_opacity_slider, self.temperature_slider):
+            for slider in (self.bg_opacity_slider, self.temperature_slider, self.sing_temp_slider):
                 slider.configure(
                     progress_color=accent,
                     button_color=theme.control if is_standard else theme.border,
@@ -1123,11 +1216,12 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.slider.set(index)
         self._locked_flow = name in _LOCKED_FLOW_PRESETS
         if name == SINGULARITY_PRESET_NAME:
-            self._qwen_model = PREVIEW_QWEN_LIVE_V1
-            quants = list(_qwen_quants_for(self._qwen_model))
+            spec = singularity_model_spec(self._singularity_model_id) or _DEFAULT_SINGULARITY_MODEL
+            self._qwen_model = spec.id
+            quants = list(spec.quants)
             if self.quant_menu.cget("values") != quants:
                 self.quant_menu.configure(values=quants)
-            self.quant_menu.set(DEFAULT_QWEN_QUANT)
+            self.quant_menu.set(spec.default_quant)
             self.det_menu.set(_label_for(_OCR_OPTIONS, "medium"))
             self.rec_menu.set(_label_for(_OCR_OPTIONS, "medium"))
             self.flow_menu.set(_label_for(self._flow_options, FLOW_DIRECT))
@@ -1175,8 +1269,95 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._update_selection()
 
     def _on_temperature_change(self, value):
-        self.temperature_value.configure(text=f"{normalize_qwen_temperature(value):.1f}")
+        norm = normalize_qwen_temperature(value)
+        formatted = f"{norm:.1f}"
+        self.temperature_value.configure(text=formatted)
+        self.sing_temp_slider.set(norm)
+        self.sing_temp_value.configure(text=formatted)
         self._update_selection()
+
+    def _on_singularity_model_change(self, label):
+        variant = self._singularity_model_options.get(label)
+        spec = singularity_model_spec(variant) if variant else None
+        if spec is None:
+            return
+        self._qwen_model = self._singularity_model_id = spec.id
+        quants = list(spec.quants)
+        if self.quant_menu.cget("values") != quants:
+            self.quant_menu.configure(values=quants)
+        if self.quant_menu.get() not in quants:
+            self.quant_menu.set(spec.default_quant)
+        if self._singularity_speculative not in spec.speculatives:
+            self._singularity_speculative = spec.default_speculative
+        self._update_selection()
+
+    def _on_singularity_quant_change(self, quant):
+        self.quant_menu.set(quant)
+        self._update_selection()
+
+    def _on_singularity_spec_change(self, label):
+        code = self._singularity_spec_options.get(label)
+        if code is not None:
+            self._singularity_speculative = code
+            self._update_selection()
+
+    def _on_singularity_backend_change(self, label):
+        self.backend_menu.set(label)
+        self._update_selection()
+
+    def _on_singularity_temp_change(self, value):
+        norm = normalize_qwen_temperature(value)
+        formatted = f"{norm:.1f}"
+        self.temperature_slider.set(norm)
+        self.temperature_value.configure(text=formatted)
+        self.sing_temp_value.configure(text=formatted)
+        self._update_selection()
+
+    def _sync_singularity_deck(self, direct):
+        active = direct and is_singularity_model(self._qwen_model)
+        if active:
+            if not self.singularity_deck.winfo_manager():
+                self.singularity_deck.pack(fill="x", padx=14, pady=(0, 8), after=self.summary)
+            for widget in (
+                self._quant_row, self._backend_row, self._speculative_row, self.speculative_hint,
+                self._temperature_row, self.temperature_hint,
+                self.active_rule_label, self._shared_rule_hint, self.manage_rules_button,
+            ):
+                if widget.winfo_manager():
+                    widget.pack_forget()
+            spec = singularity_model_spec(self._qwen_model) or _DEFAULT_SINGULARITY_MODEL
+            self.sing_model_menu.set(spec.label)
+            quants = list(spec.quants)
+            if list(self.sing_quant_menu.cget("values")) != quants:
+                self.sing_quant_menu.configure(values=quants)
+            self.sing_quant_menu.set(self.quant_menu.get())
+            spec_labels = [self._texts[f"qwen_spec_{code}"] for code in spec.speculatives]
+            if list(self.sing_spec_menu.cget("values")) != spec_labels:
+                self.sing_spec_menu.configure(values=spec_labels)
+            if self._singularity_speculative not in spec.speculatives:
+                self._singularity_speculative = spec.default_speculative
+            self.sing_spec_menu.set(self._texts[f"qwen_spec_{self._singularity_speculative}"])
+            self.sing_backend_menu.set(self.backend_menu.get())
+            norm_temp = normalize_qwen_temperature(self.temperature_slider.get())
+            self.sing_temp_slider.set(norm_temp)
+            self.sing_temp_value.configure(text=f"{norm_temp:.1f}")
+        else:
+            if self.singularity_deck.winfo_manager():
+                self.singularity_deck.pack_forget()
+            if not self._quant_row.winfo_manager():
+                self._quant_row.pack(fill="x", pady=(8, 0), after=self.context_entry)
+                self._backend_row.pack(fill="x", pady=(8, 0), after=self._quant_row)
+                self._speculative_row.pack(fill="x", pady=(8, 0), after=self._backend_row)
+                self._temperature_row.pack(fill="x", pady=(8, 0), after=self._speculative_row)
+                self.temperature_hint.pack(fill="x", pady=(2, 0), after=self._temperature_row)
+            if not self.active_rule_label.winfo_manager():
+                self.active_rule_label.pack(fill="x", pady=(8, 2))
+                self._shared_rule_hint.pack(fill="x", pady=(0, 4), after=self.active_rule_label)
+                self.manage_rules_button.pack(fill="x", after=self._shared_rule_hint)
+        if active != self._singularity_deck_visible:
+            self._singularity_deck_visible = active
+            if self._ready:
+                self._fit_to_work_area()
 
     def _history_value(self):
         try:
@@ -1215,7 +1396,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.vision_checkbox.configure(state=state)
         show_hint = flow == FLOW_DIRECT and not vision_supported
         if show_hint and not self.vision_hint.winfo_manager():
-            self.vision_hint.pack(fill="x", before=self.active_rule_label)
+            self.vision_hint.pack(fill="x", after=self._qwen_toggles_row)
         elif not show_hint:
             self.vision_hint.pack_forget()
         if not vision_supported and self.vision_checkbox.get():
@@ -1224,7 +1405,8 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         script_on = self.game_script_switch is not None and bool(self.game_script_switch.get())
         if using_vision:
             if not self.vision_fast_checkbox.winfo_manager():
-                self.vision_fast_checkbox.pack(anchor="w", pady=(6, 0), before=self.active_rule_label)
+                anchor = self.vision_hint if self.vision_hint.winfo_manager() else self._qwen_toggles_row
+                self.vision_fast_checkbox.pack(anchor="w", pady=(6, 0), after=anchor)
             fast_state = "disabled" if script_on else "normal"
             if self.vision_fast_checkbox.cget("state") != fast_state:
                 self.vision_fast_checkbox.configure(state=fast_state)
@@ -1263,10 +1445,11 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             if flow == FLOW_DIRECT:
                 return None
             context = self._original.qwen_context
-        if flow == FLOW_DIRECT and self._qwen_model == PREVIEW_QWEN_LIVE_V1:
+        if flow == FLOW_DIRECT and is_singularity_model(self._qwen_model):
             return None
-        qwen_model = self._original.qwen_model if self._qwen_model == PREVIEW_QWEN_LIVE_V1 else self._qwen_model
-        qwen_quant = self._original.qwen_quant if self._qwen_model == PREVIEW_QWEN_LIVE_V1 else self.quant_menu.get()
+        sing_active = is_singularity_model(self._qwen_model)
+        qwen_model = self._original.qwen_model if sing_active else self._qwen_model
+        qwen_quant = self._original.qwen_quant if sing_active else self.quant_menu.get()
         using_vision = flow == FLOW_DIRECT and bool(self.vision_checkbox.get())
         game_dictionary_enabled = (
             False if using_vision
@@ -1314,7 +1497,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
 
     def _update_rule_label(self):
         name = self._selected_rule.name if self._selected_rule else self._texts["no_rule"]
-        self.active_rule_label.configure(text=self._texts["active_rule"].format(name=name))
+        text = self._texts["active_rule"].format(name=name)
+        self.active_rule_label.configure(text=text)
+        if hasattr(self, "sing_rule_label"):
+            self.sing_rule_label.configure(text=text)
 
     def _select_rule(self, rule):
         self._selected_rule = rule
@@ -1398,17 +1584,16 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                     self.game_dictionary_switch.pack(anchor="w", pady=(8, 0))
                 self._sync_game_dictionary_visibility()
         self.bg_opacity_value.configure(text=f"{round(self.bg_opacity_slider.get())}%")
-        self.temperature_value.configure(text=f"{normalize_qwen_temperature(self.temperature_slider.get()):.1f}")
+        norm_temp = normalize_qwen_temperature(self.temperature_slider.get())
+        self.temperature_value.configure(text=f"{norm_temp:.1f}")
+        self.sing_temp_value.configure(text=f"{norm_temp:.1f}")
         qwen_label = f"{_QWEN_MODEL_NAMES[self._qwen_model]} {self.quant_menu.get()}"
         self.context_label.configure(text=self._texts["context"].format(model=qwen_label))
-        if direct and self._qwen_model == PREVIEW_QWEN_LIVE_V1:
+        sing_direct = direct and is_singularity_model(self._qwen_model)
+        if sing_direct:
             preset = (
                 SINGULARITY_PRESET_NAME
-                if (
-                    _OCR_OPTIONS[self.det_menu.get()],
-                    _OCR_OPTIONS[self.rec_menu.get()],
-                    self.quant_menu.get(),
-                ) == ("medium", "medium", DEFAULT_QWEN_QUANT)
+                if (_OCR_OPTIONS[self.det_menu.get()], _OCR_OPTIONS[self.rec_menu.get()]) == ("medium", "medium")
                 else None
             )
         else:
@@ -1427,7 +1612,15 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         else:
             ocr = f"PP-OCRv6 · {self.det_menu.get().split()[-1]} det · {self.rec_menu.get().split()[-1]} rec"
         route = self._texts[FLOW_DIRECT]
-        if direct:
+        if sing_direct:
+            spec_code = self._singularity_speculative
+            base_trans = f"{_QWEN_MODEL_NAMES[self._qwen_model]} · {self.quant_menu.get()}"
+            translator = (
+                f"{base_trans} · {self._texts[f'qwen_spec_{spec_code}']}"
+                if spec_code and spec_code != SINGULARITY_SPEC_NONE
+                else base_trans
+            )
+        elif direct:
             translator = qwen_label
         elif flow == FLOW_NLLB_VINAI:
             translator = "NLLB Custom ONNX · VinAI v2"
@@ -1435,10 +1628,15 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             translator = f"{self.ja_menu.get()} → VinAI v2"
             route = f"{self._texts[flow]} · {self._texts['english_direct']}"
         self.summary.configure(text=f"{ocr}\n{translator}\n{route}")
+        self._sync_singularity_deck(direct)
         self._sync_speculative_hint(direct, using_vision)
         self._check_selection(settings)
 
     def _sync_speculative_hint(self, direct, using_vision):
+        if direct and is_singularity_model(self._qwen_model):
+            if self.speculative_hint.winfo_manager():
+                self.speculative_hint.pack_forget()
+            return
         mode = self._speculative_options[self.speculative_menu.get()]
         hint = ""
         if direct and mode != QWEN_SPEC_NONE:

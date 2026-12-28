@@ -1372,7 +1372,7 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         canvas.event_generate("<ButtonRelease-1>", x=int(right), y=y)
         assert slider.get() == 6
         assert dialog.preset_name.cget("text") == "Singularity"
-        assert "Qwen3.5-4B-Live-Trans v1 Q4_K_M" in dialog.summary.cget("text")
+        assert "Singularity Live v1 · Q4_K_M · Live EAGLE 3 v5" in dialog.summary.cget("text")
         assert "Nhật → Việt · Anh → Việt" in dialog.summary.cget("text")
         assert dialog.save_button.cget("state") == "disabled"
         assert "Live EAGLE 3" in dialog.status.cget("text")
@@ -1391,7 +1391,7 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         assert dialog.preset_name.cget("text") == "Extreme"
         assert dialog.save_button.cget("state") == "normal"
 
-        # Native OCRSettingsWindow Singularity preview interactions: Vision disabled, spec hint, custom edits, flow switch
+        # Native OCRSettingsWindow Singularity preview interactions: Vision disabled, deck controls, custom edits, flow switch
         dialog.vision_checkbox.select()
         dialog._update_selection()
         assert bool(dialog.vision_checkbox.get()) is True
@@ -1400,10 +1400,10 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         assert bool(dialog.vision_checkbox.get()) is False
         assert dialog.vision_checkbox.cget("state") == "disabled"
         assert dialog.vision_hint.winfo_manager()
-        dialog.speculative_menu.set("Live EAGLE 3 v3")
-        dialog._update_selection()
-        assert dialog.speculative_hint.winfo_manager()
-        dialog.quant_menu.set("Q5_K_M")
+        assert dialog.singularity_deck.winfo_manager()
+        dialog.sing_quant_menu.set("Q5_K_M")
+        dialog._on_singularity_quant_change("Q5_K_M")
+        assert dialog.preset_name.cget("text") == "Singularity"
         dialog.det_menu.set("PP-OCRv6 Small")
         dialog._update_selection()
         assert slider.get() == 6
@@ -1414,6 +1414,95 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         dialog._update_selection()
         assert slider.get() == 1
         assert dialog.save_button.cget("state") == "normal"
+    finally:
+        dialog.destroy()
+
+
+def test_tkinter_singularity_model_deck_controls_dedup_and_speculative_isolation(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    dashboard, _, _ = panel
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(
+        dashboard, "_ocr_settings",
+        OCRSettings(
+            flow="direct", qwen_model="4b", qwen_quant="UD-Q5_K_XL",
+            qwen_speculative="eagle3_v2", settings_interface="advanced", animation_enabled=True,
+        ),
+    )
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        # 1. On Ultra: Singularity deck hidden, all 5 Advanced Qwen controls packed inside context_frame
+        assert not dialog.singularity_deck.winfo_manager()
+        for widget in (
+            dialog._quant_row, dialog._backend_row, dialog._speculative_row,
+            dialog._temperature_row, dialog.temperature_hint,
+            dialog.active_rule_label, dialog._shared_rule_hint, dialog.manage_rules_button,
+        ):
+            assert widget.winfo_manager(), f"Expected {widget} to be packed on Ultra"
+
+        # 2. Switch to Singularity: deck appears in self.levels, 5 duplicate blocks hide in context_frame
+        dialog.preset_buttons[6].invoke()
+        assert dialog.singularity_deck.winfo_manager()
+        for widget in (
+            dialog._quant_row, dialog._backend_row, dialog._speculative_row, dialog.speculative_hint,
+            dialog._temperature_row, dialog.temperature_hint,
+            dialog.active_rule_label, dialog._shared_rule_hint, dialog.manage_rules_button,
+        ):
+            assert not widget.winfo_manager(), f"Expected {widget} to hide inside Advanced on Singularity"
+
+        assert list(dialog.sing_model_menu.cget("values")) == ["Singularity Live v1"]
+        assert list(dialog.sing_quant_menu.cget("values")) == ["IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
+        assert list(dialog.sing_spec_menu.cget("values")) == ["Không", "Live EAGLE 3 v4", "Live EAGLE 3 v5"]
+        assert dialog.sing_spec_menu.get() == "Live EAGLE 3 v5"
+        assert "Singularity Live v1 · Q4_K_M · Live EAGLE 3 v5" in dialog.summary.cget("text")
+
+        # 3. Switch Quant & EAGLE 3 v4 across all quants -> keeps Singularity badge and updates summary
+        dialog.sing_quant_menu.set("IQ4_XS")
+        dialog._on_singularity_quant_change("IQ4_XS")
+        dialog.sing_spec_menu.set("Live EAGLE 3 v4")
+        dialog._on_singularity_spec_change("Live EAGLE 3 v4")
+        assert dialog.preset_name.cget("text") == "Singularity"
+        assert "Singularity Live v1 · IQ4_XS · Live EAGLE 3 v4" in dialog.summary.cget("text")
+
+        dialog.sing_spec_menu.set("Không")
+        dialog._on_singularity_spec_change("Không")
+        assert "EAGLE" not in dialog.summary.cget("text")
+        assert "Singularity Live v1 · IQ4_XS" in dialog.summary.cget("text")
+
+        # 4. Edit GPU backend and Temperature from Singularity deck -> syncs with standard Qwen controls
+        dialog.sing_spec_menu.set("Live EAGLE 3 v5")
+        dialog._on_singularity_spec_change("Live EAGLE 3 v5")
+        dialog.sing_backend_menu.set("CUDA 12 (NVIDIA)")
+        dialog._on_singularity_backend_change("CUDA 12 (NVIDIA)")
+        dialog.sing_temp_slider.set(0.4)
+        dialog._on_singularity_temp_change(0.4)
+        assert dialog.sing_temp_value.cget("text") == "0.4"
+        assert dialog.temperature_value.cget("text") == "0.4"
+        assert dialog.backend_menu.get() == "CUDA 12 (NVIDIA)"
+
+        # 5. Leave Singularity back to Ultra: deck hides, 5 Advanced blocks restore,
+        #    backend/temp carry over, standard speculative restores to Live EAGLE 3 v2 (no v5 leak!), and Save works
+        dialog.preset_buttons[3].invoke()
+        assert not dialog.singularity_deck.winfo_manager()
+        for widget in (
+            dialog._quant_row, dialog._backend_row, dialog._speculative_row,
+            dialog._temperature_row, dialog.temperature_hint,
+            dialog.active_rule_label, dialog._shared_rule_hint, dialog.manage_rules_button,
+        ):
+            assert widget.winfo_manager(), f"Expected {widget} to restore on Ultra"
+        assert dialog.backend_menu.get() == "CUDA 12 (NVIDIA)"
+        assert dialog.temperature_value.cget("text") == "0.4"
+        assert dialog.speculative_menu.get() == "Live EAGLE 3 v2"
+        sel = dialog._selection()
+        assert sel is not None
+        assert sel.qwen_backend == "cuda"
+        assert sel.qwen_temperature == 0.4
+        assert sel.qwen_speculative == "eagle3_v2"
     finally:
         dialog.destroy()
 
