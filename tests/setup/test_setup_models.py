@@ -88,7 +88,7 @@ def test_direct_inventory_requires_qwen_and_its_runtime_instead_of_pivot_models(
     settings_path = OCRSettings._path(tmp_path)
     legacy = json.loads(settings_path.read_text(encoding="utf-8"))
     settings_path.write_text(json.dumps(legacy | {"qwen_backend": "cuda-python"}), encoding="utf-8")
-    direct = {"live-ocr-medium-det", "live-ocr-medium-rec", "live-translate-qwen-ud-q5_k_xl", "live-qwen-runtime"}
+    direct = {"live-ocr-det", "live-ocr-rec", "live-translate-qwen-ud-q5_k_xl", "live-qwen-runtime"}
     assert {item.key for item in model_items(tmp_path)} == direct
     startup = model_items(tmp_path, include_optional=True)
     assert {item.key for item in startup if not item.optional} == direct

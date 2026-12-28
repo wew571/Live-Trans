@@ -1,7 +1,7 @@
 from pathlib import Path
 
 APP_NAME = "Live Trans"
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.2.2"
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "frontend" / "assets"
 APP_ICON_PATH = ASSETS_DIR / "live-trans.ico"
 

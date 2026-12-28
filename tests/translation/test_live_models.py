@@ -126,11 +126,11 @@ def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_pat
     } == {
         "Flash": ("small", "small", "mitsua", "pivot", "4b"),
         "Medium": ("medium", "small", "mitsua", "nllb-vinai", "4b"),
-        "High": ("medium", "medium", "mitsua", "direct", "2b"),
-        "Ultra": ("medium", "medium", "mitsua", "direct", "4b"),
-        "Extreme": ("medium", "medium", "mitsua", "direct", "9b"),
-        "Ultimate": ("medium", "medium", "mitsua", "direct", "27b"),
-        "Singularity": ("medium", "medium", "mitsua", "direct", "4b-live-v1"),
+        "High": ("small", "small", "mitsua", "direct", "2b"),
+        "Ultra": ("small", "small", "mitsua", "direct", "4b"),
+        "Extreme": ("small", "small", "mitsua", "direct", "9b"),
+        "Ultimate": ("small", "small", "mitsua", "direct", "27b"),
+        "Singularity": ("small", "small", "mitsua", "direct", "4b-live-v1"),
     }
     assert PRESETS["Singularity"].qwen_quant == "Q4_K_M"
     assert PRESETS["Singularity"].qwen_speculative == "eagle3_v5"
@@ -145,7 +145,7 @@ def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_pat
     for no_v5_quant in ("Q5_K_M", "Q6_K", "Q8_0"):
         with pytest.raises(ValueError):
             OCRSettings(flow="direct", qwen_model="4b-live-v1", qwen_quant=no_v5_quant, qwen_speculative="eagle3_v5")
-        assert OCRSettings(det="medium", rec="medium", flow="direct", qwen_model="4b-live-v1", qwen_quant=no_v5_quant, qwen_speculative="eagle3_v4").preset == "Singularity"
+        assert OCRSettings(det="small", rec="small", flow="direct", qwen_model="4b-live-v1", qwen_quant=no_v5_quant, qwen_speculative="eagle3_v4").preset == "Singularity"
     for std_model in ("2b", "4b", "9b", "27b"):
         for bad_std_spec in ("eagle3_v4", "eagle3_v5"):
             with pytest.raises(ValueError):
@@ -156,19 +156,19 @@ def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_pat
     legacy_pivot = OCRSettings.load(tmp_path)
     assert legacy_pivot == OCRSettings("medium", "medium", "nllb")
     assert legacy_pivot.preset is None
-    file.write_text('{"det":"medium","rec":"medium","flow":"direct"}', encoding="utf-8")
+    file.write_text('{"det":"small","rec":"small","flow":"direct"}', encoding="utf-8")
     loaded_legacy_direct = OCRSettings.load(tmp_path)
     assert loaded_legacy_direct == replace(PRESETS["Ultra"], qwen_quant="Q4_K_M")
     assert loaded_legacy_direct.preset == "Ultra"
     assert PRESETS["Ultra"].qwen_quant == "UD-Q5_K_XL"
-    direct = OCRSettings("medium", "medium", "nllb", "direct", 25000)
+    direct = OCRSettings("small", "small", "nllb", "direct", 25000)
     direct.save(tmp_path)
     assert OCRSettings.load(tmp_path) == direct
     assert direct.preset == "Ultra"
     for name, preset in PRESETS.items():
         preset.save(tmp_path)
         assert OCRSettings.load(tmp_path).preset == name
-    assert OCRSettings("small", "medium", flow="direct").preset is None
+    assert OCRSettings("medium", "small", flow="direct").preset is None
     assert PRESETS["Ultra"].qwen_context == 3000
     for invalid in (999, 25001, True, "3000"):
         with pytest.raises(ValueError):
@@ -2145,7 +2145,7 @@ def test_qwen_temperature_validation_persistence_and_worker_hot_update(
     from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, PRESETS
     from core.translation import live_models
 
-    s = OCRSettings(det="medium", rec="medium", flow="direct", qwen_model="2b", qwen_temperature=0.1 + 0.2)
+    s = OCRSettings(det="small", rec="small", flow="direct", qwen_model="2b", qwen_temperature=0.1 + 0.2)
     assert s.qwen_temperature == 0.3
     assert s.preset == "High"
     assert s.same_pipeline_as(PRESETS["High"])

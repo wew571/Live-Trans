@@ -99,7 +99,7 @@ def test_bootstrap_and_save_use_real_presets_and_rule_snapshot(tmp_path, monkeyp
     assert _request(session, "validate", draft) == {"ok": True, "message": "", "preset": "Ultimate"}
     assert OCRSettings.load(tmp_path) == OCRSettings()
     assert _request(session, "save", draft)["ok"]
-    expected = OCRSettings(det="medium", rec="medium", flow="direct",
+    expected = OCRSettings(det="small", rec="small", flow="direct",
                            qwen_model="27b", qwen_context=5200, qwen_rule=rule)
     assert OCRSettings.load(tmp_path) == expected
     applied.assert_called_once_with(expected)
@@ -1305,7 +1305,7 @@ def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_reco
     assert boot["qwen_option_labels"]["spec_eagle3_v5"] == "Live EAGLE 3 v5"
 
     base_draft = _draft(OCRSettings()) | {
-        "det": "medium", "rec": "medium", "flow": "direct",
+        "det": "small", "rec": "small", "flow": "direct",
         "qwen_model": "4b-live-v1", "qwen_quant": "Q4_K_M", "qwen_speculative": "eagle3_v5",
     }
 
@@ -1357,8 +1357,8 @@ def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_reco
     assert (saved_sing.qwen_model, saved_sing.qwen_quant, saved_sing.qwen_speculative) == ("4b-live-v1", "Q4_K_M", "eagle3_v5")
     assert applied.call_count == 1
 
-    # Editing OCR det away from medium/medium switches preset to None (Custom) and saves cleanly
-    assert _request(session_vi, "validate", base_draft | {"det": "small"}) == {"ok": True, "message": "", "preset": None}
+    # Editing OCR det away from small/small switches preset to None (Custom) and saves cleanly
+    assert _request(session_vi, "validate", base_draft | {"det": "medium"}) == {"ok": True, "message": "", "preset": None}
     assert _request(session_vi, "save", base_draft | {"qwen_quant": "Q5_K_M", "qwen_speculative": "eagle3_v4"}) == {
         "ok": True, "message": "", "preset": "Singularity",
     }
@@ -1488,9 +1488,9 @@ const api = {{
   async validate(d) {{
     validated.push(d);
     if (d.flow === 'direct' && d.qwen_model === '4b-live-v1' && d.qwen_speculative === 'eagle3_v5') {{
-      return {{ ok: false, message: '{expected_missing}', color: '#f9e2af', preset: d.det === 'medium' && d.rec === 'medium' ? 'Singularity' : null }};
+      return {{ ok: false, message: '{expected_missing}', color: '#f9e2af', preset: d.det === 'small' && d.rec === 'small' ? 'Singularity' : null }};
     }}
-    return {{ ok: true, message: '', preset: d.det === 'medium' && d.rec === 'medium' && d.flow === 'direct' && d.qwen_model === '4b-live-v1' ? 'Singularity' : null }};
+    return {{ ok: true, message: '', preset: d.det === 'small' && d.rec === 'small' && d.flow === 'direct' && d.qwen_model === '4b-live-v1' ? 'Singularity' : null }};
   }},
   async save() {{ return {{ ok: true }}; }},
   async close() {{}},
@@ -1539,7 +1539,7 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
 
   // Changing det marks Custom while keeping Singularity tier
   const detEl = getEl('#det');
-  detEl.value = 'small';
+  detEl.value = 'medium';
   detEl.dispatch('change');
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
@@ -2314,7 +2314,7 @@ global.window = {{
   labelButtons[6].dispatch('click');
   stepMs(820);
   const det = getEl('#det');
-  det.value = 'small';
+  det.value = 'medium';
   det.dispatch('change');
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(win.dataset.tier, 'singularity');

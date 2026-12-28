@@ -510,12 +510,12 @@ def _crop_values(values, defaults):
 PRESETS = {
     "Flash": OCRSettings(),
     "Medium": OCRSettings(det="medium", rec="small", flow=FLOW_NLLB_VINAI),
-    "High": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_model=QWEN_2B),
-    "Ultra": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_quant="UD-Q5_K_XL"),
-    "Extreme": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_model=QWEN_9B),
-    "Ultimate": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_model=QWEN_27B),
+    "High": OCRSettings("small", "small", flow=FLOW_DIRECT, qwen_model=QWEN_2B),
+    "Ultra": OCRSettings("small", "small", flow=FLOW_DIRECT, qwen_quant="UD-Q5_K_XL"),
+    "Extreme": OCRSettings("small", "small", flow=FLOW_DIRECT, qwen_model=QWEN_9B),
+    "Ultimate": OCRSettings("small", "small", flow=FLOW_DIRECT, qwen_model=QWEN_27B),
     "Singularity": OCRSettings(
-        "medium", "medium", flow=FLOW_DIRECT,
+        "small", "small", flow=FLOW_DIRECT,
         qwen_model=QWEN_4B_LIVE_V1, qwen_quant=DEFAULT_QWEN_QUANT,
         qwen_speculative=QWEN_SPEC_EAGLE3_V5,
     ),

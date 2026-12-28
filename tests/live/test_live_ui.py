@@ -820,7 +820,7 @@ def test_settings_ultra_saves_only_when_required_items_are_ready(panel, tmp_path
     dialog = dashboard._settings_window
     dialog._choose_preset(3)
     assert dialog.preset_name.cget("text") == "Ultra"
-    assert dialog.det_menu.get() == dialog.rec_menu.get() == "PP-OCRv6 Medium"
+    assert dialog.det_menu.get() == dialog.rec_menu.get() == "PP-OCRv6 Small"
     dialog.save_button.invoke()
 
     if not ready:
@@ -1286,7 +1286,7 @@ def test_advanced_direct_flow_retains_context_and_marks_a_custom_preset(panel, t
     dialog = dashboard._settings_window
     dialog.advanced_button.invoke()
     dialog._choose_preset(3)
-    dialog.det_menu.set("PP-OCRv6 Small")
+    dialog.det_menu.set("PP-OCRv6 Medium")
     dialog._update_selection()
     assert dialog.preset_name.cget("text") == "Tùy chỉnh"
     assert dialog.context_entry.winfo_manager()
@@ -1298,7 +1298,7 @@ def test_advanced_direct_flow_retains_context_and_marks_a_custom_preset(panel, t
     dialog.save_button.invoke()
     assert not dialog.winfo_exists()
     assert OCRSettings.load(tmp_path) == OCRSettings(
-        rec="medium", flow="direct", qwen_context=5200, qwen_quant="UD-Q5_K_XL",
+        det="medium", rec="small", flow="direct", qwen_context=5200, qwen_quant="UD-Q5_K_XL",
     )
 
 
@@ -1409,7 +1409,7 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         assert list(dialog.sing_spec_menu.cget("values")) == ["Không", "Live EAGLE 3 v4"]
         assert dialog.sing_spec_menu.get() == "Live EAGLE 3 v4"
         assert "Live EAGLE 3 v4 · Q5_K_M (Singularity · Live Medium)" in dialog.status.cget("text")
-        dialog.det_menu.set("PP-OCRv6 Small")
+        dialog.det_menu.set("PP-OCRv6 Medium")
         dialog._update_selection()
         assert slider.get() == 6
         assert dialog.preset_name.cget("text") == "Tùy chỉnh"
@@ -1528,7 +1528,7 @@ def test_tkinter_singularity_model_deck_controls_dedup_and_speculative_isolation
     monkeypatch.setattr(
         dashboard, "_ocr_settings",
         OCRSettings(
-            det="medium", rec="medium", flow="direct",
+            det="small", rec="small", flow="direct",
             qwen_model="4b-live-v1", qwen_quant="IQ4_XS", qwen_speculative="eagle3_v5",
         ),
     )
@@ -1678,7 +1678,7 @@ def test_settings_tier_text_colors_follow_preset_and_reset(panel, tmp_path, monk
 
         dialog.preset_buttons[3].invoke()
         ultra = colors()
-        dialog.det_menu.set("PP-OCRv6 Small")
+        dialog.det_menu.set("PP-OCRv6 Medium")
         dialog._update_selection()
         assert dialog.preset_name.cget("text") == "Tùy chỉnh"
         assert colors() == ultra
@@ -1794,7 +1794,7 @@ def test_matching_medium_by_advanced_edits_locks_the_flow(panel, tmp_path, monke
     dialog = dashboard._settings_window
     try:
         dialog.flow_menu.set("Nhật → Việt · Anh → Việt (NLLB + VinAI)")
-        dialog.rec_menu.set("PP-OCRv6 Small")
+        dialog.det_menu.set("PP-OCRv6 Medium")
         dialog._update_selection()
         assert dialog.preset_name.cget("text") == "Medium"
         assert dialog.flow_menu.cget("state") == "disabled"

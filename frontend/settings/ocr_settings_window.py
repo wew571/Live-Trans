@@ -171,8 +171,8 @@ def singularity_models_payload() -> list[dict]:
 
 
 _SINGULARITY_PRESET_FIELDS = {
-    "det": "medium",
-    "rec": "medium",
+    "det": "small",
+    "rec": "small",
     "ja_model": DEFAULT_JA_MODEL,
     "flow": FLOW_DIRECT,
     "qwen_model": _DEFAULT_SINGULARITY_MODEL.id,
@@ -1293,8 +1293,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self._singularity_speculative = _clamp_singularity_speculative(
                 spec.speculatives_for(spec.default_quant), self._singularity_speculative,
             )
-            self.det_menu.set(_label_for(_OCR_OPTIONS, "medium"))
-            self.rec_menu.set(_label_for(_OCR_OPTIONS, "medium"))
+            sing_preset = PRESETS[SINGULARITY_PRESET_NAME]
+            self.det_menu.set(_label_for(_OCR_OPTIONS, sing_preset.det))
+            self.rec_menu.set(_label_for(_OCR_OPTIONS, sing_preset.rec))
             self.flow_menu.set(_label_for(self._flow_options, FLOW_DIRECT))
             self._update_selection()
             return
@@ -1703,9 +1704,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 _singularity_speculatives_for(self._qwen_model, self.quant_menu.get()),
                 self._singularity_speculative,
             )
+            sing_preset = PRESETS[SINGULARITY_PRESET_NAME]
             preset = (
                 SINGULARITY_PRESET_NAME
-                if (_OCR_OPTIONS[self.det_menu.get()], _OCR_OPTIONS[self.rec_menu.get()]) == ("medium", "medium")
+                if (_OCR_OPTIONS[self.det_menu.get()], _OCR_OPTIONS[self.rec_menu.get()]) == (sing_preset.det, sing_preset.rec)
                 else None
             )
         else:

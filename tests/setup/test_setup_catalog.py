@@ -50,7 +50,7 @@ def test_quick_inventory_includes_optional_project_libraries_before_only_flash_m
         "live-ocr-det", "live-ocr-rec", "live-ocr-tiny-det",
     ]
     assert {item.key for item in catalog.required} == {
-        "live:ctranslate2", "live-ocr-medium-det", "live-ocr-medium-rec",
+        "live:ctranslate2", "live-ocr-det", "live-ocr-rec",
         "live-translate-qwen-ud-q5_k_xl", "live-qwen-runtime", "live-ocr-tiny-det",
     }
 

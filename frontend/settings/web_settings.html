@@ -449,17 +449,17 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
 <script src="singularity_vfx.js"></script>
 <script>
 (() => {
-  const OCR_MM = ['PP-OCRv6', 'Medium det', 'Medium rec'];
+  const OCR_SS = ['PP-OCRv6', 'Small det', 'Small rec'];
   const PIVOT = ['Nhật → Anh → Việt', 'Anh → Việt'];
   const DIRECT = ['Nhật → Việt', 'Anh → Việt'];
   const P = [
-    { name: 'Flash', ocr: ['PP-OCRv6', 'Small det', 'Small rec'], model: ['Mitsua ElanMT', 'VinAI v2'], sep: ' → ', route: PIVOT },
+    { name: 'Flash', ocr: OCR_SS, model: ['Mitsua ElanMT', 'VinAI v2'], sep: ' → ', route: PIVOT },
     { name: 'Medium', ocr: ['PP-OCRv6', 'Medium det', 'Small rec'], model: ['NLLB Custom ONNX', 'VinAI v2'], sep: ' · ', route: DIRECT },
-    { name: 'High', ocr: OCR_MM, model: ['Qwen3.5-2B', 'Q4_K_M'], sep: ' ', route: DIRECT },
-    { name: 'Ultra', ocr: OCR_MM, model: ['Qwen3.5-4B', 'Q4_K_M'], sep: ' ', route: DIRECT },
-    { name: 'Extreme', ocr: OCR_MM, model: ['Qwen3.5-9B', 'Q4_K_M'], sep: ' ', route: DIRECT },
-    { name: 'Ultimate', ocr: OCR_MM, model: ['Qwen3.8-27B', 'Q4_K_M'], sep: ' ', route: DIRECT },
-    { name: 'Singularity', ocr: OCR_MM, model: ['Singularity · Live Medium', 'Q4_K_M', 'Live EAGLE 3 v5'], sep: ' · ', route: DIRECT },
+    { name: 'High', ocr: OCR_SS, model: ['Qwen3.5-2B', 'Q4_K_M'], sep: ' ', route: DIRECT },
+    { name: 'Ultra', ocr: OCR_SS, model: ['Qwen3.5-4B', 'Q4_K_M'], sep: ' ', route: DIRECT },
+    { name: 'Extreme', ocr: OCR_SS, model: ['Qwen3.5-9B', 'Q4_K_M'], sep: ' ', route: DIRECT },
+    { name: 'Ultimate', ocr: OCR_SS, model: ['Qwen3.8-27B', 'Q4_K_M'], sep: ' ', route: DIRECT },
+    { name: 'Singularity', ocr: OCR_SS, model: ['Singularity · Live Medium', 'Q4_K_M', 'Live EAGLE 3 v5'], sep: ' · ', route: DIRECT },
   ];
   const W = 422, START = 14, HIGH = 2, ULTRA = 3, EXTREME = 4, ULTIMATE = 5, SINGULARITY = 6, LAST = 6, SEG = (W - 2 * START) / LAST;
   const GATES = [ULTRA, EXTREME, ULTIMATE, SINGULARITY];
@@ -1814,11 +1814,11 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         presets: [
           { name: 'Flash', det: 'small', rec: 'small', ja_model: 'mitsua', flow: 'pivot', qwen_model: '4b', qwen_quant: 'Q4_K_M' },
           { name: 'Medium', det: 'medium', rec: 'small', ja_model: 'mitsua', flow: 'nllb-vinai', qwen_model: '4b', qwen_quant: 'Q4_K_M' },
-          { name: 'High', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '2b', qwen_quant: 'Q4_K_M' },
-          { name: 'Ultra', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b', qwen_quant: 'UD-Q5_K_XL' },
-          { name: 'Extreme', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '9b', qwen_quant: 'Q4_K_M' },
-          { name: 'Ultimate', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '27b', qwen_quant: 'Q4_K_M' },
-          { name: 'Singularity', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b-live-v1', qwen_quant: 'Q4_K_M', qwen_speculative: 'eagle3_v5' },
+          { name: 'High', det: 'small', rec: 'small', ja_model: 'mitsua', flow: 'direct', qwen_model: '2b', qwen_quant: 'Q4_K_M' },
+          { name: 'Ultra', det: 'small', rec: 'small', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b', qwen_quant: 'UD-Q5_K_XL' },
+          { name: 'Extreme', det: 'small', rec: 'small', ja_model: 'mitsua', flow: 'direct', qwen_model: '9b', qwen_quant: 'Q4_K_M' },
+          { name: 'Ultimate', det: 'small', rec: 'small', ja_model: 'mitsua', flow: 'direct', qwen_model: '27b', qwen_quant: 'Q4_K_M' },
+          { name: 'Singularity', det: 'small', rec: 'small', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b-live-v1', qwen_quant: 'Q4_K_M', qwen_speculative: 'eagle3_v5' },
         ],
       };
       backend.options[0].textContent = singBackend.options[0].textContent = boot.qwen_option_labels.backend_auto;
