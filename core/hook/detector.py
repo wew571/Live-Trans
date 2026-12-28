@@ -35,6 +35,7 @@ EngineId = Literal[
     "softpal",
     "exhibit",
     "advhd",
+    "bgi",
     "unity",
     "dotnet",
     "webview",
@@ -142,6 +143,13 @@ _ADVHD_PROFILE = EngineProfile(
     "advhd",
     "AdvHD / WillPlus",
     ("advhd.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_BGI_PROFILE = EngineProfile(
+    "bgi",
+    "BGI / Ethornell",
+    ("bgi.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -1160,6 +1168,74 @@ def _is_advhd(exe_path: Path, roots: list[Path]) -> bool:
     return False
 
 
+_BGI_ARC_MAGICS = (b"BURIKO ARC20", b"PackFile    ")
+_BGI_PRIORITY_ARC_NAMES = ("sysgrp.arc", "sysprg.arc", "system.arc", "data01000.arc")
+_BGI_MARKER_FILES = ("bgi.gdb", "bgi.hvl", "bgi.itl")
+_BGI_EXE_NAMES = ("bgi.exe", "ethornell.exe")
+
+
+def _has_bgi_arc_magic(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(12)
+        return head in _BGI_ARC_MAGICS
+    except OSError:
+        return False
+
+
+def _pe_has_bgi_markers(exe_path: Path) -> bool:
+    """Read-only check for BGI / Ethornell signatures in executable metadata."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    markers = (
+        b"Ethornell - BURIKO General Interpreter",
+        b"BurikoGeneralInterpreter",
+        b".?AVCProcDspMsgEx@@",
+    )
+    return any(marker in data for marker in markers)
+
+
+def _is_bgi(exe_path: Path, roots: list[Path]) -> bool:
+    if exe_path.name.lower() in _BGI_EXE_NAMES:
+        return True
+
+    for root in roots:
+        for marker in _BGI_MARKER_FILES:
+            if _find_case_insensitive_file(root, marker) is not None:
+                return True
+
+        checked: set[Path] = set()
+        for arc_name in _BGI_PRIORITY_ARC_NAMES:
+            arc = _find_case_insensitive_file(root, arc_name)
+            if arc is not None:
+                checked.add(arc)
+                if _has_bgi_arc_magic(arc):
+                    return True
+
+        extra_checked = 0
+        for entry in _iter_entries(root):
+            if entry in checked:
+                continue
+            try:
+                if not entry.is_file() or not entry.name.lower().endswith(".arc"):
+                    continue
+            except OSError:
+                continue
+            if _has_bgi_arc_magic(entry):
+                return True
+            extra_checked += 1
+            if extra_checked >= 16:
+                break
+
+    return _pe_has_bgi_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1465,6 +1541,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _EXHIBIT_PROFILE
     if _is_advhd(exe_path, roots):
         return _ADVHD_PROFILE
+    if _is_bgi(exe_path, roots):
+        return _BGI_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):

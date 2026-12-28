@@ -82,6 +82,21 @@ _ADVHD_RUBY_RE = re.compile(r"\{([^{}:;\r\n]{1,48})[:;][^{}:;\r\n]{1,48}\}")
 _ADVHD_NL_RE = re.compile(r"(?:\\n|%N(?![a-z]))")
 _ADVHD_CTRL_RE = re.compile(r"%(?:L[FCR]|X[A-Z]\d*|C[0-9A-Fa-f]{6}|[KP](?![a-z]))")
 
+_BGI_RUBY_RE = re.compile(
+    r"<(?:ruby|r)[^<>\r\n]{1,64}>([^<>\r\n]{1,64})</(?:ruby|r)>",
+    re.IGNORECASE,
+)
+_BGI_CR_RE = re.compile(r"<cr\s*/?>", re.IGNORECASE)
+_BGI_CTRL_TAG_RE = re.compile(
+    r"</?(?:b|i|l|2x)\s*>"
+    r"|</(?:c|fs)\s*>"
+    r"|<c(?:[\s=:#+-]*[0-9a-fA-F,]+)?\s*>"
+    r"|<(?:mx)?fs(?:[\s=:+-]*\d+)?\s*>"
+    r"|<t(?:[\s=:]*\d+)\s*>"
+    r"|<ev(?:\s*[\d:=,+-][^<>\r\n]*)?\s*>",
+    re.IGNORECASE,
+)
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -409,6 +424,12 @@ def _strip_advhd_tags(text: str) -> str:
     return _ADVHD_CTRL_RE.sub("", out)
 
 
+def _strip_bgi_tags(text: str) -> str:
+    out = _BGI_CR_RE.sub("\n", text)
+    out = _BGI_CTRL_TAG_RE.sub("", out)
+    return _BGI_RUBY_RE.sub(r"\1", out)
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -432,6 +453,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_exhibit_tags(text)
     if eid == "advhd":
         return _strip_advhd_tags(text)
+    if eid == "bgi":
+        return _strip_bgi_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
