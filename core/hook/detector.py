@@ -37,6 +37,8 @@ EngineId = Literal[
     "advhd",
     "bgi",
     "catsystem2",
+    "siglus",
+    "reallive",
     "unity",
     "dotnet",
     "webview",
@@ -158,6 +160,20 @@ _CATSYSTEM2_PROFILE = EngineProfile(
     "catsystem2",
     "CatSystem2",
     ("catsystem2.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_SIGLUS_PROFILE = EngineProfile(
+    "siglus",
+    "SiglusEngine",
+    ("siglus.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_REALLIVE_PROFILE = EngineProfile(
+    "reallive",
+    "RealLive",
+    ("reallive.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -1337,6 +1353,117 @@ def _is_catsystem2(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_catsystem2_markers(exe_path)
 
 
+_SIGLUS_SUBDIRS = (
+    ("StartData", "GameData"),
+    ("GameData",),
+    ("StartData",),
+)
+
+
+def _dir_has_siglus_files(directory: Path) -> bool:
+    if _find_case_insensitive_file(directory, "siglusengine.exe") is not None:
+        return True
+    scene_pck = _find_case_insensitive_file(directory, "scene.pck")
+    if scene_pck is not None and not _has_file_magic(scene_pck, b"GDPC"):
+        if _find_case_insensitive_file(directory, "gameexe.dat") is not None:
+            return True
+    return False
+
+
+def _pe_has_siglus_markers(exe_path: Path) -> bool:
+    """Read-only check for SiglusEngine metadata markers inside executable."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    if b".?AVC_elm_mwnd_list@@" in data:
+        return True
+    if b"S\x00i\x00g\x00l\x00u\x00s\x00E\x00n\x00g\x00i\x00n\x00e\x00" in data:
+        return True
+    if (
+        b"S\x00c\x00e\x00n\x00e\x00.\x00p\x00c\x00k\x00" in data
+        and b"G\x00a\x00m\x00e\x00e\x00x\x00e\x00.\x00d\x00a\x00t\x00" in data
+    ):
+        return True
+    return False
+
+
+def _is_siglus(exe_path: Path, roots: list[Path]) -> bool:
+    low_name = exe_path.name.lower()
+    if low_name == "siglusengine.exe" or low_name.startswith("siglusengine"):
+        return True
+
+    for root in roots:
+        if _dir_has_siglus_files(root):
+            return True
+        for parts in _SIGLUS_SUBDIRS:
+            sub = root.joinpath(*parts)
+            if sub.is_dir() and _dir_has_siglus_files(sub):
+                return True
+
+    return _pe_has_siglus_markers(exe_path)
+
+
+_REALLIVE_EXE_NAMES = ("reallive.exe", "reallivemax.exe", "kinetic.exe")
+_REALLIVE_SUBDIRS = ("REALLIVEDATA", "GameData", "data")
+
+
+def _dir_has_reallive_files(directory: Path) -> bool:
+    for marker in ("reallive.exe", "reallivemax.exe", "rl_d3d.dll"):
+        if _find_case_insensitive_file(directory, marker) is not None:
+            return True
+    if _find_case_insensitive_file(directory, "gameexe.ini") is not None:
+        if _find_case_insensitive_file(directory, "seen.txt") is not None:
+            return True
+        for entry in _iter_entries(directory):
+            try:
+                if entry.is_dir() and entry.name.lower() == "dat":
+                    if _find_case_insensitive_file(entry, "seen.txt") is not None:
+                        return True
+            except OSError:
+                continue
+    return False
+
+
+def _pe_has_reallive_markers(exe_path: Path) -> bool:
+    """Read-only check for RealLive metadata markers inside executable."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    if b"CCOM_MSGBK" in data:
+        return True
+    if b"R\x00e\x00a\x00l\x00L\x00i\x00v\x00e\x00" in data:
+        return True
+    if b"Gameexe.ini" in data and b"Seen.txt" in data:
+        return True
+    return False
+
+
+def _is_reallive(exe_path: Path, roots: list[Path]) -> bool:
+    low_name = exe_path.name.lower()
+    if low_name in _REALLIVE_EXE_NAMES or low_name.startswith("reallive"):
+        return True
+
+    for root in roots:
+        if _dir_has_reallive_files(root):
+            return True
+        for sub_name in _REALLIVE_SUBDIRS:
+            sub = root / sub_name
+            if sub.is_dir() and _dir_has_reallive_files(sub):
+                return True
+
+    return _pe_has_reallive_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1646,6 +1773,10 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _BGI_PROFILE
     if _is_catsystem2(exe_path, roots):
         return _CATSYSTEM2_PROFILE
+    if _is_siglus(exe_path, roots):
+        return _SIGLUS_PROFILE
+    if _is_reallive(exe_path, roots):
+        return _REALLIVE_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):

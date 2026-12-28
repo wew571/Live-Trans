@@ -107,6 +107,12 @@ _CS2_CTRL_RE = re.compile(
     r"|[\uffff\uf8f1-\uf8f3]"
 )
 
+_SIGLUS_NL_RE = re.compile(r"\\[nr](?![A-Za-z])")
+_SIGLUS_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff\uf8f0-\uf8ff]")
+
+_REALLIVE_NL_RE = re.compile(r"\\[nr](?![A-Za-z])")
+_REALLIVE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -446,6 +452,16 @@ def _strip_catsystem2_tags(text: str) -> str:
     return _CS2_CTRL_RE.sub("", out)
 
 
+def _strip_siglus_tags(text: str) -> str:
+    out = _SIGLUS_NL_RE.sub("\n", text)
+    return _SIGLUS_CTRL_RE.sub("", out)
+
+
+def _strip_reallive_tags(text: str) -> str:
+    out = _REALLIVE_NL_RE.sub("\n", text)
+    return _REALLIVE_CTRL_RE.sub("", out)
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -473,6 +489,10 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_bgi_tags(text)
     if eid == "catsystem2":
         return _strip_catsystem2_tags(text)
+    if eid == "siglus":
+        return _strip_siglus_tags(text)
+    if eid == "reallive":
+        return _strip_reallive_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):

@@ -237,10 +237,11 @@ def test_detects_modern_v2_engines_with_layered_scripts(
     siglus_exe.write_bytes(_build_pe_bytes(imports=[("GDI32.dll", ["TextOutW"])]))
     (siglus_dir / "Scene.pck").write_bytes(b"\x00\x01\x02\x03siglus-scene-archive")
     siglus_profile = detect_engine(siglus_exe)
+    assert siglus_profile.engine_id != "godot"
     assert siglus_profile == EngineProfile(
-        "unknown_gdi",
-        "Win32 GDI Fallback",
-        ("win32_gdi.js", "auto_discover.js"),
+        "siglus",
+        "SiglusEngine",
+        ("siglus.js", "win32_gdi.js", "auto_discover.js"),
         None,
         False,
     )
