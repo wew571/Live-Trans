@@ -459,7 +459,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     { name: 'Ultra', ocr: OCR_MM, model: ['Qwen3.5-4B', 'Q4_K_M'], sep: ' ', route: DIRECT },
     { name: 'Extreme', ocr: OCR_MM, model: ['Qwen3.5-9B', 'Q4_K_M'], sep: ' ', route: DIRECT },
     { name: 'Ultimate', ocr: OCR_MM, model: ['Qwen3.8-27B', 'Q4_K_M'], sep: ' ', route: DIRECT },
-    { name: 'Singularity', ocr: OCR_MM, model: ['Singularity Live v1', 'Q4_K_M', 'Live EAGLE 3 v5'], sep: ' · ', route: DIRECT },
+    { name: 'Singularity', ocr: OCR_MM, model: ['Singularity · Live Medium', 'Q4_K_M', 'Live EAGLE 3 v5'], sep: ' · ', route: DIRECT },
   ];
   const W = 422, START = 14, HIGH = 2, ULTRA = 3, EXTREME = 4, ULTIMATE = 5, SINGULARITY = 6, LAST = 6, SEG = (W - 2 * START) / LAST;
   const GATES = [ULTRA, EXTREME, ULTIMATE, SINGULARITY];
@@ -886,6 +886,18 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
     const singularitySpecFor = variant => (boot?.singularity_models || []).find(item => item.id === variant) || null;
     const isSingularityModel = variant => Boolean(singularitySpecFor(variant));
     const isSingularityActive = () => hasQwen() && isSingularityModel(qwenModel);
+    const singularitySpecChoicesFor = (variant, selectedQuant) => {
+      const spec = singularitySpecFor(variant);
+      if (!spec) return ['none'];
+      const byQuant = spec.speculatives_by_quant?.[selectedQuant];
+      return Array.isArray(byQuant) && byQuant.length ? byQuant : (spec.speculatives || ['none', 'eagle3_v4', 'eagle3_v5']);
+    };
+    const clampSingularitySpeculative = (variant, selectedQuant, preferred) => {
+      const choices = singularitySpecChoicesFor(variant, selectedQuant);
+      if (choices.includes(preferred)) return preferred;
+      if (choices.includes('eagle3_v4')) return 'eagle3_v4';
+      return choices.length > 1 ? choices[choices.length - 1] : 'none';
+    };
     const specOptionLabel = code => boot?.qwen_option_labels?.[`spec_${code}`] || code;
     const qwenLabel = () => `${boot.qwen_models[qwenModel]} ${quant.value}`;
     const summaryModelLabel = () => {
@@ -979,15 +991,13 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         singQuant.dataset.variant = qwenModel;
       }
       singQuant.value = quant.value;
-      const specChoices = spec ? spec.speculatives : ['none', 'eagle3_v4', 'eagle3_v5'];
-      const specKey = `${qwenModel}:${specChoices.join(',')}`;
+      const specChoices = singularitySpecChoicesFor(qwenModel, quant.value);
+      const specKey = `${qwenModel}:${quant.value}:${specChoices.join(',')}`;
       if (singSpeculative.dataset.key !== specKey) {
         singSpeculative.replaceChildren(...specChoices.map(code => new Option(specOptionLabel(code), code)));
         singSpeculative.dataset.key = specKey;
       }
-      if (!specChoices.includes(singularitySpeculative)) {
-        singularitySpeculative = spec?.default_speculative || 'eagle3_v5';
-      }
+      singularitySpeculative = clampSingularitySpeculative(qwenModel, quant.value, singularitySpeculative);
       singSpeculative.value = singularitySpeculative;
       singBackend.value = backend.value;
       singTemperature.min = temperature.min;
@@ -1078,7 +1088,11 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       }
     }
     function changed() {
-      if (!isSingularityActive()) standardSpeculative = speculative.value || 'none';
+      if (isSingularityActive()) {
+        singularitySpeculative = clampSingularitySpeculative(qwenModel, quant.value, singularitySpeculative);
+      } else {
+        standardSpeculative = speculative.value || 'none';
+      }
       const selection = draft();
       const preset = match(selection);
       if (preset) locked = preset.name === 'Flash' || preset.name === 'Medium';
@@ -1113,7 +1127,10 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       if (!spec) return;
       qwenModel = singularityModelId = spec.id;
       syncQwenOptions(spec.quants.includes(quant.value) ? quant.value : spec.default_quant);
-      if (!spec.speculatives.includes(singularitySpeculative)) singularitySpeculative = spec.default_speculative;
+      const choices = singularitySpecChoicesFor(spec.id, quant.value);
+      if (!choices.includes(singularitySpeculative)) {
+        singularitySpeculative = clampSingularitySpeculative(spec.id, quant.value, spec.default_speculative);
+      }
       renderSummary();
       renderFields();
       validate();
@@ -1289,13 +1306,19 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       temperatureValue.textContent = singTemperatureValue.textContent = temperature.value;
       thinking.checked = s.qwen_thinking;
       vision.checked = s.qwen_vision;
-      standardSpeculative = s.qwen_speculative === true ? 'eagle3_v3' : (s.qwen_speculative || 'none');
-      speculative.value = standardSpeculative;
       const defaultSing = (data.singularity_models || [])[0];
-      if (defaultSing) {
-        singularityModelId = defaultSing.id;
-        singularitySpeculative = defaultSing.default_speculative || 'eagle3_v5';
+      if (isSingularityModel(s.qwen_model)) {
+        singularityModelId = s.qwen_model;
+        singularitySpeculative = clampSingularitySpeculative(s.qwen_model, s.qwen_quant, s.qwen_speculative || 'none');
+        standardSpeculative = 'none';
+      } else {
+        standardSpeculative = s.qwen_speculative === true ? 'eagle3_v3' : (s.qwen_speculative || 'none');
+        if (defaultSing) {
+          singularityModelId = defaultSing.id;
+          singularitySpeculative = defaultSing.default_speculative || 'eagle3_v5';
+        }
       }
+      speculative.value = standardSpeculative;
       visionFast.checked = s.qwen_vision_fast === true;
       syncQwenOptions(s.qwen_quant);
       $('#interface-label').textContent = T === labels.EN ? 'Interface' : 'Giao diện';
@@ -1358,6 +1381,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
           const spec = singularitySpecFor(singularityModelId) || singularitySpecFor(preset.qwen_model);
           qwenModel = spec ? spec.id : preset.qwen_model;
           syncQwenOptions(spec ? spec.default_quant : preset.qwen_quant);
+          singularitySpeculative = clampSingularitySpeculative(qwenModel, quant.value, singularitySpeculative);
         } else {
           qwenModel = preset.qwen_model;
           speculative.value = standardSpeculative;
@@ -1748,12 +1772,20 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         language: 'VI',
         default_translation_color: '#f8fafc',
         qwen_default_quant: 'Q4_K_M',
-        qwen_models: { '2b': 'Qwen3.5-2B', '4b': 'Qwen3.5-4B', '9b': 'Qwen3.5-9B', '27b': 'Qwen3.8-27B', '4b-live-v1': 'Singularity Live v1' },
+        qwen_models: { '2b': 'Qwen3.5-2B', '4b': 'Qwen3.5-4B', '9b': 'Qwen3.5-9B', '27b': 'Qwen3.8-27B', '4b-live-v1': 'Singularity · Live Medium' },
         singularity_models: [
           {
-            id: '4b-live-v1', label: 'Singularity Live v1',
+            id: '4b-live-v1', label: 'Singularity · Live Medium',
             quants: ['IQ4_XS', 'Q4_K_M', 'Q5_K_M', 'Q6_K', 'Q8_0'], default_quant: 'Q4_K_M',
-            speculatives: ['none', 'eagle3_v4', 'eagle3_v5'], default_speculative: 'eagle3_v5',
+            speculatives: ['none', 'eagle3_v4', 'eagle3_v5'],
+            speculatives_by_quant: {
+              IQ4_XS: ['none', 'eagle3_v4', 'eagle3_v5'],
+              Q4_K_M: ['none', 'eagle3_v4', 'eagle3_v5'],
+              Q5_K_M: ['none', 'eagle3_v4'],
+              Q6_K: ['none', 'eagle3_v4'],
+              Q8_0: ['none', 'eagle3_v4'],
+            },
+            default_speculative: 'eagle3_v5',
             supports_vision: false, supports_thinking: false,
           },
         ],
@@ -1786,7 +1818,7 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
           { name: 'Ultra', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b', qwen_quant: 'UD-Q5_K_XL' },
           { name: 'Extreme', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '9b', qwen_quant: 'Q4_K_M' },
           { name: 'Ultimate', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '27b', qwen_quant: 'Q4_K_M' },
-          { name: 'Singularity', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b-live-v1', qwen_quant: 'Q4_K_M', qwen_speculative: 'eagle3_v5', preview: true },
+          { name: 'Singularity', det: 'medium', rec: 'medium', ja_model: 'mitsua', flow: 'direct', qwen_model: '4b-live-v1', qwen_quant: 'Q4_K_M', qwen_speculative: 'eagle3_v5' },
         ],
       };
       backend.options[0].textContent = singBackend.options[0].textContent = boot.qwen_option_labels.backend_auto;

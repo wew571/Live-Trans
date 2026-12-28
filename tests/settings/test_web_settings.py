@@ -90,7 +90,7 @@ def test_bootstrap_and_save_use_real_presets_and_rule_snapshot(tmp_path, monkeyp
     session = WebSettingsSession(Mock(), tmp_path, original, "EN", applied)
 
     boot = _request(session, "bootstrap")
-    assert [preset["name"] for preset in boot["presets"]] == [*PRESETS, "Singularity"]
+    assert [preset["name"] for preset in boot["presets"]] == list(PRESETS)
     assert boot["settings"] == {**_draft(original), "rule_name": rule.name}
     assert boot["language"] == "EN"
     assert rule.text not in str(boot)
@@ -1258,6 +1258,7 @@ def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_reco
     import shutil
     import subprocess
     from pathlib import Path
+    from core.setup.setup_models import qwen_eagle3_v4_path, qwen_eagle3_v5_path
     from frontend.settings import ocr_settings_window
     from frontend.settings.web_settings import WebSettingsSession
 
@@ -1268,25 +1269,36 @@ def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_reco
 
     boot = _request(session_vi, "bootstrap")
     boot_en = _request(session_en, "bootstrap")
-    assert [p["name"] for p in boot["presets"]] == [*PRESETS, "Singularity"]
+    assert [p["name"] for p in boot["presets"]] == list(PRESETS)
     singularity_preset = boot["presets"][-1]
     assert singularity_preset["qwen_model"] == "4b-live-v1"
     assert singularity_preset["qwen_quant"] == "Q4_K_M"
     assert singularity_preset["qwen_speculative"] == "eagle3_v5"
     assert singularity_preset["flow"] == "direct"
-    assert boot["qwen_models"]["4b-live-v1"] == "Singularity Live v1"
+    assert boot["qwen_models"]["4b-live-v1"] == "Singularity · Live Medium"
     assert boot["qwen_quants"]["4b-live-v1"] == ["IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
     assert "4b-live-v1" not in boot["qwen_vision_models"]
     assert boot["singularity_models"] == [{
         "id": "4b-live-v1",
-        "label": "Singularity Live v1",
+        "label": "Singularity · Live Medium",
         "quants": ["IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"],
         "default_quant": "Q4_K_M",
         "speculatives": ["none", "eagle3_v4", "eagle3_v5"],
+        "speculatives_by_quant": {
+            "IQ4_XS": ["none", "eagle3_v4", "eagle3_v5"],
+            "Q4_K_M": ["none", "eagle3_v4", "eagle3_v5"],
+            "Q5_K_M": ["none", "eagle3_v4"],
+            "Q6_K": ["none", "eagle3_v4"],
+            "Q8_0": ["none", "eagle3_v4"],
+        },
         "default_speculative": "eagle3_v5",
         "supports_vision": False,
         "supports_thinking": False,
     }]
+    assert boot["qwen_speculative_ready"]["eagle3_v4"] == {
+        "IQ4_XS": False, "Q4_K_M": False, "Q5_K_M": False, "Q6_K": False, "Q8_0": False,
+    }
+    assert boot["qwen_speculative_ready"]["eagle3_v5"] == {"IQ4_XS": False, "Q4_K_M": False}
     assert boot["singularity_labels"] == {"model": "Phiên bản"}
     assert boot_en["singularity_labels"] == {"model": "Model version"}
     assert boot["qwen_option_labels"]["spec_eagle3_v4"] == "Live EAGLE 3 v4"
@@ -1296,51 +1308,85 @@ def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_reco
         "det": "medium", "rec": "medium", "flow": "direct",
         "qwen_model": "4b-live-v1", "qwen_quant": "Q4_K_M", "qwen_speculative": "eagle3_v5",
     }
-    expected_vi = "Singularity (Singularity Live v1) đang hoàn thiện bộ tăng tốc Live EAGLE 3 — sắp mở."
-    expected_en = "Singularity (Singularity Live v1) is finalizing Live EAGLE 3 acceleration — coming soon."
 
+    # Missing draft blocks save with the exact Model Manager label; installing the matching quant unlocks save
     for method in ("validate", "save"):
         res_vi = _request(session_vi, method, base_draft)
-        assert res_vi == {"ok": False, "message": expected_vi, "preset": "Singularity", "color": "#f9e2af"}
+        assert res_vi["ok"] is False and res_vi["preset"] == "Singularity" and res_vi["color"] == "#f9e2af"
+        assert "Live EAGLE 3 v5 · Q4_K_M (Singularity · Live Medium)" in res_vi["message"]
         res_en = _request(session_en, method, base_draft)
-        assert res_en == {"ok": False, "message": expected_en, "preset": "Singularity", "color": "#f9e2af"}
+        assert res_en["ok"] is False and res_en["preset"] == "Singularity"
+        assert "Live EAGLE 3 v5 · Q4_K_M (Singularity · Live Medium)" in res_en["message"]
 
     assert not (tmp_path / "config" / "settings.json").exists()
     applied.assert_not_called()
 
-    # Every valid Singularity quant x speculative combination (none, eagle3_v4, eagle3_v5) keeps preset="Singularity"
+    # Speculative = none needs no draft file and validates across all 5 quants
     for q in ("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"):
-        for sp in ("none", "eagle3_v4", "eagle3_v5"):
-            combo_res = _request(session_vi, "validate", base_draft | {"qwen_quant": q, "qwen_speculative": sp})
-            assert combo_res == {"ok": False, "message": expected_vi, "preset": "Singularity", "color": "#f9e2af"}
+        assert _request(session_vi, "validate", base_draft | {"qwen_quant": q, "qwen_speculative": "none"}) == {
+            "ok": True, "message": "", "preset": "Singularity",
+        }
 
-    # Editing OCR det/rec away from medium/medium switches preset to None (Custom) while staying preview-locked
-    custom_res = _request(session_vi, "save", base_draft | {"det": "small"})
-    assert custom_res == {"ok": False, "message": expected_vi, "preset": None, "color": "#f9e2af"}
-    assert not (tmp_path / "config" / "settings.json").exists()
+    # v5 is rejected on Q5_K_M / Q6_K / Q8_0 (only IQ4_XS and Q4_K_M exist on HF)
+    for no_v5_quant in ("Q5_K_M", "Q6_K", "Q8_0"):
+        rej = _request(session_vi, "validate", base_draft | {"qwen_quant": no_v5_quant, "qwen_speculative": "eagle3_v5"})
+        assert rej["ok"] is False and rej["message"] == "Chưa lưu được cài đặt."
 
-    # Unknown quant or non-Singularity speculative on 4b-live-v1 is rejected cleanly
-    bad_quant = _request(session_vi, "validate", base_draft | {"qwen_quant": "UD-Q5_K_XL"})
-    assert bad_quant["ok"] is False and bad_quant["message"] == "Chưa lưu được cài đặt."
-    for bad_spec in ("dflash", "eagle3_v1", "eagle3_v3"):
+    # Unknown quant, Thinking=True, Vision=True, or non-Singularity speculative on 4b-live-v1 is rejected cleanly
+    assert _request(session_vi, "validate", base_draft | {"qwen_quant": "UD-Q5_K_XL"})["ok"] is False
+    assert _request(session_vi, "validate", base_draft | {"qwen_thinking": True})["ok"] is False
+    assert _request(session_vi, "validate", base_draft | {"qwen_vision": True})["ok"] is False
+    for bad_spec in ("dflash", "eagle3_v1", "eagle3_v2", "eagle3_v3"):
         bad_spec_res = _request(session_vi, "validate", base_draft | {"qwen_speculative": bad_spec})
         assert bad_spec_res["ok"] is False and bad_spec_res["message"] == "Chưa lưu được cài đặt."
+    # Standard Qwen (<= Ultimate) rejects eagle3_v4 and eagle3_v5
+    for bad_std_spec in ("eagle3_v4", "eagle3_v5"):
+        std_rej = _request(session_vi, "validate", base_draft | {"qwen_model": "4b", "qwen_speculative": bad_std_spec})
+        assert std_rej["ok"] is False and std_rej["message"] == "Chưa lưu được cài đặt."
 
-    # Switching flow away from direct exits preview, normalizes Singularity eagle3_v5 back to saved standard spec, and saves
+    # Installing matching Q4_K_M v5 & Q5_K_M v4 drafts unlocks validation and saving
+    v5_q4 = qwen_eagle3_v5_path(tmp_path, "4b-live-v1", "Q4_K_M")
+    v4_q5 = qwen_eagle3_v4_path(tmp_path, "4b-live-v1", "Q5_K_M")
+    v5_q4.parent.mkdir(parents=True, exist_ok=True)
+    v5_q4.write_bytes(b"GGUF")
+    v4_q5.write_bytes(b"GGUF")
+
+    assert _request(session_vi, "save", base_draft) == {"ok": True, "message": "", "preset": "Singularity"}
+    saved_sing = OCRSettings.load(tmp_path)
+    assert saved_sing.preset == "Singularity"
+    assert (saved_sing.qwen_model, saved_sing.qwen_quant, saved_sing.qwen_speculative) == ("4b-live-v1", "Q4_K_M", "eagle3_v5")
+    assert applied.call_count == 1
+
+    # Editing OCR det away from medium/medium switches preset to None (Custom) and saves cleanly
+    assert _request(session_vi, "validate", base_draft | {"det": "small"}) == {"ok": True, "message": "", "preset": None}
+    assert _request(session_vi, "save", base_draft | {"qwen_quant": "Q5_K_M", "qwen_speculative": "eagle3_v4"}) == {
+        "ok": True, "message": "", "preset": "Singularity",
+    }
+    saved_v4 = OCRSettings.load(tmp_path)
+    assert (saved_v4.qwen_quant, saved_v4.qwen_speculative) == ("Q5_K_M", "eagle3_v4")
+
+    # Re-opening WebSettingsSession on saved Singularity reports ready drafts and boots cleanly
+    reopened = WebSettingsSession(Mock(), tmp_path, saved_v4, "VI", applied)
+    reopened_boot = _request(reopened, "bootstrap")
+    assert reopened_boot["qwen_speculative_ready"]["eagle3_v5"]["Q4_K_M"] is True
+    assert reopened_boot["qwen_speculative_ready"]["eagle3_v4"]["Q5_K_M"] is True
+
+    # Switching flow away from direct normalizes Singularity eagle3_v5 back to standard none and saves
+    pivot_session = WebSettingsSession(Mock(), tmp_path, OCRSettings(), "VI", applied)
     pivot_draft = base_draft | {"flow": "pivot", "det": "medium", "rec": "small", "qwen_speculative": "eagle3_v5"}
-    assert _request(session_vi, "validate", pivot_draft)["ok"] is True
-    assert _request(session_vi, "save", pivot_draft)["ok"] is True
+    assert _request(pivot_session, "validate", pivot_draft)["ok"] is True
+    assert _request(pivot_session, "save", pivot_draft)["ok"] is True
     saved_pivot = OCRSettings.load(tmp_path)
     assert saved_pivot.flow == "pivot" and saved_pivot.det == "medium"
     assert saved_pivot.qwen_speculative == "none"
-    assert applied.call_count == 1
 
-    # Also verify HTML JS wiring for 7th stop Singularity (Vision off, spec hint, Custom vs Singularity, flow switch)
-    html = (Path(__file__).resolve().parents[2] / "frontend" / "settings" / "web_settings.html").read_text(encoding="utf-8")
+    # Also verify HTML JS wiring for 7th stop Singularity (Vision off, Q5_K_M hides v5, re-open preserves v4 without leaking to Ultra)
     node_bin = shutil.which("node")
     assert node_bin is not None
     script_src = _load_web_settings_scripts()
     boot_json = json.dumps(boot)
+    reopened_boot_json = json.dumps(reopened_boot)
+    expected_missing = "Live EAGLE 3 v5"
     js_harness = f"""
 const assert = require('assert');
 const elements = new Map();
@@ -1441,12 +1487,12 @@ const api = {{
   async bootstrap() {{ return {boot_json}; }},
   async validate(d) {{
     validated.push(d);
-    if (d.flow === 'direct' && d.qwen_model === '4b-live-v1') {{
-      return {{ ok: false, message: '{expected_vi}', color: '#f9e2af', preset: d.qwen_quant === 'Q4_K_M' && d.det === 'medium' && d.rec === 'medium' ? 'Singularity' : null }};
+    if (d.flow === 'direct' && d.qwen_model === '4b-live-v1' && d.qwen_speculative === 'eagle3_v5') {{
+      return {{ ok: false, message: '{expected_missing}', color: '#f9e2af', preset: d.det === 'medium' && d.rec === 'medium' ? 'Singularity' : null }};
     }}
-    return {{ ok: true, message: '', preset: null }};
+    return {{ ok: true, message: '', preset: d.det === 'medium' && d.rec === 'medium' && d.flow === 'direct' && d.qwen_model === '4b-live-v1' ? 'Singularity' : null }};
   }},
-  async save() {{ return {{ ok: false }}; }},
+  async save() {{ return {{ ok: true }}; }},
   async close() {{}},
 }};
 global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
@@ -1471,31 +1517,35 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
   assert.strictEqual(getEl('#qwen-vision-hint').hidden, false);
   assert.strictEqual(getEl('#save').disabled, true);
   assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
-  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1'));
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity · Live Medium'));
 
-  // Selecting EAGLE 3 v4 on Singularity keeps Singularity badge and shows no 4b_only warning
+  // On Q4_K_M: v5 is offered; switching to Q5_K_M removes v5 and clamps to eagle3_v4!
   const singSpec = getEl('#sing-speculative');
-  singSpec.value = 'eagle3_v4';
-  singSpec.dispatch('change');
-  assert.strictEqual(getEl('#qwen-speculative-hint').hidden, true);
-  assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
-
-  // Changing quant to Q5_K_M on Singularity stays Singularity (not Custom), while changing det marks Custom
   const singQuant = getEl('#sing-quant');
+  assert.deepStrictEqual(singSpec.options.map(o => o.value), ['none', 'eagle3_v4', 'eagle3_v5']);
+  assert.strictEqual(singSpec.value, 'eagle3_v5');
+
   singQuant.value = 'Q5_K_M';
   singQuant.dispatch('change');
   await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(singSpec.options.map(o => o.value), ['none', 'eagle3_v4']);
+  assert.strictEqual(singSpec.value, 'eagle3_v4');
+  assert.strictEqual(validated.at(-1).qwen_speculative, 'eagle3_v4');
+  assert.strictEqual(getEl('#qwen-speculative-hint').hidden, true);
   assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
   assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity · Live Medium · Q5_K_M · Live EAGLE 3 v4'));
+  assert.strictEqual(getEl('#save').disabled, false);
+
+  // Changing det marks Custom while keeping Singularity tier
   const detEl = getEl('#det');
   detEl.value = 'small';
   detEl.dispatch('change');
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
   assert.ok(getEl('.xm-name').innerHTML.includes('Tùy chỉnh'));
-  assert.strictEqual(getEl('#save').disabled, true);
 
-  // Switching flow to pivot jumps to stop 0 (base tier) and re-enables Save
+  // Switching flow to pivot jumps to stop 0 (base tier) and keeps Save enabled
   const flow = getEl('#flow');
   flow.value = 'pivot';
   flow.dispatch('change');
@@ -1508,6 +1558,28 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
     js_file.write_text(js_harness, encoding="utf-8")
     res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"Node Singularity Task 1 JS check failed:\n{res.stderr}"
+
+    # Verify re-opening WebSettings on saved Singularity (Q5_K_M + eagle3_v4) keeps v4 and never leaks into standardSpeculative
+    reopen_harness = js_harness.replace(
+        f"async bootstrap() {{ return {boot_json}; }},",
+        f"async bootstrap() {{ return {reopened_boot_json}; }},",
+    ).split("(async () => {")[0] + """(async () => {
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
+  assert.strictEqual(getEl('#sing-quant').value, 'Q5_K_M');
+  assert.deepStrictEqual(getEl('#sing-speculative').options.map(o => o.value), ['none', 'eagle3_v4']);
+  assert.strictEqual(getEl('#sing-speculative').value, 'eagle3_v4');
+  assert.strictEqual(getEl('#qwen-speculative').value, 'none', 'standard speculative must stay none, not eagle3_v4');
+  labelButtons[3].dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(getEl('#qwen-speculative').value, 'none');
+  assert.strictEqual(validated.at(-1).qwen_speculative, 'none');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+    reopen_file = tmp_path / "web_settings_singularity_reopen.js"
+    reopen_file.write_text(reopen_harness, encoding="utf-8")
+    res_reopen = subprocess.run([node_bin, str(reopen_file)], capture_output=True, text=True, check=False)
+    assert res_reopen.returncode == 0, f"Node Singularity reopen check failed:\n{res_reopen.stderr}"
 
 
 def test_web_settings_singularity_three_phase_transition_and_abort_cleanup(tmp_path, monkeypatch):
@@ -2335,7 +2407,7 @@ assert.strictEqual(getEl('.xm-win').inert, false, 'file:// standalone open must 
 labelButtons[6].dispatch('click');
 assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
 assert.strictEqual(getEl('#singularity-deck').hidden, false, 'standalone Singularity must show #singularity-deck');
-assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1'));
+assert.ok(getEl('.xm-model').innerHTML.includes('Singularity · Live Medium'));
 """
     standalone_file = tmp_path / "web_settings_standalone_file.js"
     standalone_file.write_text(standalone_js, encoding="utf-8")
@@ -3695,7 +3767,7 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
   assert.strictEqual(singModel.value, '4b-live-v1');
   assert.strictEqual(singQuant.value, 'Q4_K_M');
   assert.strictEqual(singSpec.value, 'eagle3_v5');
-  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1 · Q4_K_M · Live EAGLE 3 v5'));
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity · Live Medium · Q4_K_M · Live EAGLE 3 v5'));
 
   // 3. Change Quant (IQ4_XS) & Speculative (eagle3_v4) -> stays Singularity, updates summary & draft
   singQuant.value = 'IQ4_XS';
@@ -3704,7 +3776,7 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
   singSpec.dispatch('change');
   await new Promise(r => setTimeout(r, 10));
   assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
-  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1 · IQ4_XS · Live EAGLE 3 v4'));
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity · Live Medium · IQ4_XS · Live EAGLE 3 v4'));
   assert.strictEqual(validated.at(-1).qwen_quant, 'IQ4_XS');
   assert.strictEqual(validated.at(-1).qwen_speculative, 'eagle3_v4');
 
@@ -3713,7 +3785,7 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
   singSpec.dispatch('change');
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(getEl('.xm-model').innerHTML.includes('EAGLE'), false);
-  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1 · IQ4_XS'));
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity · Live Medium · IQ4_XS'));
 
   // Restore eagle3_v5 and edit shared GPU backend, Temperature, and Shared Rule from the deck
   singSpec.value = 'eagle3_v5';

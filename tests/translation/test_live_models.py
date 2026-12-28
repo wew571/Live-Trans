@@ -119,7 +119,7 @@ def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_pat
 
     from core.settings.ocr_settings import OCRSettings, PRESETS
 
-    assert list(PRESETS) == ["Flash", "Medium", "High", "Ultra", "Extreme", "Ultimate"]
+    assert list(PRESETS) == ["Flash", "Medium", "High", "Ultra", "Extreme", "Ultimate", "Singularity"]
     assert {
         name: (preset.det, preset.rec, preset.ja_model, preset.flow, preset.qwen_model)
         for name, preset in PRESETS.items()
@@ -130,7 +130,26 @@ def test_qwen_preset_round_trips_and_existing_settings_stay_on_the_pivot(tmp_pat
         "Ultra": ("medium", "medium", "mitsua", "direct", "4b"),
         "Extreme": ("medium", "medium", "mitsua", "direct", "9b"),
         "Ultimate": ("medium", "medium", "mitsua", "direct", "27b"),
+        "Singularity": ("medium", "medium", "mitsua", "direct", "4b-live-v1"),
     }
+    assert PRESETS["Singularity"].qwen_quant == "Q4_K_M"
+    assert PRESETS["Singularity"].qwen_speculative == "eagle3_v5"
+    # Singularity invariants: no Vision, no Thinking, v5 only on IQ4_XS/Q4_K_M, no cross-vocab v1..v3/v4..v5 mixing
+    with pytest.raises(ValueError):
+        OCRSettings(flow="direct", qwen_model="4b-live-v1", qwen_vision=True)
+    with pytest.raises(ValueError):
+        OCRSettings(flow="direct", qwen_model="4b-live-v1", qwen_thinking=True)
+    for bad_sing_spec in ("dflash", "eagle3_v1", "eagle3_v2", "eagle3_v3"):
+        with pytest.raises(ValueError):
+            OCRSettings(flow="direct", qwen_model="4b-live-v1", qwen_quant="Q4_K_M", qwen_speculative=bad_sing_spec)
+    for no_v5_quant in ("Q5_K_M", "Q6_K", "Q8_0"):
+        with pytest.raises(ValueError):
+            OCRSettings(flow="direct", qwen_model="4b-live-v1", qwen_quant=no_v5_quant, qwen_speculative="eagle3_v5")
+        assert OCRSettings(det="medium", rec="medium", flow="direct", qwen_model="4b-live-v1", qwen_quant=no_v5_quant, qwen_speculative="eagle3_v4").preset == "Singularity"
+    for std_model in ("2b", "4b", "9b", "27b"):
+        for bad_std_spec in ("eagle3_v4", "eagle3_v5"):
+            with pytest.raises(ValueError):
+                OCRSettings(flow="direct", qwen_model=std_model, qwen_speculative=bad_std_spec)
     file = OCRSettings._path(tmp_path)
     file.parent.mkdir(parents=True)
     file.write_text('{"det":"medium","rec":"medium","ja_model":"nllb"}', encoding="utf-8")

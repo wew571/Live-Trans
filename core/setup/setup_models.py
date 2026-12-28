@@ -22,14 +22,16 @@ from zipfile import ZipFile, is_zipfile
 from core.translation.live_ct2_assets import CT2_ASSETS, ct2_checkpoint_ready, install_ct2_checkpoint
 from core.settings.ocr_settings import (
     DEFAULT_JA_MODEL, FLOW_DIRECT, FLOW_NLLB_VINAI, JA_MODEL_KEYS, OCR_SIZES,
-    QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, QWEN_BACKEND_CUDA, VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE,
-    OCRSettings, ocr_model_key,
+    QWEN_2B, QWEN_4B, QWEN_4B_LIVE_V1, QWEN_9B, QWEN_27B, QWEN_BACKEND_CUDA,
+    VISION_DET_SIZE, VISION_SCRIPT_REC_SIZE, OCRSettings, ocr_model_key,
 )
 from core.translation.qwen_assets import (
     DEFAULT_QWEN_QUANT, QwenAsset, qwen_asset, qwen_dflash_asset, qwen_dflash_variants,
     qwen_eagle3_asset, qwen_eagle3_v1_asset, qwen_eagle3_v1_variants,
     qwen_eagle3_v2_asset, qwen_eagle3_v2_variants,
     qwen_eagle3_v3_asset, qwen_eagle3_v3_variants,
+    qwen_eagle3_v4_asset, qwen_eagle3_v4_quants, qwen_eagle3_v4_variants,
+    qwen_eagle3_v5_asset, qwen_eagle3_v5_quants, qwen_eagle3_v5_variants,
     qwen_light_projector, qwen_projector, qwen_projector_variants, qwen_quant_options,
 )
 from core.setup.setup_environment import read_setup_environment
@@ -49,6 +51,7 @@ QWEN_MODEL_KEY = "live-translate-qwen"
 QWEN_2B_MODEL_KEY = "live-translate-qwen-2b"
 QWEN_9B_MODEL_KEY = "live-translate-qwen-9b"
 QWEN_27B_MODEL_KEY = "live-translate-qwen-27b"
+QWEN_4B_LIVE_V1_MODEL_KEY = "live-translate-qwen-4b-live-v1"
 QWEN_RUNTIME_KEY = "live-qwen-runtime"
 QWEN_CUDA_RUNTIME_KEY = "live-qwen-cuda-runtime"
 _QWEN_RUNTIME_RELEASE = "b13024"
@@ -136,6 +139,10 @@ _QWEN_VARIANTS = {
     QWEN_4B: (QWEN_MODEL_KEY, "Qwen3.5-4B"),
     QWEN_9B: (QWEN_9B_MODEL_KEY, "Qwen3.5-9B"),
     QWEN_27B: (QWEN_27B_MODEL_KEY, "Qwen3.8-27B"),
+    QWEN_4B_LIVE_V1: (QWEN_4B_LIVE_V1_MODEL_KEY, "Qwen3.5-4B-Live-Trans-v1"),
+}
+_QWEN_DISPLAY_NAMES = {
+    QWEN_4B_LIVE_V1: "Singularity · Live Medium",
 }
 _QWEN_RUNTIME_ASSET = _RemoteFile(38680276, "7eca536aa65ffae82f83f9a5880ba1d72366c239e43fb3a99be3938e3adf591f")
 _QWEN_CUDA_ASSET = _RemoteFile(375835910, "47555ce07319915e0507e4773ca40620c09b728c11d9d283e83362502a97b59f")
@@ -363,6 +370,14 @@ def qwen_eagle3_v3_key(variant: str) -> str:
     return f"live-qwen-eagle3-v3-{variant}"
 
 
+def qwen_eagle3_v4_key(variant: str, quant: str = DEFAULT_QWEN_QUANT) -> str:
+    return f"live-qwen-eagle3-v4-{variant}-{quant.lower()}"
+
+
+def qwen_eagle3_v5_key(variant: str, quant: str = DEFAULT_QWEN_QUANT) -> str:
+    return f"live-qwen-eagle3-v5-{variant}-{quant.lower()}"
+
+
 def qwen_eagle3_v1_path(root: Path, variant: str) -> Path | None:
     asset = qwen_eagle3_v1_asset(variant)
     return (root / "model" / asset.filename) if asset is not None else None
@@ -376,6 +391,26 @@ def qwen_eagle3_v2_path(root: Path, variant: str) -> Path | None:
 def qwen_eagle3_v3_path(root: Path, variant: str) -> Path | None:
     asset = qwen_eagle3_v3_asset(variant)
     return (root / "model" / asset.filename) if asset is not None else None
+
+
+def qwen_eagle3_v4_path(root: Path, variant: str, quant: str = DEFAULT_QWEN_QUANT) -> Path | None:
+    asset = qwen_eagle3_v4_asset(variant, quant)
+    return (root / "model" / asset.filename) if asset is not None else None
+
+
+def qwen_eagle3_v5_path(root: Path, variant: str, quant: str = DEFAULT_QWEN_QUANT) -> Path | None:
+    asset = qwen_eagle3_v5_asset(variant, quant)
+    return (root / "model" / asset.filename) if asset is not None else None
+
+
+def qwen_eagle3_v4_label(variant: str, quant: str = DEFAULT_QWEN_QUANT) -> str:
+    target = _QWEN_DISPLAY_NAMES.get(variant, f"Qwen {variant.upper()}")
+    return f"Live EAGLE 3 v4 · {quant} ({target})"
+
+
+def qwen_eagle3_v5_label(variant: str, quant: str = DEFAULT_QWEN_QUANT) -> str:
+    target = _QWEN_DISPLAY_NAMES.get(variant, f"Qwen {variant.upper()}")
+    return f"Live EAGLE 3 v5 · {quant} ({target})"
 
 
 def qwen_eagle3_path(root: Path, variant: str) -> Path | None:
@@ -540,6 +575,7 @@ def model_items(
         items.append(InstallationItem(model.key, model.label, "model", check_model, install_model,
                                       optional=model.key not in selected))
     for variant, (_, name) in _QWEN_VARIANTS.items():
+        display_name = _QWEN_DISPLAY_NAMES.get(variant, name)
         for quant in qwen_quant_options(variant):
             key = _qwen_model_key(variant, quant)
             if key not in selected and not include_optional:
@@ -547,7 +583,7 @@ def model_items(
             path = qwen_model_path(root, variant, quant)
             asset = qwen_asset(variant, quant)
             items.append(QwenModelItem(
-                key, f"{name} {quant}", "model", partial(_gguf_ready, path, asset),
+                key, f"{display_name} {quant}", "model", partial(_gguf_ready, path, asset),
                 partial(_install_gguf, path, asset), optional=key not in selected,
                 variant=variant, quant=quant, download_size=asset.size,
             ))
@@ -611,6 +647,32 @@ def model_items(
                 partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
                 optional=key not in selected,
             ))
+    for variant in qwen_eagle3_v4_variants():
+        for quant in qwen_eagle3_v4_quants(variant):
+            key = qwen_eagle3_v4_key(variant, quant)
+            if key not in selected and not include_optional:
+                continue
+            asset = qwen_eagle3_v4_asset(variant, quant)
+            path = qwen_eagle3_v4_path(root, variant, quant)
+            if asset is not None and path is not None:
+                items.append(InstallationItem(
+                    key, qwen_eagle3_v4_label(variant, quant), "model",
+                    partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
+                    optional=key not in selected,
+                ))
+    for variant in qwen_eagle3_v5_variants():
+        for quant in qwen_eagle3_v5_quants(variant):
+            key = qwen_eagle3_v5_key(variant, quant)
+            if key not in selected and not include_optional:
+                continue
+            asset = qwen_eagle3_v5_asset(variant, quant)
+            path = qwen_eagle3_v5_path(root, variant, quant)
+            if asset is not None and path is not None:
+                items.append(InstallationItem(
+                    key, qwen_eagle3_v5_label(variant, quant), "model",
+                    partial(_gguf_ready, path, asset), partial(_install_gguf, path, asset),
+                    optional=key not in selected,
+                ))
     if QWEN_RUNTIME_KEY in selected or include_optional:
         items.append(InstallationItem(
             QWEN_RUNTIME_KEY, "llama.cpp Vulkan (Qwen)", "model", partial(_qwen_runtime_ready, root),

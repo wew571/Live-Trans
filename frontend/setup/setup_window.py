@@ -324,7 +324,8 @@ class _AddonPanel:
                 if isinstance(item, QwenModelItem) and item.variant == variant
             }
             if choices:
-                model_name = next(iter(choices.values())).label.split()[0]
+                first_item = next(iter(choices.values()))
+                model_name = first_item.label.removesuffix(f" {first_item.quant}")
                 self.choices.append(_AddonChoice(qwen, model_row, name, choices, self._sync, english=english))
                 ttk.Label(qwen, text=model_name, style="AddonStatus.TLabel").grid(
                     row=model_row + 1, column=0, sticky="w", padx=(22, 0), pady=(0, 10),

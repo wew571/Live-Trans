@@ -10,13 +10,20 @@ from time import perf_counter
 from core.translation.live_qwen import (
     QwenTranslator, QwenCancelledError, QwenContextLimitError, _file_mib, _llama_cpu_threads,
     _EAGLE3_V1_DRAFT_N_MAX, _EAGLE3_V2_DRAFT_N_MAX, _EAGLE3_V3_DRAFT_N_MAX,
+    _EAGLE3_V4_DRAFT_N_MAX, _EAGLE3_V5_DRAFT_N_MAX,
 )
 
 BRIDGE_ABI = 7
 VULKAN_LLAMA_SHA256 = "573583a4efdd7c247123536a96f481e6652786243662066a912c6e5344b4b26c"
 _CUDA_REQUIRED_MANIFEST_FILES = ("llama.dll", "ggml-cuda.dll", "cudart64_12.dll")
-DRAFT_LIMITS = {"none": 0, "eagle3_v1": _EAGLE3_V1_DRAFT_N_MAX,
-                "eagle3_v2": _EAGLE3_V2_DRAFT_N_MAX, "eagle3_v3": _EAGLE3_V3_DRAFT_N_MAX}
+DRAFT_LIMITS = {
+    "none": 0,
+    "eagle3_v1": _EAGLE3_V1_DRAFT_N_MAX,
+    "eagle3_v2": _EAGLE3_V2_DRAFT_N_MAX,
+    "eagle3_v3": _EAGLE3_V3_DRAFT_N_MAX,
+    "eagle3_v4": _EAGLE3_V4_DRAFT_N_MAX,
+    "eagle3_v5": _EAGLE3_V5_DRAFT_N_MAX,
+}
 
 EMIT = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int)
 INTS = C.POINTER(C.c_int)

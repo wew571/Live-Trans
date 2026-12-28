@@ -217,10 +217,11 @@ def test_setup_selects_quant_locally_and_keeps_both_nllb_statuses_visible(drive_
         quants = [widget for widget in widgets(root) if isinstance(widget, ttk.Combobox) and widget.winfo_ismapped()]
         if not quants:
             return False
-        assert len(quants) == 4
+        assert len(quants) == 5
         assert find(root, ttk.Checkbutton, "Nhật → Việt (NLLB Custom ONNX)").instate(["disabled"])
         assert find(root, ttk.Checkbutton, "Nhật → Anh (NLLB-200 Distilled 600M)") is not None
-        assert tuple(quants[-1].cget("values")) == ("IQ4_XS", "Q4_K_M", "Q6_K", "Q8_0")
+        assert tuple(quants[3].cget("values")) == ("IQ4_XS", "Q4_K_M", "Q6_K", "Q8_0")
+        assert tuple(quants[4].cget("values")) == ("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0")
         quants[0].set("IQ3_XS")
         quants[0].event_generate("<<ComboboxSelected>>")
         return True

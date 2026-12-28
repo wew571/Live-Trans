@@ -13,7 +13,7 @@ import sys
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from core.settings.ocr_settings import QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, QWEN_BACKENDS
+from core.settings.ocr_settings import QWEN_2B, QWEN_4B, QWEN_4B_LIVE_V1, QWEN_9B, QWEN_27B, QWEN_BACKENDS
 from core.translation.live_models import read_packet, write_packet
 from core.translation.live_qwen import (
     QwenCancelledError, QwenContextLimitError, QwenOutputError, QwenTranslator,
@@ -21,14 +21,14 @@ from core.translation.live_qwen import (
 )
 from core.translation.qwen_assets import (
     qwen_asset, qwen_eagle3_v1_asset, qwen_eagle3_v2_asset, qwen_eagle3_v3_asset,
-    qwen_quant_options,
+    qwen_eagle3_v4_asset, qwen_eagle3_v5_asset, qwen_quant_options,
 )
 from core.translation.qwen_dll import DRAFT_LIMITS, Native, estimate_native_vram_mib
 
 _LOG = logging.getLogger(__name__)
 _HOST_SCRIPT = Path(__file__).with_name("qwen_native_host.py").resolve()
 _ROOT = _HOST_SCRIPT.parents[2]
-_NATIVE_VARIANTS = (QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B)
+_NATIVE_VARIANTS = (QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B, QWEN_4B_LIVE_V1)
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,7 @@ class WorkerQwen(QwenTranslator):
         matched = _match_model_asset(self._model_path)
         if matched is None:
             return None
-        variant, _ = matched
+        variant, quant = matched
         vram = _nvidia_vram_mib()
         plan = resolve_qwen_launch_plan(
             backend=self._backend,
@@ -129,6 +129,8 @@ class WorkerQwen(QwenTranslator):
             eagle3_v1_path=self._eagle3_v1_path,
             eagle3_v2_path=self._eagle3_v2_path,
             eagle3_v3_path=self._eagle3_v3_path,
+            eagle3_v4_path=self._eagle3_v4_path,
+            eagle3_v5_path=self._eagle3_v5_path,
         )
         if plan.server_path is None or not plan.server_path.is_file() or plan.dflash_path is not None:
             return None
@@ -137,12 +139,17 @@ class WorkerQwen(QwenTranslator):
         effective_spec = "none"
         draft: Path | None = None
         if self._speculative != "none":
-            asset_fn = {
-                "eagle3_v1": qwen_eagle3_v1_asset,
-                "eagle3_v2": qwen_eagle3_v2_asset,
-                "eagle3_v3": qwen_eagle3_v3_asset,
-            }[self._speculative]
-            expected_draft = asset_fn(variant)
+            if self._speculative == "eagle3_v4":
+                expected_draft = qwen_eagle3_v4_asset(variant, quant)
+            elif self._speculative == "eagle3_v5":
+                expected_draft = qwen_eagle3_v5_asset(variant, quant)
+            else:
+                asset_fn = {
+                    "eagle3_v1": qwen_eagle3_v1_asset,
+                    "eagle3_v2": qwen_eagle3_v2_asset,
+                    "eagle3_v3": qwen_eagle3_v3_asset,
+                }[self._speculative]
+                expected_draft = asset_fn(variant)
             if expected_draft is not None:
                 if plan.eagle3_path is None or plan.eagle3_path != self._draft or not _matches_asset(self._draft, expected_draft):
                     return None

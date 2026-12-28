@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, QWEN_2B, QWEN_4B, QWEN_9B, QWEN_27B
+from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, QWEN_2B, QWEN_4B, QWEN_4B_LIVE_V1, QWEN_9B, QWEN_27B
 from core.translation import qwen_native as native
 from core.translation import qwen_native_host as host
 from core.translation.live_models import read_packet, write_packet
@@ -536,12 +536,19 @@ def test_supports_native_settings_gate(tmp_path, monkeypatch):
     for model, quant, backend, ctx in [
         (QWEN_2B, "Q4_K_M", "auto", 2500),
         (QWEN_4B, "Q4_K_M", "vulkan", 6000),
+        (QWEN_4B_LIVE_V1, "Q4_K_M", "vulkan", 3000),
+        (QWEN_4B_LIVE_V1, "IQ4_XS", "cuda", 3000),
         (QWEN_9B, "IQ4_XS", "cuda", 4096),
         (QWEN_27B, "Q4_K_M", "auto", 8000),
     ]:
         s = OCRSettings(qwen_model=model, qwen_quant=quant, qwen_speculative="none",
                         qwen_backend=backend, qwen_context=ctx, qwen_vision=False, qwen_thinking=False)
         assert native.supports_native_settings(s, bridge_path=bridge) is (os.name == "nt")
+
+    for spec in ("eagle3_v4", "eagle3_v5"):
+        s_sing = OCRSettings(flow=FLOW_DIRECT, qwen_model=QWEN_4B_LIVE_V1, qwen_quant="Q4_K_M",
+                             qwen_speculative=spec, qwen_backend="vulkan", qwen_context=3000)
+        assert native.supports_native_settings(s_sing, bridge_path=bridge) is (os.name == "nt")
 
     base = OCRSettings(qwen_model=QWEN_4B, qwen_quant="Q4_K_M", qwen_speculative="none",
                        qwen_backend="auto", qwen_context=2500, qwen_vision=False, qwen_thinking=False)
@@ -551,6 +558,67 @@ def test_supports_native_settings_gate(tmp_path, monkeypatch):
     assert native.supports_native_settings(OCRSettings(qwen_speculative="dflash"), bridge_path=bridge) is False
     monkeypatch.setenv("LIVE_QWEN_NATIVE", "0")
     assert native.supports_native_settings(base, bridge_path=bridge) is False
+
+
+def test_native_selection_matches_singularity_v4_v5_per_quant_and_blocks_vocab_mismatch(tmp_path, monkeypatch):
+    def asset(name):
+        return SimpleNamespace(filename=name, size=1)
+
+    def file(name):
+        path = tmp_path / name
+        path.write_bytes(b"x")
+        return path
+
+    monkeypatch.setattr(native.Native, "bridge", file(f"qwen_bridge_v{BRIDGE_ABI}.dll"))
+    monkeypatch.setattr(native, "qwen_asset", lambda v, q: asset(f"{v}-{q}"))
+    monkeypatch.setattr(native, "_nvidia_vram_mib", lambda: (4096, 6144))
+    monkeypatch.setattr(
+        native, "qwen_eagle3_v4_asset",
+        lambda v, q="Q4_K_M": asset(f"v4-{q}") if v == QWEN_4B_LIVE_V1 else None,
+    )
+    monkeypatch.setattr(
+        native, "qwen_eagle3_v5_asset",
+        lambda v, q="Q4_K_M": asset(f"v5-{q}") if v == QWEN_4B_LIVE_V1 and q in ("IQ4_XS", "Q4_K_M") else None,
+    )
+    monkeypatch.setattr(
+        native, "qwen_eagle3_v3_asset",
+        lambda v: asset("v3-4b") if v == QWEN_4B else None,
+    )
+    srv = file("server")
+
+    # v5 pairs 1-to-1 with Q4_K_M and IQ4_XS
+    for quant in ("Q4_K_M", "IQ4_XS"):
+        draft = file(f"v5-{quant}")
+        q = native.WorkerQwen(file(f"4b-live-v1-{quant}"), srv, 3000, backend="vulkan",
+                              speculative="eagle3_v5", eagle3_v5_path=draft)
+        plan = q._resolve_native_plan()
+        assert plan is not None and plan.speculative == "eagle3_v5" and plan.draft_path == draft
+        assert native.DRAFT_LIMITS["eagle3_v5"] == 2
+
+    # v4 pairs 1-to-1 with Q5_K_M / Q6_K / Q8_0
+    draft_q6 = file("v4-Q6_K")
+    q_v4 = native.WorkerQwen(file("4b-live-v1-Q6_K"), srv, 3000, backend="vulkan",
+                             speculative="eagle3_v4", eagle3_v4_path=draft_q6)
+    plan_v4 = q_v4._resolve_native_plan()
+    assert plan_v4 is not None and plan_v4.speculative == "eagle3_v4" and plan_v4.draft_path == draft_q6
+    assert native.DRAFT_LIMITS["eagle3_v4"] == 2
+
+    # v5 on Q5_K_M never loads a draft (not available for Q5_K_M)
+    q_no_v5 = native.WorkerQwen(file("4b-live-v1-Q5_K_M"), srv, 3000, backend="vulkan",
+                                speculative="eagle3_v5", eagle3_v5_path=file("v5-Q4_K_M"))
+    plan_no_v5 = q_no_v5._resolve_native_plan()
+    assert plan_no_v5 is not None and plan_no_v5.speculative == "none" and plan_no_v5.draft_path is None
+
+    # Cross-vocab mismatch (4b + v5, or 4b-live-v1 + v3) never loads a mismatched draft
+    q_4b_v5 = native.WorkerQwen(file("4b-Q4_K_M"), srv, 3000, backend="vulkan",
+                                speculative="eagle3_v5", eagle3_v5_path=file("v5-Q4_K_M"))
+    plan_4b_v5 = q_4b_v5._resolve_native_plan()
+    assert plan_4b_v5 is not None and plan_4b_v5.speculative == "none" and plan_4b_v5.draft_path is None
+
+    q_sing_v3 = native.WorkerQwen(file("4b-live-v1-Q4_K_M"), srv, 3000, backend="vulkan",
+                                  speculative="eagle3_v3", eagle3_v3_path=file("v3-4b"))
+    plan_sing_v3 = q_sing_v3._resolve_native_plan()
+    assert plan_sing_v3 is not None and plan_sing_v3.speculative == "none" and plan_sing_v3.draft_path is None
 
 
 def test_native_path_bytes_handles_ascii_and_unicode(tmp_path):

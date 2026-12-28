@@ -2210,6 +2210,20 @@ def test_qwen_launch_plan_selects_explicit_speculative_modes_v1_v2_v3_dflash_and
     p_df = resolve_qwen_launch_plan(**common, speculative="dflash")
     assert p_df.dflash_path == dflash and p_df.eagle3_path is None
 
+    v4 = tmp_path / "eagle3_v4.gguf"
+    v5 = tmp_path / "eagle3_v5.gguf"
+    v4.write_bytes(b"GGUF")
+    v5.write_bytes(b"GGUF")
+    sizes[v4] = 121.0
+    sizes[v5] = 121.0
+    p_v4 = resolve_qwen_launch_plan(**common, eagle3_v4_path=v4, eagle3_v5_path=v5, speculative="eagle3_v4")
+    assert p_v4.eagle3_path == v4 and p_v4.eagle3_n_max == 2 and p_v4.dflash_path is None
+    p_v5 = resolve_qwen_launch_plan(**common, eagle3_v4_path=v4, eagle3_v5_path=v5, speculative="eagle3_v5")
+    assert p_v5.eagle3_path == v5 and p_v5.eagle3_n_max == 2 and p_v5.dflash_path is None
+    # v4/v5 never fall back to legacy 248k eagle3_path when their dedicated path is missing
+    p_v5_missing = resolve_qwen_launch_plan(**common, eagle3_path=v3, eagle3_v5_path=None, speculative="eagle3_v5")
+    assert p_v5_missing.eagle3_path is None
+
 
 def test_qwen_vision_fast_mode_skips_source_schema_and_streams_translation(monkeypatch):
     import json

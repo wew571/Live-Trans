@@ -35,6 +35,7 @@ from core.settings.ocr_settings import (
     INTERFACE_MINIMAL,
     OCR_SIZES,
     PRESETS,
+    QWEN_4B_LIVE_V1,
     QWEN_BACKEND_AUTO,
     QWEN_BACKEND_CUDA,
     QWEN_BACKEND_VULKAN,
@@ -45,15 +46,22 @@ from core.settings.ocr_settings import (
     QWEN_SPEC_EAGLE3_V1,
     QWEN_SPEC_EAGLE3_V2,
     QWEN_SPEC_EAGLE3_V3,
+    QWEN_SPEC_EAGLE3_V4,
+    QWEN_SPEC_EAGLE3_V5,
     QWEN_SPEC_NONE,
     QWEN_TEMPERATURE_MAX,
     QWEN_TEMPERATURE_MIN,
+    STANDARD_QWEN_SPECULATIVE_MODES,
     normalize_qwen_temperature,
+    qwen_speculative_options,
+    supports_qwen_thinking,
     supports_qwen_vision,
     valid_history_turns,
 )
 from core.setup.setup_models import (
-    model_items, qwen_dflash_path, qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_eagle3_v3_path, qwen_quant_options,
+    model_items, qwen_dflash_path, qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_eagle3_v3_path,
+    qwen_eagle3_v4_label, qwen_eagle3_v4_path, qwen_eagle3_v5_label, qwen_eagle3_v5_path,
+    qwen_quant_options,
 )
 from frontend.settings.preset_slider import PresetSlider
 from frontend.settings.qwen_rules_window import QwenRulesWindow
@@ -61,13 +69,13 @@ from frontend.settings.qwen_rules_window import QwenRulesWindow
 
 _OCR_OPTIONS = {f"PP-OCRv6 {size.title()}": size for size in OCR_SIZES}
 _JA_OPTIONS = {"Mitsua ElanMT": DEFAULT_JA_MODEL, "NLLB-200 Distilled 600M": "nllb"}
-PREVIEW_QWEN_LIVE_V1 = "4b-live-v1"
+PREVIEW_QWEN_LIVE_V1 = QWEN_4B_LIVE_V1
 SINGULARITY_PRESET_NAME = "Singularity"
-PREVIEW_QWEN_LIVE_V1_LABEL = "Singularity Live v1"
-PREVIEW_QWEN_LIVE_V1_QUANTS = ("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0")
+PREVIEW_QWEN_LIVE_V1_LABEL = "Singularity · Live Medium"
+PREVIEW_QWEN_LIVE_V1_QUANTS = qwen_quant_options(QWEN_4B_LIVE_V1)
 SINGULARITY_SPEC_NONE = QWEN_SPEC_NONE
-SINGULARITY_SPEC_EAGLE3_V4 = "eagle3_v4"
-SINGULARITY_SPEC_EAGLE3_V5 = "eagle3_v5"
+SINGULARITY_SPEC_EAGLE3_V4 = QWEN_SPEC_EAGLE3_V4
+SINGULARITY_SPEC_EAGLE3_V5 = QWEN_SPEC_EAGLE3_V5
 SINGULARITY_SPEC_DEFAULT = SINGULARITY_SPEC_EAGLE3_V5
 SINGULARITY_SPEC_OPTIONS = (
     SINGULARITY_SPEC_NONE,
@@ -86,6 +94,12 @@ class _SingularityModel:
     default_speculative: str = SINGULARITY_SPEC_DEFAULT
     supports_vision: bool = False
     supports_thinking: bool = False
+    speculatives_by_quant: dict[str, tuple[str, ...]] | None = None
+
+    def speculatives_for(self, quant: str) -> tuple[str, ...]:
+        if self.speculatives_by_quant is not None and quant in self.speculatives_by_quant:
+            return self.speculatives_by_quant[quant]
+        return self.speculatives
 
 
 SINGULARITY_MODELS: tuple[_SingularityModel, ...] = (
@@ -98,6 +112,10 @@ SINGULARITY_MODELS: tuple[_SingularityModel, ...] = (
         default_speculative=SINGULARITY_SPEC_DEFAULT,
         supports_vision=False,
         supports_thinking=False,
+        speculatives_by_quant={
+            quant: qwen_speculative_options(QWEN_4B_LIVE_V1, quant)
+            for quant in PREVIEW_QWEN_LIVE_V1_QUANTS
+        },
     ),
 )
 _SINGULARITY_MODELS_BY_ID = {spec.id: spec for spec in SINGULARITY_MODELS}
@@ -112,6 +130,19 @@ def singularity_model_spec(variant: str) -> _SingularityModel | None:
     return _SINGULARITY_MODELS_BY_ID.get(variant)
 
 
+def _singularity_speculatives_for(variant: str, quant: str) -> tuple[str, ...]:
+    spec = singularity_model_spec(variant)
+    return spec.speculatives_for(quant) if spec is not None else ()
+
+
+def _clamp_singularity_speculative(choices: tuple[str, ...], preferred: str) -> str:
+    if preferred in choices:
+        return preferred
+    if SINGULARITY_SPEC_EAGLE3_V4 in choices:
+        return SINGULARITY_SPEC_EAGLE3_V4
+    return choices[-1] if len(choices) > 1 else SINGULARITY_SPEC_NONE
+
+
 def _model_supports_vision(variant: str) -> bool:
     spec = singularity_model_spec(variant)
     return spec.supports_vision if spec is not None else supports_qwen_vision(variant)
@@ -119,7 +150,7 @@ def _model_supports_vision(variant: str) -> bool:
 
 def _model_supports_thinking(variant: str) -> bool:
     spec = singularity_model_spec(variant)
-    return spec.supports_thinking if spec is not None else True
+    return spec.supports_thinking if spec is not None else supports_qwen_thinking(variant)
 
 
 def singularity_models_payload() -> list[dict]:
@@ -130,6 +161,7 @@ def singularity_models_payload() -> list[dict]:
             "quants": list(spec.quants),
             "default_quant": spec.default_quant,
             "speculatives": list(spec.speculatives),
+            "speculatives_by_quant": {q: list(spec.speculatives_for(q)) for q in spec.quants},
             "default_speculative": spec.default_speculative,
             "supports_vision": spec.supports_vision,
             "supports_thinking": spec.supports_thinking,
@@ -146,13 +178,12 @@ _SINGULARITY_PRESET_FIELDS = {
     "qwen_model": _DEFAULT_SINGULARITY_MODEL.id,
     "qwen_quant": _DEFAULT_SINGULARITY_MODEL.default_quant,
     "qwen_speculative": _DEFAULT_SINGULARITY_MODEL.default_speculative,
-    "preview": True,
 }
 _QWEN_MODEL_NAMES = {
     **{variant: label.removesuffix(f" {DEFAULT_QWEN_QUANT}") for variant, label in QWEN_MODEL_LABELS.items()},
     **{spec.id: spec.label for spec in SINGULARITY_MODELS},
 }
-_PRESET_NAMES = (*PRESETS, SINGULARITY_PRESET_NAME)
+_PRESET_NAMES = tuple(PRESETS)
 _UI_PRESET_NAMES = _PRESET_NAMES
 _LOCKED_FLOW_PRESETS = ("Flash", "Medium")
 
@@ -353,6 +384,10 @@ _SPECULATIVE_REQUIREMENTS = {
     QWEN_SPEC_EAGLE3_V2: ("Live EAGLE 3 v2 (Qwen 4B)", qwen_eagle3_v2_path),
     QWEN_SPEC_EAGLE3_V3: ("Live EAGLE 3 v3 (Qwen 4B)", qwen_eagle3_v3_path),
 }
+_SINGULARITY_SPEC_REQUIREMENTS = {
+    QWEN_SPEC_EAGLE3_V4: (qwen_eagle3_v4_label, qwen_eagle3_v4_path),
+    QWEN_SPEC_EAGLE3_V5: (qwen_eagle3_v5_label, qwen_eagle3_v5_path),
+}
 
 
 def selection_status(root, settings, texts, *, original):
@@ -367,15 +402,19 @@ def selection_status(root, settings, texts, *, original):
             return f"{texts['error']}\n{error}", "#f38ba8"
         if (
             settings.flow == FLOW_DIRECT
-            and settings.qwen_model == "4b"
             and not settings.qwen_vision
             and not settings.qwen_thinking
-            and settings.qwen_speculative in _SPECULATIVE_REQUIREMENTS
         ):
-            spec_label, path_fn = _SPECULATIVE_REQUIREMENTS[settings.qwen_speculative]
-            target_path = path_fn(root, settings.qwen_model)
-            if target_path is None or not target_path.is_file():
-                missing.append(spec_label)
+            if settings.qwen_model == "4b" and settings.qwen_speculative in _SPECULATIVE_REQUIREMENTS:
+                spec_label, path_fn = _SPECULATIVE_REQUIREMENTS[settings.qwen_speculative]
+                target_path = path_fn(root, settings.qwen_model)
+                if target_path is None or not target_path.is_file():
+                    missing.append(spec_label)
+            elif is_singularity_model(settings.qwen_model) and settings.qwen_speculative in _SINGULARITY_SPEC_REQUIREMENTS:
+                label_fn, path_fn = _SINGULARITY_SPEC_REQUIREMENTS[settings.qwen_speculative]
+                target_path = path_fn(root, settings.qwen_model, settings.qwen_quant)
+                if target_path is None or not target_path.is_file():
+                    missing.append(label_fn(settings.qwen_model, settings.qwen_quant))
         if missing:
             models = "\n".join(f"• {label}" for label in missing)
             return texts["missing"].format(models=models), "#f9e2af"
@@ -413,8 +452,21 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self._update_settings = None
         self._save_enabled = True
         self._ready = False
-        self._singularity_model_id = _DEFAULT_SINGULARITY_MODEL.id
-        self._singularity_speculative = _DEFAULT_SINGULARITY_MODEL.default_speculative
+        if is_singularity_model(settings.qwen_model):
+            self._singularity_model_id = settings.qwen_model
+            self._singularity_speculative = _clamp_singularity_speculative(
+                _singularity_speculatives_for(settings.qwen_model, settings.qwen_quant),
+                settings.qwen_speculative,
+            )
+            initial_standard_spec = QWEN_SPEC_NONE
+        else:
+            self._singularity_model_id = _DEFAULT_SINGULARITY_MODEL.id
+            self._singularity_speculative = _DEFAULT_SINGULARITY_MODEL.default_speculative
+            initial_standard_spec = (
+                settings.qwen_speculative
+                if settings.qwen_speculative in STANDARD_QWEN_SPECULATIVE_MODES
+                else QWEN_SPEC_NONE
+            )
         self._singularity_deck_visible = False
         self._flow_options = {self._texts[flow]: flow for flow in (FLOW_PIVOT, FLOW_NLLB_VINAI, FLOW_DIRECT)}
         self._backend_options = {
@@ -423,8 +475,14 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self._texts["qwen_backend_cuda"]: QWEN_BACKEND_CUDA,
         }
         self._singularity_model_options = {spec.label: spec.id for spec in SINGULARITY_MODELS}
+        initial_sing_spec = singularity_model_spec(self._singularity_model_id) or _DEFAULT_SINGULARITY_MODEL
+        initial_sing_quant = (
+            settings.qwen_quant
+            if is_singularity_model(settings.qwen_model) and settings.qwen_quant in initial_sing_spec.quants
+            else initial_sing_spec.default_quant
+        )
         self._singularity_spec_options = {
-            self._spec_label_for(code): code for code in SINGULARITY_SPEC_OPTIONS
+            self._spec_label_for(code): code for code in initial_sing_spec.speculatives_for(initial_sing_quant)
         }
 
         self.title(self._texts["title"])
@@ -515,7 +573,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             sing_model_cell, values=list(self._singularity_model_options), height=26,
             command=self._on_singularity_model_change,
         )
-        self.sing_model_menu.set(_DEFAULT_SINGULARITY_MODEL.label)
+        self.sing_model_menu.set(initial_sing_spec.label)
         self.sing_model_menu.pack(fill="x", pady=(2, 0))
 
         sing_quant_cell = ctk.CTkFrame(sing_grid, fg_color="transparent")
@@ -524,10 +582,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         sing_quant_lbl.pack(anchor="w")
         self._muted_labels.append(sing_quant_lbl)
         self.sing_quant_menu = ctk.CTkOptionMenu(
-            sing_quant_cell, values=list(_DEFAULT_SINGULARITY_MODEL.quants), height=26,
+            sing_quant_cell, values=list(initial_sing_spec.quants), height=26,
             command=self._on_singularity_quant_change,
         )
-        self.sing_quant_menu.set(_DEFAULT_SINGULARITY_MODEL.default_quant)
+        self.sing_quant_menu.set(initial_sing_quant)
         self.sing_quant_menu.pack(fill="x", pady=(2, 0))
 
         sing_spec_cell = ctk.CTkFrame(sing_grid, fg_color="transparent")
@@ -756,7 +814,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.speculative_menu = ctk.CTkOptionMenu(
             speculative_row, values=list(self._speculative_options), width=176, command=self._update_selection,
         )
-        self.speculative_menu.set(_label_for(self._speculative_options, settings.qwen_speculative))
+        self.speculative_menu.set(_label_for(self._speculative_options, initial_standard_spec))
         self.speculative_menu.pack(side="right")
         self.speculative_hint = ctk.CTkLabel(
             self.context_frame, text="", text_color="#bac2de",
@@ -1232,6 +1290,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             if self.quant_menu.cget("values") != quants:
                 self.quant_menu.configure(values=quants)
             self.quant_menu.set(spec.default_quant)
+            self._singularity_speculative = _clamp_singularity_speculative(
+                spec.speculatives_for(spec.default_quant), self._singularity_speculative,
+            )
             self.det_menu.set(_label_for(_OCR_OPTIONS, "medium"))
             self.rec_menu.set(_label_for(_OCR_OPTIONS, "medium"))
             self.flow_menu.set(_label_for(self._flow_options, FLOW_DIRECT))
@@ -1300,12 +1361,19 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             self.quant_menu.configure(values=quants)
         if self.quant_menu.get() not in quants:
             self.quant_menu.set(spec.default_quant)
-        if self._singularity_speculative not in spec.speculatives:
-            self._singularity_speculative = spec.default_speculative
+        allowed_specs = spec.speculatives_for(self.quant_menu.get())
+        if self._singularity_speculative not in allowed_specs:
+            self._singularity_speculative = _clamp_singularity_speculative(
+                allowed_specs, spec.default_speculative,
+            )
         self._update_selection()
 
     def _on_singularity_quant_change(self, quant):
         self.quant_menu.set(quant)
+        self._singularity_speculative = _clamp_singularity_speculative(
+            _singularity_speculatives_for(self._qwen_model, quant),
+            self._singularity_speculative,
+        )
         self._update_selection()
 
     def _on_singularity_spec_change(self, label):
@@ -1343,15 +1411,18 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             quants = list(spec.quants)
             if list(self.sing_quant_menu.cget("values")) != quants:
                 self.sing_quant_menu.configure(values=quants)
-            self.sing_quant_menu.set(self.quant_menu.get())
-            spec_labels = [self._spec_label_for(code) for code in spec.speculatives]
+            current_quant = self.quant_menu.get()
+            self.sing_quant_menu.set(current_quant)
+            allowed_specs = spec.speculatives_for(current_quant)
+            spec_labels = [self._spec_label_for(code) for code in allowed_specs]
             self._singularity_spec_options = {
-                self._spec_label_for(code): code for code in spec.speculatives
+                self._spec_label_for(code): code for code in allowed_specs
             }
             if list(self.sing_spec_menu.cget("values")) != spec_labels:
                 self.sing_spec_menu.configure(values=spec_labels)
-            if self._singularity_speculative not in spec.speculatives:
-                self._singularity_speculative = spec.default_speculative
+            self._singularity_speculative = _clamp_singularity_speculative(
+                allowed_specs, self._singularity_speculative,
+            )
             self.sing_spec_menu.set(self._spec_label_for(self._singularity_speculative))
             self.sing_backend_menu.set(self.backend_menu.get())
             norm_temp = normalize_qwen_temperature(self.temperature_slider.get())
@@ -1468,11 +1539,25 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             if flow == FLOW_DIRECT:
                 return None
             context = self._original.qwen_context
-        if flow == FLOW_DIRECT and is_singularity_model(self._qwen_model):
-            return None
         sing_active = is_singularity_model(self._qwen_model)
-        qwen_model = self._original.qwen_model if sing_active else self._qwen_model
-        qwen_quant = self._original.qwen_quant if sing_active else self.quant_menu.get()
+        if flow == FLOW_DIRECT and sing_active:
+            if self._qwen_model not in QWEN_MODEL_LABELS:
+                return None
+            qwen_model = self._qwen_model
+            qwen_quant = self.quant_menu.get()
+            self._singularity_speculative = _clamp_singularity_speculative(
+                _singularity_speculatives_for(qwen_model, qwen_quant),
+                self._singularity_speculative,
+            )
+            qwen_speculative = self._singularity_speculative
+        elif sing_active:
+            qwen_model = self._original.qwen_model
+            qwen_quant = self._original.qwen_quant
+            qwen_speculative = self._speculative_options[self.speculative_menu.get()]
+        else:
+            qwen_model = self._qwen_model
+            qwen_quant = self.quant_menu.get()
+            qwen_speculative = self._speculative_options[self.speculative_menu.get()]
         using_vision = flow == FLOW_DIRECT and bool(self.vision_checkbox.get())
         game_dictionary_enabled = (
             False if using_vision
@@ -1499,7 +1584,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             qwen_vision_fast=using_vision and bool(self.vision_fast_checkbox.get()) and not game_script_enabled,
             qwen_temperature=normalize_qwen_temperature(self.temperature_slider.get()),
             qwen_backend=self._backend_options[self.backend_menu.get()],
-            qwen_speculative=self._speculative_options[self.speculative_menu.get()],
+            qwen_speculative=qwen_speculative,
             game_dictionary_enabled=game_dictionary_enabled,
             game_script_enabled=game_script_enabled,
             animation_enabled=bool(self.animation_switch.get()),
@@ -1614,6 +1699,10 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.context_label.configure(text=self._texts["context"].format(model=qwen_label))
         sing_direct = direct and is_singularity_model(self._qwen_model)
         if sing_direct:
+            self._singularity_speculative = _clamp_singularity_speculative(
+                _singularity_speculatives_for(self._qwen_model, self.quant_menu.get()),
+                self._singularity_speculative,
+            )
             preset = (
                 SINGULARITY_PRESET_NAME
                 if (_OCR_OPTIONS[self.det_menu.get()], _OCR_OPTIONS[self.rec_menu.get()]) == ("medium", "medium")
@@ -1711,7 +1800,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 self._show_status(self._texts["invalid_context"], "#f9e2af")
                 self._set_save_enabled(False)
                 return False
-            if is_singularity_model(self._qwen_model):
+            if is_singularity_model(self._qwen_model) and self._qwen_model not in QWEN_MODEL_LABELS:
                 spec = singularity_model_spec(self._qwen_model)
                 self._show_status(self._texts["singularity_preview"].format(model=spec.label), "#f9e2af")
                 self._set_save_enabled(False)

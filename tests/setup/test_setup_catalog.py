@@ -96,7 +96,7 @@ def test_catalog_lists_all_models_and_separates_optional_system_inventory(projec
     (project / "requirements-live.txt").write_text("onnxruntime==1.26.0\nctranslate2==4.8.5\n", encoding="utf-8")
     resources = _resources(_catalog(project))
     assert set(resource.section for resource in resources.values()) == {"models", "runtimes", "libraries"}
-    assert sum(key.startswith("live-translate-qwen") for key in resources) == 23
+    assert sum(key.startswith("live-translate-qwen") for key in resources) == 28
     assert sum(key.startswith("live-qwen-mmproj") for key in resources) == 4
     qwen_runtimes = {key for key, resource in resources.items()
                      if resource.section == "runtimes" and key.startswith("live-qwen-")}
@@ -104,14 +104,31 @@ def test_catalog_lists_all_models_and_separates_optional_system_inventory(projec
         "live-qwen-runtime", "live-qwen-cuda-runtime",
         "live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b",
         "live-qwen-eagle3-v3-4b",
+        "live-qwen-eagle3-v4-4b-live-v1-iq4_xs", "live-qwen-eagle3-v4-4b-live-v1-q4_k_m",
+        "live-qwen-eagle3-v4-4b-live-v1-q5_k_m", "live-qwen-eagle3-v4-4b-live-v1-q6_k",
+        "live-qwen-eagle3-v4-4b-live-v1-q8_0",
+        "live-qwen-eagle3-v5-4b-live-v1-iq4_xs", "live-qwen-eagle3-v5-4b-live-v1-q4_k_m",
     }
     assert resources["live-qwen-runtime"].download_size > 0
     assert resources["live-qwen-cuda-runtime"].download_size > 0
-    for accel_key in ("live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b"):
+    for accel_key in ("live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b", "live-qwen-eagle3-v3-4b"):
         assert resources[accel_key].section == "runtimes"
         assert resources[accel_key].group == "Tăng tốc Qwen"
         assert resources[accel_key].item.optional is True
         assert resources[accel_key].download_size > 0
+    for sing_accel_key in (
+        "live-qwen-eagle3-v4-4b-live-v1-iq4_xs", "live-qwen-eagle3-v4-4b-live-v1-q4_k_m",
+        "live-qwen-eagle3-v4-4b-live-v1-q5_k_m", "live-qwen-eagle3-v4-4b-live-v1-q6_k",
+        "live-qwen-eagle3-v4-4b-live-v1-q8_0",
+        "live-qwen-eagle3-v5-4b-live-v1-iq4_xs", "live-qwen-eagle3-v5-4b-live-v1-q4_k_m",
+    ):
+        assert resources[sing_accel_key].section == "runtimes"
+        assert resources[sing_accel_key].group == "Tăng tốc Singularity"
+        assert resources[sing_accel_key].item.optional is True
+        assert resources[sing_accel_key].download_size > 0
+    assert resources["live-translate-qwen-4b-live-v1"].group == "Singularity · Live Medium"
+    assert resources["live-translate-qwen-4b-live-v1"].label == "Singularity · Live Medium Q4_K_M"
+    assert resources["live-translate-qwen-4b-live-v1"].expected_version == "dad53dba39995a34ca3b863b587a344e460e5ea3"
     assert resources["system:webview2"].installable is False
     assert resources["system:webview2"].section == "libraries"
     assert resources["system:webview2"].group == "Windows"
@@ -575,8 +592,12 @@ def test_english_catalog_localizes_all_groups_labels_and_descriptions(project):
     assert en_resources["live-qwen-eagle3-v1-4b"].group == "Qwen Acceleration"
     assert en_resources["live-qwen-eagle3-v2-4b"].group == "Qwen Acceleration"
     assert en_resources["live-qwen-eagle3-v3-4b"].group == "Qwen Acceleration"
+    assert en_resources["live-qwen-eagle3-v4-4b-live-v1-q4_k_m"].group == "Singularity Acceleration"
+    assert en_resources["live-qwen-eagle3-v5-4b-live-v1-q4_k_m"].group == "Singularity Acceleration"
+    assert en_resources["live-translate-qwen-4b-live-v1"].group == "Singularity · Live Medium"
     assert "Optional · Next-generation Live EAGLE 3 v2" in en_resources["live-qwen-eagle3-v2-4b"].description
     assert "Optional · Compact Live EAGLE 3 v3" in en_resources["live-qwen-eagle3-v3-4b"].description
+    assert "Optional · Quant-aware Live EAGLE 3 v5 (Q4_K_M)" in en_resources["live-qwen-eagle3-v5-4b-live-v1-q4_k_m"].description
     assert en_resources["system:live-python"].group == "Live Trans Environment"
     assert en_resources["system:live-python"].label == "Live Trans Python"
     assert en_resources["live-ocr-tiny-det"].group == "Flash · Base Models"

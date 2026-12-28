@@ -68,6 +68,10 @@ def test_startup_lists_addons_separately_from_required_models(tmp_path, monkeypa
         "live-qwen-mmproj-2b", "live-qwen-mmproj-4b", "live-qwen-mmproj-9b", "live-qwen-mmproj-27b",
         "live-qwen-dflash-4b", "live-qwen-eagle3-v1-4b", "live-qwen-eagle3-v2-4b",
         "live-qwen-eagle3-v3-4b",
+        "live-qwen-eagle3-v4-4b-live-v1-iq4_xs", "live-qwen-eagle3-v4-4b-live-v1-q4_k_m",
+        "live-qwen-eagle3-v4-4b-live-v1-q5_k_m", "live-qwen-eagle3-v4-4b-live-v1-q6_k",
+        "live-qwen-eagle3-v4-4b-live-v1-q8_0",
+        "live-qwen-eagle3-v5-4b-live-v1-iq4_xs", "live-qwen-eagle3-v5-4b-live-v1-q4_k_m",
     }
     assert all(item.optional for item in items if isinstance(item, QwenModelItem))
     assert {item.key for item in items if not item.optional} == {
@@ -98,9 +102,17 @@ def test_qwen_quant_catalog_exposes_supported_files_and_legacy_default(tmp_path)
     assert quants("2b") == ("IQ3_XS", "IQ4_XS", "IQ4_NL", "Q4_K_M", "Q6_K", "Q8_0")
     assert quants("4b") == ("IQ3_XS", "IQ4_XS", "IQ4_NL", "Q4_K_M", "UD-Q5_K_XL", "Q6_K", "Q8_0")
     assert quants("27b") == ("IQ4_XS", "Q4_K_M", "Q6_K", "Q8_0")
+    assert quants("4b-live-v1") == ("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0")
     assert setup_models.qwen_model_path(tmp_path, "2b") == tmp_path / "model/Qwen3.5-2B-Q4_K_M.gguf"
     assert setup_models.qwen_model_path(tmp_path, "2b", "IQ3_XS") == tmp_path / "model/Qwen3.5-2B-IQ3_XS.gguf"
     assert setup_models.qwen_model_path(tmp_path, "4b", "UD-Q5_K_XL") == tmp_path / "model/Qwen3.5-4B-UD-Q5_K_XL.gguf"
+    assert setup_models.qwen_model_path(tmp_path, "4b-live-v1", "Q4_K_M") == tmp_path / "model/Qwen3.5-4B-Live-Trans-v1-Q4_K_M.gguf"
+    assert setup_models.qwen_eagle3_v4_path(tmp_path, "4b-live-v1", "Q6_K") == tmp_path / "model/Qwen3.5-4B-Live-Trans-v1-Eagle3-v4-Q6_K.gguf"
+    assert setup_models.qwen_eagle3_v5_path(tmp_path, "4b-live-v1", "IQ4_XS") == tmp_path / "model/Qwen3.5-4B-Live-Trans-v1-Eagle3-v5-IQ4_XS.gguf"
+    assert setup_models.qwen_eagle3_v5_path(tmp_path, "4b-live-v1", "Q5_K_M") is None
+    assert setup_models.qwen_eagle3_v4_path(tmp_path, "4b", "Q4_K_M") is None
+    assert setup_models.qwen_eagle3_v5_path(tmp_path, "4b", "Q4_K_M") is None
+    assert setup_models.qwen_eagle3_v3_path(tmp_path, "4b-live-v1") is None
     with pytest.raises(ValueError, match="IQ3_XS"):
         setup_models.qwen_model_path(tmp_path, "27b", "IQ3_XS")
 
@@ -148,6 +160,7 @@ def test_vision_inventory_requires_selected_quant_projector_vulkan_and_detection
     ("4b", "live-translate-qwen", "Qwen3.5-4B-Q4_K_M.gguf"),
     ("9b", "live-translate-qwen-9b", "Qwen3.5-9B-Q4_K_M.gguf"),
     ("27b", "live-translate-qwen-27b", "Qwen3.8-27B-Q4_K_M.gguf"),
+    ("4b-live-v1", "live-translate-qwen-4b-live-v1", "Qwen3.5-4B-Live-Trans-v1-Q4_K_M.gguf"),
 ])
 def test_direct_inventory_selects_only_requested_qwen_variant(tmp_path, variant, key, filename):
     from dataclasses import replace
@@ -163,8 +176,9 @@ def test_direct_inventory_selects_only_requested_qwen_variant(tmp_path, variant,
     assert {entry.key for entry in qwen.values() if entry.quant == "Q4_K_M"} == {
         "live-translate-qwen", "live-translate-qwen-2b",
         "live-translate-qwen-9b", "live-translate-qwen-27b",
+        "live-translate-qwen-4b-live-v1",
     }
-    assert len(qwen) == 23
+    assert len(qwen) == 28
     assert not qwen[key].optional
     assert all(item.optional for other, item in qwen.items() if other != key)
     assert qwen_model_path(tmp_path, variant) == tmp_path / "model" / filename

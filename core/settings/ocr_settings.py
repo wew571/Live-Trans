@@ -8,7 +8,9 @@ import re
 from tempfile import NamedTemporaryFile
 
 from core.config import config_dir
-from core.translation.qwen_assets import DEFAULT_QWEN_QUANT, qwen_projector_variants, qwen_quant_options
+from core.translation.qwen_assets import (
+    DEFAULT_QWEN_QUANT, qwen_projector_variants, qwen_quant_options, qwen_speculative_asset,
+)
 from core.settings.qwen_rules import QwenRule, delete_rule_slot, save_rule_slot
 
 OCR_SIZES = ("tiny", "small", "medium")
@@ -27,11 +29,14 @@ QWEN_2B = "2b"
 QWEN_4B = "4b"
 QWEN_9B = "9b"
 QWEN_27B = "27b"
+QWEN_4B_LIVE_V1 = "4b-live-v1"
+SINGULARITY_QWEN_MODELS = (QWEN_4B_LIVE_V1,)
 QWEN_MODEL_LABELS = {
     QWEN_2B: "Qwen3.5-2B Q4_K_M",
     QWEN_4B: "Qwen3.5-4B Q4_K_M",
     QWEN_9B: "Qwen3.5-9B Q4_K_M",
     QWEN_27B: "Qwen3.8-27B Q4_K_M",
+    QWEN_4B_LIVE_V1: "Singularity · Live Medium Q4_K_M",
 }
 QWEN_CONTEXT_MIN = 1000
 QWEN_CONTEXT_MAX = 25000
@@ -49,12 +54,24 @@ QWEN_SPEC_DFLASH = "dflash"
 QWEN_SPEC_EAGLE3_V1 = "eagle3_v1"
 QWEN_SPEC_EAGLE3_V2 = "eagle3_v2"
 QWEN_SPEC_EAGLE3_V3 = "eagle3_v3"
-QWEN_SPECULATIVE_MODES = (
+QWEN_SPEC_EAGLE3_V4 = "eagle3_v4"
+QWEN_SPEC_EAGLE3_V5 = "eagle3_v5"
+STANDARD_QWEN_SPECULATIVE_MODES = (
     QWEN_SPEC_NONE,
     QWEN_SPEC_DFLASH,
     QWEN_SPEC_EAGLE3_V1,
     QWEN_SPEC_EAGLE3_V2,
     QWEN_SPEC_EAGLE3_V3,
+)
+SINGULARITY_QWEN_SPECULATIVE_MODES = (
+    QWEN_SPEC_NONE,
+    QWEN_SPEC_EAGLE3_V4,
+    QWEN_SPEC_EAGLE3_V5,
+)
+QWEN_SPECULATIVE_MODES = (
+    *STANDARD_QWEN_SPECULATIVE_MODES,
+    QWEN_SPEC_EAGLE3_V4,
+    QWEN_SPEC_EAGLE3_V5,
 )
 CROP_COUNTS = (1, 2, 3)
 HISTORY_TURNS_MAX = 50
@@ -82,6 +99,26 @@ def ocr_model_key(role: str, size: str) -> str:
 
 def supports_qwen_vision(variant: str) -> bool:
     return variant in qwen_projector_variants()
+
+
+def supports_qwen_thinking(variant: str) -> bool:
+    return variant not in SINGULARITY_QWEN_MODELS
+
+
+def qwen_speculative_options(variant: str, quant: str = DEFAULT_QWEN_QUANT) -> tuple[str, ...]:
+    if variant in SINGULARITY_QWEN_MODELS:
+        return (
+            QWEN_SPEC_NONE,
+            *(
+                mode for mode in (QWEN_SPEC_EAGLE3_V4, QWEN_SPEC_EAGLE3_V5)
+                if qwen_speculative_asset(mode, variant, quant) is not None
+            ),
+        )
+    return STANDARD_QWEN_SPECULATIVE_MODES
+
+
+def supports_qwen_speculative(variant: str, quant: str, speculative: str) -> bool:
+    return speculative in qwen_speculative_options(variant, quant)
 
 
 @dataclass(frozen=True)
@@ -150,13 +187,18 @@ class OCRSettings:
             raise ValueError("Qwen Thinking and Vision must be enabled or disabled.")
         if type(self.qwen_vision_fast) is not bool:
             raise ValueError("Qwen Vision fast mode must be enabled or disabled.")
+        if self.qwen_thinking and self.flow == FLOW_DIRECT and not supports_qwen_thinking(self.qwen_model):
+            raise ValueError("Thinking is unavailable for the selected Qwen model.")
         if self.qwen_vision and (self.flow != FLOW_DIRECT or not supports_qwen_vision(self.qwen_model)):
             raise ValueError("Vision requires direct translation with a Qwen projector.")
         if self.qwen_vision_fast and not self.qwen_vision:
             raise ValueError("Qwen Vision fast mode requires Qwen Vision.")
         if not isinstance(self.qwen_backend, str) or self.qwen_backend not in QWEN_BACKENDS:
             raise ValueError("Unknown Qwen runtime backend.")
-        object.__setattr__(self, "qwen_speculative", normalize_qwen_speculative(self.qwen_speculative))
+        speculative = normalize_qwen_speculative(self.qwen_speculative)
+        if self.flow == FLOW_DIRECT and not supports_qwen_speculative(self.qwen_model, self.qwen_quant, speculative):
+            raise ValueError("This speculative decoding mode is unavailable for the selected Qwen model and quantization.")
+        object.__setattr__(self, "qwen_speculative", speculative)
         object.__setattr__(self, "qwen_temperature", normalize_qwen_temperature(self.qwen_temperature))
         if not valid_post_translation_delay(self.post_translation_delay_ms):
             raise ValueError("Post-translation delay must be an integer from 0 to 5000 ms.")
@@ -276,6 +318,10 @@ class OCRSettings:
                     if valid_qwen_temperature(raw_temperature)
                     else QWEN_TEMPERATURE_DEFAULT
                 )
+                qwen_thinking = (
+                    values.get("qwen_thinking") is True
+                    and (flow != FLOW_DIRECT or supports_qwen_thinking(qwen_model))
+                )
                 qwen_vision = (
                     values.get("qwen_vision") is True and flow == FLOW_DIRECT and supports_qwen_vision(qwen_model)
                 )
@@ -289,6 +335,8 @@ class OCRSettings:
                 try:
                     qwen_speculative = normalize_qwen_speculative(raw_speculative)
                 except ValueError:
+                    qwen_speculative = QWEN_SPEC_NONE
+                if flow == FLOW_DIRECT and not supports_qwen_speculative(qwen_model, quant, qwen_speculative):
                     qwen_speculative = QWEN_SPEC_NONE
                 game_script_enabled = values.get("game_script_enabled") is True
                 game_dictionary_enabled = (
@@ -310,7 +358,7 @@ class OCRSettings:
                     translation_color=color if _valid_translation_color(color) else None,
                     post_translation_delay_ms=delay if valid_post_translation_delay(delay) else 0,
                     qwen_quant=quant,
-                    qwen_thinking=values.get("qwen_thinking") is True,
+                    qwen_thinking=qwen_thinking,
                     qwen_vision=qwen_vision,
                     qwen_vision_fast=qwen_vision_fast,
                     qwen_temperature=qwen_temperature,
@@ -466,4 +514,9 @@ PRESETS = {
     "Ultra": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_quant="UD-Q5_K_XL"),
     "Extreme": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_model=QWEN_9B),
     "Ultimate": OCRSettings("medium", "medium", flow=FLOW_DIRECT, qwen_model=QWEN_27B),
+    "Singularity": OCRSettings(
+        "medium", "medium", flow=FLOW_DIRECT,
+        qwen_model=QWEN_4B_LIVE_V1, qwen_quant=DEFAULT_QWEN_QUANT,
+        qwen_speculative=QWEN_SPEC_EAGLE3_V5,
+    ),
 }

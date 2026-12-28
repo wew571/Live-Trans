@@ -21,12 +21,16 @@ from core.setup import setup_models as models
 from core.translation.live_ct2_assets import (
     CT2_ASSETS, ct2_bundle_url, ct2_checkpoint_files, ct2_checkpoint_path, ct2_download_size, ct2_downloaded_bytes,
 )
-from core.settings.ocr_settings import FLOW_DIRECT, OCRSettings, OCR_SIZES, PRESETS, TEXT_HOOK_DET_SIZE, ocr_model_key
+from core.settings.ocr_settings import (
+    FLOW_DIRECT, OCRSettings, OCR_SIZES, PRESETS, QWEN_4B_LIVE_V1, TEXT_HOOK_DET_SIZE, ocr_model_key,
+)
 from core.translation.qwen_assets import (
     QwenAsset, qwen_asset, qwen_dflash_asset, qwen_dflash_variants,
     qwen_eagle3_v1_asset, qwen_eagle3_v1_variants,
     qwen_eagle3_v2_asset, qwen_eagle3_v2_variants,
     qwen_eagle3_v3_asset, qwen_eagle3_v3_variants,
+    qwen_eagle3_v4_asset, qwen_eagle3_v4_quants, qwen_eagle3_v4_variants,
+    qwen_eagle3_v5_asset, qwen_eagle3_v5_quants, qwen_eagle3_v5_variants,
     qwen_projector, qwen_projector_variants,
 )
 from core.setup.setup_environment import read_setup_environment
@@ -65,16 +69,21 @@ _OCR_GROUP_EN = "OCR · Additional Models"
 _NLLB_GROUP = "Dịch thuật · NLLB"
 _NLLB_GROUP_EN = "Translation · NLLB"
 _QWEN_GROUPS = {
-    preset.qwen_model: f"Qwen · {name}" for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
+    preset.qwen_model: (
+        "Singularity · Live Medium" if preset.qwen_model == QWEN_4B_LIVE_V1 else f"Qwen · {name}"
+    )
+    for name, preset in PRESETS.items() if preset.flow == FLOW_DIRECT
 }
 _QWEN_RUNTIME_GROUP = "Bộ chạy Qwen"
 _QWEN_RUNTIME_GROUP_EN = "Qwen Runtimes"
 _QWEN_ACCEL_GROUP = "Tăng tốc Qwen"
 _QWEN_ACCEL_GROUP_EN = "Qwen Acceleration"
+_SINGULARITY_ACCEL_GROUP = "Tăng tốc Singularity"
+_SINGULARITY_ACCEL_GROUP_EN = "Singularity Acceleration"
 _MODEL_GROUP_ORDER = {
     group: rank for rank, group in enumerate((
         _FLASH_GROUP, _OCR_GROUP, _NLLB_GROUP, *_QWEN_GROUPS.values(),
-        _QWEN_RUNTIME_GROUP, _QWEN_ACCEL_GROUP,
+        _QWEN_RUNTIME_GROUP, _QWEN_ACCEL_GROUP, _SINGULARITY_ACCEL_GROUP,
     ))
 }
 _LIVE_OCR_PACKAGES = {"numpy", "opencv-contrib-python", "pyyaml", "pyclipper"}
@@ -493,14 +502,32 @@ def _model_resources(root: Path, items, *, english: bool = False) -> tuple[Setup
     eagle3_v1_models = {models.qwen_eagle3_v1_key(variant): variant for variant in qwen_eagle3_v1_variants()}
     eagle3_v2_models = {models.qwen_eagle3_v2_key(variant): variant for variant in qwen_eagle3_v2_variants()}
     eagle3_v3_models = {models.qwen_eagle3_v3_key(variant): variant for variant in qwen_eagle3_v3_variants()}
+    eagle3_v4_models = {
+        models.qwen_eagle3_v4_key(variant, quant): (variant, quant)
+        for variant in qwen_eagle3_v4_variants()
+        for quant in qwen_eagle3_v4_quants(variant)
+    }
+    eagle3_v5_models = {
+        models.qwen_eagle3_v5_key(variant, quant): (variant, quant)
+        for variant in qwen_eagle3_v5_variants()
+        for quant in qwen_eagle3_v5_quants(variant)
+    }
     resources = []
     for item in items:
         if isinstance(item, models.QwenModelItem):
             qwen_group = _QWEN_GROUPS[item.variant]
+            description_pair = (
+                (
+                    "Trọng số GGUF cho Singularity · Live Medium (3,74B · bộ từ vựng 65.536 token tối ưu dịch Nhật/Anh → Việt).",
+                    "GGUF weights for Singularity · Live Medium (3.74B · 65,536-token vocab specialized for Japanese/English → Vietnamese translation).",
+                )
+                if item.variant == QWEN_4B_LIVE_V1
+                else ("Trọng số GGUF để dịch trực tiếp với Qwen.", "GGUF weights for direct translation with Qwen.")
+            )
             resource = _gguf_resource(
                 root, item, models.qwen_model_path(root, item.variant, item.quant),
                 qwen_asset(item.variant, item.quant), (qwen_group, qwen_group),
-                ("Trọng số GGUF để dịch trực tiếp với Qwen.", "GGUF weights for direct translation with Qwen."),
+                description_pair,
                 english=english,
             )
         elif item.key in projectors:
@@ -560,6 +587,30 @@ def _model_resources(root: Path, items, *, english: bool = False) -> tuple[Setup
                 (
                     "Tùy chọn · Model nháp Live EAGLE 3 v3 compact cho Qwen 4B (~129 MiB, vocab nháp 24.576 token, full RoPE 10M).",
                     "Optional · Compact Live EAGLE 3 v3 draft model for Qwen 4B (~129 MiB, 24,576-token draft vocab, full 10M RoPE).",
+                ),
+                section="runtimes", english=english,
+            )
+        elif item.key in eagle3_v4_models:
+            variant, quant = eagle3_v4_models[item.key]
+            asset = qwen_eagle3_v4_asset(variant, quant)
+            path = models.qwen_eagle3_v4_path(root, variant, quant)
+            resource = _gguf_resource(
+                root, item, path, asset, (_SINGULARITY_ACCEL_GROUP, _SINGULARITY_ACCEL_GROUP_EN),
+                (
+                    f"Tùy chọn · Model nháp Live EAGLE 3 v4 ({quant}) cho Singularity · Live Medium {quant} (vocab 65.536 token, không dùng cho Qwen từ Ultimate trở xuống).",
+                    f"Optional · Live EAGLE 3 v4 ({quant}) draft model for Singularity · Live Medium {quant} (65,536-token vocab; not compatible with Qwen up to Ultimate).",
+                ),
+                section="runtimes", english=english,
+            )
+        elif item.key in eagle3_v5_models:
+            variant, quant = eagle3_v5_models[item.key]
+            asset = qwen_eagle3_v5_asset(variant, quant)
+            path = models.qwen_eagle3_v5_path(root, variant, quant)
+            resource = _gguf_resource(
+                root, item, path, asset, (_SINGULARITY_ACCEL_GROUP, _SINGULARITY_ACCEL_GROUP_EN),
+                (
+                    f"Tùy chọn · Model nháp Live EAGLE 3 v5 ({quant}) khớp lượng tử cho Singularity · Live Medium {quant} (tốc độ cao nhất, vocab 65.536 token, không dùng cho Qwen từ Ultimate trở xuống).",
+                    f"Optional · Quant-aware Live EAGLE 3 v5 ({quant}) draft model for Singularity · Live Medium {quant} (fastest, 65,536-token vocab; not compatible with Qwen up to Ultimate).",
                 ),
                 section="runtimes", english=english,
             )

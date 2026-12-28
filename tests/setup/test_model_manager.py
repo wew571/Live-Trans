@@ -428,7 +428,7 @@ def test_english_model_manager_renders_english_groups_labels_and_descriptions(ro
         manager._render_tree()
 
         group_texts = [manager.tree.item(group_id, "text") for group_id in manager.tree.get_children()]
-        assert group_texts == ["Qwen Runtimes", "Qwen Acceleration", "Live Trans Environment"]
+        assert group_texts == ["Qwen Runtimes", "Qwen Acceleration", "Singularity Acceleration", "Live Trans Environment"]
         assert manager.tree.item("system:live-python", "text") == "Live Trans Python"
 
         detail_texts = [
@@ -443,6 +443,13 @@ def test_english_model_manager_renders_english_groups_labels_and_descriptions(ro
             if "text" in child.keys() and child.cget("text")
         ]
         assert any("Optional · Compact Live EAGLE 3 v3" in text for text in detail_texts)
+        manager.selection["runtimes"] = "live-qwen-eagle3-v5-4b-live-v1-q4_k_m"
+        manager._render_tree()
+        detail_texts = [
+            child.cget("text") for child in _descendants(manager.detail_content)
+            if "text" in child.keys() and child.cget("text")
+        ]
+        assert any("Optional · Quant-aware Live EAGLE 3 v5 (Q4_K_M)" in text for text in detail_texts)
         for text in (*group_texts, *detail_texts):
             assert not vietnamese_diacritics.search(text), f"Untranslated text in English Model Manager: {text!r}"
 

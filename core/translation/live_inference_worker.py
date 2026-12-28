@@ -382,7 +382,8 @@ def _load_translation(request, resources):
     from core.translation.live_qwen import QwenTranslator
     from core.setup.setup_models import (
         qwen_cuda_server_path, qwen_dflash_path, qwen_eagle3_path,
-        qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_eagle3_v3_path, qwen_mmproj_path,
+        qwen_eagle3_v1_path, qwen_eagle3_v2_path, qwen_eagle3_v3_path,
+        qwen_eagle3_v4_path, qwen_eagle3_v5_path, qwen_mmproj_path,
         qwen_model_path, qwen_server_path,
     )
 
@@ -407,6 +408,10 @@ def _load_translation(request, resources):
         options["eagle3_v2_path"] = qwen_eagle3_v2_path(_ROOT, settings.qwen_model)
     if "eagle3_v3_path" in params:
         options["eagle3_v3_path"] = qwen_eagle3_v3_path(_ROOT, settings.qwen_model)
+    if "eagle3_v4_path" in params:
+        options["eagle3_v4_path"] = qwen_eagle3_v4_path(_ROOT, settings.qwen_model, settings.qwen_quant)
+    if "eagle3_v5_path" in params:
+        options["eagle3_v5_path"] = qwen_eagle3_v5_path(_ROOT, settings.qwen_model, settings.qwen_quant)
     if "speculative" in params:
         options["speculative"] = settings.qwen_speculative
     if "vision_fast" in params:

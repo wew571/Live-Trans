@@ -402,7 +402,7 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         guide.chapter_buttons[4].invoke()
         dashboard.update()
         assert [index for index, body in enumerate(guide.chapter_bodies) if body.winfo_manager()] == [4]
-        assert any(len(widget.grid_slaves()) == 28 for widget in guide.chapter_bodies[4].winfo_children())
+        assert any(len(widget.grid_slaves()) == 32 for widget in guide.chapter_bodies[4].winfo_children())
         assert "Lượng tử Qwen" in guide.chapter_buttons[5].cget("text")
         guide.chapter_buttons[5].invoke()
         dashboard.update()
@@ -414,6 +414,8 @@ def test_dashboard_opens_localized_guide_with_one_chapter_expanded(panel):
         guide.chapter_buttons[7].invoke()
         dashboard.update()
         spec_texts = [widget.cget("text") for widget in guide.chapter_bodies[7].winfo_children()]
+        assert any("Live EAGLE 3 v5" in text for text in spec_texts)
+        assert any("Live EAGLE 3 v4" in text for text in spec_texts)
         assert any("Live EAGLE 3 v3" in text for text in spec_texts)
         assert any("Live EAGLE 3 v2" in text for text in spec_texts)
         assert any("DFlash" in text for text in spec_texts)
@@ -1372,10 +1374,10 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         canvas.event_generate("<ButtonRelease-1>", x=int(right), y=y)
         assert slider.get() == 6
         assert dialog.preset_name.cget("text") == "Singularity"
-        assert "Singularity Live v1 · Q4_K_M · Live EAGLE 3 v5" in dialog.summary.cget("text")
+        assert "Singularity · Live Medium · Q4_K_M · Live EAGLE 3 v5" in dialog.summary.cget("text")
         assert "Nhật → Việt · Anh → Việt" in dialog.summary.cget("text")
         assert dialog.save_button.cget("state") == "disabled"
-        assert "Live EAGLE 3" in dialog.status.cget("text")
+        assert "Live EAGLE 3 v5 · Q4_K_M (Singularity · Live Medium)" in dialog.status.cget("text")
         dialog._save()
         assert dialog.winfo_exists()
         assert not (tmp_path / "config" / "settings.json").exists()
@@ -1391,7 +1393,7 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         assert dialog.preset_name.cget("text") == "Extreme"
         assert dialog.save_button.cget("state") == "normal"
 
-        # Native OCRSettingsWindow Singularity preview interactions: Vision disabled, deck controls, custom edits, flow switch
+        # Native OCRSettingsWindow Singularity interactions: Vision disabled, Q5_K_M narrows spec to v4, custom edits, flow switch
         dialog.vision_checkbox.select()
         dialog._update_selection()
         assert bool(dialog.vision_checkbox.get()) is True
@@ -1404,12 +1406,15 @@ def test_preset_slider_has_six_stops_and_thumb_reaches_both_ends(panel, tmp_path
         dialog.sing_quant_menu.set("Q5_K_M")
         dialog._on_singularity_quant_change("Q5_K_M")
         assert dialog.preset_name.cget("text") == "Singularity"
+        assert list(dialog.sing_spec_menu.cget("values")) == ["Không", "Live EAGLE 3 v4"]
+        assert dialog.sing_spec_menu.get() == "Live EAGLE 3 v4"
+        assert "Live EAGLE 3 v4 · Q5_K_M (Singularity · Live Medium)" in dialog.status.cget("text")
         dialog.det_menu.set("PP-OCRv6 Small")
         dialog._update_selection()
         assert slider.get() == 6
         assert dialog.preset_name.cget("text") == "Tùy chỉnh"
         assert dialog.save_button.cget("state") == "disabled"
-        assert "Live EAGLE 3" in dialog.status.cget("text")
+        assert "Live EAGLE 3 v4 · Q5_K_M" in dialog.status.cget("text")
         dialog.flow_menu.set("Nhật → Việt · Anh → Việt (NLLB + VinAI)")
         dialog._update_selection()
         assert slider.get() == 1
@@ -1455,24 +1460,26 @@ def test_tkinter_singularity_model_deck_controls_dedup_and_speculative_isolation
         ):
             assert not widget.winfo_manager(), f"Expected {widget} to hide inside Advanced on Singularity"
 
-        assert list(dialog.sing_model_menu.cget("values")) == ["Singularity Live v1"]
+        assert list(dialog.sing_model_menu.cget("values")) == ["Singularity · Live Medium"]
         assert list(dialog.sing_quant_menu.cget("values")) == ["IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
         assert list(dialog.sing_spec_menu.cget("values")) == ["Không", "Live EAGLE 3 v4", "Live EAGLE 3 v5"]
         assert dialog.sing_spec_menu.get() == "Live EAGLE 3 v5"
-        assert "Singularity Live v1 · Q4_K_M · Live EAGLE 3 v5" in dialog.summary.cget("text")
+        assert "Singularity · Live Medium · Q4_K_M · Live EAGLE 3 v5" in dialog.summary.cget("text")
 
-        # 3. Switch Quant & EAGLE 3 v4 across all quants -> keeps Singularity badge and updates summary
+        # 3. Switch Quant & EAGLE 3 v4 across quants -> keeps Singularity badge and updates summary
         dialog.sing_quant_menu.set("IQ4_XS")
         dialog._on_singularity_quant_change("IQ4_XS")
+        assert list(dialog.sing_spec_menu.cget("values")) == ["Không", "Live EAGLE 3 v4", "Live EAGLE 3 v5"]
         dialog.sing_spec_menu.set("Live EAGLE 3 v4")
         dialog._on_singularity_spec_change("Live EAGLE 3 v4")
         assert dialog.preset_name.cget("text") == "Singularity"
-        assert "Singularity Live v1 · IQ4_XS · Live EAGLE 3 v4" in dialog.summary.cget("text")
+        assert "Singularity · Live Medium · IQ4_XS · Live EAGLE 3 v4" in dialog.summary.cget("text")
 
         dialog.sing_spec_menu.set("Không")
         dialog._on_singularity_spec_change("Không")
         assert "EAGLE" not in dialog.summary.cget("text")
-        assert "Singularity Live v1 · IQ4_XS" in dialog.summary.cget("text")
+        assert "Singularity · Live Medium · IQ4_XS" in dialog.summary.cget("text")
+        assert dialog.save_button.cget("state") == "normal"
 
         # 4. Edit GPU backend and Temperature from Singularity deck -> syncs with standard Qwen controls
         dialog.sing_spec_menu.set("Live EAGLE 3 v5")
@@ -1484,6 +1491,17 @@ def test_tkinter_singularity_model_deck_controls_dedup_and_speculative_isolation
         assert dialog.sing_temp_value.cget("text") == "0.4"
         assert dialog.temperature_value.cget("text") == "0.4"
         assert dialog.backend_menu.get() == "CUDA 12 (NVIDIA)"
+
+        # 4b. Installing IQ4_XS v5 draft unlocks Save, persists Singularity, and re-opening restores without StopIteration
+        from core.setup.setup_models import qwen_eagle3_v5_path
+        draft_file = qwen_eagle3_v5_path(tmp_path, "4b-live-v1", "IQ4_XS")
+        draft_file.parent.mkdir(parents=True, exist_ok=True)
+        draft_file.write_bytes(b"GGUF")
+        dialog._update_selection()
+        assert dialog.save_button.cget("state") == "normal"
+        sel_sing = dialog._selection()
+        assert sel_sing is not None
+        assert (sel_sing.qwen_model, sel_sing.qwen_quant, sel_sing.qwen_speculative) == ("4b-live-v1", "IQ4_XS", "eagle3_v5")
 
         # 5. Leave Singularity back to Ultra: deck hides, 5 Advanced blocks restore,
         #    backend/temp carry over, standard speculative restores to Live EAGLE 3 v2 (no v5 leak!), and Save works
@@ -1505,6 +1523,26 @@ def test_tkinter_singularity_model_deck_controls_dedup_and_speculative_isolation
         assert sel.qwen_speculative == "eagle3_v2"
     finally:
         dialog.destroy()
+
+    # 6. Re-open Tkinter Settings when saved settings are Singularity (IQ4_XS + eagle3_v5) -> no StopIteration crash
+    monkeypatch.setattr(
+        dashboard, "_ocr_settings",
+        OCRSettings(
+            det="medium", rec="medium", flow="direct",
+            qwen_model="4b-live-v1", qwen_quant="IQ4_XS", qwen_speculative="eagle3_v5",
+        ),
+    )
+    dashboard.btn_settings.invoke()
+    reopened = dashboard._settings_window
+    try:
+        assert reopened.preset_name.cget("text") == "Singularity"
+        assert reopened.singularity_deck.winfo_manager()
+        assert reopened.sing_quant_menu.get() == "IQ4_XS"
+        assert reopened.sing_spec_menu.get() == "Live EAGLE 3 v5"
+        assert reopened.speculative_menu.get() == "Không"
+        assert reopened.save_button.cget("state") == "normal"
+    finally:
+        reopened.destroy()
 
 
 def test_tkinter_singularity_deck_review_fixes_multi_model_order_and_save(panel, tmp_path, monkeypatch):
@@ -4174,9 +4212,9 @@ def test_guide_content_includes_concise_script_chapter_in_vi_and_en(panel):
     assert len(en_blocks) == 4
     vi_text = "\n".join(f"{h}: {p}" for h, p in vi_blocks)
     en_text = "\n".join(f"{h}: {p}" for h, p in en_blocks)
-    for token in ("Cài đặt → Nâng cao", "Bật kịch bản", "Flash", "Ultimate", "Text Hook", "=", "\\n"):
+    for token in ("Cài đặt → Nâng cao", "Bật kịch bản", "Flash", "Singularity", "Text Hook", "=", "\\n"):
         assert token in vi_text
-    for token in ("Settings → Advanced", "Enable script", "Flash", "Ultimate", "Text Hook", "=", "\\n"):
+    for token in ("Settings → Advanced", "Enable script", "Flash", "Singularity", "Text Hook", "=", "\\n"):
         assert token in en_text
 
     try:
