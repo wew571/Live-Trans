@@ -1473,16 +1473,23 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
   assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
   assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1'));
 
-  // Selecting speculative eagle3_v3 on Singularity shows 4b_only hint
-  const spec = getEl('#qwen-speculative');
-  spec.value = 'eagle3_v3';
-  spec.dispatch('change');
-  assert.strictEqual(getEl('#qwen-speculative-hint').hidden, false);
+  // Selecting EAGLE 3 v4 on Singularity keeps Singularity badge and shows no 4b_only warning
+  const singSpec = getEl('#sing-speculative');
+  singSpec.value = 'eagle3_v4';
+  singSpec.dispatch('change');
+  assert.strictEqual(getEl('#qwen-speculative-hint').hidden, true);
+  assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
 
-  // Changing quant to Q5_K_M stays on stop 6 (singularity tier) but marks name as Custom (Tùy chỉnh)
-  const quant = getEl('#qwen-quant');
-  quant.value = 'Q5_K_M';
-  quant.dispatch('change');
+  // Changing quant to Q5_K_M on Singularity stays Singularity (not Custom), while changing det marks Custom
+  const singQuant = getEl('#sing-quant');
+  singQuant.value = 'Q5_K_M';
+  singQuant.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
+  assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
+  const detEl = getEl('#det');
+  detEl.value = 'small';
+  detEl.dispatch('change');
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
   assert.ok(getEl('.xm-name').innerHTML.includes('Tùy chỉnh'));
@@ -2327,7 +2334,8 @@ global.window = {{ devicePixelRatio: 1, matchMedia: () => ({{ matches: false }})
 assert.strictEqual(getEl('.xm-win').inert, false, 'file:// standalone open must un-inert .xm-win');
 labelButtons[6].dispatch('click');
 assert.strictEqual(getEl('.xm-win').dataset.tier, 'singularity');
-assert.ok(getEl('.xm-model').innerHTML.includes('Qwen3.5-4B-Live-Trans v1'));
+assert.strictEqual(getEl('#singularity-deck').hidden, false, 'standalone Singularity must show #singularity-deck');
+assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1'));
 """
     standalone_file = tmp_path / "web_settings_standalone_file.js"
     standalone_file.write_text(standalone_js, encoding="utf-8")
@@ -3515,6 +3523,241 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
     js_file.write_text(js_harness, encoding="utf-8")
     res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"Node Singularity v3 review fixes check failed:\n{res.stderr}"
+
+
+def test_web_settings_singularity_model_deck_controls_and_dedup(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    session = WebSettingsSession(
+        Mock(), tmp_path,
+        OCRSettings(
+            flow="direct", qwen_model="4b", qwen_quant="UD-Q5_K_XL",
+            qwen_speculative="eagle3_v2", settings_interface="advanced", animation_enabled=True,
+        ),
+        "VI", Mock(),
+    )
+    boot = _request(session, "bootstrap")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = _load_web_settings_scripts()
+    boot_json = json.dumps(boot)
+
+    js_harness = f"""
+const assert = require('assert');
+const elements = new Map();
+let labelButtons = [];
+const validated = [];
+const manageRuleCalls = [];
+
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), type: '',
+    style: {{ setProperty() {{}} }}, dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ value: 'auto', textContent: 'Auto' }}, {{ value: 'vulkan', textContent: 'Vulkan' }}, {{ value: 'cuda', textContent: 'CUDA' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 422, height: 42 }}; }},
+    clientWidth: 422, clientHeight: 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{ scale(){{}}, clearRect(){{}}, fillRect(){{}}, createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}}, beginPath(){{}}, arc(){{}}, ellipse(){{}},
+        moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, clip(){{}}, drawImage(){{}} }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+global.performance = {{ now: () => 0 }};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {{}};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: true, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate(d) {{
+    validated.push(d);
+    if (d.flow === 'direct' && d.qwen_model === '4b-live-v1') {{
+      return {{ ok: false, message: 'Preview', color: '#f9e2af', preset: d.det === 'medium' && d.rec === 'medium' ? 'Singularity' : null }};
+    }}
+    return {{ ok: true, message: '', preset: null }};
+  }},
+  async manage_rules(preset) {{
+    manageRuleCalls.push(preset);
+    return {{ rule_name: 'VN Honorifics' }};
+  }},
+  async save() {{ return {{ ok: true }}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const deck = getEl('#singularity-deck');
+  const advDupIds = ['#qwen-quant-field', '#qwen-backend-field', '#qwen-speculative-field', '#qwen-temperature-block', '#qwen-rule-block'];
+
+  // 1. Starts on Ultra (4b, eagle3_v2): deck hidden, all 5 Advanced controls visible
+  assert.strictEqual(deck.hidden, true, 'Singularity deck must be hidden on Ultra');
+  for (const id of advDupIds) assert.strictEqual(getEl(id).hidden, false, id + ' must be visible on Ultra');
+
+  // 2. Click Singularity: deck appears, 5 duplicate rows inside Advanced hide, non-promoted controls stay visible
+  labelButtons[6].dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(deck.hidden, false, 'Singularity deck must show on Singularity');
+  for (const id of advDupIds) assert.strictEqual(getEl(id).hidden, true, id + ' must hide inside Advanced on Singularity');
+  assert.strictEqual(getEl('#det-field').hidden, false);
+  assert.strictEqual(getEl('#rec-field').hidden, false);
+
+  const singModel = getEl('#sing-model');
+  const singQuant = getEl('#sing-quant');
+  const singSpec = getEl('#sing-speculative');
+  const singBackend = getEl('#sing-backend');
+  const singTemp = getEl('#sing-temperature');
+  const singTempVal = getEl('#sing-temperature-value');
+  const singRulesBtn = getEl('#sing-manage-rules');
+
+  assert.deepStrictEqual(singModel.options.map(o => o.value), ['4b-live-v1']);
+  assert.deepStrictEqual(singQuant.options.map(o => o.value), ['IQ4_XS', 'Q4_K_M', 'Q5_K_M', 'Q6_K', 'Q8_0']);
+  assert.deepStrictEqual(singSpec.options.map(o => o.value), ['none', 'eagle3_v4', 'eagle3_v5']);
+  assert.strictEqual(singModel.value, '4b-live-v1');
+  assert.strictEqual(singQuant.value, 'Q4_K_M');
+  assert.strictEqual(singSpec.value, 'eagle3_v5');
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1 · Q4_K_M · Live EAGLE 3 v5'));
+
+  // 3. Change Quant (IQ4_XS) & Speculative (eagle3_v4) -> stays Singularity, updates summary & draft
+  singQuant.value = 'IQ4_XS';
+  singQuant.dispatch('change');
+  singSpec.value = 'eagle3_v4';
+  singSpec.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1 · IQ4_XS · Live EAGLE 3 v4'));
+  assert.strictEqual(validated.at(-1).qwen_quant, 'IQ4_XS');
+  assert.strictEqual(validated.at(-1).qwen_speculative, 'eagle3_v4');
+
+  // Setting Speculative to 'none' omits accelerator tag cleanly
+  singSpec.value = 'none';
+  singSpec.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(getEl('.xm-model').innerHTML.includes('EAGLE'), false);
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1 · IQ4_XS'));
+
+  // Restore eagle3_v5 and edit shared GPU backend, Temperature, and Shared Rule from the deck
+  singSpec.value = 'eagle3_v5';
+  singSpec.dispatch('change');
+  singBackend.value = 'cuda';
+  singBackend.dispatch('change');
+  singTemp.value = '0.4';
+  singTemp.dispatch('input');
+  assert.strictEqual(singTempVal.textContent, '0.4');
+  assert.strictEqual(getEl('#qwen-temperature-value').textContent, '0.4');
+  singRulesBtn.dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(manageRuleCalls, ['Singularity']);
+  assert.strictEqual(getEl('#sing-active-rule').textContent, 'VN Honorifics');
+  assert.strictEqual(getEl('#active-rule').textContent, 'VN Honorifics');
+
+  // 4. Turning Animation off keeps deck visible & usable
+  const animToggle = getEl('#animation-enabled');
+  animToggle.checked = false;
+  animToggle.dispatch('change');
+  assert.strictEqual(deck.hidden, false, 'Singularity deck must stay visible when Animation is off');
+
+  // 5. Leaving Singularity back to Ultra hides deck, restores 5 Advanced rows, preserves backend/temp/rule,
+  //    AND restores prior standard qwen_speculative ('eagle3_v2') without leaking 'eagle3_v5'!
+  labelButtons[3].dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(deck.hidden, true, 'Singularity deck must hide on Ultra');
+  for (const id of advDupIds) assert.strictEqual(getEl(id).hidden, false, id + ' must restore on Ultra');
+  assert.strictEqual(getEl('#qwen-backend').value, 'cuda');
+  assert.strictEqual(getEl('#qwen-temperature').value, '0.4');
+  assert.strictEqual(getEl('#active-rule').textContent, 'VN Honorifics');
+  assert.strictEqual(getEl('#qwen-speculative').value, 'eagle3_v2', 'standard Qwen speculative must restore without leaking eagle3_v5');
+  assert.strictEqual(validated.at(-1).qwen_speculative, 'eagle3_v2');
+
+  // Re-entering Singularity remembers the user's Singularity EAGLE 3 choice ('eagle3_v5')
+  labelButtons[6].dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(singSpec.value, 'eagle3_v5');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_model_deck.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity model deck check failed:\n{res.stderr}"
 
 
 
