@@ -33,8 +33,6 @@ from core.setup.setup_models import (
 )
 from frontend.live.game_dictionary_window import SCRIPT_LABELS, SPEAKER_BOX_LABELS
 from frontend.settings.ocr_settings_window import (
-    PREVIEW_QWEN_LIVE_V1,
-    PREVIEW_QWEN_LIVE_V1_QUANTS,
     SINGULARITY_PRESET_NAME,
     SINGULARITY_SPEC_EAGLE3_V4,
     SINGULARITY_SPEC_EAGLE3_V5,
@@ -43,8 +41,8 @@ from frontend.settings.ocr_settings_window import (
     _QWEN_MODEL_NAMES,
     _SINGULARITY_PRESET_FIELDS,
     _call_with_appearance,
+    _model_supports_vision,
     _qwen_quants_for,
-    is_singularity_model,
     selection_status,
     singularity_model_spec,
     singularity_models_payload,
@@ -155,7 +153,7 @@ class WebSettingsSession:
             "qwen_models": _QWEN_MODEL_NAMES,
             "qwen_default_quant": DEFAULT_QWEN_QUANT,
             "qwen_quants": {variant: list(_qwen_quants_for(variant)) for variant in _QWEN_MODEL_NAMES},
-            "qwen_vision_models": [variant for variant in _QWEN_MODEL_NAMES if supports_qwen_vision(variant)],
+            "qwen_vision_models": [variant for variant in _QWEN_MODEL_NAMES if _model_supports_vision(variant)],
             "qwen_option_labels": {
                 key: self._texts[f"qwen_{key}"]
                 for key in (

@@ -3760,6 +3760,214 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
     assert res.returncode == 0, f"Node Singularity model deck check failed:\n{res.stderr}"
 
 
+def test_web_settings_singularity_model_deck_review_fixes(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from frontend.settings import ocr_settings_window
+    from frontend.settings.web_settings import WebSettingsSession
+
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_: [])
+    applied = Mock()
+    session = WebSettingsSession(
+        Mock(), tmp_path,
+        OCRSettings(
+            flow="direct", qwen_model="4b", qwen_quant="UD-Q5_K_XL",
+            qwen_speculative="dflash", settings_interface="advanced", animation_enabled=True,
+        ),
+        "VI", applied,
+    )
+    boot = _request(session, "bootstrap")
+    # Inject a 2nd hypothetical future Singularity model with Vision+Thinking, non-Q4_K_M default quant, and eagle3_v6
+    boot_multi = json.loads(json.dumps(boot))
+    boot_multi["qwen_models"]["4b-live-v2-vision"] = "Singularity Live v2 Vision"
+    boot_multi["qwen_quants"]["4b-live-v2-vision"] = ["Q5_K_M", "Q8_0"]
+    boot_multi["qwen_vision_models"].append("4b-live-v2-vision")
+    boot_multi["singularity_models"].append({
+        "id": "4b-live-v2-vision",
+        "label": "Singularity Live v2 Vision",
+        "quants": ["Q5_K_M", "Q8_0"],
+        "default_quant": "Q5_K_M",
+        "speculatives": ["none", "eagle3_v6"],
+        "default_speculative": "eagle3_v6",
+        "supports_vision": True,
+        "supports_thinking": True,
+    })
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script_src = _load_web_settings_scripts()
+    boot_json = json.dumps(boot_multi)
+
+    js_harness = f"""
+const assert = require('assert');
+const elements = new Map();
+let labelButtons = [];
+const validated = [];
+let resolveRules = null;
+
+function makeEl(id, tag='div') {{
+  const listeners = new Map();
+  const el = {{
+    id, tagName: tag.toUpperCase(), type: '',
+    style: {{ setProperty() {{}} }}, dataset: {{}},
+    hidden: false, disabled: false, checked: false, value: '', textContent: '',
+    _innerHTML: '',
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      if (id === '.xm-dialog') {{
+        const matches = [...v.matchAll(/<button type="button">([^<]+)<\\/button>/g)];
+        labelButtons = matches.map((m, idx) => {{
+          const btn = makeEl('preset-btn-' + idx, 'button');
+          btn.textContent = m[1];
+          return btn;
+        }});
+      }}
+    }},
+    options: [{{ value: 'auto', textContent: 'Auto' }}, {{ value: 'vulkan', textContent: 'Vulkan' }}, {{ value: 'cuda', textContent: 'CUDA' }}],
+    get selectedOptions() {{
+      const found = this.options.find(o => o.value === this.value);
+      return [found || {{ textContent: 'PP-OCRv6 Medium' }}];
+    }},
+    classList: {{ toggle(cls, force) {{ el['_' + cls] = force; }} }},
+    setAttribute(k, v) {{ el['attr_' + k] = String(v); }},
+    animate() {{ return {{ onfinish: null, cancel() {{}} }}; }},
+    getAnimations() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 422, height: 42 }}; }},
+    clientWidth: 422, clientHeight: 42,
+    append() {{}}, remove() {{}}, cloneNode() {{ return makeEl(id + '-clone', tag); }},
+    focus() {{}}, setPointerCapture() {{}},
+    querySelector(s) {{ return getEl(s); }},
+    querySelectorAll(s) {{ return s === '.xm-labels button' ? labelButtons : []; }},
+    replaceChildren(...items) {{ el.options = items; }},
+    add(opt) {{ el.options.push(opt); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, extra={{}}) {{
+      for (const fn of listeners.get(type) || []) fn({{ target: el, button: 0, key: '', preventDefault() {{}}, ...extra }});
+    }},
+    getContext() {{
+      const g = {{ addColorStop() {{}} }};
+      return {{ scale(){{}}, clearRect(){{}}, fillRect(){{}}, createLinearGradient:()=>g, createRadialGradient:()=>g,
+        save(){{}}, restore(){{}}, translate(){{}}, rotate(){{}}, transform(){{}}, beginPath(){{}}, arc(){{}}, ellipse(){{}},
+        moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, bezierCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, clip(){{}}, drawImage(){{}} }};
+    }},
+  }};
+  return el;
+}}
+function getEl(selector) {{
+  const key = selector.replace(/ span$/, '').replace(/ i$/, '');
+  if (!elements.has(key)) {{
+    const el = makeEl(key);
+    if (key === '#det' || key === '#rec') {{
+      el.options = [
+        {{ value: 'tiny', textContent: 'PP-OCRv6 Tiny' }},
+        {{ value: 'small', textContent: 'PP-OCRv6 Small' }},
+        {{ value: 'medium', textContent: 'PP-OCRv6 Medium' }},
+      ];
+    }} else if (key === '#flow') {{
+      el.options = [
+        {{ value: 'pivot', textContent: 'Pivot' }},
+        {{ value: 'direct', textContent: 'Direct' }},
+        {{ value: 'nllb-vinai', textContent: 'NLLB' }},
+      ];
+    }} else if (key === '#ja-model') {{
+      el.options = [
+        {{ value: 'mitsua', textContent: 'Mitsua ElanMT' }},
+        {{ value: 'nllb', textContent: 'NLLB-200 Distilled 600M' }},
+      ];
+    }}
+    elements.set(key, el);
+  }}
+  return elements.get(key);
+}}
+global.performance = {{ now: () => 0 }};
+global.requestAnimationFrame = () => 1;
+global.cancelAnimationFrame = () => {{}};
+global.ResizeObserver = class {{ observe() {{}} }};
+global.Image = class {{}};
+global.Option = class {{ constructor(text, value) {{ this.textContent = text; this.value = value; }} }};
+global.document = {{
+  documentElement: {{ style: {{ setProperty() {{}} }}, lang: '' }},
+  title: '', hidden: true, activeElement: null,
+  createElement: (tag) => makeEl('created-' + tag, tag),
+  createElementNS: (_ns, tag) => makeEl('ns-' + tag, tag),
+  querySelectorAll: (s) => s === '.xm-dialog' ? [getEl('.xm-dialog')] : [],
+  addEventListener() {{}},
+}};
+const api = {{
+  async bootstrap() {{ return {boot_json}; }},
+  async validate(d) {{ validated.push(d); return {{ ok: d.flow !== 'direct' || !d.qwen_model.startsWith('4b-live-'), message: '' }}; }},
+  manage_rules() {{ return new Promise(res => {{ resolveRules = res; }}); }},
+  async save() {{ return {{ ok: true }}; }},
+  async close() {{}},
+}};
+global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => ({{ matches: false }}), addEventListener() {{}} }};
+{script_src}
+(async () => {{
+  await new Promise(r => setTimeout(r, 20));
+  const thinking = getEl('#qwen-thinking');
+  const vision = getEl('#qwen-vision');
+  const singModel = getEl('#sing-model');
+  const singQuant = getEl('#sing-quant');
+  const singSpec = getEl('#sing-speculative');
+  const singBackend = getEl('#sing-backend');
+  const singTemp = getEl('#sing-temperature');
+  const singRules = getEl('#sing-manage-rules');
+
+  // Enable thinking on Ultra first, then enter Singularity (4b-live-v1 has supports_thinking=false, supports_vision=false)
+  thinking.checked = true;
+  thinking.dispatch('change');
+  labelButtons[6].dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(thinking.checked, false, 'supports_thinking=false must uncheck Thinking on 4b-live-v1');
+  assert.strictEqual(thinking.disabled, true, 'supports_thinking=false must disable Thinking on 4b-live-v1');
+  assert.strictEqual(vision.disabled, true, 'supports_vision=false must disable Vision on 4b-live-v1');
+
+  // Switch to 2nd Singularity model (supports_vision=true, supports_thinking=true, quants=[Q5_K_M, Q8_0] omitting Q4_K_M, speculatives=[none, eagle3_v6])
+  singModel.value = '4b-live-v2-vision';
+  singModel.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(singQuant.value, 'Q5_K_M', 'must fall back to spec.default_quant (Q5_K_M), not Q4_K_M');
+  assert.strictEqual(getEl('#qwen-quant').value, 'Q5_K_M');
+  assert.strictEqual(vision.disabled, false, 'supports_vision=true must enable Vision');
+  assert.strictEqual(thinking.disabled, false, 'supports_thinking=true must enable Thinking');
+  assert.deepStrictEqual(singSpec.options.map(o => o.value), ['none', 'eagle3_v6']);
+  assert.strictEqual(singSpec.value, 'eagle3_v6');
+
+  // Busy state during openRulesManager disables all 6 #sing-* controls
+  singRules.dispatch('click');
+  for (const ctrl of [singModel, singQuant, singSpec, singBackend, singTemp, singRules]) {{
+    assert.strictEqual(ctrl.disabled, true, ctrl.id + ' must be disabled while manage_rules is pending');
+  }}
+  resolveRules({{ rule_name: 'Draft Rule' }});
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(singModel.disabled, false);
+
+  // Minimal interface still shows #singularity-deck
+  const iface = getEl('#settings-interface');
+  iface.value = 'minimal';
+  iface.dispatch('change');
+  assert.strictEqual(getEl('#singularity-deck').hidden, false, 'Minimal interface must keep Singularity deck visible');
+
+  // Switching flow away from direct while on Singularity restores original dflash speculative (no eagle3_v6 leak)
+  const flow = getEl('#flow');
+  flow.value = 'pivot';
+  flow.dispatch('change');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(getEl('#singularity-deck').hidden, true);
+  assert.strictEqual(validated.at(-1).qwen_speculative, 'dflash', 'switching flow out of Singularity must restore dflash');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    js_file = tmp_path / "web_settings_singularity_deck_review.js"
+    js_file.write_text(js_harness, encoding="utf-8")
+    res = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node Singularity deck review check failed:\n{res.stderr}"
+
+
 
 
 

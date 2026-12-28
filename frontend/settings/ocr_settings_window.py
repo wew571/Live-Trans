@@ -112,6 +112,16 @@ def singularity_model_spec(variant: str) -> _SingularityModel | None:
     return _SINGULARITY_MODELS_BY_ID.get(variant)
 
 
+def _model_supports_vision(variant: str) -> bool:
+    spec = singularity_model_spec(variant)
+    return spec.supports_vision if spec is not None else supports_qwen_vision(variant)
+
+
+def _model_supports_thinking(variant: str) -> bool:
+    spec = singularity_model_spec(variant)
+    return spec.supports_thinking if spec is not None else True
+
+
 def singularity_models_payload() -> list[dict]:
     return [
         {
@@ -414,7 +424,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         }
         self._singularity_model_options = {spec.label: spec.id for spec in SINGULARITY_MODELS}
         self._singularity_spec_options = {
-            self._texts[f"qwen_spec_{code}"]: code for code in SINGULARITY_SPEC_OPTIONS
+            self._spec_label_for(code): code for code in SINGULARITY_SPEC_OPTIONS
         }
 
         self.title(self._texts["title"])
@@ -1276,6 +1286,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         self.sing_temp_value.configure(text=formatted)
         self._update_selection()
 
+    def _spec_label_for(self, code: str) -> str:
+        return self._texts.get(f"qwen_spec_{code}", code)
+
     def _on_singularity_model_change(self, label):
         variant = self._singularity_model_options.get(label)
         spec = singularity_model_spec(variant) if variant else None
@@ -1331,12 +1344,15 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             if list(self.sing_quant_menu.cget("values")) != quants:
                 self.sing_quant_menu.configure(values=quants)
             self.sing_quant_menu.set(self.quant_menu.get())
-            spec_labels = [self._texts[f"qwen_spec_{code}"] for code in spec.speculatives]
+            spec_labels = [self._spec_label_for(code) for code in spec.speculatives]
+            self._singularity_spec_options = {
+                self._spec_label_for(code): code for code in spec.speculatives
+            }
             if list(self.sing_spec_menu.cget("values")) != spec_labels:
                 self.sing_spec_menu.configure(values=spec_labels)
             if self._singularity_speculative not in spec.speculatives:
                 self._singularity_speculative = spec.default_speculative
-            self.sing_spec_menu.set(self._texts[f"qwen_spec_{self._singularity_speculative}"])
+            self.sing_spec_menu.set(self._spec_label_for(self._singularity_speculative))
             self.sing_backend_menu.set(self.backend_menu.get())
             norm_temp = normalize_qwen_temperature(self.temperature_slider.get())
             self.sing_temp_slider.set(norm_temp)
@@ -1389,8 +1405,15 @@ class OCRSettingsWindow(ctk.CTkToplevel):
         if self.quant_menu.cget("values") != quants:
             self.quant_menu.configure(values=quants)
         if self.quant_menu.get() not in quants:
-            self.quant_menu.set(DEFAULT_QWEN_QUANT)
-        vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(self._qwen_model)
+            spec = singularity_model_spec(self._qwen_model)
+            self.quant_menu.set(spec.default_quant if spec is not None else DEFAULT_QWEN_QUANT)
+        thinking_supported = flow != FLOW_DIRECT or _model_supports_thinking(self._qwen_model)
+        thinking_state = "normal" if thinking_supported else "disabled"
+        if self.thinking_checkbox.cget("state") != thinking_state:
+            self.thinking_checkbox.configure(state=thinking_state)
+        if not thinking_supported and self.thinking_checkbox.get():
+            self.thinking_checkbox.deselect()
+        vision_supported = flow == FLOW_DIRECT and _model_supports_vision(self._qwen_model)
         state = "normal" if vision_supported else "disabled"
         if self.vision_checkbox.cget("state") != state:
             self.vision_checkbox.configure(state=state)
@@ -1616,7 +1639,7 @@ class OCRSettingsWindow(ctk.CTkToplevel):
             spec_code = self._singularity_speculative
             base_trans = f"{_QWEN_MODEL_NAMES[self._qwen_model]} · {self.quant_menu.get()}"
             translator = (
-                f"{base_trans} · {self._texts[f'qwen_spec_{spec_code}']}"
+                f"{base_trans} · {self._spec_label_for(spec_code)}"
                 if spec_code and spec_code != SINGULARITY_SPEC_NONE
                 else base_trans
             )

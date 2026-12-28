@@ -1507,6 +1507,95 @@ def test_tkinter_singularity_model_deck_controls_dedup_and_speculative_isolation
         dialog.destroy()
 
 
+def test_tkinter_singularity_deck_review_fixes_multi_model_order_and_save(panel, tmp_path, monkeypatch):
+    from core.settings.ocr_settings import OCRSettings
+    from frontend.settings import ocr_settings_window
+    from frontend import ui
+
+    v2_spec = ocr_settings_window._SingularityModel(
+        id="4b-live-v2-vision",
+        label="Singularity Live v2 Vision",
+        quants=("Q5_K_M", "Q8_0"),
+        default_quant="Q5_K_M",
+        speculatives=("none", "eagle3_v6"),
+        default_speculative="eagle3_v6",
+        supports_vision=True,
+        supports_thinking=True,
+    )
+    models = (*ocr_settings_window.SINGULARITY_MODELS, v2_spec)
+    monkeypatch.setattr(ocr_settings_window, "SINGULARITY_MODELS", models)
+    monkeypatch.setattr(ocr_settings_window, "_SINGULARITY_MODELS_BY_ID", {m.id: m for m in models})
+    monkeypatch.setattr(
+        ocr_settings_window, "_QWEN_MODEL_NAMES",
+        {**ocr_settings_window._QWEN_MODEL_NAMES, v2_spec.id: v2_spec.label},
+    )
+    monkeypatch.setattr(ocr_settings_window, "model_items", lambda *_args: [])
+    monkeypatch.setattr(ui, "_ROOT", tmp_path)
+    monkeypatch.setattr(
+        panel[0], "_ocr_settings",
+        OCRSettings(
+            flow="direct", qwen_model="4b", qwen_quant="UD-Q5_K_XL",
+            qwen_speculative="eagle3_v3", qwen_thinking=True,
+            settings_interface="advanced", animation_enabled=True,
+        ),
+    )
+    dashboard = panel[0]
+    dashboard.btn_settings.invoke()
+    dialog = dashboard._settings_window
+    try:
+        # 1. Record baseline Ultra context_frame pack order
+        ultra_order = list(dialog.context_frame.pack_slaves())
+
+        # 2. Switch Ultimate -> Singularity -> verify _ultimate_sky hides & Thinking disabled on 4b-live-v1
+        dialog.preset_buttons[5].invoke()
+        assert dialog._ultimate_sky is not None and dialog._ultimate_sky.winfo_manager()
+        dialog.preset_buttons[6].invoke()
+        assert not dialog._ultimate_sky.winfo_manager()
+        assert bool(dialog.thinking_checkbox.get()) is False
+        assert dialog.thinking_checkbox.cget("state") == "disabled"
+        assert dialog.vision_checkbox.cget("state") == "disabled"
+
+        # 3. Switch to 2nd Singularity model (v2-vision): default_quant=Q5_K_M, Vision+Thinking enabled, eagle3_v6 works!
+        dialog.sing_model_menu.set("Singularity Live v2 Vision")
+        dialog._on_singularity_model_change("Singularity Live v2 Vision")
+        assert dialog.sing_quant_menu.get() == "Q5_K_M"
+        assert dialog.quant_menu.get() == "Q5_K_M"
+        assert dialog.vision_checkbox.cget("state") == "normal"
+        assert dialog.thinking_checkbox.cget("state") == "normal"
+        assert list(dialog.sing_spec_menu.cget("values")) == ["Không", "eagle3_v6"]
+        assert dialog.sing_spec_menu.get() == "eagle3_v6"
+        dialog.sing_spec_menu.set("Không")
+        dialog._on_singularity_spec_change("Không")
+        assert dialog._singularity_speculative == "none"
+        dialog.sing_spec_menu.set("eagle3_v6")
+        dialog._on_singularity_spec_change("eagle3_v6")
+        assert dialog._singularity_speculative == "eagle3_v6"
+
+        # 4. Repeated preset hops preserve exact context_frame pack_slaves() order when back on Ultra
+        for idx in (3, 6, 4, 0, 2, 3):
+            dialog.preset_buttons[idx].invoke()
+        assert dialog.thinking_checkbox.cget("state") == "normal"
+        dialog.thinking_checkbox.select()
+        dialog._update_selection()
+        assert list(dialog.context_frame.pack_slaves()) == ultra_order
+        assert dialog.speculative_menu.get() == "Live EAGLE 3 v3"
+
+        # 5. Re-enter Singularity, switch flow_menu to NLLB + VinAI, and _save() cleanly (no eagle3_v5/v6 leak)
+        dialog.preset_buttons[6].invoke()
+        dialog.flow_menu.set("Nhật → Việt · Anh → Việt (NLLB + VinAI)")
+        dialog._update_selection()
+        assert not dialog.singularity_deck.winfo_manager()
+        assert dialog.save_button.cget("state") == "normal"
+        dialog._save()
+        assert not dialog.winfo_exists()
+        saved = OCRSettings.load(tmp_path)
+        assert saved.flow == "nllb-vinai"
+        assert saved.qwen_speculative == "eagle3_v3"
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
 def test_settings_tier_text_colors_follow_preset_and_reset(panel, tmp_path, monkeypatch):
     from colorsys import rgb_to_hsv
     from core.settings.ocr_settings import OCRSettings

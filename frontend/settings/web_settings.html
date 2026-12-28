@@ -966,9 +966,10 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
       $('#qwen-rule-block').hidden = active;
       if (!active || !boot) return;
       const models = boot.singularity_models || [];
-      if (singModel.dataset.loaded !== String(models.length)) {
+      const modelsKey = models.map(item => `${item.id}:${item.label}`).join('|');
+      if (singModel.dataset.loaded !== modelsKey) {
         singModel.replaceChildren(...models.map(item => new Option(item.label, item.id)));
-        singModel.dataset.loaded = String(models.length);
+        singModel.dataset.loaded = modelsKey;
       }
       singModel.value = qwenModel;
       const spec = singularitySpecFor(qwenModel) || models[0];
@@ -1003,8 +1004,13 @@ body { display:block; overflow:auto; } main { width:min(516px, 100%); margin:0 a
         quant.replaceChildren(...quants.map(value => new Option(value, value)));
         quant.dataset.variant = qwenModel;
       }
-      quant.value = quants.includes(selectedQuant) ? selectedQuant : boot.qwen_default_quant;
-      const visionSupported = hasQwen() && boot.qwen_vision_models.includes(qwenModel);
+      const defaultQuant = singularitySpecFor(qwenModel)?.default_quant || boot.qwen_default_quant;
+      quant.value = quants.includes(selectedQuant) ? selectedQuant : defaultQuant;
+      const singSpec = singularitySpecFor(qwenModel);
+      const thinkingSupported = !hasQwen() || !singSpec || Boolean(singSpec.supports_thinking);
+      if (!thinkingSupported) thinking.checked = false;
+      thinking.disabled = busy || !thinkingSupported;
+      const visionSupported = hasQwen() && (singSpec ? Boolean(singSpec.supports_vision) : boot.qwen_vision_models.includes(qwenModel));
       if (!visionSupported) vision.checked = false;
       vision.disabled = busy || !visionSupported;
       $('#qwen-vision-hint').hidden = visionSupported;
