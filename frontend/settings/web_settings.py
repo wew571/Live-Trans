@@ -36,13 +36,18 @@ from frontend.settings.ocr_settings_window import (
     PREVIEW_QWEN_LIVE_V1,
     PREVIEW_QWEN_LIVE_V1_QUANTS,
     SINGULARITY_PRESET_NAME,
+    SINGULARITY_SPEC_EAGLE3_V4,
+    SINGULARITY_SPEC_EAGLE3_V5,
     _LABELS,
     _PRESET_APPEARANCES,
     _QWEN_MODEL_NAMES,
     _SINGULARITY_PRESET_FIELDS,
     _call_with_appearance,
     _qwen_quants_for,
+    is_singularity_model,
     selection_status,
+    singularity_model_spec,
+    singularity_models_payload,
 )
 from frontend.settings.qwen_rules_window import QwenRulesWindow
 from frontend.windows_shell import place_window_beside, raise_settings_window
@@ -145,6 +150,8 @@ class WebSettingsSession:
                 *[{"name": name, **_preset_fields(preset)} for name, preset in PRESETS.items()],
                 {"name": SINGULARITY_PRESET_NAME, **_SINGULARITY_PRESET_FIELDS},
             ],
+            "singularity_models": singularity_models_payload(),
+            "singularity_labels": {"model": self._texts["singularity_model"]},
             "qwen_models": _QWEN_MODEL_NAMES,
             "qwen_default_quant": DEFAULT_QWEN_QUANT,
             "qwen_quants": {variant: list(_qwen_quants_for(variant)) for variant in _QWEN_MODEL_NAMES},
@@ -155,6 +162,7 @@ class WebSettingsSession:
                     "quant", "temperature", "temperature_hint", "thinking", "vision", "vision_hint",
                     "backend", "backend_auto", "backend_cuda", "backend_vulkan",
                     "speculative", "spec_none", "spec_dflash", "spec_eagle3_v1", "spec_eagle3_v2", "spec_eagle3_v3",
+                    "spec_eagle3_v4", "spec_eagle3_v5",
                     "spec_missing", "spec_4b_only", "vision_fast",
                 )
             },
@@ -227,23 +235,26 @@ class WebSettingsSession:
                     return {"ok": False, "message": self._texts["invalid_context"], "preset": None}
                 context = self._original.qwen_context
             variant = draft["qwen_model"]
-            if variant == PREVIEW_QWEN_LIVE_V1:
+            sing_spec = singularity_model_spec(variant)
+            if sing_spec is not None:
                 if flow == FLOW_DIRECT:
-                    quant = draft.get("qwen_quant", DEFAULT_QWEN_QUANT)
+                    quant = draft.get("qwen_quant", sing_spec.default_quant)
+                    speculative = draft.get("qwen_speculative", sing_spec.default_speculative)
                     if (
                         draft.get("det") not in ("tiny", "small", "medium")
                         or draft.get("rec") not in ("tiny", "small", "medium")
-                        or quant not in PREVIEW_QWEN_LIVE_V1_QUANTS
+                        or quant not in sing_spec.quants
+                        or speculative not in sing_spec.speculatives
                     ):
                         return {"ok": False, "message": self._texts["error"], "preset": None}
                     preset = (
                         SINGULARITY_PRESET_NAME
-                        if (draft["det"], draft["rec"], quant) == ("medium", "medium", DEFAULT_QWEN_QUANT)
+                        if (draft["det"], draft["rec"]) == ("medium", "medium")
                         else None
                     )
                     return {
                         "ok": False,
-                        "message": self._texts["singularity_preview"],
+                        "message": self._texts["singularity_preview"].format(model=sing_spec.label),
                         "preset": preset,
                         "color": "#f9e2af",
                     }
@@ -251,7 +262,7 @@ class WebSettingsSession:
             quants = qwen_quant_options(variant)
             default_quant = self._original.qwen_quant if self._original.qwen_quant in quants else DEFAULT_QWEN_QUANT
             raw_quant = draft.get("qwen_quant", default_quant)
-            quant = default_quant if draft["qwen_model"] == PREVIEW_QWEN_LIVE_V1 else raw_quant
+            quant = default_quant if sing_spec is not None else raw_quant
             thinking = draft.get("qwen_thinking", self._original.qwen_thinking)
             vision_supported = flow == FLOW_DIRECT and supports_qwen_vision(variant)
             vision = draft.get("qwen_vision", vision_supported and self._original.qwen_vision)
@@ -259,7 +270,12 @@ class WebSettingsSession:
             if type(raw_vision_fast) is not bool:
                 raise ValueError("Invalid vision fast flag")
             backend = draft.get("qwen_backend", self._original.qwen_backend)
-            speculative = draft.get("qwen_speculative", self._original.qwen_speculative)
+            raw_speculative = draft.get("qwen_speculative", self._original.qwen_speculative)
+            speculative = (
+                self._original.qwen_speculative
+                if sing_spec is not None and raw_speculative in (SINGULARITY_SPEC_EAGLE3_V4, SINGULARITY_SPEC_EAGLE3_V5)
+                else raw_speculative
+            )
             temperature = normalize_qwen_temperature(
                 draft.get("qwen_temperature", self._original.qwen_temperature),
             )

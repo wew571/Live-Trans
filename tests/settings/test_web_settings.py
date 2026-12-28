@@ -1267,21 +1267,37 @@ def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_reco
     session_en = WebSettingsSession(Mock(), tmp_path, OCRSettings(), "EN", applied)
 
     boot = _request(session_vi, "bootstrap")
+    boot_en = _request(session_en, "bootstrap")
     assert [p["name"] for p in boot["presets"]] == [*PRESETS, "Singularity"]
     singularity_preset = boot["presets"][-1]
     assert singularity_preset["qwen_model"] == "4b-live-v1"
     assert singularity_preset["qwen_quant"] == "Q4_K_M"
+    assert singularity_preset["qwen_speculative"] == "eagle3_v5"
     assert singularity_preset["flow"] == "direct"
-    assert boot["qwen_models"]["4b-live-v1"] == "Qwen3.5-4B-Live-Trans v1"
+    assert boot["qwen_models"]["4b-live-v1"] == "Singularity Live v1"
     assert boot["qwen_quants"]["4b-live-v1"] == ["IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
     assert "4b-live-v1" not in boot["qwen_vision_models"]
+    assert boot["singularity_models"] == [{
+        "id": "4b-live-v1",
+        "label": "Singularity Live v1",
+        "quants": ["IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"],
+        "default_quant": "Q4_K_M",
+        "speculatives": ["none", "eagle3_v4", "eagle3_v5"],
+        "default_speculative": "eagle3_v5",
+        "supports_vision": False,
+        "supports_thinking": False,
+    }]
+    assert boot["singularity_labels"] == {"model": "Phiên bản"}
+    assert boot_en["singularity_labels"] == {"model": "Model version"}
+    assert boot["qwen_option_labels"]["spec_eagle3_v4"] == "Live EAGLE 3 v4"
+    assert boot["qwen_option_labels"]["spec_eagle3_v5"] == "Live EAGLE 3 v5"
 
     base_draft = _draft(OCRSettings()) | {
         "det": "medium", "rec": "medium", "flow": "direct",
-        "qwen_model": "4b-live-v1", "qwen_quant": "Q4_K_M",
+        "qwen_model": "4b-live-v1", "qwen_quant": "Q4_K_M", "qwen_speculative": "eagle3_v5",
     }
-    expected_vi = "Singularity (Qwen3.5-4B-Live-Trans v1) đang hoàn thiện bộ tăng tốc Live EAGLE 3 — sắp mở."
-    expected_en = "Singularity (Qwen3.5-4B-Live-Trans v1) is finalizing Live EAGLE 3 acceleration — coming soon."
+    expected_vi = "Singularity (Singularity Live v1) đang hoàn thiện bộ tăng tốc Live EAGLE 3 — sắp mở."
+    expected_en = "Singularity (Singularity Live v1) is finalizing Live EAGLE 3 acceleration — coming soon."
 
     for method in ("validate", "save"):
         res_vi = _request(session_vi, method, base_draft)
@@ -1292,22 +1308,31 @@ def test_singularity_preview_exposes_quants_disables_vision_blocks_save_and_reco
     assert not (tmp_path / "config" / "settings.json").exists()
     applied.assert_not_called()
 
-    # Editing quant or OCR det/rec on 4b-live-v1 switches preset to None (Custom) but still returns coming-soon notice
-    for custom_patch in ({"qwen_quant": "Q5_K_M"}, {"det": "small"}):
-        custom_res = _request(session_vi, "save", base_draft | custom_patch)
-        assert custom_res == {"ok": False, "message": expected_vi, "preset": None, "color": "#f9e2af"}
+    # Every valid Singularity quant x speculative combination (none, eagle3_v4, eagle3_v5) keeps preset="Singularity"
+    for q in ("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"):
+        for sp in ("none", "eagle3_v4", "eagle3_v5"):
+            combo_res = _request(session_vi, "validate", base_draft | {"qwen_quant": q, "qwen_speculative": sp})
+            assert combo_res == {"ok": False, "message": expected_vi, "preset": "Singularity", "color": "#f9e2af"}
+
+    # Editing OCR det/rec away from medium/medium switches preset to None (Custom) while staying preview-locked
+    custom_res = _request(session_vi, "save", base_draft | {"det": "small"})
+    assert custom_res == {"ok": False, "message": expected_vi, "preset": None, "color": "#f9e2af"}
     assert not (tmp_path / "config" / "settings.json").exists()
 
-    # Unknown quant on 4b-live-v1 is rejected cleanly
+    # Unknown quant or non-Singularity speculative on 4b-live-v1 is rejected cleanly
     bad_quant = _request(session_vi, "validate", base_draft | {"qwen_quant": "UD-Q5_K_XL"})
     assert bad_quant["ok"] is False and bad_quant["message"] == "Chưa lưu được cài đặt."
+    for bad_spec in ("dflash", "eagle3_v1", "eagle3_v3"):
+        bad_spec_res = _request(session_vi, "validate", base_draft | {"qwen_speculative": bad_spec})
+        assert bad_spec_res["ok"] is False and bad_spec_res["message"] == "Chưa lưu được cài đặt."
 
-    # Switching flow away from direct exits preview and allows saving
-    pivot_draft = base_draft | {"flow": "pivot", "det": "medium", "rec": "small"}
+    # Switching flow away from direct exits preview, normalizes Singularity eagle3_v5 back to saved standard spec, and saves
+    pivot_draft = base_draft | {"flow": "pivot", "det": "medium", "rec": "small", "qwen_speculative": "eagle3_v5"}
     assert _request(session_vi, "validate", pivot_draft)["ok"] is True
     assert _request(session_vi, "save", pivot_draft)["ok"] is True
     saved_pivot = OCRSettings.load(tmp_path)
     assert saved_pivot.flow == "pivot" and saved_pivot.det == "medium"
+    assert saved_pivot.qwen_speculative == "none"
     assert applied.call_count == 1
 
     # Also verify HTML JS wiring for 7th stop Singularity (Vision off, spec hint, Custom vs Singularity, flow switch)
@@ -1446,7 +1471,7 @@ global.window = {{ pywebview: {{ api }}, devicePixelRatio: 1, matchMedia: () => 
   assert.strictEqual(getEl('#qwen-vision-hint').hidden, false);
   assert.strictEqual(getEl('#save').disabled, true);
   assert.ok(getEl('.xm-name').innerHTML.includes('Singularity'));
-  assert.ok(getEl('.xm-model').innerHTML.includes('Qwen3.5-4B-Live-Trans v1 Q4_K_M'));
+  assert.ok(getEl('.xm-model').innerHTML.includes('Singularity Live v1'));
 
   // Selecting speculative eagle3_v3 on Singularity shows 4b_only hint
   const spec = getEl('#qwen-speculative');

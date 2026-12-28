@@ -63,20 +63,84 @@ _OCR_OPTIONS = {f"PP-OCRv6 {size.title()}": size for size in OCR_SIZES}
 _JA_OPTIONS = {"Mitsua ElanMT": DEFAULT_JA_MODEL, "NLLB-200 Distilled 600M": "nllb"}
 PREVIEW_QWEN_LIVE_V1 = "4b-live-v1"
 SINGULARITY_PRESET_NAME = "Singularity"
-PREVIEW_QWEN_LIVE_V1_LABEL = "Qwen3.5-4B-Live-Trans v1"
+PREVIEW_QWEN_LIVE_V1_LABEL = "Singularity Live v1"
 PREVIEW_QWEN_LIVE_V1_QUANTS = ("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0")
+SINGULARITY_SPEC_NONE = QWEN_SPEC_NONE
+SINGULARITY_SPEC_EAGLE3_V4 = "eagle3_v4"
+SINGULARITY_SPEC_EAGLE3_V5 = "eagle3_v5"
+SINGULARITY_SPEC_DEFAULT = SINGULARITY_SPEC_EAGLE3_V5
+SINGULARITY_SPEC_OPTIONS = (
+    SINGULARITY_SPEC_NONE,
+    SINGULARITY_SPEC_EAGLE3_V4,
+    SINGULARITY_SPEC_EAGLE3_V5,
+)
+
+
+@dataclass(frozen=True)
+class _SingularityModel:
+    id: str
+    label: str
+    quants: tuple[str, ...] = PREVIEW_QWEN_LIVE_V1_QUANTS
+    default_quant: str = DEFAULT_QWEN_QUANT
+    speculatives: tuple[str, ...] = SINGULARITY_SPEC_OPTIONS
+    default_speculative: str = SINGULARITY_SPEC_DEFAULT
+    supports_vision: bool = False
+    supports_thinking: bool = False
+
+
+SINGULARITY_MODELS: tuple[_SingularityModel, ...] = (
+    _SingularityModel(
+        id=PREVIEW_QWEN_LIVE_V1,
+        label=PREVIEW_QWEN_LIVE_V1_LABEL,
+        quants=PREVIEW_QWEN_LIVE_V1_QUANTS,
+        default_quant=DEFAULT_QWEN_QUANT,
+        speculatives=SINGULARITY_SPEC_OPTIONS,
+        default_speculative=SINGULARITY_SPEC_DEFAULT,
+        supports_vision=False,
+        supports_thinking=False,
+    ),
+)
+_SINGULARITY_MODELS_BY_ID = {spec.id: spec for spec in SINGULARITY_MODELS}
+_DEFAULT_SINGULARITY_MODEL = SINGULARITY_MODELS[0]
+
+
+def is_singularity_model(variant: str) -> bool:
+    return variant in _SINGULARITY_MODELS_BY_ID
+
+
+def singularity_model_spec(variant: str) -> _SingularityModel | None:
+    return _SINGULARITY_MODELS_BY_ID.get(variant)
+
+
+def singularity_models_payload() -> list[dict]:
+    return [
+        {
+            "id": spec.id,
+            "label": spec.label,
+            "quants": list(spec.quants),
+            "default_quant": spec.default_quant,
+            "speculatives": list(spec.speculatives),
+            "default_speculative": spec.default_speculative,
+            "supports_vision": spec.supports_vision,
+            "supports_thinking": spec.supports_thinking,
+        }
+        for spec in SINGULARITY_MODELS
+    ]
+
+
 _SINGULARITY_PRESET_FIELDS = {
     "det": "medium",
     "rec": "medium",
     "ja_model": DEFAULT_JA_MODEL,
     "flow": FLOW_DIRECT,
-    "qwen_model": PREVIEW_QWEN_LIVE_V1,
-    "qwen_quant": DEFAULT_QWEN_QUANT,
+    "qwen_model": _DEFAULT_SINGULARITY_MODEL.id,
+    "qwen_quant": _DEFAULT_SINGULARITY_MODEL.default_quant,
+    "qwen_speculative": _DEFAULT_SINGULARITY_MODEL.default_speculative,
     "preview": True,
 }
 _QWEN_MODEL_NAMES = {
     **{variant: label.removesuffix(f" {DEFAULT_QWEN_QUANT}") for variant, label in QWEN_MODEL_LABELS.items()},
-    PREVIEW_QWEN_LIVE_V1: PREVIEW_QWEN_LIVE_V1_LABEL,
+    **{spec.id: spec.label for spec in SINGULARITY_MODELS},
 }
 _PRESET_NAMES = (*PRESETS, SINGULARITY_PRESET_NAME)
 _UI_PRESET_NAMES = _PRESET_NAMES
@@ -84,8 +148,9 @@ _LOCKED_FLOW_PRESETS = ("Flash", "Medium")
 
 
 def _qwen_quants_for(variant: str) -> tuple[str, ...]:
-    if variant == PREVIEW_QWEN_LIVE_V1:
-        return PREVIEW_QWEN_LIVE_V1_QUANTS
+    spec = singularity_model_spec(variant)
+    if spec is not None:
+        return spec.quants
     return qwen_quant_options(variant)
 
 
@@ -177,6 +242,8 @@ _LABELS = {
         "qwen_spec_eagle3_v1": "Live EAGLE 3 v1",
         "qwen_spec_eagle3_v2": "Live EAGLE 3 v2",
         "qwen_spec_eagle3_v3": "Live EAGLE 3 v3",
+        "qwen_spec_eagle3_v4": "Live EAGLE 3 v4",
+        "qwen_spec_eagle3_v5": "Live EAGLE 3 v5",
         "qwen_spec_missing": "Chưa tải gói này — tải tùy chọn tại Quản lý mô hình → Bộ chạy → Tăng tốc Qwen.",
         "qwen_spec_4b_only": "Chỉ áp dụng cho Qwen 4B (khi tắt Thinking và Vision).",
         "qwen_vision_fast": "Vision dịch nhanh (bỏ chép chữ gốc)",
@@ -190,7 +257,8 @@ _LABELS = {
         "active_rule": "Quy tắc chung · {name}", "no_rule": "Không có", "manage_rules": "Quản lý quy tắc",
         "shared_rule_hint": "Áp dụng cho tất cả vùng khi dùng Qwen. Bấm Lưu để áp dụng.",
         "text_hook_dual_streams": "Đa luồng Text Hook (2 luồng chữ song song)",
-        "singularity_preview": "Singularity (Qwen3.5-4B-Live-Trans v1) đang hoàn thiện bộ tăng tốc Live EAGLE 3 — sắp mở.",
+        "singularity_model": "Phiên bản",
+        "singularity_preview": "Singularity ({model}) đang hoàn thiện bộ tăng tốc Live EAGLE 3 — sắp mở.",
     },
     "EN": {
         "title": "Live Trans settings", "custom": "Custom", "advanced": "Advanced",
@@ -225,6 +293,8 @@ _LABELS = {
         "qwen_spec_eagle3_v1": "Live EAGLE 3 v1",
         "qwen_spec_eagle3_v2": "Live EAGLE 3 v2",
         "qwen_spec_eagle3_v3": "Live EAGLE 3 v3",
+        "qwen_spec_eagle3_v4": "Live EAGLE 3 v4",
+        "qwen_spec_eagle3_v5": "Live EAGLE 3 v5",
         "qwen_spec_missing": "Not installed — optional download in Model Manager → Runtimes → Tăng tốc Qwen.",
         "qwen_spec_4b_only": "Applies to Qwen 4B only (with Thinking and Vision off).",
         "qwen_vision_fast": "Fast Vision (skip source echo)",
@@ -238,7 +308,8 @@ _LABELS = {
         "active_rule": "Shared rule · {name}", "no_rule": "None", "manage_rules": "Manage rules",
         "shared_rule_hint": "Applies to all regions when using Qwen. Select Save to apply.",
         "text_hook_dual_streams": "Dual Text Hook streams (2 parallel streams)",
-        "singularity_preview": "Singularity (Qwen3.5-4B-Live-Trans v1) is finalizing Live EAGLE 3 acceleration — coming soon.",
+        "singularity_model": "Model version",
+        "singularity_preview": "Singularity ({model}) is finalizing Live EAGLE 3 acceleration — coming soon.",
     },
 }
 
@@ -248,7 +319,7 @@ def _label_for(options, value):
 
 
 def _routing_preset_index(flow, ja_model, qwen_model):
-    if flow == FLOW_DIRECT and qwen_model == PREVIEW_QWEN_LIVE_V1:
+    if flow == FLOW_DIRECT and is_singularity_model(qwen_model):
         return _PRESET_NAMES.index(SINGULARITY_PRESET_NAME)
     for index, preset in enumerate(PRESETS.values()):
         if preset.flow != flow:
@@ -1419,8 +1490,9 @@ class OCRSettingsWindow(ctk.CTkToplevel):
                 self._show_status(self._texts["invalid_context"], "#f9e2af")
                 self._set_save_enabled(False)
                 return False
-            if self._qwen_model == PREVIEW_QWEN_LIVE_V1:
-                self._show_status(self._texts["singularity_preview"], "#f9e2af")
+            if is_singularity_model(self._qwen_model):
+                spec = singularity_model_spec(self._qwen_model)
+                self._show_status(self._texts["singularity_preview"].format(model=spec.label), "#f9e2af")
                 self._set_save_enabled(False)
                 return False
         message, color = selection_status(
