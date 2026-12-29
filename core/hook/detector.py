@@ -39,6 +39,7 @@ EngineId = Literal[
     "catsystem2",
     "siglus",
     "reallive",
+    "yuris",
     "unity",
     "dotnet",
     "webview",
@@ -174,6 +175,13 @@ _REALLIVE_PROFILE = EngineProfile(
     "reallive",
     "RealLive",
     ("reallive.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_YURIS_PROFILE = EngineProfile(
+    "yuris",
+    "YU-RIS",
+    ("yuris.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -1464,6 +1472,83 @@ def _is_reallive(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_reallive_markers(exe_path)
 
 
+_YURIS_PRIORITY_YPF_NAMES = ("ysbin.ypf", "sn.ypf", "bn.ypf", "cg.ypf", "cgsys.ypf")
+_YURIS_YBN_MAGICS = (b"YSTB", b"YSCM", b"YSLB", b"YSVR", b"YSER")
+_YURIS_SUBDIRS = ("pac", "ysbin", "data")
+
+
+def _dir_has_yuris_files(directory: Path) -> bool:
+    if (
+        _find_case_insensitive_file(directory, "yscfg.dat") is not None
+        and _find_case_insensitive_file(directory, "yssfs.dat") is not None
+    ):
+        return True
+
+    checked: set[Path] = set()
+    for ypf_name in _YURIS_PRIORITY_YPF_NAMES:
+        arc = _find_case_insensitive_file(directory, ypf_name)
+        if arc is not None:
+            checked.add(arc)
+            if _has_file_magic(arc, b"YPF\x00"):
+                return True
+
+    ypf_checked = 0
+    ybn_checked = 0
+    for entry in _iter_entries(directory):
+        if entry in checked:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            low = entry.name.lower()
+        except OSError:
+            continue
+        if low.endswith(".ypf") and ypf_checked < 16:
+            ypf_checked += 1
+            if _has_file_magic(entry, b"YPF\x00"):
+                return True
+        elif low.endswith(".ybn") and ybn_checked < 16:
+            ybn_checked += 1
+            try:
+                with entry.open("rb") as fh:
+                    if fh.read(4) in _YURIS_YBN_MAGICS:
+                        return True
+            except OSError:
+                continue
+    return False
+
+
+def _pe_has_yuris_markers(exe_path: Path) -> bool:
+    """Read-only check for YU-RIS signatures inside executable metadata."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    markers = (
+        b"YU-RIS Debug Info.",
+        b"YU-RISCompilerFileMapObject",
+        b"ysbin\\yst%05d.ybn",
+        b"ysbin\\ysc.ybn",
+    )
+    return any(marker in data for marker in markers)
+
+
+def _is_yuris(exe_path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if _dir_has_yuris_files(root):
+            return True
+        for sub_name in _YURIS_SUBDIRS:
+            sub = root / sub_name
+            if sub.is_dir() and _dir_has_yuris_files(sub):
+                return True
+
+    return _pe_has_yuris_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1777,6 +1862,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _SIGLUS_PROFILE
     if _is_reallive(exe_path, roots):
         return _REALLIVE_PROFILE
+    if _is_yuris(exe_path, roots):
+        return _YURIS_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):

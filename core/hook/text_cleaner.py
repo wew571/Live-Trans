@@ -113,6 +113,16 @@ _SIGLUS_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff\uf8f0-\uf8ff]")
 _REALLIVE_NL_RE = re.compile(r"\\[nr](?![A-Za-z])")
 _REALLIVE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
 
+_YURIS_RUBY_ANGLE_RE = re.compile(r"≪([^≪≫／/\r\n]{1,48})[／/][^≪≫／/\r\n]{1,48}≫")
+_YURIS_RUBY_DOUBLE_RE = re.compile(r"《([^《》／/\r\n]{1,48})[／/][^《》／/\r\n]{1,48}》")
+_YURIS_NL_RE = re.compile(r"\\[nr](?![A-Za-z])")
+_YURIS_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
+_YURIS_BRACKETED_SPEAKER_RE = re.compile(r"^【([^【】。！!\r\n]{1,24})】[ \t\r\n]*(.+)$", re.DOTALL)
+_YURIS_INLINE_SPEAKER_RE = re.compile(
+    r"^([^「」『』（）【】≪≫《》。、！!\r\n…]{1,24})([「『].+[」』])$",
+    re.DOTALL,
+)
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -462,6 +472,60 @@ def _strip_reallive_tags(text: str) -> str:
     return _REALLIVE_CTRL_RE.sub("", out)
 
 
+def _strip_yuris_tags(text: str) -> str:
+    out = _YURIS_RUBY_ANGLE_RE.sub(r"\1", text)
+    out = _YURIS_RUBY_DOUBLE_RE.sub(r"\1", out)
+    out = _YURIS_NL_RE.sub("\n", out)
+    return _YURIS_CTRL_RE.sub("", out)
+
+
+def _normalize_yuris_display_speaker(raw_name: str) -> str:
+    name = raw_name.strip()
+    if not name:
+        return ""
+    if "／" in name:
+        name = name.split("／", 1)[0].strip()
+    elif "/" in name:
+        name = name.split("/", 1)[0].strip()
+    return name
+
+
+def _split_yuris_speaker_and_dialogue(speaker: str, text: str) -> tuple[str, str]:
+    base_speaker, base_text = split_speaker_and_dialogue(speaker, text)
+    if base_speaker:
+        return _normalize_yuris_display_speaker(base_speaker), base_text
+
+    bracket_match = _YURIS_BRACKETED_SPEAKER_RE.match(base_text)
+    if bracket_match is not None:
+        raw_prefix = bracket_match.group(1).strip()
+        remaining = bracket_match.group(2).strip()
+        display = _normalize_yuris_display_speaker(raw_prefix)
+        if display and remaining and (
+            ("？" not in display and "?" not in display)
+            or set(display).issubset({"？", "?"})
+        ):
+            return display, remaining
+
+    match = _YURIS_INLINE_SPEAKER_RE.match(base_text)
+    if match is None:
+        return "", base_text
+    prefix = match.group(1).strip()
+    dialogue = match.group(2).strip()
+    if not prefix or not dialogue:
+        return "", base_text
+    if (dialogue[0] == "「" and dialogue[-1] != "」") or (
+        dialogue[0] == "『" and dialogue[-1] != "』"
+    ):
+        return "", base_text
+    display = _normalize_yuris_display_speaker(prefix)
+    if not display:
+        return "", base_text
+    # Allow pure mystery nameplates like "？？？"/"???", but reject sentences ending in "?" before quotes.
+    if ("？" in display or "?" in display) and not set(display).issubset({"？", "?"}):
+        return "", base_text
+    return display, dialogue
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -493,6 +557,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_siglus_tags(text)
     if eid == "reallive":
         return _strip_reallive_tags(text)
+    if eid == "yuris":
+        return _strip_yuris_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
@@ -738,7 +804,12 @@ def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHo
             except ValueError:
                 raw_speaker = ""
     cleaned_speaker_input = strip_engine_tags(_sanitize_decoded(raw_speaker), engine_id)
-    speaker, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
+    if (engine_id or "").strip().lower() == "yuris":
+        speaker, cleaned_text = _split_yuris_speaker_and_dialogue(
+            cleaned_speaker_input, deduped_text
+        )
+    else:
+        speaker, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
 
     if is_technical_noise(cleaned_text):
         return None
