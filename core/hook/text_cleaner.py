@@ -135,6 +135,19 @@ _QLIE_CTRL_TAG_RE = re.compile(
 )
 _QLIE_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
 
+_MAJIRO_NL_RE = re.compile(r"\\[nr](?![A-Za-z])")
+_MAJIRO_ESC_CTRL_RE = re.compile(r"\\[wkpf](?![A-Za-z])")
+_MAJIRO_HEX_CMD_RE = re.compile(r"(?:[col]0x[0-9a-fA-F]{8}0x[0-9a-fA-F]{8}|[st]0x[0-9a-fA-F]{8})")
+_MAJIRO_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
+_MAJIRO_BRACKETED_SPEAKER_RE = re.compile(
+    r"^【([^【】。！!\r\n]{1,32})】(?:※[^「『（\r\n]{1,24})?[ \t\r\n]*(.+)$",
+    re.DOTALL,
+)
+_MAJIRO_INLINE_SPEAKER_RE = re.compile(
+    r"^([^「」『』（）【】≪≫《》。、！!\r\n…]{1,20})([「『].+[」』])$",
+    re.DOTALL,
+)
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -562,6 +575,47 @@ def _normalize_qlie_display_speaker(raw_name: str) -> str:
     return name
 
 
+def _strip_majiro_tags(text: str) -> str:
+    out = _MAJIRO_NL_RE.sub("\n", text)
+    out = _MAJIRO_ESC_CTRL_RE.sub("", out)
+    out = _MAJIRO_HEX_CMD_RE.sub("", out)
+    return _MAJIRO_CTRL_CHARS_RE.sub("", out)
+
+
+def _split_majiro_speaker_and_dialogue(speaker: str, text: str) -> tuple[str, str]:
+    clean_speaker = speaker.strip()
+    clean_text = text.strip()
+    if clean_speaker:
+        if clean_speaker.startswith("【") and "】" in clean_speaker:
+            inner = clean_speaker.split("】", 1)[0][1:].strip()
+            if inner:
+                clean_speaker = inner
+        return clean_speaker, clean_text
+
+    bracket_match = _MAJIRO_BRACKETED_SPEAKER_RE.match(clean_text)
+    if bracket_match is not None:
+        extracted = bracket_match.group(1).strip()
+        remaining = bracket_match.group(2).strip()
+        if extracted and remaining and (
+            ("？" not in extracted and "?" not in extracted)
+            or set(extracted).issubset({"？", "?"})
+        ):
+            return extracted, remaining
+
+    inline_match = _MAJIRO_INLINE_SPEAKER_RE.match(clean_text)
+    if inline_match is not None:
+        prefix = inline_match.group(1).strip()
+        dialogue = inline_match.group(2).strip()
+        if prefix and dialogue:
+            if (dialogue[0] == "「" and dialogue[-1] == "」") or (
+                dialogue[0] == "『" and dialogue[-1] == "』"
+            ):
+                if ("？" not in prefix and "?" not in prefix) or set(prefix).issubset({"？", "?"}):
+                    return prefix, dialogue
+
+    return "", clean_text
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -597,6 +651,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_yuris_tags(text)
     if eid == "qlie":
         return _strip_qlie_tags(text)
+    if eid == "majiro":
+        return _strip_majiro_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
@@ -850,6 +906,10 @@ def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHo
     elif norm_eid == "qlie":
         raw_sp, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
         speaker = _normalize_qlie_display_speaker(raw_sp)
+    elif norm_eid == "majiro":
+        speaker, cleaned_text = _split_majiro_speaker_and_dialogue(
+            cleaned_speaker_input, deduped_text
+        )
     else:
         speaker, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
 

@@ -41,6 +41,7 @@ EngineId = Literal[
     "reallive",
     "yuris",
     "qlie",
+    "majiro",
     "unity",
     "dotnet",
     "webview",
@@ -190,6 +191,13 @@ _QLIE_PROFILE = EngineProfile(
     "qlie",
     "QLIE",
     ("qlie.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_MAJIRO_PROFILE = EngineProfile(
+    "majiro",
+    "Majiro",
+    ("majiro.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -1640,6 +1648,91 @@ def _is_qlie(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_qlie_markers(exe_path)
 
 
+_MAJIRO_PRIORITY_ARC_NAMES = (
+    "scenario.arc",
+    "scenario1.arc",
+    "data.arc",
+    "data1.arc",
+    "fastdata.arc",
+    "fastdata1.arc",
+)
+_MAJIRO_SUBDIRS = ("data", "gamedata")
+
+
+def _dir_has_majiro_files(directory: Path) -> bool:
+    if _find_case_insensitive_file(directory, "majiro.cfg") is not None:
+        return True
+
+    checked: set[Path] = set()
+    for arc_name in _MAJIRO_PRIORITY_ARC_NAMES:
+        arc = _find_case_insensitive_file(directory, arc_name)
+        if arc is not None:
+            checked.add(arc)
+            if _has_file_magic(arc, b"MajiroArcV"):
+                return True
+
+    arc_checked = 0
+    mjo_checked = 0
+    for entry in _iter_entries(directory):
+        if entry in checked:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            low = entry.name.lower()
+        except OSError:
+            continue
+        if low.endswith(".arc") and arc_checked < 16:
+            arc_checked += 1
+            if _has_file_magic(entry, b"MajiroArcV"):
+                return True
+        elif low.endswith(".mjo") and mjo_checked < 16:
+            mjo_checked += 1
+            try:
+                with entry.open("rb") as fh:
+                    head = fh.read(10)
+                if head in (b"MajiroObjX", b"MajiroObjV"):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _pe_has_majiro_markers(exe_path: Path) -> bool:
+    """Read-only check for Majiro VM signatures inside executable metadata."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    markers = (
+        b"MajiroArcV",
+        b"MajiroObjX1.000",
+        b"MajiroObjV1.000",
+        b"MAJIRO_RUNTIME",
+        b"MAJIRO_SYSTEM",
+    )
+    return any(marker in data for marker in markers)
+
+
+def _is_majiro(exe_path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if _dir_has_majiro_files(root):
+            return True
+        for entry in _iter_entries(root):
+            try:
+                if entry.is_dir() and entry.name.lower() in _MAJIRO_SUBDIRS:
+                    if _dir_has_majiro_files(entry):
+                        return True
+            except OSError:
+                continue
+
+    return _pe_has_majiro_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1957,6 +2050,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _YURIS_PROFILE
     if _is_qlie(exe_path, roots):
         return _QLIE_PROFILE
+    if _is_majiro(exe_path, roots):
+        return _MAJIRO_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):
