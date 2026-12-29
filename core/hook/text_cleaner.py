@@ -123,6 +123,18 @@ _YURIS_INLINE_SPEAKER_RE = re.compile(
     re.DOTALL,
 )
 
+_QLIE_RUBY_RE = re.compile(r"\[rb,([^,\[\]\r\n]{1,48}),[^\[\]\r\n]{0,64}\]", re.IGNORECASE)
+_QLIE_ALIGN_TEXT_RE = re.compile(r"\[(?:pc|pr),([^\[\]\r\n]{1,64})\]", re.IGNORECASE)
+_QLIE_NL_RE = re.compile(r"\[(?:nn?|r)(?:,-?\d+)?\]", re.IGNORECASE)
+_QLIE_CTRL_TAG_RE = re.compile(
+    r"\[(?:"
+    r"(?:r?c|st|w)(?:,[^\[\]\r\n]*)?"
+    r"|(?:r?f|r?s|r?pi|r?p|spd|cc|lim),[^\[\]\r\n]*"
+    r")\]",
+    re.IGNORECASE,
+)
+_QLIE_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -526,6 +538,30 @@ def _split_yuris_speaker_and_dialogue(speaker: str, text: str) -> tuple[str, str
     return display, dialogue
 
 
+def _strip_qlie_tags(text: str) -> str:
+    out = _QLIE_RUBY_RE.sub(r"\1", text)
+    out = _QLIE_ALIGN_TEXT_RE.sub(r"\1", out)
+    out = _QLIE_NL_RE.sub("\n", out)
+    out = _QLIE_CTRL_TAG_RE.sub("", out)
+    return _QLIE_CTRL_CHARS_RE.sub("", out)
+
+
+def _normalize_qlie_display_speaker(raw_name: str) -> str:
+    name = raw_name.strip()
+    if not name:
+        return ""
+    if name.startswith("【") and name.endswith("】") and len(name) > 2:
+        name = name[1:-1].strip()
+    for sep in ("＠", "@"):
+        if sep in name:
+            before, after = name.split(sep, 1)
+            name = after.strip() or before.strip()
+            break
+    if name.startswith("【") and name.endswith("】") and len(name) > 2:
+        name = name[1:-1].strip()
+    return name
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -559,6 +595,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_reallive_tags(text)
     if eid == "yuris":
         return _strip_yuris_tags(text)
+    if eid == "qlie":
+        return _strip_qlie_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
@@ -804,10 +842,14 @@ def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHo
             except ValueError:
                 raw_speaker = ""
     cleaned_speaker_input = strip_engine_tags(_sanitize_decoded(raw_speaker), engine_id)
-    if (engine_id or "").strip().lower() == "yuris":
+    norm_eid = (engine_id or "").strip().lower()
+    if norm_eid == "yuris":
         speaker, cleaned_text = _split_yuris_speaker_and_dialogue(
             cleaned_speaker_input, deduped_text
         )
+    elif norm_eid == "qlie":
+        raw_sp, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
+        speaker = _normalize_qlie_display_speaker(raw_sp)
     else:
         speaker, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
 

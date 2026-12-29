@@ -40,6 +40,7 @@ EngineId = Literal[
     "siglus",
     "reallive",
     "yuris",
+    "qlie",
     "unity",
     "dotnet",
     "webview",
@@ -182,6 +183,13 @@ _YURIS_PROFILE = EngineProfile(
     "yuris",
     "YU-RIS",
     ("yuris.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_QLIE_PROFILE = EngineProfile(
+    "qlie",
+    "QLIE",
+    ("qlie.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -1549,6 +1557,89 @@ def _is_yuris(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_yuris_markers(exe_path)
 
 
+_QLIE_PRIORITY_PACK_NAMES = ("data0.pack", "data1.pack", "data2.pack", "data3.pack")
+_QLIE_SUBDIRS = ("gamedata", "dll", "data")
+
+
+def _has_qlie_pack_tail_magic(pack_path: Path) -> bool:
+    """QLIE archives store a `FilePackVerX.Y` signature near the end of the file."""
+    try:
+        size = pack_path.stat().st_size
+        if size < 16:
+            return False
+        read_len = min(512, size)
+        with pack_path.open("rb") as fh:
+            fh.seek(size - read_len)
+            tail = fh.read(read_len)
+        return b"FilePackVer" in tail
+    except OSError:
+        return False
+
+
+def _dir_has_qlie_files(directory: Path) -> bool:
+    fkey = _find_case_insensitive_file(directory, "key.fkey")
+    if fkey is not None and _has_file_magic(fkey, b"KeyFile ver"):
+        return True
+
+    checked: set[Path] = set()
+    for pack_name in _QLIE_PRIORITY_PACK_NAMES:
+        pack = _find_case_insensitive_file(directory, pack_name)
+        if pack is not None:
+            checked.add(pack)
+            if _has_qlie_pack_tail_magic(pack):
+                return True
+
+    pack_checked = 0
+    for entry in _iter_entries(directory):
+        if entry in checked:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            low = entry.name.lower()
+        except OSError:
+            continue
+        if low.endswith(".pack") and pack_checked < 16:
+            pack_checked += 1
+            if _has_qlie_pack_tail_magic(entry):
+                return True
+    return False
+
+
+def _pe_has_qlie_markers(exe_path: Path) -> bool:
+    """Read-only check for QLIE Delphi signatures inside executable metadata."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    if b"FilePackVer" in data:
+        return True
+    if b"\x0bTImoLogData" in data or b"\x0bTMessageLib" in data:
+        return True
+    if b"Q\x00L\x00I\x00E\x00" in data and (b"HashVer" in data or b"TImo" in data):
+        return True
+    return False
+
+
+def _is_qlie(exe_path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if _dir_has_qlie_files(root):
+            return True
+        for entry in _iter_entries(root):
+            try:
+                if entry.is_dir() and entry.name.lower() in _QLIE_SUBDIRS:
+                    if _dir_has_qlie_files(entry):
+                        return True
+            except OSError:
+                continue
+
+    return _pe_has_qlie_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -1864,6 +1955,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _REALLIVE_PROFILE
     if _is_yuris(exe_path, roots):
         return _YURIS_PROFILE
+    if _is_qlie(exe_path, roots):
+        return _QLIE_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):
