@@ -11,6 +11,7 @@ from typing import Callable
 
 import customtkinter as ctk
 
+from frontend.seasonal import Backdrop, METRICS, INK
 from core.config import APP_ICON_PATH, APP_NAME
 from core.live.system_monitor import SystemSnapshot
 
@@ -21,11 +22,11 @@ WINDOW_SIZE = (700, 520)
 BG = "#11111b"
 CARD = "#181825"
 BORDER = "#313244"
-GRID = "#262637"
+GRID = "#4e3d57"
 TEXT = "#cdd6f4"
 SUBTEXT = "#a6adc8"
 MUTED = "#7f849c"
-FAINT = "#6c7086"
+FAINT = "#b9a9c6"
 OFF = "#585b70"
 GREEN = "#a6e3a1"
 YELLOW = "#f9e2af"
@@ -211,10 +212,10 @@ def _blend(color: str, background: str = CARD, amount: float = 0.28) -> str:
 
 
 _METRICS = (
-    ("cpu", "CPU", MAUVE, lambda s: s.cpu_percent),
-    ("gpu", "GPU", GREEN, lambda s: s.gpu_percent),
-    ("vram", "VRAM", PEACH, lambda s: s.vram_percent),
-    ("ram", "RAM", TEAL, lambda s: s.ram_percent),
+    ("cpu", "CPU", METRICS["cpu"], lambda s: s.cpu_percent),
+    ("gpu", "GPU", METRICS["gpu"], lambda s: s.gpu_percent),
+    ("vram", "VRAM", METRICS["vram"], lambda s: s.vram_percent),
+    ("ram", "RAM", METRICS["ram"], lambda s: s.ram_percent),
 )
 
 
@@ -242,6 +243,7 @@ class PerformanceWindow(ctk.CTkToplevel):
         self.after(250, self._restore_app_icon)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda _event: self.close())
+        self._theme = Backdrop(self)
         self._build()
         self.set_language(self.lang)
         self.lift()
@@ -251,6 +253,7 @@ class PerformanceWindow(ctk.CTkToplevel):
     def _card(self, master, **grid):
         frame = ctk.CTkFrame(master, fg_color=CARD, corner_radius=8, border_width=1, border_color=BORDER)
         frame.grid(**grid)
+        self._theme.add(frame, 0.84)
         return frame
 
     def _canvas(self, master, height: int) -> tk.Canvas:
@@ -295,7 +298,7 @@ class PerformanceWindow(ctk.CTkToplevel):
             cards.grid_columnconfigure(col, weight=1, uniform="metric")
             card = self._card(cards, row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 3, 0 if col == 5 else 3))
             title = ctk.CTkLabel(card, text=key.upper(), height=14, font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
-                                 text_color=SUBTEXT, anchor="w")
+                                 text_color=METRICS[key], anchor="w")
             title.pack(fill="x", padx=8, pady=(5, 0))
             value = ctk.CTkLabel(card, text="—", height=22, anchor="w",
                                  font=ctk.CTkFont(family="Consolas", size=16, weight="bold"), text_color=OFF)
@@ -320,9 +323,9 @@ class PerformanceWindow(ctk.CTkToplevel):
         chart_head.pack(fill="x", padx=8, pady=(5, 0))
         self.translations_title = ctk.CTkLabel(chart_head, text="", height=16, font=small, text_color=SUBTEXT)
         self.translations_title.pack(side="left")
-        self.legend_tps = ctk.CTkLabel(chart_head, text="", height=16, font=mono, text_color=BLUE)
+        self.legend_tps = ctk.CTkLabel(chart_head, text="", height=16, font=mono, text_color=METRICS["tps"])
         self.legend_tps.pack(side="right")
-        self.legend_latency = ctk.CTkLabel(chart_head, text="", height=16, font=mono, text_color=GREEN)
+        self.legend_latency = ctk.CTkLabel(chart_head, text="", height=16, font=mono, text_color=METRICS["latency"])
         self.legend_latency.pack(side="right", padx=8)
         self.translation_chart = self._canvas(chart_card, 180)
         self.translation_chart.pack(fill="both", padx=6, pady=(2, 6))
@@ -360,6 +363,11 @@ class PerformanceWindow(ctk.CTkToplevel):
 
         self.footer_label = ctk.CTkLabel(self, text="", height=18, anchor="w", font=mono, text_color=MUTED)
         self.footer_label.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 6))
+
+        for layer in (self, header, body, cards, middle):
+            self._theme.add(layer, 0.47)
+        for chart in (self.translation_chart, self.system_chart):
+            self._theme.add(chart, 0.73)
 
     # ── controls ────────────────────────────────────────────────────────────
     def _restore_app_icon(self) -> None:
@@ -418,14 +426,14 @@ class PerformanceWindow(ctk.CTkToplevel):
         snap = self.history.latest_system() or SystemSnapshot()
         for key, _name, _color, getter in _METRICS:
             percent = getter(snap)
-            self.metric_values[key].configure(text=self._metric_text(key, snap), text_color=metric_color(percent))
+            self.metric_values[key].configure(text=self._metric_text(key, snap), text_color=INK if percent is not None and percent < 70 else metric_color(percent))
             self._draw_sparkline(self.sparklines[key], [(s.at, getter(s.snapshot)) for s in samples], metric_color(percent))
 
         latest = self.history.latest_translation()
         summary = self.history.summary(self.range_s)
         tps = latest.tokens_per_second if latest else None
         lat = latest.latency_ms if latest else None
-        self.metric_values["tps"].configure(text="—" if tps is None else f"{tps:.1f}", text_color=BLUE if tps else MUTED)
+        self.metric_values["tps"].configure(text="—" if tps is None else f"{tps:.1f}", text_color=INK if tps else MUTED)
         self.metric_values["latency"].configure(text="—" if lat is None else format_latency(lat), text_color=latency_color(lat))
         self.metric_hints["tps"].configure(
             text=texts["none"] if summary.tps_avg is None else texts["avg"].format(value=f"{summary.tps_avg:.1f}"))
@@ -504,7 +512,7 @@ class PerformanceWindow(ctk.CTkToplevel):
 
     def _draw_translations(self, items) -> None:
         canvas = self.translation_chart
-        canvas.delete("all")
+        canvas.delete("!wallpaper")
         width, height = self._size(canvas)
         left, top, right_pad = 40, 6, 26
         chart_w, chart_h = width - left - right_pad, height - top - 16
@@ -520,13 +528,13 @@ class PerformanceWindow(ctk.CTkToplevel):
             x = self._x(item.at, left, chart_w)
             bar_h = chart_h * item.latency_ms / max_lat
             canvas.create_rectangle(x - bar_w / 2, top + chart_h - bar_h, x + bar_w / 2, top + chart_h,
-                                    fill=_blend(latency_color(item.latency_ms), amount=0.7), outline="")
+                                    fill=METRICS["latency"] if item.latency_ms < 800 else latency_color(item.latency_ms), outline="")
         tps_points = [(s.at, s.tokens_per_second) for s in items]
-        self._line(canvas, tps_points, left, top, chart_w, chart_h, max_tps, BLUE)
+        self._line(canvas, tps_points, left, top, chart_w, chart_h, max_tps, METRICS["tps"])
         for at, value in tps_points:
             if value is not None:
                 x, y = self._x(at, left, chart_w), top + chart_h * (1.0 - value / max_tps)
-                canvas.create_oval(x - 2.5, y - 2.5, x + 2.5, y + 2.5, fill=BLUE, outline="")
+                canvas.create_oval(x - 2.5, y - 2.5, x + 2.5, y + 2.5, fill=METRICS["tps"], outline="")
         self._time_axis(canvas, left, chart_w, height - 6)
         if not items:
             canvas.create_text(left + chart_w / 2, top + chart_h / 2, text=LABELS[self.lang]["empty"],
@@ -534,7 +542,7 @@ class PerformanceWindow(ctk.CTkToplevel):
 
     def _draw_system(self, samples) -> None:
         canvas = self.system_chart
-        canvas.delete("all")
+        canvas.delete("!wallpaper")
         width, height = self._size(canvas)
         left, top = 40, 6
         chart_w, chart_h = width - left - 8, height - top - 16
