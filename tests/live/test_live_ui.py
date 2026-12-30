@@ -6666,3 +6666,87 @@ def test_hook_long_fallback_draws_inside_its_band(panel):
         assert painted and painted <= {y for _, top, _, bottom in boxes for y in range(top, bottom)}
     finally:
         overlay.close()
+
+
+def test_seasonal_surfaces_preserve_chart_cache_and_localized_steps(panel):
+    from frontend.guide.guide_window import Steps
+    from frontend.seasonal import METRICS
+
+    dashboard, _, _ = panel
+    window = dashboard.open_performance_window()
+    try:
+        dashboard.update()
+        charts = (window.system_chart, window.translation_chart)
+        deadline = monotonic() + 3
+        while not all(hasattr(chart, "wallpaper") for chart in charts) and monotonic() < deadline:
+            sleep(0.01)
+            dashboard.update()
+        images = [chart.wallpaper for chart in charts]
+        for _ in range(3):
+            window.refresh(force=True)
+        for chart, image in zip(charts, images):
+            assert chart.wallpaper is image
+            assert len(chart.find_withtag("wallpaper")) == 1
+            assert chart.find_all()[0] == chart.find_withtag("wallpaper")[0]
+        for name, color in METRICS.items():
+            assert window.metric_titles[name].cget("text_color") == color
+    finally:
+        window.close()
+
+    old = dashboard.current_lang
+    try:
+        for lang in ("VI", "EN"):
+            dashboard._change_language(lang)
+            dashboard.btn_guide.invoke()
+            guide = dashboard._guide_window
+            guide.geometry("490x480")
+            for index, count in enumerate((3, 4, 3)):
+                if index:
+                    guide.chapter_buttons[index].invoke()
+                dashboard.update()
+                steps = guide.chapter_bodies[index].winfo_children()[0]
+                assert isinstance(steps, Steps)
+                assert len(steps.rows) == count
+                assert steps.bbox("step")[2] <= steps.winfo_width()
+                assert steps.bbox("step")[3] <= steps.winfo_height() + 1
+            guide.close_button.invoke()
+    finally:
+        if dashboard._guide_window is not None and dashboard._guide_window.winfo_exists():
+            dashboard._guide_window.destroy()
+        dashboard._change_language(old)
+
+
+
+def test_assets_and_continuous_cached_background(gui):
+    import tkinter as tk
+    from frontend.seasonal import Backdrop, FIREWORKS, SAKURA, scene
+
+    assert scene(SAKURA, (275, 36)).size == (275, 36)
+    root = tk.Toplevel(gui[0])
+    try:
+        root.geometry("400x180")
+        background = Backdrop(root, FIREWORKS)
+        left, right = tk.Canvas(root), tk.Canvas(root)
+        for i, panel in enumerate((left, right)):
+            panel.place(x=i * 200, y=0, width=200, height=180)
+            background.add(panel)
+        root.update()
+
+        def flush():
+            if background.pending:
+                root.after_cancel(background.pending)
+            background.paint()
+
+        flush()
+        assert background.layers[left][2] == (0, 0, 200, 180)
+        assert background.layers[right][2] == (200, 0, 400, 180)
+        old = right.wallpaper
+        flush()
+        assert right.wallpaper is old
+        right.place_configure(x=190)
+        root.update()
+        flush()
+        assert right.wallpaper is not old
+        assert len(right.find_withtag("wallpaper")) == 1
+    finally:
+        root.destroy()
