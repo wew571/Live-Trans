@@ -25,7 +25,7 @@ class Preview(ctk.CTk):
         self.bind("<Escape>", lambda _: self.destroy())
         self.images = {}
         for name, file in (("Pháo hoa", "fireworks.png"), ("Hoa đào", "sakura.png")):
-            with Image.open(HERE / file) as image:
+            with Image.open(HERE.parents[1] / "frontend" / "assets" / file) as image:
                 self.images[name] = image.convert("RGB")
         self.pending = None
         self.photo = None
