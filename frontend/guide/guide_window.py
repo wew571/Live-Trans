@@ -5,15 +5,61 @@ from PIL import Image, ImageTk
 
 from core.config import APP_ICON_PATH, ASSETS_DIR
 from frontend.guide.guide_content import GUIDE_TEXT, HARDWARE_ROWS
+from frontend.seasonal import Backdrop, SAKURA
 from frontend.windows_shell import set_dark_title_bar
 
 
-BACKGROUND = "#1e1e2e"
-SURFACE = "#232336"
-BORDER = "#393b53"
-TEXT = "#cdd6f4"
+BACKGROUND = "#241830"
+SURFACE = "#302039"
+BORDER = "#61435a"
+TEXT = "#fff2f7"
 MUTED = "#a6adc8"
-SELECTED = "#293752"
+SELECTED = "#723955"
+
+
+ILLUSTRATIONS = (
+    ("flash", "area", "start"),
+    ("mode0", "mode1", "mode2", "hook"),
+    ("hook", "game", "stream"),
+)
+
+
+class Steps(tk.Canvas):
+    """Reflow the localized text beside real control captures at the current DPI."""
+
+    def __init__(self, parent, lang, blocks, pictures):
+        super().__init__(parent, width=1, height=1, bg=SURFACE, highlightthickness=0)
+        self.rows = []
+        for (heading, body), picture in zip(blocks, pictures):
+            path = ASSETS_DIR / "guide" / f"{lang.lower()}_{picture}.png"
+            with Image.open(path) as source:
+                image = ImageTk.PhotoImage(source, master=self)
+            self.rows.append((heading, body, image))
+        self.bind("<Configure>", self._layout)
+
+    def _layout(self, event):
+        if event.width < 20:
+            return
+        self.delete("step")
+        narrow = event.width < 530
+        text_width = event.width - (30 if narrow else 254)
+        y = 0
+        for heading, body, picture in self.rows:
+            title = self.create_text(14, y+12, text=heading, width=text_width, anchor="nw",
+                                     font=("Segoe UI", 11, "bold"), fill="#ffcee2", tags="step")
+            paragraph = self.create_text(14, self.bbox(title)[3]+4, text=body, width=text_width,
+                                         anchor="nw", font=("Segoe UI", 10), fill=TEXT, tags="step")
+            bottom = self.bbox(paragraph)[3]+12
+            if narrow:
+                self.create_image(14, bottom, image=picture, anchor="nw", tags="step")
+                bottom += picture.height()+12
+            else:
+                bottom = max(bottom, y+picture.height()+18)
+                self.create_image(event.width-122, (y+bottom)//2, image=picture, tags="step")
+            y = bottom
+            self.create_line(14, y-1, event.width-14, y-1, fill="#89667c", tags="step")
+        if int(self.cget("height")) != y:
+            self.configure(height=y)
 
 
 class GuideWindow(tk.Toplevel):
@@ -22,6 +68,9 @@ class GuideWindow(tk.Toplevel):
         self.withdraw()
         self.transient(parent)
         self.iconbitmap(str(APP_ICON_PATH))
+        self.lang = lang
+        self._theme = Backdrop(self, SAKURA)
+        self._theme.add(self, 0.46)
         self.texts = GUIDE_TEXT[lang]
         self.title(self.texts["title"])
         self.bind("<Escape>", lambda _event: self.destroy())
@@ -31,15 +80,16 @@ class GuideWindow(tk.Toplevel):
         self._paragraphs = []
         self._open_chapter = None
 
-        header = tk.Frame(self, background=BACKGROUND)
-        header.pack(fill="x", padx=20, pady=(15, 12))
+        header = tk.Canvas(self, height=64, bd=0, highlightthickness=0, bg=BACKGROUND)
+        header.pack(fill="x", pady=(0, 10))
+        self._theme.add(header, 0.66)
         with Image.open(ASSETS_DIR / "guide-transparent.png") as icon:
             self._book = ImageTk.PhotoImage(icon.resize((30, 30), Image.Resampling.LANCZOS), master=self)
-        tk.Label(header, image=self._book, background=SELECTED, padx=5, pady=5).pack(side="left", padx=(0, 12))
-        heading = tk.Frame(header, background=BACKGROUND)
-        heading.pack(side="left")
-        self._label(heading, self.texts["title"], background=BACKGROUND, size=16, bold=True).pack(anchor="w")
-        self._label(heading, self.texts["subtitle"], background=BACKGROUND, color=MUTED).pack(anchor="w")
+        header.create_image(34, 32, image=self._book)
+        header.create_text(64, 22, text=self.texts["title"], fill=TEXT, anchor="w",
+                           font=("Segoe UI", -22, "bold"))
+        header.create_text(64, 46, text=self.texts["subtitle"], fill=TEXT, anchor="w",
+                           font=("Segoe UI", -13))
 
         viewport = tk.Frame(self, background=BACKGROUND)
         viewport.pack(fill="both", expand=True, padx=(16, 12))
@@ -52,6 +102,7 @@ class GuideWindow(tk.Toplevel):
         scrollbar.pack(side="right", fill="y")
         self._canvas.pack(side="left", fill="both", expand=True)
         self._sections = tk.Frame(self._canvas, background=BACKGROUND)
+        self._theme.add(self._sections, 0.55)
         self._canvas_item = self._canvas.create_window(0, 0, anchor="nw", window=self._sections)
         self._canvas.bind("<Configure>", self._resize_content)
         self._sections.bind("<Configure>", self._update_scroll_area)
@@ -60,6 +111,7 @@ class GuideWindow(tk.Toplevel):
             self._add_chapter(index, title, blocks)
 
         footer = tk.Frame(self, background=BACKGROUND)
+        self._theme.add(footer, 0.46)
         footer.pack(fill="x", padx=20, pady=12)
         self.close_button = self._button(footer, self.texts["close"], self.destroy)
         self.close_button.pack(side="right", ipadx=14)
@@ -96,7 +148,7 @@ class GuideWindow(tk.Toplevel):
     def _button(self, parent, text, command):
         button = tk.Button(
             parent, text=text, command=command, anchor="w", cursor="hand2",
-            background=SURFACE, activebackground="#34496a", foreground=TEXT,
+            background=SURFACE, activebackground="#56314c", foreground=TEXT,
             activeforeground="#edf1fd", highlightbackground=BORDER, highlightcolor="#89b4fa",
             highlightthickness=1, borderwidth=0, relief="flat", padx=10, pady=6,
             font=("Segoe UI", 10, "bold"),
@@ -116,9 +168,36 @@ class GuideWindow(tk.Toplevel):
         if blocks is None:
             self._add_hardware_table(body)
             return
-        for heading, paragraph in blocks:
-            self._label(body, heading, bold=True).pack(fill="x", pady=(0, 2))
-            self._add_paragraph(body, paragraph)
+        if index < len(ILLUSTRATIONS):
+            pictures = ILLUSTRATIONS[index]
+            steps = Steps(body, self.lang, blocks, pictures)
+            steps.pack(fill="x")
+            self._theme.add(steps, 0.71)
+            blocks = blocks[len(pictures):]
+        if index == 3:
+            with Image.open(ASSETS_DIR / "guide" / f"{self.lang.lower()}_setup.png") as image:
+                self._manager = ImageTk.PhotoImage(image, master=self)
+            tk.Label(body, image=self._manager, background=SURFACE).pack(anchor="w", pady=4)
+        for number, (heading, paragraph) in enumerate(blocks):
+            self._detail(body, heading, paragraph, expanded=number == 0 and index != 2)
+
+    def _detail(self, body, heading, paragraph, *, expanded):
+        text = self._label(body, paragraph)
+        self._paragraphs.append(text)
+
+        def toggle():
+            if text.winfo_manager():
+                text.pack_forget()
+                button.configure(text="＋  " + heading)
+            else:
+                text.pack(after=button, fill="x", padx=6, pady=(2, 8))
+                button.configure(text="−  " + heading)
+
+        button = self._button(body, "＋  " + heading, toggle)
+        button.configure(foreground="#ffc8de", wraplength=390, justify="left")
+        button.pack(fill="x", pady=2)
+        if expanded:
+            toggle()
 
     def _add_paragraph(self, parent, text, *, color=TEXT):
         label = self._label(parent, text, color=color)
@@ -159,7 +238,7 @@ class GuideWindow(tk.Toplevel):
     def _resize_content(self, event):
         self._canvas.itemconfigure(self._canvas_item, width=event.width)
         for paragraph in self._paragraphs:
-            paragraph.configure(wraplength=max(1, event.width - 34))
+            paragraph.configure(wraplength=max(1, event.width - 54))
 
     def _update_scroll_area(self, _event):
         self._canvas.configure(scrollregion=self._canvas.bbox(self._canvas_item))
