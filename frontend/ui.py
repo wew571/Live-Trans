@@ -5,7 +5,9 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 import queue
-from tkinter import filedialog
+import tkinter as tk
+from tkinter import filedialog, font as tkfont
+from frontend.seasonal import Backdrop, SAKURA, INK, METRICS
 import customtkinter as ctk
 from PIL import Image
 import keyboard
@@ -244,6 +246,8 @@ class FloatingWidget(ctk.CTkToplevel):
             self, fg_color="#181825", corner_radius=0, border_width=0, border_color="#181825",
         )
         self._shell.pack(fill="both", expand=True)
+        self._theme = Backdrop(self, SAKURA)
+        self._theme.add(self._shell, 0.53)
 
         # Chấm tròn hiển thị trạng thái hoạt động (Xanh/Cam)
         self.status_dot = ctk.CTkLabel(
@@ -411,26 +415,31 @@ class SystemOverlayWindow(ctk.CTkToplevel):
             self, fg_color="#181825", corner_radius=8, border_width=1, border_color="#313244",
         )
         shell.pack(fill="both", expand=True)
-        self._labels: dict[str, ctk.CTkLabel] = {}
-        font = ctk.CTkFont(family="Consolas", size=11, weight="bold")
-        for idx, (key, initial) in enumerate((
-            ("cpu", "CPU --"),
-            ("gpu", "GPU --"),
-            ("vram", "VRAM --"),
-            ("ram", "RAM --"),
-            ("speed", "-- t/s"),
-            ("latency", "-- ms"),
+        self._theme = Backdrop(self, SAKURA)
+        self._theme.add(shell, 0.68)
+        self._labels = {}
+        self._font = tkfont.Font(root=self, family="Consolas", size=10, weight="bold")
+        self._pixel = tk.PhotoImage(master=self, width=1, height=1)
+
+        def label(text, color, sample, gap):
+            widget = tk.Label(shell, image=self._pixel, compound="center", font=self._font,
+                              width=self._font.measure(sample)+2, height=self._font.metrics("linespace")+3,
+                              bd=0, padx=0, pady=0, fg=color, bg="#332138", text=text)
+            widget.pack(side="left", padx=(gap, 0), pady=3)
+            widget.bind("<Button-1>", self._start_drag)
+            widget.bind("<B1-Motion>", self._on_drag)
+            self._theme.add(widget, 0.68)
+            return widget
+
+        for index, (key, title, sample) in enumerate((
+            ("cpu", "CPU", "100%"), ("gpu", "GPU", "100%"),
+            ("vram", "VRAM", "12.3/16G"), ("ram", "RAM", "12.3/32G"),
+            ("speed", "TOK", "99.9 t/s"), ("latency", "LAT", "999ms"),
         )):
-            if idx > 0:
-                sep = ctk.CTkLabel(shell, text="·", height=18, font=font, text_color="#585b70")
-                sep.pack(side="left", padx=2, pady=3)
-                sep.bind("<Button-1>", self._start_drag)
-                sep.bind("<B1-Motion>", self._on_drag)
-            lbl = ctk.CTkLabel(shell, text=initial, height=18, font=font, text_color="#cdd6f4")
-            lbl.pack(side="left", padx=(8 if idx == 0 else 2, 2), pady=3)
-            lbl.bind("<Button-1>", self._start_drag)
-            lbl.bind("<B1-Motion>", self._on_drag)
-            self._labels[key] = lbl
+            if index:
+                label("│", "#ba9cb7", "│", 2)
+            label(title, METRICS["tps" if key == "speed" else key], title, 2 if index else 8)
+            self._labels[key] = label("—", INK, sample, 2)
 
         btn_close = ctk.CTkButton(
             shell, text="×", width=20, height=20, corner_radius=5,
@@ -472,40 +481,23 @@ class SystemOverlayWindow(ctk.CTkToplevel):
     ) -> None:
         if not self.winfo_exists():
             return
-        if snap.cpu_percent is not None:
-            self._labels["cpu"].configure(
-                text=f"CPU {snap.cpu_percent:.0f}%", text_color=_metric_color(snap.cpu_percent),
-            )
-        else:
-            self._labels["cpu"].configure(text="CPU —", text_color="#585b70")
-        if snap.gpu_percent is not None:
-            self._labels["gpu"].configure(
-                text=f"GPU {snap.gpu_percent:.0f}%", text_color=_metric_color(snap.gpu_percent),
-            )
-        else:
-            self._labels["gpu"].configure(text="GPU —", text_color="#585b70")
-        if snap.vram_used_gb is not None and snap.vram_total_gb is not None:
-            self._labels["vram"].configure(
-                text=f"VRAM {snap.vram_used_gb:.1f}/{snap.vram_total_gb:.0f}G",
-                text_color=_metric_color(snap.vram_percent),
-            )
-        else:
-            self._labels["vram"].configure(text="VRAM —", text_color="#585b70")
-        if snap.ram_used_gb is not None and snap.ram_total_gb is not None:
-            self._labels["ram"].configure(
-                text=f"RAM {snap.ram_used_gb:.1f}/{snap.ram_total_gb:.0f}G",
-                text_color=_metric_color(snap.ram_percent),
-            )
-        else:
-            self._labels["ram"].configure(text="RAM —", text_color="#585b70")
-        if tokens_per_second is not None and tokens_per_second > 0:
-            self._labels["speed"].configure(text=f"{tokens_per_second:.1f} t/s", text_color="#89b4fa")
-        else:
-            self._labels["speed"].configure(text="— t/s", text_color="#7f849c")
-        self._labels["latency"].configure(
-            text=_format_latency(latency_ms),
-            text_color=_latency_color(latency_ms),
-        )
+
+        def memory(used, total):
+            return f"{used:.1f}/{total:.0f}G" if used is not None and total is not None else "—"
+
+        values = {
+            "cpu": f"{snap.cpu_percent:.0f}%" if snap.cpu_percent is not None else "—",
+            "gpu": f"{snap.gpu_percent:.0f}%" if snap.gpu_percent is not None else "—",
+            "vram": memory(snap.vram_used_gb, snap.vram_total_gb),
+            "ram": memory(snap.ram_used_gb, snap.ram_total_gb),
+            "speed": f"{tokens_per_second:.1f} t/s" if tokens_per_second and tokens_per_second > 0 else "— t/s",
+            "latency": _format_latency(latency_ms),
+        }
+        for key, value in values.items():
+            label = self._labels[key]
+            if value != label.cget("text"):
+                width = max(int(label.cget("width")), self._font.measure(value)+2)
+                label.configure(text=value, width=width, fg="#c6aec9" if value.startswith("—") else INK)
 
 
 class ControlPanel(ctk.CTk):

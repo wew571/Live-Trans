@@ -43,7 +43,7 @@ class Backdrop:
             # CTkFrame forwards pointer events to its drawing canvas. Keep that
             # canvas as the hit target, including on the draggable HUD.
             target = widget._canvas
-        elif isinstance(widget, tk.Canvas):
+        elif isinstance(widget, (tk.Canvas, tk.Label)):
             target = widget
         else:
             target = tk.Label(widget, bd=0, highlightthickness=0)
