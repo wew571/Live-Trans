@@ -42,6 +42,7 @@ EngineId = Literal[
     "yuris",
     "qlie",
     "majiro",
+    "lucasystem",
     "unity",
     "dotnet",
     "webview",
@@ -198,6 +199,13 @@ _MAJIRO_PROFILE = EngineProfile(
     "majiro",
     "Majiro",
     ("majiro.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_LUCASYSTEM_PROFILE = EngineProfile(
+    "lucasystem",
+    "LucaSystem",
+    ("lucasystem.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -1733,6 +1741,176 @@ def _is_majiro(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_majiro_markers(exe_path)
 
 
+_LUCASYSTEM_SUBDIRS = ("files", "data")
+_LUCASYSTEM_COMPANION_PAKS = frozenset(
+    {
+        "param.pak",
+        "shader.pak",
+        "sysse.pak",
+        "parts.pak",
+        "font__info.pak",
+        "font16.pak",
+    }
+)
+_LUCASYSTEM_SCRIPT_HEADER_MARKERS = (
+    b"_varset_",
+    b"_build_time",
+    b"_arflag",
+    b"_varstr",
+    b"_varnum",
+    b"_varname",
+    b"_scr_label",
+)
+_LUCASYSTEM_COMPETING_PAK_MAGICS = (
+    b"PACK",
+    b"PAK ",
+    b"FPK",
+    b"KPK",
+    b"CPK ",
+    b"PK\x03\x04",
+)
+
+
+def _dir_has_lucasystem_font_info(directory: Path) -> bool:
+    if _find_case_insensitive_file(directory, "font__info.pak") is not None:
+        return True
+    checked_dirs = 0
+    for entry in _iter_entries(directory):
+        try:
+            if not entry.is_dir():
+                continue
+            low = entry.name.lower()
+        except OSError:
+            continue
+        if low.startswith("font"):
+            checked_dirs += 1
+            if _find_case_insensitive_file(entry, "font__info.pak") is not None:
+                return True
+            if _find_case_insensitive_file(entry, "fontzc__info.pak") is not None:
+                return True
+            if _find_case_insensitive_file(entry, "fontzt__info.pak") is not None:
+                return True
+            if checked_dirs >= 8:
+                break
+    return False
+
+
+def _dir_has_lucasystem_companion_pak(directory: Path) -> bool:
+    if _dir_has_lucasystem_font_info(directory):
+        return True
+    for entry in _iter_entries(directory):
+        try:
+            if entry.is_file() and entry.name.lower() in _LUCASYSTEM_COMPANION_PAKS:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_lucasystem_script_pak(path: Path, sibling_dir: Path) -> bool:
+    """Validate LucaSystem SCRIPT.PAK binary header without matching Unreal/NW.js .pak files."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 0x30:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(0x24)
+            if len(head) < 0x24:
+                return False
+            for competing in _LUCASYSTEM_COMPETING_PAK_MAGICS:
+                if head.startswith(competing):
+                    return False
+            hdr_size, file_count, id_start, block_size = struct.unpack_from("<IIII", head, 0)
+            if hdr_size < 0x24 or hdr_size >= file_size:
+                return False
+            if file_count < 1 or file_count > 200_000:
+                return False
+            if id_start > 0x10000:
+                return False
+            if block_size < 1 or block_size > 0x10000 or (block_size & (block_size - 1)) != 0:
+                return False
+            if 0x24 + file_count * 8 > hdr_size:
+                return False
+
+            rest_len = min(hdr_size, 16384) - 0x24
+            rest = fh.read(rest_len) if rest_len > 0 else b""
+    except (OSError, struct.error):
+        return False
+
+    if len(rest) >= 8:
+        first_blk_off, first_byte_sz = struct.unpack_from("<II", rest, 0)
+        first_off = first_blk_off * block_size
+        if first_off < hdr_size or first_off + first_byte_sz > file_size:
+            return False
+
+    if any(marker in rest for marker in _LUCASYSTEM_SCRIPT_HEADER_MARKERS):
+        return True
+    return _dir_has_lucasystem_companion_pak(sibling_dir)
+
+
+def _dir_has_lucasystem_files(directory: Path) -> bool:
+    script_pak = _find_case_insensitive_file(directory, "script.pak")
+    if script_pak is not None and _is_lucasystem_script_pak(script_pak, directory):
+        return True
+    if _dir_has_lucasystem_font_info(directory):
+        for entry in _iter_entries(directory):
+            try:
+                if entry.is_file() and entry.name.lower() in _LUCASYSTEM_COMPANION_PAKS:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _pe_has_lucasystem_markers(exe_path: Path) -> bool:
+    """Read-only check for LucaSystem .rdata strings/RTTI (works even on SteamStub binaries)."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    if (
+        b"S\x00C\x00R\x00I\x00P\x00T\x00.\x00P\x00A\x00K\x00 \x00n\x00o\x00t\x00 \x00f\x00o\x00u\x00n\x00d\x00"
+        in data
+    ):
+        return True
+    if b"F\x00O\x00N\x00T\x00_\x00_\x00I\x00N\x00F\x00O\x00.\x00P\x00A\x00K\x00" in data:
+        return True
+    if b".?AVcMessageWin@task@@" in data and (
+        b".?AVcText@@" in data
+        or b".?AVcMessageLog@task@@" in data
+        or b".?AVcScript@task@@" in data
+    ):
+        return True
+    if b"SCRIPT.PAK" in data and b"FONT__INFO.PAK" in data:
+        return True
+    if (
+        b"task::MessageWin" in data
+        and b"task::Script" in data
+        and (b"SCRIPT.PAK" in data or b"LUCA" in data or b"PROTOTYPE" in data)
+    ):
+        return True
+    return False
+
+
+def _is_lucasystem(exe_path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if _dir_has_lucasystem_files(root):
+            return True
+        for entry in _iter_entries(root):
+            try:
+                if entry.is_dir() and entry.name.lower() in _LUCASYSTEM_SUBDIRS:
+                    if _dir_has_lucasystem_files(entry):
+                        return True
+            except OSError:
+                continue
+
+    return _pe_has_lucasystem_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -2052,6 +2230,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _QLIE_PROFILE
     if _is_majiro(exe_path, roots):
         return _MAJIRO_PROFILE
+    if _is_lucasystem(exe_path, roots):
+        return _LUCASYSTEM_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):

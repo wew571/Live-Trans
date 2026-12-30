@@ -148,6 +148,42 @@ _MAJIRO_INLINE_SPEAKER_RE = re.compile(
     re.DOTALL,
 )
 
+_LUCASYSTEM_RUBY_RE = re.compile(
+    r"\$\[([^\r\n$]*(?:\$(?!\[|/|\]|\$)[^\r\n$]*)*)\$/.*?\$\]"
+)
+_LUCASYSTEM_GROUP_RE = re.compile(
+    r"\$\[([^\r\n$]*(?:\$(?!\[|/|\]|\$)[^\r\n$]*)*)\$\]"
+)
+_LUCASYSTEM_BRACKET_TAG_RE = re.compile(
+    r"\[\$(?:lang|[CSAeKs])\([^)\r\n]*\)\]",
+    re.IGNORECASE,
+)
+_LUCASYSTEM_NL_RE = re.compile(r"\$[dn]")
+_LUCASYSTEM_CTRL_TAG_RE = re.compile(
+    r"\$lang\([^)\r\n]*\)"
+    r"|\$C\[\]"
+    r"|\$[CSAeKs<>]\([^)\r\n]*\)"
+    r"|\$[AI]\d+"
+    r"|\$[wW]\d*"
+    r"|\$[btTjL?!]"
+)
+_LUCASYSTEM_PCT_CTRL_RE = re.compile(r"(?<![0-9])%[DkK](?![A-Za-z0-9])")
+_LUCASYSTEM_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
+_LUCASYSTEM_PUNCT_TRANS = str.maketrans(
+    {
+        "\u275d": "“",
+        "\u275e": "”",
+        "\u275b": "‘",
+        "\u275c": "’",
+        "\ufe63": "-",
+        "\u00a0": " ",
+    }
+)
+_LUCASYSTEM_SPEAKER_PREFIX_RE = re.compile(
+    r"^@?【([^【】。！？\r\n]{1,32})】[ \t\r\n]*(.+)$",
+    re.DOTALL,
+)
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -616,6 +652,36 @@ def _split_majiro_speaker_and_dialogue(speaker: str, text: str) -> tuple[str, st
     return "", clean_text
 
 
+def _strip_lucasystem_tags(text: str) -> str:
+    out = _LUCASYSTEM_RUBY_RE.sub(r"\1", text)
+    out = _LUCASYSTEM_GROUP_RE.sub(r"\1", out)
+    out = _LUCASYSTEM_BRACKET_TAG_RE.sub("", out)
+    out = _LUCASYSTEM_NL_RE.sub("\n", out)
+    out = _LUCASYSTEM_CTRL_TAG_RE.sub("", out)
+    out = _LUCASYSTEM_PCT_CTRL_RE.sub("", out)
+    out = out.translate(_LUCASYSTEM_PUNCT_TRANS)
+    return _LUCASYSTEM_CTRL_CHARS_RE.sub("", out)
+
+
+def _split_lucasystem_speaker_and_dialogue(speaker: str, text: str) -> tuple[str, str]:
+    clean_speaker = speaker.strip()
+    clean_text = text.strip()
+    if clean_speaker:
+        if clean_speaker.startswith("@"):
+            clean_speaker = clean_speaker[1:].strip()
+        if clean_speaker.startswith("【") and clean_speaker.endswith("】") and len(clean_speaker) > 2:
+            clean_speaker = clean_speaker[1:-1].strip()
+        return clean_speaker, clean_text
+
+    match = _LUCASYSTEM_SPEAKER_PREFIX_RE.match(clean_text)
+    if match is not None:
+        extracted = match.group(1).strip()
+        remaining = match.group(2).strip()
+        if extracted and remaining:
+            return extracted, remaining
+    return "", clean_text
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -653,6 +719,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_qlie_tags(text)
     if eid == "majiro":
         return _strip_majiro_tags(text)
+    if eid == "lucasystem":
+        return _strip_lucasystem_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
@@ -773,6 +841,36 @@ def split_speaker_and_dialogue(speaker: str, text: str) -> tuple[str, str]:
         remaining_dialogue = match.group(2).strip()
         if extracted_speaker and remaining_dialogue:
             return extracted_speaker, remaining_dialogue
+    return "", clean_text
+
+
+def _strip_lucasystem_tags(text: str) -> str:
+    out = _LUCASYSTEM_RUBY_RE.sub(r"\1", text)
+    out = _LUCASYSTEM_GROUP_RE.sub(r"\1", out)
+    out = _LUCASYSTEM_BRACKET_TAG_RE.sub("", out)
+    out = _LUCASYSTEM_NL_RE.sub("\n", out)
+    out = _LUCASYSTEM_CTRL_TAG_RE.sub("", out)
+    out = _LUCASYSTEM_PCT_CTRL_RE.sub("", out)
+    out = out.translate(_LUCASYSTEM_PUNCT_TRANS)
+    return _LUCASYSTEM_CTRL_CHARS_RE.sub("", out)
+
+
+def _split_lucasystem_speaker_and_dialogue(speaker: str, text: str) -> tuple[str, str]:
+    clean_speaker = speaker.strip()
+    clean_text = text.strip()
+    if clean_speaker:
+        if clean_speaker.startswith("@"):
+            clean_speaker = clean_speaker[1:].strip()
+        if clean_speaker.startswith("【") and clean_speaker.endswith("】") and len(clean_speaker) > 2:
+            clean_speaker = clean_speaker[1:-1].strip()
+        return clean_speaker, clean_text
+
+    match = _LUCASYSTEM_SPEAKER_PREFIX_RE.match(clean_text)
+    if match is not None:
+        extracted = match.group(1).strip()
+        remaining = match.group(2).strip()
+        if extracted and remaining:
+            return extracted, remaining
     return "", clean_text
 
 
@@ -908,6 +1006,10 @@ def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHo
         speaker = _normalize_qlie_display_speaker(raw_sp)
     elif norm_eid == "majiro":
         speaker, cleaned_text = _split_majiro_speaker_and_dialogue(
+            cleaned_speaker_input, deduped_text
+        )
+    elif norm_eid == "lucasystem":
+        speaker, cleaned_text = _split_lucasystem_speaker_and_dialogue(
             cleaned_speaker_input, deduped_text
         )
     else:
