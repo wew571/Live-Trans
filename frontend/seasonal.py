@@ -3,7 +3,7 @@ from functools import lru_cache
 import tkinter as tk
 
 import customtkinter as ctk
-from PIL import Image, ImageFilter, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
 
 from core.config import ASSETS_DIR
 
@@ -89,6 +89,15 @@ class Backdrop:
                 continue
             crop = self.image.crop(box)
             tinted = Image.blend(crop, Image.new("RGB", crop.size, "#170e29"), strength)
+            if isinstance(widget, ctk.CTkFrame) and widget.cget("corner_radius") and strength >= 0.65:
+                mask = Image.new("L", (w, h))
+                pen = ImageDraw.Draw(mask)
+                pen.rounded_rectangle((0, 0, w-1, h-1), 8, fill=255)
+                base = Image.blend(crop, Image.new("RGB", crop.size, "#170e29"), 0.38)
+                base.paste(tinted, mask=mask)
+                tinted = base
+                ImageDraw.Draw(tinted, "RGBA").rounded_rectangle(
+                    (0, 0, w-1, h-1), 8, outline=(255, 208, 227, 50))
             photo = ImageTk.PhotoImage(tinted, master=root)
             if isinstance(target, tk.Canvas):
                 target.delete("wallpaper")

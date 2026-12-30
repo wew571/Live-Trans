@@ -1342,7 +1342,7 @@ class ControlPanel(ctk.CTk):
             row.pack(fill="x", padx=7, pady=1)
             row.grid_columnconfigure(1, weight=1)
             ctk.CTkLabel(
-                row, text=metric_label, width=31, height=13, anchor="w", font=label_font, text_color="#a6adc8",
+                row, text=metric_label, width=31, height=13, anchor="w", font=label_font, text_color=METRICS[metric_key],
             ).grid(row=0, column=0, sticky="w")
             bar = ctk.CTkProgressBar(row, width=40, height=4, fg_color="#38394e", progress_color="#a6e3a1")
             bar.set(0.0)
@@ -1357,7 +1357,7 @@ class ControlPanel(ctk.CTk):
         speed_row.pack(fill="x", padx=7, pady=(0, 4))
         self.system_speed_label = ctk.CTkLabel(
             speed_row, text=LANG_TEXTS[self.current_lang]["system_speed"], height=15,
-            font=label_font, text_color="#7f849c",
+            font=label_font, text_color=METRICS["tps"],
         )
         self.system_speed_label.pack(side="left")
         self.system_speed_value = ctk.CTkLabel(
@@ -1529,7 +1529,7 @@ class ControlPanel(ctk.CTk):
         
         self.card1_title = ctk.CTkLabel(
             self.status_card, text=LANG_TEXTS[self.current_lang]["status_title"], 
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#7f849c"
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#e1c6dd"
         )
         self.card1_title.pack(padx=12, pady=(8, 1), anchor="w")
         
@@ -1546,7 +1546,7 @@ class ControlPanel(ctk.CTk):
         
         self.hook_title = ctk.CTkLabel(
             self.hook_card, text="Text Hook",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#7f849c"
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#e1c6dd"
         )
         self.hook_title.pack(padx=12, pady=(8, 3), anchor="w")
 
@@ -1674,6 +1674,18 @@ class ControlPanel(ctk.CTk):
         self.history_box.tag_config("translation", foreground=self._ocr_settings.translation_color or "")
         self.history_box.configure(state="disabled")
 
+        self._theme = Backdrop(self)
+        for surface in (self, self.main_frame, self.top_row):
+            self._theme.add(surface, 0.38)
+        self._theme.add(self.sidebar_frame, 0.46)
+        for card in (self.system_card, self.status_card, self.hook_card, self.token_card,
+                     self.area_card, self.crop_panel, self.hook_stream_card, self.history_card):
+            self._theme.add(card, 0.86)
+        self.history_box.configure(fg_color="#1b142c")
+        self._empty_history = tk.Canvas(self.history_box, highlightthickness=0, bg="#1b142c")
+        self._empty_history.place(x=0, y=0, relwidth=1, relheight=1)
+        self._theme.add(self._empty_history, 0.57)
+
     def _sync_token_card(self):
         if self._ocr_settings.flow == FLOW_DIRECT and self._ocr_settings.history_turns:
             self.btn_clear_context.pack(fill="x", padx=12, pady=(0, 6))
@@ -1761,7 +1773,7 @@ class ControlPanel(ctk.CTk):
             color = _metric_color(percent)
             self._sys_bars[key].configure(progress_color=color)
             self._sys_bars[key].set(0.0 if percent is None else min(1.0, max(0.0, percent / 100.0)))
-            self._sys_values[key].configure(text=text, text_color=color if percent is not None else "#7f849c")
+            self._sys_values[key].configure(text=text, text_color=INK if percent is not None else "#a99abb")
 
         def _fmt_gb(gb: float | None) -> str:
             if gb is None:
@@ -1791,7 +1803,7 @@ class ControlPanel(ctk.CTk):
         self._tokens_per_second = valid_tps
         self._last_latency_ms = valid_lat
         if valid_tps is not None:
-            self.system_speed_value.configure(text=f"{valid_tps:.1f} t/s", text_color="#89b4fa")
+            self.system_speed_value.configure(text=f"{valid_tps:.1f} t/s", text_color=INK)
         elif valid_lat is not None:
             self.system_speed_value.configure(text=_format_latency(valid_lat), text_color=_latency_color(valid_lat))
         else:
@@ -2176,6 +2188,9 @@ class ControlPanel(ctk.CTk):
         if not original.strip():
             return
         
+        if self._empty_history is not None:
+            self._empty_history.destroy()
+            self._empty_history = None
         self.history_box.configure(state="normal")
         label_orig = LANG_TEXTS[self.current_lang]["history_orig"]
         label_trans = LANG_TEXTS[self.current_lang]["history_trans"]
