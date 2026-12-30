@@ -133,19 +133,23 @@ class _ModelManager:
 
         style = ttk.Style(window)
         background = style.lookup("TFrame", "background")
-        panel = style.lookup("Panel.TFrame", "background")
+        panel = "#241a32"
+        style.configure("Panel.TFrame", background=panel)
+        for label_style in ("Panel.TLabel", "Group.TLabel", "AddonStatus.TLabel", "AddonReady.TLabel"):
+            style.configure(label_style, background=panel)
+        style.configure("Manager.Status.TLabel", background="#37223c", foreground="#ffdaeb", padding=(6, 2))
         foreground = style.lookup("TLabel", "foreground")
         border = "#45475a"
         style.configure("Manager.TNotebook", background=background, borderwidth=0,
                         bordercolor=border, lightcolor=background, darkcolor=background)
         style.configure("Manager.TNotebook.Tab", background=panel, foreground=foreground, padding=(15, 6),
                         bordercolor=border, lightcolor=panel, darkcolor=panel)
-        style.map("Manager.TNotebook.Tab", background=[("selected", "#313244")],
-                  foreground=[("selected", "#89b4fa")])
+        style.map("Manager.TNotebook.Tab", background=[("selected", "#783958")],
+                  foreground=[("selected", "#fff4fa")])
         style.configure("Manager.Treeview", background=panel, fieldbackground=panel, foreground=foreground,
                         rowheight=28, borderwidth=0, bordercolor=border, lightcolor=panel, darkcolor=panel,
                         font=("Segoe UI", 9))
-        style.map("Manager.Treeview", background=[("selected", "#34496a")],
+        style.map("Manager.Treeview", background=[("selected", "#804261")],
                   foreground=[("selected", "#e0ecff")])
         style.configure("Manager.Treeview.Heading", background="#313244", foreground=foreground,
                         bordercolor=border, lightcolor="#313244", darkcolor="#313244",
@@ -155,10 +159,11 @@ class _ModelManager:
                         bordercolor=border, lightcolor=panel, darkcolor=panel)
         style.map("Manager.TEntry", fieldbackground=[("readonly", panel)])
 
-        content = ttk.Frame(window, padding=18)
-        content.pack(fill="both", expand=True)
-        title_label = ttk.Label(content, text=title, style="Title.TLabel")
-        title_label.pack(anchor="w", pady=(0, 10))
+        content = ttk.Frame(window)
+        content.pack(fill="both", expand=True, padx=18, pady=14)
+        heading = tk.Canvas(content, height=44, highlightthickness=0, bg="#39233e")
+        heading.create_text(6, 22, text=title, anchor="w", font=("Segoe UI", -25, "bold"), fill="#fff5fb")
+        heading.pack(fill="x", pady=(0, 8))
         self.banner = ttk.Frame(content, padding=(12, 9), style="Panel.TFrame")
         self.banner_text = ttk.Frame(self.banner, style="Panel.TFrame")
         self.banner_text.pack(side="left", fill="both", expand=True, padx=(0, 12))
@@ -185,7 +190,7 @@ class _ModelManager:
         catalog_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         catalog_panel.columnconfigure(0, weight=1)
         catalog_panel.rowconfigure(1, weight=1)
-        self.summary = ttk.Label(catalog_panel, style="Status.TLabel")
+        self.summary = ttk.Label(catalog_panel, style="Manager.Status.TLabel")
         self.summary.grid(row=0, column=0, sticky="w", pady=(0, 5))
         self.tree = ttk.Treeview(catalog_panel, columns=("status", "size"), selectmode="browse",
                                  style="Manager.Treeview")
@@ -197,7 +202,7 @@ class _ModelManager:
         self.tree.column("size", width=70, minwidth=62, stretch=False, anchor="e")
         self.tree.tag_configure("ready", foreground="#a6e3a1")
         self.tree.tag_configure("missing", foreground="#f9e2af")
-        self.tree.tag_configure("group", font=("Segoe UI", 9, "bold"))
+        self.tree.tag_configure("group", background="#38253f", foreground="#ffdaea", font=("Segoe UI", 9, "bold"))
         self.tree.grid(row=1, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(catalog_panel, orient="vertical", command=self.tree.yview)
         scrollbar.grid(row=1, column=1, sticky="ns")
@@ -239,7 +244,7 @@ class _ModelManager:
         footer = ttk.Frame(content)
         footer.pack(side="bottom", fill="x", pady=(10, 0))
         body.pack(fill="both", expand=True, pady=(9, 0))
-        self.feedback = ttk.Label(footer, style="Status.TLabel", justify="left", wraplength=520)
+        self.feedback = ttk.Label(footer, style="Manager.Status.TLabel", justify="left", wraplength=520)
         self.feedback.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.feedback.bind("<Configure>", lambda event: self.feedback.configure(wraplength=event.width))
         self.close_button = ttk.Button(footer, text=tr("Đóng", "Close"), command=self._close)
@@ -249,6 +254,19 @@ class _ModelManager:
                                           style="Install.TButton", state="disabled")
         if self.startup:
             self.continue_button.pack(side="right", padx=(0, 8))
+
+        # The first-run installer also runs under Python -S before Pillow and
+        # CustomTkinter are installed. Keep that path usable with just Tk.
+        try:
+            from frontend.seasonal import Backdrop
+        except ImportError:
+            return
+        self._theme = Backdrop(window)
+        for layer in (window, content, body, catalog_panel, footer):
+            self._theme.add(layer, 0.43)
+        self._theme.add(heading, 0.58)
+        self._theme.add(self.details, 0.76)
+        self._theme.add(self.detail_canvas, 0.76)
 
     def _resize_banner(self, event):
         width = max(1, event.width)
