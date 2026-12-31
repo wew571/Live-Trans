@@ -36,6 +36,32 @@ _MSG_MISSING_FRIDA = "Thiếu thư viện Frida cho Text Hook. Hãy mở Quản 
 _MSG_PERMISSION_DENIED = (
     "Game đang chạy quyền Administrator — hãy mở game ở quyền thường hoặc tắt Text Hook để dùng OCR."
 )
+_MSG_PROCESS_PROTECTED = (
+    "Tiến trình game đang bật cơ chế bảo vệ bộ nhớ hoặc Anti-Cheat "
+    "(chặn gắn Text Hook, kể cả khi chạy quyền Administrator) "
+    "— hãy tắt Text Hook để dịch an toàn bằng OCR."
+)
+_PROCESS_PROTECTION_API_RE = re.compile(
+    r"(?:virtualallocex|writeprocessmemory|createremotethread|"
+    r"ntallocatevirtualmemory|ntwritevirtualmemory|"
+    r"allocating memory in target process)",
+    re.IGNORECASE,
+)
+_ACCESS_DENIED_CODE_RE = re.compile(
+    r"(?:0x0*5\b|error_access_denied|access(?:\s+is)?\s+denied)",
+    re.IGNORECASE,
+)
+
+
+def _is_process_protection_error(exc: BaseException) -> bool:
+    """Return True when Frida fails due to target memory-injection / anti-tamper denial (0x5)."""
+    msg = str(exc or "")
+    if not msg:
+        return False
+    return bool(
+        _PROCESS_PROTECTION_API_RE.search(msg)
+        and _ACCESS_DENIED_CODE_RE.search(msg)
+    )
 _MSG_PROCESS_NOT_FOUND = "Tiến trình game đã chọn không còn hoạt động hoặc đã thoát."
 _MSG_UNEXPECTED_DETACH = "Game đã đóng hoặc ngắt kết nối khỏi Text Hook."
 _MSG_WATCHDOG_ZERO_STREAMS = (
@@ -472,9 +498,15 @@ def run_worker(
             try:
                 session = frida_mod.attach(attach_pid)
             except permission_denied_cls as exc:
+                if _is_process_protection_error(exc):
+                    raise RuntimeError(_MSG_PROCESS_PROTECTED) from exc
                 raise RuntimeError(_MSG_PERMISSION_DENIED) from exc
             except process_not_found_cls as exc:
                 raise RuntimeError(_MSG_PROCESS_NOT_FOUND) from exc
+            except Exception as exc:
+                if _is_process_protection_error(exc):
+                    raise RuntimeError(_MSG_PROCESS_PROTECTED) from exc
+                raise
 
             def on_detached(reason: Any = None, _crash: Any = None) -> None:
                 if not stopping.is_set() and not disconnect_error:
@@ -662,8 +694,9 @@ def run_worker(
 
         return 0
     except Exception as exc:
+        msg = _MSG_PROCESS_PROTECTED if _is_process_protection_error(exc) else str(exc)
         with suppress(OSError, ValueError):
-            _emit_json({"error": str(exc)})
+            _emit_json({"error": msg})
         return 1
 
 

@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import struct
 import sys
 from typing import Literal
 
@@ -259,6 +260,75 @@ def _collect_candidate_game_dirs(game_exe: Path) -> list[Path]:
     return dirs_to_scan
 
 
+def _pe_has_crackproof_layout(exe_path: Path) -> bool:
+    """Read-only PE header check for CrackProof stub traits (.fptable or stub .text section)."""
+    try:
+        with exe_path.open("rb") as fh:
+            head = fh.read(65536)
+    except OSError:
+        return False
+
+    if len(head) < 0x40 or head[:2] != b"MZ":
+        return False
+    pe_off = struct.unpack_from("<I", head, 0x3C)[0]
+    if pe_off <= 0 or pe_off + 24 > len(head) or head[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return False
+
+    num_sections = struct.unpack_from("<H", head, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", head, pe_off + 20)[0]
+    sec_off = pe_off + 24 + opt_size
+    if num_sections == 0 or num_sections > 96 or sec_off + num_sections * 40 > len(head):
+        return False
+
+    for i in range(num_sections):
+        entry_off = sec_off + i * 40
+        sec_name = head[entry_off : entry_off + 8].rstrip(b"\x00").lower()
+        vsize = struct.unpack_from("<I", head, entry_off + 8)[0]
+        raw_size = struct.unpack_from("<I", head, entry_off + 16)[0]
+        if sec_name == b".fptable":
+            return True
+        if sec_name == b".text" and vsize >= 0x10000 and 0 < raw_size and vsize >= raw_size * 4:
+            return True
+    return False
+
+
+def _has_crackproof_companion(game_exe: Path) -> bool:
+    """Detect DNP CrackProof (encrypted `<exe>._` payload paired with protected stub PE)."""
+    try:
+        exe_path = Path(game_exe).resolve()
+    except OSError:
+        exe_path = Path(game_exe).absolute()
+
+    companion_name = f"{exe_path.name}._".casefold()
+    companion_path: Path | None = None
+    try:
+        with os.scandir(exe_path.parent) as entries:
+            for entry in entries:
+                try:
+                    if entry.name.casefold() == companion_name and entry.is_file():
+                        companion_path = Path(entry.path)
+                        break
+                except OSError:
+                    continue
+    except OSError:
+        return False
+
+    if companion_path is None:
+        return False
+
+    try:
+        if companion_path.stat().st_size < 16:
+            return False
+        with companion_path.open("rb") as fh:
+            head = fh.read(2)
+        if head == b"MZ":
+            return False
+    except OSError:
+        return False
+
+    return _pe_has_crackproof_layout(exe_path)
+
+
 def scan_anti_cheat_files(game_exe: Path) -> str | None:
     """Passively inspect the game folder (and safe binary ancestors) for anti-cheat files."""
     for scan_dir in _collect_candidate_game_dirs(game_exe):
@@ -281,6 +351,9 @@ def scan_anti_cheat_files(game_exe: Path) -> str | None:
         for display_name, expected_folders, expected_files in _AC_FILE_SIGNATURES:
             if (expected_folders & dir_names) or (expected_files & file_names):
                 return display_name
+
+    if _has_crackproof_companion(game_exe):
+        return "CrackProof"
 
     return None
 

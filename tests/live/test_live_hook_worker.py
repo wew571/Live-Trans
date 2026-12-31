@@ -1331,3 +1331,85 @@ def test_worker_emits_nonfatal_watchdog_no_stream_once_when_auto_discover_presen
     script.unload.assert_called_once_with()
     session.detach.assert_called_once_with()
 
+
+@pytest.mark.parametrize(
+    ("stage", "exc_kind", "raw_msg", "expected_msg"),
+    [
+        (
+            "attach",
+            "RuntimeError",
+            "unexpected error allocating memory in target process (VirtualAllocEx returned 0x00000005)",
+            None,  # resolved dynamically to worker._MSG_PROCESS_PROTECTED
+        ),
+        (
+            "attach",
+            "PermissionDeniedError",
+            "unexpected error allocating memory in target process (VirtualAllocEx returned 0x00000005)",
+            None,
+        ),
+        (
+            "load",
+            "RuntimeError",
+            "WriteProcessMemory returned 0x00000005 (Access is denied)",
+            None,
+        ),
+        (
+            "attach",
+            "RuntimeError",
+            "some unrelated transport failure",
+            "some unrelated transport failure",
+        ),
+    ],
+)
+def test_worker_maps_virtualallocex_access_denied_to_protected_process_message(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stage: str,
+    exc_kind: str,
+    raw_msg: str,
+    expected_msg: str | None,
+) -> None:
+    from core.hook import worker
+    from core.hook.detector import EngineProfile
+
+    fake_exe = tmp_path / "UnityGame.exe"
+    fake_exe.write_bytes(b"MZ")
+    monkeypatch.setattr("core.hook.safety.preflight_check", lambda pid, exe: 64)
+    monkeypatch.setattr(
+        "core.hook.detector.detect_engine",
+        lambda exe: EngineProfile("unity", "Unity", ("unity.js", "auto_discover.js"), None),
+    )
+
+    perm_cls = type("PermissionDeniedError", (Exception,), {})
+    not_found_cls = type("ProcessNotFoundError", (Exception,), {})
+    exc_cls = perm_cls if exc_kind == "PermissionDeniedError" else RuntimeError
+
+    if stage == "attach":
+        fake_frida = SimpleNamespace(
+            PermissionDeniedError=perm_cls,
+            ProcessNotFoundError=not_found_cls,
+            attach=Mock(side_effect=exc_cls(raw_msg)),
+        )
+    else:
+        script = Mock()
+        script.exports_sync = SimpleNamespace(dispose=Mock())
+        script.load = Mock(side_effect=exc_cls(raw_msg))
+        session = Mock()
+        session.create_script = Mock(return_value=script)
+        fake_frida = SimpleNamespace(
+            PermissionDeniedError=perm_cls,
+            ProcessNotFoundError=not_found_cls,
+            attach=Mock(return_value=session),
+        )
+
+    monkeypatch.setattr(worker, "_import_frida", lambda: fake_frida)
+
+    out = io.StringIO()
+    with _blocking_stdin() as (stdin_pipe, _close_w):
+        rc = worker.run_worker(ROOT_DIR, 777, fake_exe, stdin=stdin_pipe, stdout=out)
+
+    assert rc == 1
+    assert json.loads(out.getvalue()) == {
+        "error": worker._MSG_PROCESS_PROTECTED if expected_msg is None else expected_msg
+    }
+

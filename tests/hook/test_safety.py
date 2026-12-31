@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
@@ -630,3 +631,86 @@ def test_verify_child_process_allows_same_root_helper_and_blocks_outside_root(
         verify_child_process(7781, allowed_root)
     assert exc_info.value.reason_code == "unsupported_arch"
     assert str(exc_info.value) == MSG_UNSUPPORTED_ARCH
+
+
+def _build_minimal_pe_header(sections: list[tuple[bytes, int, int]]) -> bytes:
+    """Build a minimal PE64 header with given (name, virtual_size, raw_size) sections."""
+    pe_off = 0x80
+    opt_size = 0xF0
+    sec_off = pe_off + 24 + opt_size
+    buf = bytearray(sec_off + len(sections) * 40 + 64)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0x8664, len(sections), 0, 0, 0, opt_size, 0x0022)
+    struct.pack_into("<H", buf, pe_off + 24, 0x020B)
+    for idx, (name, vsize, rsize) in enumerate(sections):
+        off = sec_off + idx * 40
+        buf[off : off + 8] = name[:8].ljust(8, b"\x00")
+        struct.pack_into("<III", buf, off + 8, vsize, 0x1000 * (idx + 1), rsize)
+    return bytes(buf)
+
+
+def test_detects_crackproof_companion_and_avoids_false_positives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Positive: PE with .fptable + non-MZ encrypted `<exe>._` companion -> CrackProof
+    d1 = tmp_path / "UmaLike"
+    d1.mkdir()
+    exe1 = d1 / "umamusume.exe"
+    exe1.write_bytes(
+        _build_minimal_pe_header([(b".text", 0x78000, 0x1000), (b".fptable", 0x60000, 0x1000)])
+    )
+    (d1 / "umamusume.exe._").write_bytes(b"\x1b\xba\xa9\xec" + b"\x99" * 64)
+    assert scan_anti_cheat_files(exe1) == "CrackProof"
+
+    # preflight_check must block BEFORE OpenProcess
+    class MustNotOpenKernel32:
+        def OpenProcess(self, access: int, inherit: bool, pid: int) -> int:
+            raise AssertionError("OpenProcess must never be called when CrackProof is detected")
+
+    monkeypatch.setattr(safety, "kernel32", MustNotOpenKernel32())
+    with pytest.raises(SafetyBlockError) as exc_info:
+        preflight_check(12345, exe1)
+    assert exc_info.value.reason_code == "anti_cheat"
+    assert "Anti-Cheat (CrackProof)" in str(exc_info.value)
+
+    # 2. Positive: PE with CrackProof stub .text (vsize >= 4x raw_size) + non-MZ `<exe>._`
+    d2 = tmp_path / "StubTextLike"
+    d2.mkdir()
+    exe2 = d2 / "game.exe"
+    exe2.write_bytes(_build_minimal_pe_header([(b".text", 0x40000, 0x1000), (b".rdata", 0x2000, 0x2000)]))
+    (d2 / "GAME.EXE._").write_bytes(b"\xde\xad\xbe\xef" + b"\x42" * 64)
+    assert scan_anti_cheat_files(exe2) == "CrackProof"
+
+    # 3. Negative: VS2022 PE with .fptable WITHOUT `<exe>._` companion must NOT match
+    d3 = tmp_path / "NormalVS2022Launcher"
+    d3.mkdir()
+    exe3 = d3 / "launcher.exe"
+    exe3.write_bytes(
+        _build_minimal_pe_header([(b".text", 0x8000, 0x8000), (b".fptable", 0x1000, 0x1000)])
+    )
+    assert scan_anti_cheat_files(exe3) is None
+
+    # 4. Negative: Plain MZ backup named `<exe>._` next to normal PE must NOT match
+    d4 = tmp_path / "PlainBackup"
+    d4.mkdir()
+    exe4 = d4 / "vn.exe"
+    exe4.write_bytes(
+        _build_minimal_pe_header([(b".text", 0x8000, 0x8000), (b".fptable", 0x1000, 0x1000)])
+    )
+    (d4 / "vn.exe._").write_bytes(b"MZ" + b"\x00" * 64)
+    assert scan_anti_cheat_files(exe4) is None
+
+    # 5. Negative: Non-PE stub with `<exe>._` must NOT match
+    d5 = tmp_path / "NonPe"
+    d5.mkdir()
+    exe5 = d5 / "stub.exe"
+    exe5.write_bytes(b"NOT_A_PE")
+    (d5 / "stub.exe._").write_bytes(b"\x11\x22\x33\x44" + b"\x00" * 64)
+    assert scan_anti_cheat_files(exe5) is None
+
+    # 6. Optional local real-binary check when D:\Umamusume\umamusume.exe exists
+    local_uma = Path(r"D:\Umamusume\umamusume.exe")
+    if local_uma.is_file():
+        assert scan_anti_cheat_files(local_uma) == "CrackProof"
