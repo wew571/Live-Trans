@@ -45,6 +45,7 @@ EngineId = Literal[
     "lucasystem",
     "nexas",
     "cmvs",
+    "systemnnn",
     "unity",
     "dotnet",
     "webview",
@@ -222,6 +223,13 @@ _CMVS_PROFILE = EngineProfile(
     "cmvs",
     "CMVS",
     ("cmvs.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_SYSTEMNNN_PROFILE = EngineProfile(
+    "systemnnn",
+    "SystemNNN",
+    ("systemnnn.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -2209,6 +2217,94 @@ def _is_cmvs(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_cmvs_markers(exe_path)
 
 
+_SYSTEMNNN_COMPANION_DIRS = frozenset({"nnndir", "init2", "nya", "cdvaw", "wgq", "vaw"})
+
+
+def _is_systemnnn_vpk(path: Path) -> bool:
+    try:
+        if path.stat().st_size < 16:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(16)
+        return head.startswith(b"IF PACKTYPE==")
+    except OSError:
+        return False
+
+
+def _dir_has_systemnnn_files(directory: Path) -> bool:
+    subdirs: dict[str, Path] = {}
+    for entry in _iter_entries(directory):
+        try:
+            if entry.is_dir():
+                subdirs[entry.name.lower()] = entry
+        except OSError:
+            continue
+
+    has_nnndir = "nnndir" in subdirs
+    has_spt = "spt" in subdirs
+    has_dwq = "dwq" in subdirs
+    has_init2 = "init2" in subdirs
+
+    if has_nnndir and (has_spt or has_dwq or has_init2):
+        return True
+
+    if has_spt and has_dwq:
+        if any(name in subdirs for name in _SYSTEMNNN_COMPANION_DIRS):
+            return True
+        if _has_file_matching(subdirs["spt"], lambda n: n.endswith(".spt")):
+            return True
+
+    if "cdvaw" in subdirs:
+        checked = 0
+        for entry in _iter_entries(subdirs["cdvaw"]):
+            try:
+                if not entry.is_file() or not entry.name.lower().endswith(".vpk"):
+                    continue
+            except OSError:
+                continue
+            checked += 1
+            if _is_systemnnn_vpk(entry):
+                return True
+            if checked >= 6:
+                break
+
+    if has_init2:
+        init2 = subdirs["init2"]
+        if (
+            _find_case_insensitive_file(init2, "printmessage.fxf") is not None
+            and _find_case_insensitive_file(init2, "backlog.fxf") is not None
+        ):
+            return True
+
+    return False
+
+
+def _pe_has_systemnnn_markers(exe_path: Path) -> bool:
+    """Read-only check for SystemNNN (nyanlib / tinyan) MSVC RTTI & engine markers."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    if b".?AVCCommonPrintMessage@@" in data and b".?AVCCommonBackLog@@" in data:
+        return True
+    if b"nyanlib" in data and (
+        b"CGameCallBack" in data or b"nnndir" in data or b"tinyan" in data
+    ):
+        return True
+    return False
+
+
+def _is_systemnnn(exe_path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if _dir_has_systemnnn_files(root):
+            return True
+    return _pe_has_systemnnn_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -2534,6 +2630,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _NEXAS_PROFILE
     if _is_cmvs(exe_path, roots):
         return _CMVS_PROFILE
+    if _is_systemnnn(exe_path, roots):
+        return _SYSTEMNNN_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):
