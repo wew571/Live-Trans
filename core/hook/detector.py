@@ -43,6 +43,7 @@ EngineId = Literal[
     "qlie",
     "majiro",
     "lucasystem",
+    "nexas",
     "unity",
     "dotnet",
     "webview",
@@ -206,6 +207,13 @@ _LUCASYSTEM_PROFILE = EngineProfile(
     "lucasystem",
     "LucaSystem",
     ("lucasystem.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_NEXAS_PROFILE = EngineProfile(
+    "nexas",
+    "NeXAS",
+    ("nexas.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -1911,6 +1919,136 @@ def _is_lucasystem(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_lucasystem_markers(exe_path)
 
 
+_NEXAS_SUBDIRS = ("data", "gamedata")
+_NEXAS_PRIORITY_PACS = (
+    "script.pac",
+    "config.pac",
+    "system.pac",
+    "update.pac",
+    "voice.pac",
+    "bgm.pac",
+    "se.pac",
+    "visual.pac",
+    "stand.pac",
+    "face.pac",
+    "dat.pac",
+    "bmp.pac",
+    "effect.pac",
+)
+
+
+def _is_nexas_pac(path: Path) -> bool:
+    """Validate NeXAS PAC\\x00 / PACw archive header without colliding with Softpal 'PAC '."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 20:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(12)
+            if len(head) < 12:
+                return False
+            if head[:3] != b"PAC" or head[3:4] not in (b"\x00", b"w"):
+                return False
+            file_count, compress_type = struct.unpack_from("<II", head, 4)
+            if file_count < 1 or file_count > 200_000 or compress_type > 16:
+                return False
+            fh.seek(file_size - 4)
+            tail_raw = fh.read(4)
+            if len(tail_raw) < 4:
+                return False
+            (tail_size,) = struct.unpack("<I", tail_raw)
+            if compress_type > 0:
+                if tail_size < 4 or tail_size >= file_size - 12:
+                    return False
+            else:
+                if not (4 <= tail_size < file_size - 12 or file_size >= 12 + file_count * 32):
+                    return False
+        return True
+    except (OSError, struct.error):
+        return False
+
+
+def _dir_has_nexas_files(directory: Path) -> bool:
+    has_config_fnt = _find_case_insensitive_file(directory, "config.fnt") is not None
+    script_pac = _find_case_insensitive_file(directory, "script.pac")
+    if script_pac is not None and _is_nexas_pac(script_pac):
+        return True
+
+    valid_pacs = 0
+    checked: set[Path] = set()
+    if script_pac is not None:
+        checked.add(script_pac)
+
+    for pac_name in _NEXAS_PRIORITY_PACS:
+        pac = _find_case_insensitive_file(directory, pac_name)
+        if pac is not None and pac not in checked:
+            checked.add(pac)
+            if _is_nexas_pac(pac):
+                valid_pacs += 1
+                if valid_pacs >= 2 or (has_config_fnt and valid_pacs >= 1):
+                    return True
+
+    pac_checked = 0
+    for entry in _iter_entries(directory):
+        if entry in checked:
+            continue
+        try:
+            if not entry.is_file() or not entry.name.lower().endswith(".pac"):
+                continue
+        except OSError:
+            continue
+        pac_checked += 1
+        if _is_nexas_pac(entry):
+            valid_pacs += 1
+            if valid_pacs >= 2 or (has_config_fnt and valid_pacs >= 1):
+                return True
+        if pac_checked >= 12:
+            break
+    return False
+
+
+def _pe_has_nexas_markers(exe_path: Path) -> bool:
+    """Read-only check for NeXAS MSVC RTTI & engine metadata markers."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    if b".?AVCMessageWindow@@" in data and b".?AVCString@@" in data:
+        if (
+            b".?AVCNameWindow@@" in data
+            or b".?AVCBackLog@@" in data
+            or b".?AVCPack@@" in data
+            or b".?AVCMessageLine@@" in data
+        ):
+            return True
+    if b"CNeXASMovie" in data:
+        return True
+    if b"NeXAS" in data and (b"PAC\x00" in data or b"Script.pac" in data or b"Config.fnt" in data):
+        return True
+    if b"CGFont::Draw" in data and b"PAC\x00" in data:
+        return True
+    return False
+
+
+def _is_nexas(exe_path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if _dir_has_nexas_files(root):
+            return True
+        for entry in _iter_entries(root):
+            try:
+                if entry.is_dir() and entry.name.lower() in _NEXAS_SUBDIRS:
+                    if _dir_has_nexas_files(entry):
+                        return True
+            except OSError:
+                continue
+
+    return _pe_has_nexas_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -2232,6 +2370,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _MAJIRO_PROFILE
     if _is_lucasystem(exe_path, roots):
         return _LUCASYSTEM_PROFILE
+    if _is_nexas(exe_path, roots):
+        return _NEXAS_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):

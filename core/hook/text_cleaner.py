@@ -184,6 +184,17 @@ _LUCASYSTEM_SPEAKER_PREFIX_RE = re.compile(
     re.DOTALL,
 )
 
+_NEXAS_AT_SENTINEL = "\ufdd2"
+_NEXAS_RUBY_RE = re.compile(r"@r([^@\r\n]{1,64})@[^@\r\n]{1,64}@")
+_NEXAS_NL_RE = re.compile(r"@n(?![A-Za-z0-9_])")
+_NEXAS_CTRL_TAG_RE = re.compile(
+    r"@[vVhH][A-Za-z0-9_]+(?![A-Za-z0-9_]|\.[A-Za-z])"
+    r"|@c(?:[0-9a-fA-F]{6}|\d+)(?![A-Za-z0-9_])"
+    r"|@[twsmfiob]\d+(?![A-Za-z0-9_])"
+    r"|@[kepadgl+-](?![A-Za-z0-9_])"
+)
+_NEXAS_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -682,6 +693,34 @@ def _split_lucasystem_speaker_and_dialogue(speaker: str, text: str) -> tuple[str
     return "", clean_text
 
 
+def _strip_nexas_tags(text: str) -> str:
+    out = _NEXAS_RUBY_RE.sub(r"\1", text)
+    out = out.replace("@@", _NEXAS_AT_SENTINEL)
+    out = _NEXAS_NL_RE.sub("\n", out)
+    out = _NEXAS_CTRL_TAG_RE.sub("", out)
+    out = out.replace(_NEXAS_AT_SENTINEL, "@")
+    return _NEXAS_CTRL_CHARS_RE.sub("", out)
+
+
+def _normalize_nexas_speaker(raw_name: str) -> str:
+    name = raw_name.strip()
+    if not name:
+        return ""
+    if name.startswith("【") and name.endswith("】") and len(name) > 2:
+        name = name[1:-1].strip()
+    if "＠" in name:
+        before, after = name.split("＠", 1)
+        name = after.strip() or before.strip()
+    elif "@" in name and not name.startswith("@") and name.count("@") == 1:
+        before, after = name.split("@", 1)
+        if before.strip() and after.strip() and after.strip() not in ("n", "k", "e", "p", "a", "d", "g", "l", "+", "-"):
+            name = after.strip()
+    name = _strip_nexas_tags(name).strip()
+    if name.startswith("【") and name.endswith("】") and len(name) > 2:
+        name = name[1:-1].strip()
+    return name
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -721,6 +760,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_majiro_tags(text)
     if eid == "lucasystem":
         return _strip_lucasystem_tags(text)
+    if eid == "nexas":
+        return _strip_nexas_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
@@ -1012,6 +1053,10 @@ def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHo
         speaker, cleaned_text = _split_lucasystem_speaker_and_dialogue(
             cleaned_speaker_input, deduped_text
         )
+    elif norm_eid == "nexas":
+        pre_speaker = _normalize_nexas_speaker(_sanitize_decoded(raw_speaker))
+        speaker, cleaned_text = split_speaker_and_dialogue(pre_speaker, deduped_text)
+        speaker = _normalize_nexas_speaker(speaker)
     else:
         speaker, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
 
