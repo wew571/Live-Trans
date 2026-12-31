@@ -33,4 +33,5 @@ AGENTS.md
 /gen_release_notes.py
 /publish_release.py
 /release_notes_v*.md
+/tests/engine/
 
