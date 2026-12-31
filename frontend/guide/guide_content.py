@@ -54,7 +54,7 @@ GUIDE_TEXT = {
                 ("Tên nhân vật và lựa chọn", "Chọn Luồng tên người nói nếu tên nằm riêng. Với lựa chọn ở luồng khác, bật Đa luồng Text Hook trong Cài đặt → Nâng cao."),
                 ("Không thấy lời thoại?", "Kiểm tra Frida trong Quản lý mô hình → Thư viện và Visual C++ v14 x64. Không có luồng phù hợp thì tắt Text Hook và dùng OCR."),
                 ("Phụ đề sai vị trí?", "Bấm Dò vị trí bằng OCR. Khi thiếu tọa độ, phụ đề nằm gần đáy cửa sổ."),
-                ("Game nào có thể dùng?", "Một số game Windows dùng Ren’Py, Kirikiri, Artemis, RGSS, Unity, Unreal, Godot, NW.js, Electron, .NET, GDI, Majiro hoặc LucaSystem. Khả năng nhận chữ tùy từng game."),
+                ("Game nào có thể dùng?", "Hỗ trợ nhiều game Windows x86/x64 dùng Unity, Unreal, Godot, NW.js / Electron, .NET / MonoGame, Ren’Py, Kirikiri, Artemis, RGSS cùng nhóm VN cổ điển (NScripter / ONScripter / Ponscripter, Softpal, ExHIBIT, AdvHD / WillPlus, BGI / Ethornell, CatSystem2, SiglusEngine, RealLive, YU-RIS, QLIE, Majiro, LucaSystem, NeXAS, CMVS, SystemNNN), kèm tầng dự phòng Win32 GDI, FreeType / SDL_ttf và Tự dò bằng OCR. Khả năng nhận chữ tùy từng bản game."),
             )),
             ("Mức dịch và quản lý mô hình", (
                 ("Flash", "Dùng để bắt đầu và ưu tiên tốc độ."),
@@ -149,7 +149,7 @@ GUIDE_TEXT = {
                 ("Names and choices", "Pick a speaker stream for separate names. For choices on another stream, enable dual streams in Settings → Advanced."),
                 ("No dialogue?", "Check Frida in Model Manager → Libraries and Visual C++ v14 x64. If no stream matches, turn off Text Hook and use OCR."),
                 ("Misplaced subtitles?", "Click Auto-find (OCR). Without coordinates, subtitles appear near the bottom."),
-                ("Supported games", "Some Windows games using Ren’Py, Kirikiri, Artemis, RGSS, Unity, Unreal, Godot, NW.js, Electron, .NET, GDI, Majiro or LucaSystem. Compatibility varies by game."),
+                ("Supported games", "Supports many Windows x86/x64 games built with Unity, Unreal, Godot, NW.js / Electron, .NET / MonoGame, Ren’Py, Kirikiri, Artemis, RGSS, and classic VN engines (NScripter / ONScripter / Ponscripter, Softpal, ExHIBIT, AdvHD / WillPlus, BGI / Ethornell, CatSystem2, SiglusEngine, RealLive, YU-RIS, QLIE, Majiro, LucaSystem, NeXAS, CMVS, SystemNNN), plus Win32 GDI, FreeType / SDL_ttf fallbacks and OCR Auto-discover. Compatibility varies by game build."),
             )),
             ("Presets and Model Manager", (
                 ("Flash", "Start here when speed matters."),
