@@ -44,6 +44,7 @@ EngineId = Literal[
     "majiro",
     "lucasystem",
     "nexas",
+    "cmvs",
     "unity",
     "dotnet",
     "webview",
@@ -214,6 +215,13 @@ _NEXAS_PROFILE = EngineProfile(
     "nexas",
     "NeXAS",
     ("nexas.js", "win32_gdi.js", "auto_discover.js"),
+    None,
+    False,
+)
+_CMVS_PROFILE = EngineProfile(
+    "cmvs",
+    "CMVS",
+    ("cmvs.js", "win32_gdi.js", "auto_discover.js"),
     None,
     False,
 )
@@ -2049,6 +2057,158 @@ def _is_nexas(exe_path: Path, roots: list[Path]) -> bool:
     return _pe_has_nexas_markers(exe_path)
 
 
+_CMVS_SUBDIRS = ("data", "pack", "gamedata")
+_CMVS_EXE_NAMES = frozenset({"cmvs.exe", "cmvs32.exe", "cmvs64.exe"})
+_CMVS_PRIORITY_CPZS = (
+    "script.cpz",
+    "bg.cpz",
+    "chip.cpz",
+    "event.cpz",
+    "stand.cpz",
+    "voice.cpz",
+    "se.cpz",
+    "ps.cpz",
+    "balloon.cpz",
+    "system.cpz",
+    "data.cpz",
+    "image.cpz",
+)
+_CMVS_CPZ_MAGICS = frozenset(
+    {b"CPZ1", b"CPZ2", b"CPZ3", b"CPZ4", b"CPZ5", b"CPZ6", b"CPZ7", b"CPZ8"}
+)
+
+
+def _is_cmvs_cpz(path: Path) -> bool:
+    """Validate CMVS CPZ1..CPZ8 archive magic (CPZ5/CPZ6/CPZ7/CPZ8)."""
+    try:
+        if path.stat().st_size < 16:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4)
+        return head in _CMVS_CPZ_MAGICS
+    except OSError:
+        return False
+
+
+def _is_cmvs_ps(path: Path) -> bool:
+    """Validate CMVS PS2/PS3 compiled script header (PS2A / PS3)."""
+    try:
+        if path.stat().st_size < 16:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4)
+        return head == b"PS2A" or head[:3] == b"PS3"
+    except OSError:
+        return False
+
+
+def _is_cmvs_cfg(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64)
+        return b"[CMVS_" in head
+    except OSError:
+        return False
+
+
+def _dir_has_cmvs_files(directory: Path) -> bool:
+    cmvs_cfg = _find_case_insensitive_file(directory, "cmvs.cfg")
+    if cmvs_cfg is not None and _is_cmvs_cfg(cmvs_cfg):
+        return True
+    init_cfg = _find_case_insensitive_file(directory, "initial.cfg")
+    if init_cfg is not None and _is_cmvs_cfg(init_cfg):
+        return True
+
+    checked: set[Path] = set()
+    for cpz_name in _CMVS_PRIORITY_CPZS:
+        cpz = _find_case_insensitive_file(directory, cpz_name)
+        if cpz is not None and cpz not in checked:
+            checked.add(cpz)
+            if _is_cmvs_cpz(cpz):
+                return True
+
+    for ps_name in ("start.ps3", "start.ps2", "main.ps3", "main.ps2"):
+        ps = _find_case_insensitive_file(directory, ps_name)
+        if ps is not None and _is_cmvs_ps(ps):
+            return True
+
+    cpz_checked = 0
+    ps_checked = 0
+    for entry in _iter_entries(directory):
+        if entry in checked:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        lower = entry.name.lower()
+        if lower.endswith(".cpz") and cpz_checked < 12:
+            cpz_checked += 1
+            if _is_cmvs_cpz(entry):
+                return True
+        elif lower.endswith((".ps2", ".ps3")) and ps_checked < 8:
+            ps_checked += 1
+            if _is_cmvs_ps(entry):
+                return True
+    return False
+
+
+def _pe_has_cmvs_markers(exe_path: Path) -> bool:
+    """Read-only check for CMVS MSVC RTTI & engine metadata markers."""
+    try:
+        size = exe_path.stat().st_size
+        if size <= 0 or size > 32 * 1024 * 1024:
+            return False
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+
+    if b"Purple Software CMVS" in data:
+        return True
+    if b"CMVS_SYSTEM_MAIN" in data and b"CMVS_INIT_CFG" in data:
+        return True
+    if (
+        b".?AVCMainScriptCtrl@@" in data
+        and b".?AVCScriptCommand@@" in data
+        and b".?AVCMainFrameDraw@@" in data
+    ):
+        return True
+    return False
+
+
+def _is_cmvs(exe_path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if _dir_has_cmvs_files(root):
+            return True
+        data_pack = root / "data" / "pack"
+        if data_pack.is_dir() and _dir_has_cmvs_files(data_pack):
+            return True
+        for entry in _iter_entries(root):
+            try:
+                if entry.is_dir() and entry.name.lower() in _CMVS_SUBDIRS:
+                    if _dir_has_cmvs_files(entry):
+                        return True
+                    sub_pack = entry / "pack"
+                    if sub_pack.is_dir() and _dir_has_cmvs_files(sub_pack):
+                        return True
+            except OSError:
+                continue
+
+    if exe_path.name.lower() in _CMVS_EXE_NAMES:
+        for root in roots:
+            if (
+                _find_case_insensitive_file(root, "cmvs.cfg") is not None
+                or _find_case_insensitive_file(root, "initial.cfg") is not None
+                or _find_case_insensitive_file(root, "mog2.dll") is not None
+                or _find_case_insensitive_file(root, "mog3x32.dll") is not None
+                or _find_case_insensitive_file(root, "mog3x64.dll") is not None
+            ):
+                return True
+
+    return _pe_has_cmvs_markers(exe_path)
+
+
 def resolve_nscripter_coff_symbols(pe_path: Path) -> dict[str, int]:
     """Resolve open-source Ponscripter / ONScripter text-drawing COFF symbol RVAs if present."""
     matchers: dict[str, Callable[[str], bool]] = {
@@ -2372,6 +2532,8 @@ def detect_engine(game_exe: Path) -> EngineProfile:
         return _LUCASYSTEM_PROFILE
     if _is_nexas(exe_path, roots):
         return _NEXAS_PROFILE
+    if _is_cmvs(exe_path, roots):
+        return _CMVS_PROFILE
 
     # 3. Managed .NET / MonoGame / FNA / XNA / CLR assemblies
     if _is_dotnet(exe_path, game_dir, roots):

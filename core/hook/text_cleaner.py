@@ -195,6 +195,16 @@ _NEXAS_CTRL_TAG_RE = re.compile(
 )
 _NEXAS_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
 
+_CMVS_ESC_LBRACE = "\ufdd3"
+_CMVS_ESC_RBRACE = "\ufdd4"
+_CMVS_ESC_QUOTE = "\ufdd5"
+_CMVS_ESC_PERCENT = "\ufdd6"
+_CMVS_ESC_BSLASH = "\ufdd7"
+_CMVS_RUBY_RE = re.compile(r"\{([^{}/\r\n]{1,64})/[^{}\r\n]{1,64}\}")
+_CMVS_NL_RE = re.compile(r"\\n(?![A-Za-z0-9_])")
+_CMVS_CTRL_TAG_RE = re.compile(r"\\w[cs]|\\[ct](?![a-z])")
+_CMVS_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\uffff]")
+
 _TMP_SIMPLE_TAGS = (
     r"b|i|u|s|sup|sub|nobr|allcaps|smallcaps|lowercase|uppercase|page|strikethrough"
 )
@@ -622,6 +632,36 @@ def _normalize_qlie_display_speaker(raw_name: str) -> str:
     return name
 
 
+def _strip_cmvs_tags(text: str) -> str:
+    out = (
+        text.replace(r"\{", _CMVS_ESC_LBRACE)
+        .replace(r"\}", _CMVS_ESC_RBRACE)
+        .replace(r'\"', _CMVS_ESC_QUOTE)
+        .replace(r"\%", _CMVS_ESC_PERCENT)
+        .replace(r"\@", _CMVS_ESC_BSLASH)
+    )
+    out = _CMVS_RUBY_RE.sub(r"\1", out)
+    out = _CMVS_NL_RE.sub("\n", out)
+    out = _CMVS_CTRL_TAG_RE.sub("", out)
+    out = (
+        out.replace(_CMVS_ESC_LBRACE, "{")
+        .replace(_CMVS_ESC_RBRACE, "}")
+        .replace(_CMVS_ESC_QUOTE, '"')
+        .replace(_CMVS_ESC_PERCENT, "%")
+        .replace(_CMVS_ESC_BSLASH, "\\")
+    )
+    return _CMVS_CTRL_CHARS_RE.sub("", out)
+
+
+def _normalize_cmvs_speaker(raw_name: str) -> str:
+    name = _strip_cmvs_tags(raw_name).strip()
+    if not name:
+        return ""
+    if name.startswith("【") and name.endswith("】") and len(name) > 2:
+        name = name[1:-1].strip()
+    return name
+
+
 def _strip_majiro_tags(text: str) -> str:
     out = _MAJIRO_NL_RE.sub("\n", text)
     out = _MAJIRO_ESC_CTRL_RE.sub("", out)
@@ -721,6 +761,36 @@ def _normalize_nexas_speaker(raw_name: str) -> str:
     return name
 
 
+def _strip_cmvs_tags(text: str) -> str:
+    out = (
+        text.replace(r"\{", _CMVS_ESC_LBRACE)
+        .replace(r"\}", _CMVS_ESC_RBRACE)
+        .replace(r'\"', _CMVS_ESC_QUOTE)
+        .replace(r"\%", _CMVS_ESC_PERCENT)
+        .replace(r"\@", _CMVS_ESC_BSLASH)
+    )
+    out = _CMVS_RUBY_RE.sub(r"\1", out)
+    out = _CMVS_NL_RE.sub("\n", out)
+    out = _CMVS_CTRL_TAG_RE.sub("", out)
+    out = (
+        out.replace(_CMVS_ESC_LBRACE, "{")
+        .replace(_CMVS_ESC_RBRACE, "}")
+        .replace(_CMVS_ESC_QUOTE, '"')
+        .replace(_CMVS_ESC_PERCENT, "%")
+        .replace(_CMVS_ESC_BSLASH, "\\")
+    )
+    return _CMVS_CTRL_CHARS_RE.sub("", out)
+
+
+def _normalize_cmvs_speaker(raw_name: str) -> str:
+    name = _strip_cmvs_tags(raw_name).strip()
+    if not name:
+        return ""
+    if name.startswith("【") and name.endswith("】") and len(name) > 2:
+        name = name[1:-1].strip()
+    return name
+
+
 def strip_engine_tags(text: str, engine_id: str) -> str:
     if not text:
         return ""
@@ -762,6 +832,8 @@ def strip_engine_tags(text: str, engine_id: str) -> str:
         return _strip_lucasystem_tags(text)
     if eid == "nexas":
         return _strip_nexas_tags(text)
+    if eid == "cmvs":
+        return _strip_cmvs_tags(text)
     if eid == "webview":
         return _RGSS_CODE_RE.sub("", _TMP_TAG_RE.sub("", text))
     if eid in ("unity", "unreal"):
@@ -1057,6 +1129,10 @@ def clean_hook_event(payload: Mapping[str, Any], *, engine_id: str) -> CleanedHo
         pre_speaker = _normalize_nexas_speaker(_sanitize_decoded(raw_speaker))
         speaker, cleaned_text = split_speaker_and_dialogue(pre_speaker, deduped_text)
         speaker = _normalize_nexas_speaker(speaker)
+    elif norm_eid == "cmvs":
+        pre_speaker = _normalize_cmvs_speaker(_sanitize_decoded(raw_speaker))
+        speaker, cleaned_text = split_speaker_and_dialogue(pre_speaker, deduped_text)
+        speaker = _normalize_cmvs_speaker(speaker)
     else:
         speaker, cleaned_text = split_speaker_and_dialogue(cleaned_speaker_input, deduped_text)
 
