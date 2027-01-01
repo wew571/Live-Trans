@@ -7,7 +7,7 @@ from pathlib import Path
 import queue
 import tkinter as tk
 from tkinter import filedialog, font as tkfont
-from frontend.seasonal import Backdrop, SAKURA, INK, METRICS
+from frontend.seasonal import Backdrop, GlassLabel, SAKURA, INK, METRICS
 import customtkinter as ctk
 from PIL import Image
 import keyboard
@@ -246,20 +246,20 @@ class FloatingWidget(ctk.CTkToplevel):
             self, fg_color="#181825", corner_radius=0, border_width=0, border_color="#181825",
         )
         self._shell.pack(fill="both", expand=True)
-        self._theme = Backdrop(self, SAKURA)
-        self._theme.add(self._shell, 0.53)
+        self._theme = Backdrop(self, SAKURA, controls=True)
+        self._theme.add(self._shell, 0.63)
 
         # Chấm tròn hiển thị trạng thái hoạt động (Xanh/Cam)
-        self.status_dot = ctk.CTkLabel(
+        self.status_dot = GlassLabel(
             self._shell, text="●", font=ctk.CTkFont(size=14), text_color="#a6e3a1"
         )
         self.status_dot.pack(side="left", padx=(10, 5))
 
         # Khởi tạo nhãn trạng thái dựa trên ngôn ngữ hiện tại của cha
         initial_status = self.parent.status_label.cget("text").splitlines()[0]
-        self.status_text = ctk.CTkLabel(
+        self.status_text = GlassLabel(
             self._shell, text="", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            text_color="#cdd6f4"
+            text_color=INK
         )
         self.status_text.pack(side="left", padx=2)
         self.update_status(initial_status, self.parent.status_label.cget("text_color"))
@@ -415,7 +415,7 @@ class SystemOverlayWindow(ctk.CTkToplevel):
             self, fg_color="#181825", corner_radius=8, border_width=1, border_color="#313244",
         )
         shell.pack(fill="both", expand=True)
-        self._theme = Backdrop(self, SAKURA)
+        self._theme = Backdrop(self, SAKURA, controls=True)
         self._theme.add(shell, 0.68)
         self._labels = {}
         self._font = tkfont.Font(root=self, family="Consolas", size=10, weight="bold")
@@ -443,7 +443,7 @@ class SystemOverlayWindow(ctk.CTkToplevel):
 
         btn_close = ctk.CTkButton(
             shell, text="×", width=20, height=20, corner_radius=5,
-            fg_color="transparent", hover_color="#313244", text_color="#9399b2",
+            fg_color="#50344e", hover_color="#873d61", text_color=INK,
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             command=self._handle_close,
         )
@@ -609,7 +609,7 @@ class ControlPanel(ctk.CTk):
         self._update_area_label()
         set_taskbar_window(self)
         self.bind("<Unmap>", self._on_minimize)
-        self.bind("<Map>", self._on_restore)
+        self.bind("<Map>", self._on_restore, add="+")
         self.protocol("WM_DELETE_WINDOW", self.quit_all)
         try:
             self._translation_hotkey = keyboard.add_hotkey("`", lambda: self.post_ui(self.trigger_scan))
@@ -1311,7 +1311,7 @@ class ControlPanel(ctk.CTk):
         self.system_card.pack(padx=12, pady=(8, 6), fill="x")
         sys_head = ctk.CTkFrame(self.system_card, width=1, fg_color="transparent")
         sys_head.pack(fill="x", padx=7, pady=(4, 2))
-        self.system_title = ctk.CTkLabel(
+        self.system_title = GlassLabel(
             sys_head, text=LANG_TEXTS[self.current_lang]["system_title"], height=16,
             font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"), text_color="#7f849c",
         )
@@ -1341,13 +1341,13 @@ class ControlPanel(ctk.CTk):
             row = ctk.CTkFrame(self.system_card, width=1, fg_color="transparent")
             row.pack(fill="x", padx=7, pady=1)
             row.grid_columnconfigure(1, weight=1)
-            ctk.CTkLabel(
+            GlassLabel(
                 row, text=metric_label, width=31, height=13, anchor="w", font=label_font, text_color=METRICS[metric_key],
             ).grid(row=0, column=0, sticky="w")
             bar = ctk.CTkProgressBar(row, width=40, height=4, fg_color="#38394e", progress_color="#a6e3a1")
             bar.set(0.0)
             bar.grid(row=0, column=1, sticky="ew", padx=(4, 4))
-            val = ctk.CTkLabel(row, text="—", width=34, height=13, anchor="e", font=value_font, text_color="#7f849c")
+            val = GlassLabel(row, text="—", width=34, height=13, anchor="e", font=value_font, text_color="#7f849c")
             val.grid(row=0, column=2, sticky="e")
             self._sys_bars[metric_key] = bar
             self._sys_values[metric_key] = val
@@ -1355,12 +1355,12 @@ class ControlPanel(ctk.CTk):
         ctk.CTkFrame(self.system_card, width=1, height=1, fg_color="#313244").pack(fill="x", padx=7, pady=(2, 2))
         speed_row = ctk.CTkFrame(self.system_card, width=1, fg_color="transparent")
         speed_row.pack(fill="x", padx=7, pady=(0, 4))
-        self.system_speed_label = ctk.CTkLabel(
+        self.system_speed_label = GlassLabel(
             speed_row, text=LANG_TEXTS[self.current_lang]["system_speed"], height=15,
             font=label_font, text_color=METRICS["tps"],
         )
         self.system_speed_label.pack(side="left")
-        self.system_speed_value = ctk.CTkLabel(
+        self.system_speed_value = GlassLabel(
             speed_row, text="—", height=15, anchor="e",
             font=ctk.CTkFont(family="Consolas", size=10, weight="bold"), text_color="#7f849c",
         )
@@ -1375,17 +1375,19 @@ class ControlPanel(ctk.CTk):
             widget.bind("<Leave>", self._hide_system_tooltip)
 
         # Nút chuyển đổi ngôn ngữ Việt - Anh
-        self.lang_switch = ctk.CTkSegmentedButton(
-            self.sidebar_frame,
-            values=["VI", "EN"],
-            command=self._change_language,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            fg_color="#1e1e2e",
-            selected_color="#89b4fa",
-            unselected_color="#313244",
-        )
+        self.lang_switch = ctk.CTkFrame(self.sidebar_frame, fg_color="transparent")
         self.lang_switch.pack(padx=15, pady=(0, 8), fill="x")
-        self.lang_switch.set(self.current_lang)
+        self.lang_switch.grid_columnconfigure((0, 1), weight=1, uniform="lang_switch")
+        lang_font = ctk.CTkFont(family="Segoe UI", size=11, weight="bold")
+        self._lang_buttons: dict[str, ctk.CTkButton] = {}
+        for col, code in enumerate(("VI", "EN")):
+            button = ctk.CTkButton(
+                self.lang_switch, text=code, width=0, height=28, corner_radius=6, font=lang_font,
+                command=lambda lang=code: self._select_language(lang),
+            )
+            button.grid(row=0, column=col, sticky="ew", padx=(0, 3) if col == 0 else (3, 0))
+            self._lang_buttons[code] = button
+        self._sync_lang_switch()
 
         self.btn_scan = ctk.CTkButton(
             self.sidebar_frame,
@@ -1527,13 +1529,13 @@ class ControlPanel(ctk.CTk):
         self.status_card = ctk.CTkFrame(self.top_row, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244")
         self.status_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         
-        self.card1_title = ctk.CTkLabel(
+        self.card1_title = GlassLabel(
             self.status_card, text=LANG_TEXTS[self.current_lang]["status_title"], 
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#e1c6dd"
         )
         self.card1_title.pack(padx=12, pady=(8, 1), anchor="w")
         
-        self.status_label = ctk.CTkLabel(
+        self.status_label = GlassLabel(
             self.status_card, text=LANG_TEXTS[self.current_lang]["status_ready"],
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color="#a6e3a1", wraplength=125, justify="left",
@@ -1544,7 +1546,7 @@ class ControlPanel(ctk.CTk):
         self.hook_card = ctk.CTkFrame(self.top_row, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244")
         self.hook_card.grid(row=0, column=1, sticky="nsew", padx=5)
         
-        self.hook_title = ctk.CTkLabel(
+        self.hook_title = GlassLabel(
             self.hook_card, text="Text Hook",
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#e1c6dd"
         )
@@ -1564,8 +1566,8 @@ class ControlPanel(ctk.CTk):
         self.token_card.grid(row=0, column=2, sticky="nsew", padx=(5, 0))
         caption = ctk.CTkFrame(self.token_card, fg_color="transparent")
         caption.pack(fill="x", padx=12, pady=(7, 0))
-        ctk.CTkLabel(caption, text="TOKEN", font=("Segoe UI", 10, "bold"), text_color="#7f849c").pack(side="left")
-        self.token_percent = ctk.CTkLabel(caption, font=("Segoe UI", 12, "bold"))
+        GlassLabel(caption, text="TOKEN", font=("Segoe UI", 10, "bold"), text_color="#7f849c").pack(side="left")
+        self.token_percent = GlassLabel(caption, font=("Segoe UI", 12, "bold"))
         self.token_percent.pack(side="right")
         self.token_bar = ctk.CTkProgressBar(self.token_card, height=6, fg_color="#38394e")
         self.token_bar.pack(fill="x", padx=12, pady=(0, 3))
@@ -1586,7 +1588,7 @@ class ControlPanel(ctk.CTk):
         self.area_card = ctk.CTkFrame(self.main_frame, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244")
         self.area_card.pack(fill="x", pady=5)
         
-        self.area_info = ctk.CTkLabel(
+        self.area_info = GlassLabel(
             self.area_card, text=LANG_TEXTS[self.current_lang]["area_fullscreen"], 
             font=ctk.CTkFont(family="Consolas", size=11), text_color="#a6adc8"
         )
@@ -1645,7 +1647,7 @@ class ControlPanel(ctk.CTk):
             command=self._trigger_hook_ocr_discovery, state="disabled",
         )
         self.btn_discover_hook.pack(side="right")
-        self.hook_stream_preview = ctk.CTkLabel(
+        self.hook_stream_preview = GlassLabel(
             self.hook_stream_card, anchor="w", justify="left", height=25,
             wraplength=395, font=("Segoe UI", 11), text_color="#a6adc8",
         )
@@ -1655,7 +1657,7 @@ class ControlPanel(ctk.CTk):
         self.history_card = ctk.CTkFrame(self.main_frame, fg_color="#1e1e2e", corner_radius=8, border_width=1, border_color="#313244")
         self.history_card.pack(fill="both", expand=True, pady=(10, 5))
 
-        self.history_title = ctk.CTkLabel(
+        self.history_title = GlassLabel(
             self.history_card, text=LANG_TEXTS[self.current_lang]["history_title"], 
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#89b4fa"
         )
@@ -1674,7 +1676,7 @@ class ControlPanel(ctk.CTk):
         self.history_box.tag_config("translation", foreground=self._ocr_settings.translation_color or "")
         self.history_box.configure(state="disabled")
 
-        self._theme = Backdrop(self)
+        self._theme = Backdrop(self, controls=True)
         for surface in (self, self.main_frame, self.top_row):
             self._theme.add(surface, 0.38)
         self._theme.add(self.sidebar_frame, 0.46)
@@ -2156,9 +2158,23 @@ class ControlPanel(ctk.CTk):
         lang = lang_code or self.current_lang
         return f"{LANG_TEXTS[lang]['sub_logo']} · v{self._app_version}"
 
+    def _select_language(self, lang_code: str) -> None:
+        if lang_code != self.current_lang:
+            self._change_language(lang_code)
+
+    def _sync_lang_switch(self) -> None:
+        for code, button in self._lang_buttons.items():
+            active = code == self.current_lang
+            button.configure(
+                fg_color="#89b4fa" if active else "#313244",
+                hover_color="#b4befe" if active else "#45475a",
+                text_color="#11111b" if active else "#cdd6f4",
+            )
+
     def _change_language(self, lang_code):
         """Hàm thay đổi ngôn ngữ giao diện chính và đồng bộ hóa các nhãn."""
         self.current_lang = lang_code
+        self._sync_lang_switch()
         texts = LANG_TEXTS[lang_code]
 
         self.system_title.configure(text=texts["system_title"])
@@ -2303,7 +2319,7 @@ class ControlPanel(ctk.CTk):
         direct = settings.flow == FLOW_DIRECT
         inherit = "Chỉ dùng quy tắc chung" if vi else "Use shared rule only"
         if direct:
-            ctk.CTkLabel(
+            GlassLabel(
                 self.crop_panel, text="Quy tắc riêng từng vùng" if vi else "Per-region rules",
                 height=20, font=("Segoe UI", 12, "bold"), anchor="w",
             ).pack(fill="x", padx=8, pady=(3, 0))
@@ -2311,7 +2327,7 @@ class ControlPanel(ctk.CTk):
                 "Quy tắc riêng bổ sung cho quy tắc chung và được ưu tiên nếu có mâu thuẫn." if vi
                 else "Per-region rules supplement the shared rule and take priority if they conflict."
             )
-            ctk.CTkLabel(
+            GlassLabel(
                 self.crop_panel, text=note, height=16, font=("Segoe UI", 11), text_color="#bac2de",
                 anchor="w", justify="left", wraplength=410,
             ).pack(fill="x", padx=8, pady=(0, 3))

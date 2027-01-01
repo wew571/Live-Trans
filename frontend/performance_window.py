@@ -11,7 +11,7 @@ from typing import Callable
 
 import customtkinter as ctk
 
-from frontend.seasonal import Backdrop, METRICS, INK
+from frontend.seasonal import Backdrop, GlassLabel, METRICS, INK
 from core.config import APP_ICON_PATH, APP_NAME
 from core.live.system_monitor import SystemSnapshot
 
@@ -243,7 +243,7 @@ class PerformanceWindow(ctk.CTkToplevel):
         self.after(250, self._restore_app_icon)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda _event: self.close())
-        self._theme = Backdrop(self)
+        self._theme = Backdrop(self, controls=True)
         self._build()
         self.set_language(self.lang)
         self.lift()
@@ -268,7 +268,7 @@ class PerformanceWindow(ctk.CTkToplevel):
 
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 6))
-        self.title_label = ctk.CTkLabel(header, text="", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+        self.title_label = GlassLabel(header, text="", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
                                         text_color=TEXT)
         self.title_label.pack(side="left")
         self.pause_button = ctk.CTkButton(
@@ -280,7 +280,7 @@ class PerformanceWindow(ctk.CTkToplevel):
             header, values=list(LABELS[self.lang]["ranges"]), height=24, font=small, command=self._select_range,
         )
         self.range_buttons.pack(side="right", padx=8)
-        self.live_label = ctk.CTkLabel(header, text="", font=small, text_color=GREEN)
+        self.live_label = GlassLabel(header, text="", font=small, text_color=GREEN)
         self.live_label.pack(side="right", padx=4)
 
         body = ctk.CTkFrame(self, fg_color="transparent")
@@ -297,16 +297,16 @@ class PerformanceWindow(ctk.CTkToplevel):
         for col, key in enumerate(keys):
             cards.grid_columnconfigure(col, weight=1, uniform="metric")
             card = self._card(cards, row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 3, 0 if col == 5 else 3))
-            title = ctk.CTkLabel(card, text=key.upper(), height=14, font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
+            title = GlassLabel(card, text=key.upper(), height=14, font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
                                  text_color=METRICS[key], anchor="w")
             title.pack(fill="x", padx=8, pady=(5, 0))
-            value = ctk.CTkLabel(card, text="—", height=22, anchor="w",
+            value = GlassLabel(card, text="—", height=22, anchor="w",
                                  font=ctk.CTkFont(family="Consolas", size=16, weight="bold"), text_color=OFF)
             value.pack(fill="x", padx=8)
             self.metric_titles[key] = title
             self.metric_values[key] = value
             if key in ("tps", "latency"):
-                hint = ctk.CTkLabel(card, text="", height=22, anchor="w", font=mono, text_color=FAINT)
+                hint = GlassLabel(card, text="", height=22, anchor="w", font=mono, text_color=FAINT)
                 hint.pack(fill="x", padx=8, pady=(0, 5))
                 self.metric_hints[key] = hint
             else:
@@ -321,17 +321,17 @@ class PerformanceWindow(ctk.CTkToplevel):
         chart_card = self._card(middle, row=0, column=0, sticky="nsew", padx=(0, 4))
         chart_head = ctk.CTkFrame(chart_card, fg_color="transparent")
         chart_head.pack(fill="x", padx=8, pady=(5, 0))
-        self.translations_title = ctk.CTkLabel(chart_head, text="", height=16, font=small, text_color=SUBTEXT)
+        self.translations_title = GlassLabel(chart_head, text="", height=16, font=small, text_color=SUBTEXT)
         self.translations_title.pack(side="left")
-        self.legend_tps = ctk.CTkLabel(chart_head, text="", height=16, font=mono, text_color=METRICS["tps"])
+        self.legend_tps = GlassLabel(chart_head, text="", height=16, font=mono, text_color=METRICS["tps"])
         self.legend_tps.pack(side="right")
-        self.legend_latency = ctk.CTkLabel(chart_head, text="", height=16, font=mono, text_color=METRICS["latency"])
+        self.legend_latency = GlassLabel(chart_head, text="", height=16, font=mono, text_color=METRICS["latency"])
         self.legend_latency.pack(side="right", padx=8)
         self.translation_chart = self._canvas(chart_card, 180)
         self.translation_chart.pack(fill="both", padx=6, pady=(2, 6))
 
         recent_card = self._card(middle, row=0, column=1, sticky="nsew", padx=(4, 0))
-        self.recent_title = ctk.CTkLabel(recent_card, text="", height=16, font=small, text_color=SUBTEXT, anchor="w")
+        self.recent_title = GlassLabel(recent_card, text="", height=16, font=small, text_color=SUBTEXT, anchor="w")
         self.recent_title.pack(fill="x", padx=8, pady=(5, 2))
         table = ctk.CTkFrame(recent_card, fg_color="transparent")
         table.pack(fill="both", expand=True, padx=8, pady=(0, 6))
@@ -339,14 +339,14 @@ class PerformanceWindow(ctk.CTkToplevel):
         self.recent_cells: list[list[ctk.CTkLabel]] = []
         for col, weight in enumerate((2, 3, 2, 2)):
             table.grid_columnconfigure(col, weight=weight)
-            header_cell = ctk.CTkLabel(table, text="", height=18, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=10),
+            header_cell = GlassLabel(table, text="", height=18, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=10),
                                        text_color=FAINT)
             header_cell.grid(row=0, column=col, sticky="ew")
             self.recent_headers.append(header_cell)
         for row in range(self.RECENT_ROWS):
             cells = []
             for col in range(4):
-                cell = ctk.CTkLabel(table, text="", height=20, anchor="w", font=mono, text_color=TEXT)
+                cell = GlassLabel(table, text="", height=20, anchor="w", font=mono, text_color=TEXT)
                 cell.grid(row=row + 1, column=col, sticky="ew")
                 cells.append(cell)
             self.recent_cells.append(cells)
@@ -354,18 +354,20 @@ class PerformanceWindow(ctk.CTkToplevel):
         system_card = self._card(body, row=2, column=0, sticky="ew")
         system_head = ctk.CTkFrame(system_card, fg_color="transparent")
         system_head.pack(fill="x", padx=8, pady=(5, 0))
-        self.resources_title = ctk.CTkLabel(system_head, text="", height=16, font=small, text_color=SUBTEXT)
+        self.resources_title = GlassLabel(system_head, text="", height=16, font=small, text_color=SUBTEXT)
         self.resources_title.pack(side="left")
         for _key, name, color, _getter in reversed(_METRICS):
-            ctk.CTkLabel(system_head, text=f"■ {name}", height=16, font=mono, text_color=color).pack(side="right", padx=(8, 0))
+            GlassLabel(system_head, text=f"■ {name}", height=16, font=mono, text_color=color).pack(side="right", padx=(8, 0))
         self.system_chart = self._canvas(system_card, 120)
         self.system_chart.pack(fill="both", padx=6, pady=(2, 6))
 
-        self.footer_label = ctk.CTkLabel(self, text="", height=18, anchor="w", font=mono, text_color=MUTED)
+        self.footer_label = GlassLabel(self, text="", height=18, anchor="w", font=mono, text_color=SUBTEXT)
         self.footer_label.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 6))
 
         for layer in (self, header, body, cards, middle):
             self._theme.add(layer, 0.47)
+        for spark in self.sparklines.values():
+            self._theme.add(spark, 0.84)
         for chart in (self.translation_chart, self.system_chart):
             self._theme.add(chart, 0.73)
 
@@ -490,7 +492,7 @@ class PerformanceWindow(ctk.CTkToplevel):
         canvas.create_line(*coords, fill=color, width=1.5)
 
     def _draw_sparkline(self, canvas: tk.Canvas, points, color: str) -> None:
-        canvas.delete("all")
+        canvas.delete("!wallpaper")
         width, height = self._size(canvas)
         self._line(canvas, points, 0, 1, width, height - 2, 100.0, color, fill=True)
 

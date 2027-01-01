@@ -6750,3 +6750,59 @@ def test_assets_and_continuous_cached_background(gui):
         assert len(right.find_withtag("wallpaper")) == 1
     finally:
         root.destroy()
+
+
+def test_dashboard_and_floating_controls_share_the_background_without_hiding_text(panel):
+    from frontend.seasonal import GlassLabel
+
+    dashboard, _, _ = panel
+    dashboard.restore_dashboard()
+
+    def check_caption(label):
+        deadline = monotonic() + 3
+        while not hasattr(label, "_caption") and monotonic() < deadline:
+            dashboard.update()
+            sleep(0.01)
+        assert isinstance(label, GlassLabel)
+        canvas = label._canvas
+        assert canvas.find_all()[-2:] == (canvas.find_withtag("wallpaper")[0], label._caption)
+        assert canvas.itemcget(label._caption, "text") == label.cget("text")
+        _, top, _, bottom = canvas.bbox(label._caption)
+        assert top <= label.winfo_height() / 2 <= bottom
+
+    check_caption(dashboard.history_title)
+    check_caption(dashboard.status_label)
+    button = dashboard.btn_scan._canvas
+    assert button.find_all()[0] == button.find_withtag("wallpaper")[0]
+    assert dashboard.lang_switch in dashboard._theme.layers
+    assert dashboard._theme.layers[dashboard.lang_switch][1] == dashboard._theme.layers[dashboard.sidebar_frame][1]
+    assert dashboard.sidebar_frame.winfo_width() == 196
+    old_lang = dashboard.current_lang
+    try:
+        for code, lang_button in dashboard._lang_buttons.items():
+            canvas = lang_button._canvas
+            assert canvas.find_withtag("background_parts") == ()
+            assert canvas.find_all()[0] == canvas.find_withtag("wallpaper")[0]
+        dashboard._lang_buttons["EN"].invoke()
+        dashboard.update()
+        assert dashboard.current_lang == "EN"
+        assert dashboard._lang_buttons["EN"].cget("fg_color") == "#89b4fa"
+        assert dashboard._lang_buttons["VI"].cget("fg_color") == "#313244"
+        for lang_button in dashboard._lang_buttons.values():
+            canvas = lang_button._canvas
+            assert canvas.find_all()[0] == canvas.find_withtag("wallpaper")[0]
+
+        dashboard.iconify()
+        dashboard.update()
+        floating = dashboard.floating_widget
+        check_caption(floating.status_text)
+        old = floating.status_text._canvas.wallpaper
+        floating.update_status("Demo", "#fab387")
+        check_caption(floating.status_text)
+        assert floating.status_text._canvas.wallpaper is old
+        assert floating.status_dot._canvas.itemcget(floating.status_dot._caption, "fill") == "#fab387"
+    finally:
+        if dashboard.current_lang != old_lang:
+            dashboard._change_language(old_lang)
+        dashboard.restore_dashboard()
+        dashboard.update()

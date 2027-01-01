@@ -132,7 +132,6 @@ class _ModelManager:
                 pass
 
         style = ttk.Style(window)
-        background = style.lookup("TFrame", "background")
         panel = "#241a32"
         style.configure("Panel.TFrame", background=panel)
         for label_style in ("Panel.TLabel", "Group.TLabel", "AddonStatus.TLabel", "AddonReady.TLabel"):
@@ -140,12 +139,21 @@ class _ModelManager:
         style.configure("Manager.Status.TLabel", background="#37223c", foreground="#ffdaeb", padding=(6, 2))
         foreground = style.lookup("TLabel", "foreground")
         border = "#45475a"
-        style.configure("Manager.TNotebook", background=background, borderwidth=0,
-                        bordercolor=border, lightcolor=background, darkcolor=background)
-        style.configure("Manager.TNotebook.Tab", background=panel, foreground=foreground, padding=(15, 6),
-                        bordercolor=border, lightcolor=panel, darkcolor=panel)
-        style.map("Manager.TNotebook.Tab", background=[("selected", "#783958")],
-                  foreground=[("selected", "#fff4fa")])
+        tab_hover = "#342548"
+        tab_active = "#783958"
+        tab_active_hover = "#8a4467"
+        style.configure("Manager.Tab.TButton", background=panel, foreground=foreground, padding=(15, 6),
+                        bordercolor=border, lightcolor=panel, darkcolor=panel, focuscolor=panel,
+                        font=("Segoe UI", 9))
+        style.map("Manager.Tab.TButton", background=[("active", tab_hover)],
+                  lightcolor=[("active", tab_hover)], darkcolor=[("active", tab_hover)],
+                  focuscolor=[("active", tab_hover)])
+        style.configure("Manager.TabActive.TButton", background=tab_active, foreground="#fff4fa", padding=(15, 6),
+                        bordercolor="#a26383", lightcolor=tab_active, darkcolor=tab_active, focuscolor=tab_active,
+                        font=("Segoe UI", 9, "bold"))
+        style.map("Manager.TabActive.TButton", background=[("active", tab_active_hover)],
+                  lightcolor=[("active", tab_active_hover)], darkcolor=[("active", tab_active_hover)],
+                  focuscolor=[("active", tab_active_hover)])
         style.configure("Manager.Treeview", background=panel, fieldbackground=panel, foreground=foreground,
                         rowheight=28, borderwidth=0, bordercolor=border, lightcolor=panel, darkcolor=panel,
                         font=("Segoe UI", 9))
@@ -176,11 +184,17 @@ class _ModelManager:
         self.banner_text.bind("<Configure>", self._resize_banner)
         self.quick_button = ttk.Button(self.banner, style="Install.TButton", command=self._install_quick)
 
-        self.notebook = ttk.Notebook(content, style="Manager.TNotebook")
-        self.notebook.pack(fill="x", pady=(2, 0))
-        for labels in _SECTIONS.values():
-            self.notebook.add(ttk.Frame(self.notebook), text=tr(*labels))
-        self.notebook.bind("<<NotebookTabChanged>>", self._change_tab)
+        self.tab_bar = ttk.Frame(content)
+        self.tab_bar.pack(fill="x", pady=(2, 0))
+        self._tab_buttons = {}
+        for index, (section, labels) in enumerate(_SECTIONS.items()):
+            button = ttk.Button(
+                self.tab_bar, text=tr(*labels), width=0,
+                command=lambda key=section: self._select_section(key),
+            )
+            button.pack(side="left", padx=(0 if index == 0 else 4, 0))
+            self._tab_buttons[section] = button
+        self._sync_tabs()
 
         body = ttk.Frame(content)
         body.columnconfigure(0, weight=1, minsize=390)
@@ -262,7 +276,7 @@ class _ModelManager:
         except ImportError:
             return
         self._theme = Backdrop(window)
-        for layer in (window, content, body, catalog_panel, footer):
+        for layer in (window, content, self.tab_bar, body, catalog_panel, footer):
             self._theme.add(layer, 0.43)
         self._theme.add(heading, 0.58)
         self._theme.add(self.details, 0.76)
@@ -393,18 +407,22 @@ class _ModelManager:
         self.quick_button.state(["disabled" if busy else "!disabled"])
         self.quick_button.pack(side="right", anchor="center")
         if not self.banner.winfo_manager():
-            self.banner.pack(fill="x", before=self.notebook, pady=(0, 10))
+            self.banner.pack(fill="x", before=self.tab_bar, pady=(0, 10))
 
     def _dismiss_next(self):
         self.show_next = False
         self._render_banner()
 
-    def _change_tab(self, event):
-        section = tuple(_SECTIONS)[self.notebook.index("current")]
+    def _sync_tabs(self):
+        for section, button in self._tab_buttons.items():
+            button.configure(style="Manager.TabActive.TButton" if section == self.section else "Manager.Tab.TButton")
+
+    def _select_section(self, section):
         if section == self.section:
             return
         self._save_groups()
         self.section = section
+        self._sync_tabs()
         self._render_tree()
 
     def _save_groups(self):
@@ -418,12 +436,13 @@ class _ModelManager:
         if resource is None:
             return
         self.section = resource.section
-        self.notebook.select(tuple(_SECTIONS).index(self.section))
+        self._sync_tabs()
         self.selection[self.section] = resource.item.key
         self.expanded.setdefault(self.section, set()).add(self._group_text(resource))
 
     def _render_tree(self):
         tr = self._text
+        self._sync_tabs()
         rows = [resource for resource in self.resources.values() if resource.section == self.section]
         current = self.selection.get(self.section)
         if current is None and rows:

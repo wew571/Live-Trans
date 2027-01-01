@@ -465,3 +465,42 @@ def test_english_model_manager_renders_english_groups_labels_and_descriptions(ro
     finally:
         manager.stop()
         window.destroy()
+
+
+def test_model_manager_tab_bar_shares_backdrop_and_switches_sections(root, tmp_path):
+    from time import monotonic, sleep
+    from frontend.setup import model_manager
+
+    catalog = _Catalog(tmp_path, first_run=False)
+    window = tk.Toplevel(root)
+    manager = model_manager._ModelManager(window, catalog, startup=False, lang="VI",
+                                          allow_remove=True, prepare_change=None, finish=lambda: None)
+    try:
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            window.update()
+            target = manager._theme.layers[manager.tab_bar][0]
+            if hasattr(target, "wallpaper") and manager.job is None:
+                break
+            sleep(0.01)
+
+        assert all(widget.winfo_class() != "TNotebook" for widget in _descendants(window))
+        assert manager.tab_bar in manager._theme.layers
+        target, strength, _ = manager._theme.layers[manager.tab_bar]
+        assert strength == 0.43
+        assert hasattr(target, "wallpaper")
+        assert manager.tab_bar.winfo_children()[0] is target
+
+        assert manager.section == "models"
+        assert manager._tab_buttons["models"].cget("style") == "Manager.TabActive.TButton"
+        assert manager._tab_buttons["libraries"].cget("style") == "Manager.Tab.TButton"
+
+        manager._tab_buttons["libraries"].invoke()
+        window.update()
+        assert manager.section == "libraries"
+        assert manager._tab_buttons["libraries"].cget("style") == "Manager.TabActive.TButton"
+        assert manager._tab_buttons["models"].cget("style") == "Manager.Tab.TButton"
+        assert manager.tree.exists("pywebview")
+    finally:
+        manager.stop()
+        window.destroy()
